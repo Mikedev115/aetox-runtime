@@ -1,0 +1,23 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"01-markup.svelte 361","v":0}
+{"ev":"out","id":1,"text":"02-expression.svelte 464","v":0}
+{"ev":"out","id":1,"text":"03-if-else.svelte 876","v":0}
+{"ev":"out","id":1,"text":"04-each-index.svelte 608","v":0}
+{"ev":"out","id":1,"text":"05-await.svelte 895","v":0}
+{"ev":"out","id":1,"text":"06-snippet-render.svelte 861","v":0}
+{"ev":"out","id":1,"text":"07-event-onclick.svelte 570","v":0}
+{"ev":"out","id":1,"text":"08-child-component.svelte 317","v":0}
+{"ev":"out","id":1,"text":"09-props.svelte 468","v":0}
+{"ev":"out","id":1,"text":"10-state-derived.svelte 577","v":0}
+{"ev":"out","id":1,"text":"11-effect.svelte 663","v":0}
+{"ev":"out","id":1,"text":"12-store-auto.svelte 819","v":0}
+{"ev":"out","id":1,"text":"13-html.svelte 379","v":0}
+{"ev":"out","id":1,"text":"14-const.svelte 671","v":0}
+{"ev":"out","id":1,"text":"15-window.svelte 440","v":0}
+{"ev":"out","id":1,"text":"16-style.svelte 498","v":0}
+{"ev":"out","id":1,"text":"17-module-script.svelte 403","v":0}
+{"ev":"out","id":1,"text":"18-ts-prop.svelte 428","v":0}
+{"ev":"out","id":1,"text":"19-dynamic-component.svelte 336","v":0}
+{"ev":"out","id":1,"text":"20-slot-fallback.svelte 762","v":0}
+{"ev":"job.result","id":1,"ms":13854,"ok":true,"peak_heap_mb":11,"v":0}

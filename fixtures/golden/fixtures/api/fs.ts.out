@@ -1,0 +1,6 @@
+api fs: exists=true
+api fs: lines=2
+api fs: first=alpha
+api fs: is-file=true
+api fs: size=11
+api fs: listing=fs-probe-a.txt,fs-probe-b.txt

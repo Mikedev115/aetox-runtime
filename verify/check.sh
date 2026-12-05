@@ -1,0 +1,327 @@
+#!/usr/bin/env bash
+# RUN-01 — every finish line, one command.
+#
+#   bash verify/check.sh              build first, then F1–F13
+#   bash verify/check.sh --skip-build use the binaries already on disk
+#
+# One line per F-line: `PASS F4 <what it saw>` or `FAIL F4 <what it saw>`.
+# A red line never hides the next one. Exit 0 only when F1–F12 all pass (F13 is
+# Wave B: it is reported, and it gates only once fixtures/svelte/ exists). Every
+# command is under `timeout` — 300 s per F-line, 1200 s for the two cold builds,
+# where V8 will not compile faster — so nothing can hang the gate.
+set -u
+cd "$(dirname "$0")/.."
+ROOT=$PWD
+NODE=$ROOT/.tools/node/bin/node
+AETOX=$ROOT/bin/aetox-rt
+TMP=$ROOT/.aetox-rt/tmp/verify
+LOG=$TMP/failures.txt
+mkdir -p "$TMP" "$TMP/parity"
+: >"$LOG"
+
+SKIP_BUILD=0
+[ "${1:-}" = "--skip-build" ] && SKIP_BUILD=1
+
+NPASS=0
+NFAIL=0
+WAVE_A_FAIL=0
+FAILED=""
+WAVE_B=0
+
+record() { # $1=Fn $2=PASS|FAIL $3=detail
+  case "$1" in
+    F13) WAVE_B=1 ;;
+    *) ;;
+  esac
+  if [ "$2" = PASS ]; then
+    NPASS=$((NPASS + 1))
+    printf 'PASS %s %s\n' "$1" "$3"
+  else
+    NFAIL=$((NFAIL + 1))
+    FAILED="$FAILED $1"
+    printf 'FAIL %s %s\n' "$1" "$3"
+    printf '%s %s %s\n' "$1" "$3" >>"$LOG"
+    if [ "$1" != F13 ]; then WAVE_A_FAIL=$((WAVE_A_FAIL + 1)); fi
+  fi
+}
+
+summary() {
+  printf -- '---\nrun: %s  host: %s  node: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(uname -sr)" \
+    "$($NODE --version 2>/dev/null || echo missing)"
+  printf 'lines: %s passed, %s failed%s\n' "$NPASS" "$NFAIL" "${FAILED:+ (failed:$FAILED )}"
+  printf 'logs: %s (per-line output), %s (one line per failure)\n' "$TMP" "$LOG"
+  if [ "$WAVE_A_FAIL" -eq 0 ]; then
+    printf 'WAVE A GREEN: F1-F12 all pass (F13: %s)\n' \
+      "$([ "$WAVE_B" = 1 ] && echo reported || echo not started)"
+  else
+    printf 'WAVE A RED: %s line(s) failing (F13: %s)\n' "$WAVE_A_FAIL" \
+      "$([ "$WAVE_B" = 1 ] && echo reported || echo not started)"
+  fi
+}
+
+# ------------------------------------------------------------------ builds
+BUILD_WHY=""
+if [ "$SKIP_BUILD" = 0 ]; then
+  printf 'building: rust release + go cli (a cold v8 link can take minutes)\n'
+  ( cd rust && timeout 1200 cargo build --release ) >"$TMP/build-rust.log" 2>&1 ||
+    BUILD_WHY="cargo build --release failed"
+  timeout 1200 go build -o bin/aetox-rt ./cmd/aetox-rt >"$TMP/build-go.log" 2>&1 ||
+    BUILD_WHY="$BUILD_WHY go build -o bin/aetox-rt ./cmd/aetox-rt failed"
+fi
+if [ -z "$BUILD_WHY" ] && [ ! -x "$AETOX" ]; then
+  BUILD_WHY="bin/aetox-rt is not executable (pass --skip-build only when it exists)"
+fi
+if [ -n "$BUILD_WHY" ]; then
+  for n in F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13; do
+    record "$n" FAIL "not runnable: $BUILD_WHY"
+  done
+  summary
+  exit 1
+fi
+
+# ------------------------------------------------------------------ server
+bash verify/serve.sh start >"$TMP/server.log" 2>&1
+SRV_RC=$?
+trap 'bash verify/serve.sh stop >/dev/null 2>&1' EXIT
+if [ "$SRV_RC" -ne 0 ]; then
+  printf 'note: fixtures/api/httproot is not up on 127.0.0.1:8787 — fetch.ts cannot pass\n'
+fi
+
+# ------------------------------------------------------------------ F1
+f1() {
+  local why=""
+  ( cd rust && PATH="$ROOT/.tools/clippy/bin:$PATH" timeout 300 cargo clippy --release -- -D warnings ) \
+    >"$TMP/f1-clippy.log" 2>&1 || why="$why clippy-exit!=0"
+  ( cd rust && timeout 300 cargo build --release ) >"$TMP/f1-rust.log" 2>&1 || why="$why cargo-build-exit!=0"
+  timeout 300 go build ./... >"$TMP/f1-go.log" 2>&1 || why="$why go-build-exit!=0"
+  timeout 300 go vet ./... >"$TMP/f1-vet.log" 2>&1 || why="$why go-vet-exit!=0"
+  if grep -qE '^warning(:|\[)' "$TMP/f1-clippy.log" "$TMP/f1-rust.log" 2>/dev/null; then
+    why="$why warnings-in-rust-output"
+  fi
+  if [ -n "$why" ]; then
+    record F1 FAIL "problems:$why"
+  else
+    record F1 PASS "clippy -D warnings, cargo build --release, go build ./..., go vet ./... all exit 0, no warning lines"
+  fi
+}
+f1
+
+# ------------------------------------------------------------------ F2
+timeout 300 "$AETOX" run fixtures/ts/hello.ts >"$TMP/f2-hello.out" 2>&1
+rc=$?
+d1=$(python3 verify/probe.py f2-run "$TMP/f2-hello.out" "$rc"); v1=$?
+timeout 300 "$AETOX" run fixtures/ts/throws.ts >"$TMP/f2-throws.out" 2>&1
+rc=$?
+d2=$(python3 verify/probe.py f2-throws "$TMP/f2-throws.out" "$rc"); v2=$?
+if [ "$v1" -eq 0 ] && [ "$v2" -eq 0 ]; then
+  record F2 PASS "hello: $d1 | throws: $d2"
+else
+  record F2 FAIL "hello: $d1 | throws: $d2"
+fi
+
+# ------------------------------------------------------------------ F3
+timeout 300 "$AETOX" test fixtures/esm/ >"$TMP/f3.out" 2>&1
+rc=$?
+d=$(python3 verify/probe.py f3 "$TMP/f3.out" "$rc" 10); v=$?
+[ "$v" -eq 0 ] && record F3 PASS "$d" || record F3 FAIL "$d"
+
+# ------------------------------------------------------------------ F4
+timeout 300 "$AETOX" test fixtures/strip/ >"$TMP/f4.out" 2>&1
+rc=$?
+d=$(python3 verify/probe.py f4 "$TMP/f4.out" "$rc" fixtures/strip); v=$?
+[ "$v" -eq 0 ] && record F4 PASS "$d" || record F4 FAIL "$d"
+
+# ------------------------------------------------------------------ parity (F5 api part, F12)
+: >"$TMP/parity-errors.txt"
+
+parity_one() { # $1 = fixture file; 0 = stdout byte-identical to Node
+  local f=$1 nout aout raw err extra prc
+  nout=$TMP/parity/node.out
+  aout=$TMP/parity/aetox.out
+  raw=$TMP/parity/raw.out
+  err=$TMP/parity/raw.err
+  : >"$nout"
+  timeout 120 "$NODE" --experimental-strip-types "$f" >"$nout" 2>/dev/null
+  prc=$?
+  [ "$prc" -eq 0 ] || return 3
+  extra=""
+  case "$f" in
+    */api/fs.ts) extra="--allow-fs=$ROOT/.aetox-rt/tmp" ;;
+    */api/fetch.ts) extra="--allow-net=127.0.0.1:8787" ;;
+    # env is a per-job grant, not the host's environment: with no --allow-env the
+    # job's env is correctly empty, so process.ts's `Object.keys(env).length > 0`
+    # can only hold when a name is granted. The fixture is right; the grant is ours
+    # to give. Node already carries PATH, so its side needs nothing.
+    */api/process.ts) extra="--allow-env=PATH" ;;
+  esac
+  # shellcheck disable=SC2086
+  timeout 120 "$AETOX" run $extra "$f" >"$raw" 2>"$err"
+  prc=$?
+  if [ "$prc" -ne 0 ]; then
+    printf 'aetox-rt run exit %s for %s: %s\n' "$prc" "$f" "$(tail -3 "$err" | tr '\n' ' ')" >>"$TMP/parity-errors.txt"
+    return 4
+  fi
+  python3 verify/probe.py stdout "$raw" "$aout" >/dev/null 2>&1 || return 5
+  cmp -s "$nout" "$aout" || return 1
+  return 0
+}
+
+parity_glob() { # $1 = glob; prints "ok/n bad:<names>"; 0 when all identical
+  local n=0 ok=0 bad="" f prc
+  for f in $1; do
+    n=$((n + 1))
+    parity_one "$f"
+    prc=$?
+    if [ "$prc" -eq 0 ]; then
+      ok=$((ok + 1))
+    else
+      bad="$bad $(basename "$f")(rc=$prc)"
+    fi
+  done
+  printf '%s/%s bad:%s' "$ok" "$n" "${bad:-none}"
+  [ "$ok" -eq "$n" ]
+}
+
+api_parity=$(parity_glob "fixtures/api/*.ts")
+api_prc=$?
+esm_parity=$(parity_glob "fixtures/esm/*.ts")
+esm_prc=$?
+strip_parity=$(parity_glob "fixtures/strip/a*.ts")
+strip_prc=$?
+
+# ------------------------------------------------------------------ F5
+timeout 300 "$AETOX" test --allow-fs="$ROOT/.aetox-rt/tmp" --allow-net=127.0.0.1:8787 \
+  --allow-env=PATH fixtures/api/ >"$TMP/f5.out" 2>&1
+rc=$?
+d=$(python3 verify/probe.py f5 "$TMP/f5.out" "$rc" 12); v=$?
+if [ "$v" -eq 0 ] && [ "$api_prc" -eq 0 ]; then
+  record F5 PASS "$d; stdout vs node: $api_parity"
+else
+  record F5 FAIL "$d; stdout vs node: $api_parity"
+fi
+
+# ------------------------------------------------------------------ F6
+timeout 300 "$AETOX" test fixtures/perm/ >"$TMP/f6.out" 2>&1
+rc=$?
+d=$(python3 verify/probe.py f6 "$TMP/f6.out" "$rc" 3); v=$?
+[ "$v" -eq 0 ] && record F6 PASS "$d" || record F6 FAIL "$d"
+
+# ------------------------------------------------------------------ F7
+python3 verify/measure.py --out "$TMP/f7-rss.json" -- \
+  timeout 300 "$AETOX" test --max-rss=256MB fixtures/budget/ >"$TMP/f7.out" 2>&1
+rc=$?
+d=$(python3 verify/probe.py f7 "$TMP/f7.out" "$rc" 10); v=$?
+tree_rss=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["peak_rss_mb"])' "$TMP/f7-rss.json" 2>/dev/null || echo '?')
+if [ "$v" -eq 0 ] && python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["peak_rss_mb"] <= 400 else 1)' "$TMP/f7-rss.json" 2>/dev/null; then
+  record F7 PASS "$d; whole-tree peak RSS ${tree_rss} MB (limit 400)"
+else
+  record F7 FAIL "$d; whole-tree peak RSS ${tree_rss} MB (limit 400, sampled every 2 ms)"
+fi
+
+# ------------------------------------------------------------------ F8
+det_norm() { python3 verify/probe.py normalize "$1" "$2" >/dev/null 2>&1; }
+f8_bad=""
+for i in 1 2 3; do
+  timeout 300 "$AETOX" test --deterministic fixtures/det/ >"$TMP/f8-test-$i.out" 2>&1
+  det_norm "$TMP/f8-test-$i.out" "$TMP/f8-test-$i.norm"
+done
+if cmp -s "$TMP/f8-test-1.norm" "$TMP/f8-test-2.norm" &&
+  cmp -s "$TMP/f8-test-2.norm" "$TMP/f8-test-3.norm"; then
+  f8_test="test x3 identical ($(wc -l <"$TMP/f8-test-1.norm") lines after ms-strip)"
+else
+  f8_test="test x3 DIFFER"
+  f8_bad="test"
+fi
+for f in fixtures/det/*.ts; do
+  b=$(basename "$f")
+  for i in 1 2 3; do
+    timeout 300 "$AETOX" run --deterministic "$f" >"$TMP/f8-run-$b-$i.out" 2>&1
+    det_norm "$TMP/f8-run-$b-$i.out" "$TMP/f8-run-$b-$i.norm"
+  done
+  if ! { cmp -s "$TMP/f8-run-$b-1.norm" "$TMP/f8-run-$b-2.norm" &&
+    cmp -s "$TMP/f8-run-$b-2.norm" "$TMP/f8-run-$b-3.norm"; }; then
+    f8_bad="$f8_bad run:$b"
+  fi
+done
+if [ -z "$f8_bad" ]; then
+  record F8 PASS "$f8_test; run --deterministic x3 identical for $(ls fixtures/det/*.ts | wc -l) files"
+else
+  record F8 FAIL "differing:$f8_bad (see $TMP/f8-*.norm)"
+fi
+
+# ------------------------------------------------------------------ F9
+timeout 300 "$AETOX" test --workers=4 --timeout=1s fixtures/isolation/ >"$TMP/f9.out" 2>&1
+rc=$?
+d=$(python3 verify/probe.py f9 "$TMP/f9.out" "$rc" 20); v=$?
+[ "$v" -eq 0 ] && record F9 PASS "$d" || record F9 FAIL "$d"
+
+# ------------------------------------------------------------------ F10
+# F10 is a measurement line, not a correctness assertion (§6: "a table: wall
+# time, peak RSS, startup, per corpus, this machine"). It goes red only when the
+# table was not produced. A corpus of ours exiting non-zero is recorded in
+# verify/numbers.txt as data; F5 and F12 are the lines that judge correctness.
+if [ -x "$NODE" ]; then
+  timeout 300 bash verify/numbers.sh >"$TMP/f10.out" 2>&1
+  rc=$?
+  sed -n '1,60p' "$TMP/f10.out"
+  f10_sum=$(python3 verify/probe.py numbers verify/numbers.txt 2>&1); v=$?
+  if [ "$rc" -eq 0 ] && [ "$v" -eq 0 ]; then
+    record F10 PASS "$f10_sum; table above and in verify/numbers.txt"
+  else
+    record F10 FAIL "table not produced: verify/numbers.sh exit $rc; $f10_sum"
+    grep -E '^  - ' "$TMP/f10.out" | sed 's/^/    /'
+  fi
+else
+  record F10 FAIL "$NODE is missing: no Node side to measure against"
+fi
+
+# ------------------------------------------------------------------ F11
+timeout 300 "$AETOX" fetch >"$TMP/f11-fetch.out" 2>&1
+fetch_rc=$?
+timeout 300 "$AETOX" test fixtures/pkg/ >"$TMP/f11.out" 2>&1
+rc=$?
+d=$(python3 verify/probe.py f11 "$TMP/f11.out" "$rc" 1); v=$?
+timeout 300 "$AETOX" run fixtures/pkg/pkg.ts >"$TMP/f11-run.out" 2>"$TMP/f11-run.err"
+run_rc=$?
+python3 verify/probe.py stdout "$TMP/f11-run.out" "$TMP/f11-run.stdout" >/dev/null 2>&1
+out_ok=0
+if cmp -s "$TMP/f11-run.stdout" fixtures/golden/fixtures/pkg/pkg.ts.out; then out_ok=1; fi
+if [ "$v" -eq 0 ] && [ "$run_rc" -eq 0 ] && [ "$out_ok" -eq 1 ]; then
+  record F11 PASS "aetox-rt fetch exit $fetch_rc; run stdout == fixtures/golden/fixtures/pkg/pkg.ts.out, $d"
+elif [ "$out_ok" -eq 1 ]; then
+  record F11 FAIL "fetch exit $fetch_rc; run exit $run_rc; test: $d; run stdout == golden (the red part is the report, not the output)"
+else
+  record F11 FAIL "fetch exit $fetch_rc; run exit $run_rc; test: $d; run stdout != fixtures/golden/fixtures/pkg/pkg.ts.out (see $TMP/f11-run.stdout, $TMP/f11-run.err)"
+fi
+
+# ------------------------------------------------------------------ F12
+if [ "$esm_prc" -eq 0 ] && [ "$strip_prc" -eq 0 ] && [ "$api_prc" -eq 0 ]; then
+  record F12 PASS "stdout byte-identical to node $($NODE --version): esm $esm_parity, strip-a $strip_parity, api $api_parity"
+else
+  record F12 FAIL "esm $esm_parity, strip-a $strip_parity, api $api_parity (see $TMP/parity-errors.txt)"
+fi
+
+# ------------------------------------------------------------------ F13 (Wave B)
+# 20 svelte fixtures, compiled through fixtures/svelte/compile.mjs with
+# svelte@5.60.2's compiler (generate 'client', css 'injected', dev false), must
+# print byte-identical output on the runtime. The golden is
+# fixtures/golden/svelte.txt: 20 "<NN-name>.svelte <JSON.stringify(js.code)>"
+# lines — the whole compiled module on one line — and a final "digest <total
+# UTF-8 bytes>", produced by the same driver on node 22.22.1 with the package
+# tree at .aetox-rt/node-svelte. Bytes or nothing — no tolerance, no re-hash.
+if [ ! -f fixtures/golden/svelte.txt ]; then
+  record F13 FAIL "fixtures/golden/svelte.txt is missing (the golden must be generated by svelte@5.60.2 on node $($NODE --version) first)"
+else
+  timeout 300 "$AETOX" run --allow-fs="$ROOT" fixtures/svelte/compile.mjs >"$TMP/f13.out" 2>"$TMP/f13.err"
+  rc=$?
+  python3 verify/probe.py stdout "$TMP/f13.out" "$TMP/f13.stdout" >/dev/null 2>&1
+  d=$(python3 verify/probe.py f13 fixtures/golden/svelte.txt "$TMP/f13.stdout"); v=$?
+  if [ "$v" -eq 0 ] && [ "$rc" -eq 0 ]; then
+    record F13 PASS "$d; exit 0, vs svelte 5.60.2 on node $($NODE --version)"
+  else
+    record F13 FAIL "exit $rc; $d; logs $TMP/f13.out $TMP/f13.err$( [ -s "$TMP/f13.err" ] && printf ' last stderr: %s' "$(tail -2 "$TMP/f13.err" | tr '\n' ' ')")"
+  fi
+fi
+
+summary
+[ "$WAVE_A_FAIL" -eq 0 ]

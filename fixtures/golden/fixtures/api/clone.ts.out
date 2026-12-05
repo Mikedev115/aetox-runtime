@@ -1,0 +1,6 @@
+api clone: same-ref=false
+api clone: nested-ref=false
+api clone: json={"a":1,"b":[1,2,3],"c":{"d":"x"},"n":null,"ok":true}
+api clone: map=true:1
+api clone: typed=true:3:1
+api clone: src-intact={"a":1,"b":[1,2,3],"c":{"d":"x"},"n":null,"ok":true}

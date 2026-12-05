@@ -1,0 +1,9 @@
+api url: href=https://example.com/a/b?x=1#frag
+api url: pathname=/a/b
+api url: search=?x=1
+api url: hash=#frag
+api url: host=example.com
+api url: proto=https:
+api url: to-file-url=file:///tmp/a%20b.txt
+api url: from-file-url=/tmp/a b.txt
+api url: relative=/x/c.ts

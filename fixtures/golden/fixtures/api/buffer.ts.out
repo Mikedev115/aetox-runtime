@@ -1,0 +1,7 @@
+api buffer: length=5
+api buffer: utf8=hello
+api buffer: hex=68656c6c6f
+api buffer: base64=aGVsbG8=
+api buffer: slice=el
+api buffer: alloc-len=4 first=A
+api buffer: is-buffer=true

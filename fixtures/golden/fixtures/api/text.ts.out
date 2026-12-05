@@ -1,0 +1,5 @@
+api text: encode-len=6
+api text: encode-hex=68c3a96c6c6f
+api text: encoding=utf-8
+api text: decode=héllo
+api text: dec-encoding=utf-8

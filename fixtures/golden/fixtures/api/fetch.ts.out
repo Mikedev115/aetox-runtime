@@ -1,0 +1,5 @@
+api fetch: status=200
+api fetch: ok=true
+api fetch: body=hello from httproot
+api fetch: content-type=true
+api fetch: json={"n":1,"s":"ok"}

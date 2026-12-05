@@ -1,0 +1,10 @@
+const b = Buffer.from('hello');
+console.log('api buffer: length=' + b.length);
+console.log('api buffer: utf8=' + b.toString('utf8'));
+console.log('api buffer: hex=' + b.toString('hex'));
+console.log('api buffer: base64=' + b.toString('base64'));
+console.log('api buffer: slice=' + b.slice(1, 3).toString('utf8'));
+const a = Buffer.alloc(4);
+a[0] = 65;
+console.log('api buffer: alloc-len=' + a.length + ' first=' + a.toString('utf8', 0, 1));
+console.log('api buffer: is-buffer=' + Buffer.isBuffer(b));

@@ -1,0 +1,5 @@
+api console: plain
+api console: two args
+api console: num 3
+api console: bool true
+

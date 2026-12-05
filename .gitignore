@@ -20,3 +20,9 @@ Thumbs.db
 # Local runtime state
 .aetox-rt/
 *.log
+
+# Project-local toolchain (clippy from the distro package, extracted, not vendored)
+.tools/
+
+# Python caches from verify/
+__pycache__/

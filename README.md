@@ -3,91 +3,113 @@
 An agent-first JavaScript / TypeScript runtime and toolchain.
 Built for the thing that runs code fifty times an hour: an AI agent.
 
-**Status: design only. Nothing is built yet.**
-CLI `aetox-rt` · npm `aetox-runtime`
+**Status: Slice 1 runs — one job, witnessed.** `verify/check.sh` prints
+`PASS` for **F1–F13** on WSL (Ubuntu 26.04, 16 cores, 7 GB, 6 Dec 2026), each
+line with the number it saw: the 20-fixture svelte parity line included.
+
+CLI `aetox-rt` · npm `aetox-runtime` · protocol v0 (`docs/RUN-01.md` §4)
 
 > Aetox Runtime is a separate, open-source project.
 > The Aetox harness is not open source, and nothing in this repository changes that.
 
-## Why
+## What runs today
 
-Node, Deno and Bun were designed for a person at a terminal. The process that runs
-tests and builds today is an agent, and it needs different things: output a machine
-can parse, a hard ceiling on RAM and CPU, a sandbox it cannot escape, the same result
-every run, and a short failure report that does not waste tokens.
+- `aetox-rt run <file.ts|.js|.mjs>` — one job on a fresh V8 isolate: ES modules
+  (static, re-export, dynamic import, cycles, top-level await, `import.meta.url`),
+  TypeScript strip-only with a named refusal per unsupported form, the Node/web
+  surface below, per-job `fs`/`net`/`env` permissions with named denials, a
+  per-job heap cap, and a deterministic mode (fixed clock and PRNG seed).
+- `aetox-rt test [flags] <dir>` — many files, one host process, one fresh isolate
+  per file, a per-test timeout that kills the isolate and not the host, JSON
+  lines per test, and a final report with the RSS watchdog's mechanism.
+  `--max-rss=256MB` kills the one job that crosses the cap and lets the other
+  nine pass; `--workers=N` is accepted, Slice 1 executes sequentially.
+- `aetox-rt fetch` — lockfile → store: npm tarballs into
+  `.aetox-rt/store/node_modules`, sha512 verified, idempotent. Proven with
+  `magic-string` (F11) and the 19-package `svelte@5.60.2` tree (F13), including
+  the CommonJS packages on the compiler's path (`aria-query`, `axobject-query`).
+- The surface: `process`, `console`, `Buffer`, `fs`, `path`, `URL`/`url`,
+  timers, `crypto`, `TextEncoder`/`TextDecoder`, `structuredClone`, `atob`/`btoa`,
+  `fetch` behind the `net` grant. Anything outside it fails with a named error.
 
-The runtime market is no longer empty — Beejs already ships V8-in-Rust with a
-capability sandbox, a test runner and MCP tools. What nobody ships is the part this
-project is for:
+## Build and run
 
-| What an agent needs | Node | Deno | Bun | Beejs | Aetox Runtime |
-|---|---|---|---|---|---|
-| Machine-readable output by default | — | — | — | partial | **yes** |
-| Hard per-job RAM/CPU budget across many jobs | — | — | — | — | **yes** |
-| Many isolates under one scheduler, one machine | — | — | — | — | **yes** |
-| Deterministic runs (clock, seed, order) | — | — | — | yes | **yes** |
-| "Test only what this diff touched" from the import graph | — | — | — | — | **yes** |
-| Embeddable as a Rust crate / Go package | — | partial | — | — | **yes** |
-| Toolchain in the same binary (dev server, bundle, Svelte) | — | partial | partial | — | **yes** |
+Everything builds and runs inside WSL; the `v8` crate does not build on native
+Windows here (`docs/RUN-01.md` §1).
 
-## Shape
+    wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && cargo build --release'
+    wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && go build -o bin/aetox-rt ./cmd/aetox-rt'
 
-    ┌──────────── toolchain (Go) ─────────────┐
-    │ daemon · job queue · RAM/CPU budget     │
-    │ dev server · bundler (esbuild)          │
-    │ test runner · package fetch             │
-    └───────────────┬─────────────────────────┘
-                    │ stdio JSON (versioned protocol)
-    ┌───────────────▼─────────────────────────┐
-    │ runtime (Rust)                          │
-    │  V8 — isolates inside worker processes  │
-    │  ES modules · TS strip · source maps    │
-    │  permissions (fs / net / env per job)   │
-    │  Node API layer — only what we need     │
-    │  web APIs: fetch, URL, timers, streams  │
-    └─────────────────────────────────────────┘
+    wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && ./bin/aetox-rt run fixtures/ts/hello.ts'
+    wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && ./bin/aetox-rt test --timeout=1s fixtures/isolation/'
+    wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && ./bin/aetox-rt fetch && ./bin/aetox-rt test fixtures/pkg/'
 
-Two rules the architecture follows:
+The judge is one command:
 
-- **A process hosts many isolates, never one process per test file.** The RAM win
-  comes from shared code and no per-file process, not from replacing processes.
-- **The hard cap lives at the process, the soft cap at the isolate.** A V8 fatal
-  error or native OOM kills its whole process, so the boundary that protects other
-  agents' jobs is the process (Windows Job Object / Linux cgroup), not the isolate.
-  Permissions are a guardrail with good error messages — the security boundary is
-  the OS.
+    wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && bash verify/check.sh'
 
-## The bar we hold ourselves to
+`clippy` and the official Node used as the parity oracle are project-local and
+git-ignored: `.tools/clippy/bin` (distro clippy 0.1.93 — this machine has no
+rustup) and `.tools/node/bin/node` (official v22.22.1 — the distro Node is built
+without amaro, so `--experimental-strip-types` is unavailable in it).
 
-"Replaces Node for our work" means, in order:
+## The witnesses — `verify/check.sh`, 6 Dec 2026
 
-1. Every tool the Aetox harness uses runs on it — vite, vitest, svelte-check, the
-   `.exe` build — with no Node installed.
-2. The npm packages our AI work actually imports run on it (a named list in
-   `docs/SPEC.md`, grown from real failures — never "all of Node").
-3. Same input, same output: a run that fails once fails every time.
-
-## Roadmap
-
-| Phase | What | Finish line |
+| # | Line | What the command showed |
 |---|---|---|
-| P0 | Cap test workers in the Aetox harness (`maxWorkers`) | one run under ~1 GB. Ships today, outside this repo |
-| R1 | Runtime core: V8, ES modules, TS strip, console, timers, fs/path | compiles every `.svelte` file in the Aetox harness with the real Svelte compiler, output byte-identical to Node |
-| A1 | AI layer: code sandbox, tool runner, MCP | a model-written script runs inside its cap and provably cannot leave it |
-| R2 | Go dev server + build (esbuild + runtime for Svelte) | the dev app runs and the `.exe` builds with no Node installed |
-| R3 | Test runner: isolates, budget, JSON, permissions | all 559 test files pass; RAM and time measured against vitest |
-| R4 | Daemon, affected-only runs, queue for many agents | two agents test at once inside one 1 GB budget |
-| R5 | Package fetch (lockfile → content-addressed store) | fresh clone → build and test with only our binaries |
-| R6 | Wider Node compatibility | an outside Svelte project works; repository goes public |
+| F1 | clean build | `cargo build --release`, `cargo clippy --release -- -D warnings`, `go build ./...`, `go vet ./...` — all exit 0, no warning lines |
+| F2 | a job runs | `run fixtures/ts/hello.ts` → `job.result ok:true` ms 68, exit 0; `throws.ts` → exit 1, `job.error` `loc` `throws.ts:3` |
+| F3 | ES modules | `test fixtures/esm/` → passed 10/10: static, re-export, dynamic, cycle, TLA, `import.meta.url` |
+| F4 | TS strip | `test fixtures/strip/` → 12/12 accepted forms pass; 4/4 refused named — `enum@r01:1`, `namespace@r02:1`, `parameter-property@r03:2`, `decorator@r04:2` |
+| F5 | the surface | `test fixtures/api/` → passed 12/12; stdout vs Node 12/12 identical |
+| F6 | permissions | `test fixtures/perm/` → 3 denials named (`denied: env AETOX_SECRET_TOKEN`, `denied: fs /etc/hostname`, `denied: net example.com`), 9–73 ms each, no hang |
+| F7 | budget | `test --max-rss=256MB fixtures/budget/` → 9 pass, `zz-rss-hog` `killed reason:rss`, mechanism `watchdog`, whole-tree peak RSS 272 MB (limit 400) |
+| F8 | determinism | `test --deterministic fixtures/det/` ×3 identical after ms-strip; `run --deterministic` ×3 identical for 3 files |
+| F9 | many isolates, one process | `test --workers=4 --timeout=1s fixtures/isolation/` → 19/20 pass, `zz-endless` timeout at 1000 ms, report `hosts:1` |
+| F10 | against Node | see the table below (`verify/numbers.txt`, same machine, same inputs) |
+| F11 | real package | `aetox-rt fetch` then `test fixtures/pkg/` → `magic-string` from the store, `pkg: xabc` equals Node's |
+| F12 | parity with Node | every F3–F5 fixture: esm 10/10, strip 12/12, api 12/12 byte-identical to `node --experimental-strip-types` |
+| F13 | svelte parity | `test fixtures/svelte/` via `compile.mjs` → 20/20 identical to `svelte@5.60.2` on Node, digest 11396, exit 0 |
 
-AI first: R1 → A1 → F1 → F2 → A2. The toolchain road (R2–R5) runs alongside.
+### F10 — this machine, 6 Dec 2026
 
-## Not goals
+| corpus | runtime | files | wall | peak RSS |
+|---|---|---|---|---|
+| startup (`ts/empty.ts`) | aetox-rt | 1 | 181 ms | 32 MB |
+| startup (`ts/empty.ts`) | node 22.22.1 | 1 | 339 ms | 59 MB |
+| `fixtures/esm/` | aetox-rt | 10 | 372 ms | 33 MB |
+| `fixtures/esm/` | node 22.22.1 | 10 | 4098 ms | 62 MB |
+| `fixtures/api/` | aetox-rt | 12 | 374 ms | 35 MB |
+| `fixtures/api/` | node 22.22.1 | 12 | 4877 ms | 72 MB |
 
-- A drop-in replacement for every npm package. We grow compatibility from failures.
-- Our own JavaScript engine. Research note only — it never blocks this roadmap.
-- A second engine in v1. QuickJS-ng is a P2 option for small-RAM machines.
-- Being tied to Svelte or to Aetox. Both are a plugin and a user, not a dependency.
+Method: `verify/numbers.sh`; each side runs the same corpus with the same flags;
+wall clock around the process, peak RSS by sampling the process tree every 2 ms;
+startup is a one-empty-file run. Node is slower here because every `.ts` parse
+pays for type stripping; ours strips in the same pass as the load.
+
+## Limits this slice keeps honest
+
+- The RSS cap is a **watchdog** (poll `/proc/<pid>/statm` every 2 ms, SIGKILL),
+  not a cgroup or job object — cgroup v2 is not delegated to the user on this
+  machine, and the report says `"mechanism":"watchdog"`.
+- `--workers=N` is recorded but Slice 1 runs jobs sequentially in one host.
+- `fetch` speaks HTTP/1.1 over `http:` only; `https:` returns a named
+  `AetoxUnsupported` error instead of opening a socket.
+- The heap-kill path (`job.killed reason:"heap"`) is wired but no fixture
+  exercises it yet; the process-level RSS kill is the tested boundary.
+- TypeScript is strip-only: no enum, namespace, parameter properties or
+  decorators — each refused with `unsupported-syntax:<what>` at file:line.
+- No Windows build, no daemon, no bundler, no dev server, no affected-only runs
+  (`docs/RUN-01.md` §3).
+
+## Layout
+
+    cmd/aetox-rt/       Go CLI: run | test | fetch | version
+    internal/           protocol client, runner, RSS watchdog, store
+    rust/src/           V8 host: loader, TS strip, Node surface, permissions
+    fixtures/           the corpus each F-line runs (owned by the judge)
+    verify/             check.sh, probe.py, numbers.sh, README
+    docs/               SPEC.md (source of truth), RUN-01.md (this run)
 
 ## Licence
 
