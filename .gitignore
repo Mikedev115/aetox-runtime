@@ -1,0 +1,22 @@
+# Rust
+/target/
+Cargo.lock
+
+# Go
+*.exe
+*.exe~
+*.test
+/bin/
+
+# Node (app packages only — the toolchain has none)
+node_modules/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local runtime state
+.aetox-rt/
+*.log
