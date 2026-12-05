@@ -1,0 +1,118 @@
+# Aetox Runtime — specification
+
+This document is the source of truth for what we build and in what order.
+It replaces the first draft of 6 Dec 2026. Every decision below was made on
+6 Dec 2026 unless marked otherwise.
+
+## 1. What this is for
+
+A runtime an AI agent uses to run, test and build JavaScript — and a base that
+other people's frameworks can embed. Two goals, in this order:
+
+- **C — a base.** Embeddable from day one: a Rust crate, and a Go package that
+  drives it over a versioned JSON protocol. A framework puts the runtime inside
+  its own program; it does not shell out to a CLI.
+- **B — the proof.** The Aetox harness runs its real toolchain on it. Aetox is
+  the first user and the proving ground, not the owner.
+
+The scheduler is not a headline, it is the mechanism: a base that cannot keep
+many agents inside one budget is not a base.
+
+The framework (F1–F3) is a **separate project with its own name.** The runtime
+must not depend on it, and other frameworks must be able to use the runtime
+without ours.
+
+## 2. Non-goals
+
+- No JavaScript engine of our own in v1 (research track only, no date).
+- No second engine in v1; QuickJS-ng stays an option behind the engine trait for
+  small-RAM machines after v1.
+- Not "all of Node". Compatibility grows from real failures.
+- No `node_modules` for the toolchain itself. App packages are fetched as
+  tarballs into a content-addressed store.
+
+## 3. Architecture
+
+    toolchain (Go) ──stdio JSON── runtime (Rust) ── isolates (V8)
+
+- **Rust** owns V8, the module loader, the Node/web API surface, the sandbox.
+- **Go** owns the daemon, queue, budget accounting, dev server, bundler
+  (esbuild is a Go library), test runner, package fetch and the agent protocol.
+- They speak stdio JSON. A runtime crash cannot kill the daemon, and Windows
+  builds stay simple (no cgo/FFI).
+
+### 3.1 Budgets and crashes
+
+- A worker process hosts many isolates; the process count follows the core count.
+- **Hard cap at the process** (RSS via Windows Job Object / Linux cgroup).
+- **Soft cap at the isolate** (V8 heap limit), with a clear thrown error.
+- A job that trips its cap dies alone; the queue reschedules the rest.
+
+### 3.2 Determinism
+
+Fixed clock, fixed PRNG seed, fixed test order, fixed environment. A run that
+fails on one machine fails on the next.
+
+### 3.3 Output
+
+One JSON line per event and per result: source-mapped `file:line`, duration,
+first failure in full, the rest one line each.
+
+### 3.4 Permissions
+
+Per job: `fs`, `net`, `env`, `run`, `worker`. Denied calls return a named error
+(`denied: net api.example.com`), never a hang. Documented honestly: this is a
+guardrail; the security boundary is the OS-level process sandbox.
+
+## 4. The compatibility bar
+
+Ordered, and measured:
+
+1. **Our tools.** vite, vitest, svelte-check, `.exe` build — no Node installed.
+2. **Named packages** our AI work imports. The list lives in this file and grows
+   only when a real project fails on it.
+3. **Conformance** is the instrument (a fixture suite per API), not the goal.
+
+## 5. Phases and finish lines
+
+| Phase | Work | Finish line (measured) |
+|---|---|---|
+| P0 | Aetox harness: cap test workers | one run under ~1 GB; before/after table |
+| R1 | Runtime core: V8, ES modules, TS strip, console, timers, fs/path; exposed as crate + Go package from the first commit | every `.svelte` file in the harness compiles, byte-identical to Node |
+| A1 | AI layer: code sandbox (heap cap, time limit, no fs/net), tool runner, MCP | a model-written script cannot reach fs/net it was not granted — shown at the OS level |
+| R2 | Dev server + build in Go (esbuild + runtime for Svelte) | dev app runs; `.exe` builds with Node uninstalled |
+| R3 | Test runner: isolates, budget, JSON, permissions | all 559 files pass; RAM and wall time vs vitest on the same machine |
+| R4 | Daemon, affected-only runs from the import graph, queue | two agents at once inside one 1 GB budget |
+| R5 | Package fetch into a content-addressed store | fresh clone → build + test with only our binaries |
+| R6 | Wider Node compatibility | an outside Svelte project runs; repo goes public |
+
+Order: **R1 → A1 → F1 → F2 → A2 → F3** (AI first). R2–R5 run alongside.
+
+DOM tests (R3): 372 of 559 files need a DOM. Both routes are measured —
+(a) jsdom inside the runtime, (b) one real headless Edge over CDP.
+
+## 6. Decisions
+
+| # | Decision | Why |
+|---|---|---|
+| D1 | Build the runtime on V8 in Rust, toolchain in Go | runtime ≠ engine; V8 matches the engine the shipped app already uses |
+| D2 | Embeddable from R1; freeze the extension API at 1.0 only after F1 has used it | a base nobody can call is a slogan |
+| D3 | Name: **Aetox Runtime**, npm `aetox-runtime`, CLI `aetox-rt` | borrows the brand's trust; renaming later is cheaper than starting anonymous |
+| D4 | Licence: MIT OR Apache-2.0 | the Rust norm; fits V8 (BSD), the `v8` crate and esbuild (MIT) |
+| D5 | Two repositories; the framework is separate and separately named | other frameworks must not have to adopt ours |
+| D6 | QuickJS-ng deferred to P2; own engine research has no date | neither helps "replaces Node"; they cost months |
+| D7 | P0 ships immediately, independent of this project | it is the actual RAM pain, and it is one config line |
+
+## 7. Risks
+
+- **Node API surface.** The largest task. Grow it from a list of failing tests.
+- **A stable API is a promise.** Keep the extension API small and versioned.
+- **The market moved.** Beejs and others already ship sandbox + one-binary
+  runtimes. Our differentiation is the scheduler, the toolchain and embedding —
+  if that is not true, the project is late and should be re-scoped, not defended.
+- **Scope.** Months of work with no revenue. P0 answers the original pain today.
+
+## 8. Open
+
+- The named package list for §4.2 (filled in during A1).
+- Serverless as a target (one binary first, serverless only if a user asks).
