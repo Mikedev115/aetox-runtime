@@ -1,0 +1,431 @@
+// Command aetox-rt is the only binary a person types. It drives the aetox-rtd
+// host over the v0 JSON-line protocol (docs/RUN-01.md §4), enforces the wall
+// guard and the RSS cap, runs a directory of tests over one host, and fills
+// the package store from a lockfile.
+//
+// stdout carries JSON lines only; everything human goes to stderr.
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/aetox/aetox-runtime/internal/npmfetch"
+	"github.com/aetox/aetox-runtime/internal/protocol"
+	"github.com/aetox/aetox-runtime/internal/rtd"
+	"github.com/aetox/aetox-runtime/internal/runner"
+	"github.com/aetox/aetox-runtime/internal/units"
+)
+
+const (
+	cliVersion = "0.1.0"
+	protocolV  = 0
+)
+
+func main() { os.Exit(run(os.Args[1:])) }
+
+func run(args []string) int {
+	if len(args) == 0 {
+		usage(os.Stderr)
+		return 2
+	}
+	switch args[0] {
+	case "run":
+		return cmdRun(args[1:])
+	case "test":
+		return cmdTest(args[1:])
+	case "fetch":
+		return cmdFetch(args[1:])
+	case "version", "--version", "-V":
+		return cmdVersion()
+	case "help", "-h", "--help":
+		usage(os.Stdout)
+		return 0
+	default:
+		failf("unknown command %q", args[0])
+		usage(os.Stderr)
+		return 2
+	}
+}
+
+func cmdVersion() int {
+	b, err := json.Marshal(struct {
+		Name     string `json:"name"`
+		Version  string `json:"version"`
+		Protocol int    `json:"protocol"`
+	}{"aetox-rt", cliVersion, protocolV})
+	if err != nil {
+		failf("%v", err)
+		return 2
+	}
+	fmt.Fprintln(os.Stdout, string(b))
+	return 0
+}
+
+func usage(w io.Writer) {
+	fmt.Fprint(w, `aetox-rt — run JavaScript and TypeScript on the Aetox runtime
+
+  aetox-rt run  [--deterministic] [--timeout=30s] [--max-heap=64MB]
+                [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]... [--allow-env=NAME]...
+                <entry> [args...]
+  aetox-rt test [--workers=4] [--timeout=30s] [--max-heap=64MB] [--max-rss=0]
+                [--deterministic] [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]...
+                [--allow-env=NAME]... [--verbose] <dir>
+  aetox-rt fetch [--lock=aetox.lock.json] [--refresh]
+  aetox-rt version
+
+Without an allow flag nothing is granted. The host is found via $AETOX_RTD or
+target/release/aetox-rtd. stdout is JSON lines only; human output is stderr.
+`)
+}
+
+func failf(format string, a ...any) {
+	fmt.Fprintf(os.Stderr, "aetox-rt: "+format+"\n", a...)
+}
+
+// stringList is a flag that may be repeated.
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+// common is what run and test both take.
+type common struct {
+	deterministic bool
+	timeout       time.Duration
+	heapMB        int64
+	maxRSSMB      int64
+	workers       int
+	allowFS       stringList
+	allowNet      stringList
+	allowEnv      stringList
+}
+
+func (c *common) bind(fs *flag.FlagSet) {
+	fs.BoolVar(&c.deterministic, "deterministic", false, "fix the clock and the seed")
+	fs.String("timeout", "30s", "per job timeout")
+	fs.String("max-heap", "64MB", "per job V8 heap cap")
+	fs.String("max-rss", "0", "per process RSS cap, 0 disables")
+	fs.IntVar(&c.workers, "workers", 1, "recorded for the report; Slice 1 runs jobs one at a time")
+	fs.Var(&c.allowFS, "allow-fs", "grant fs access to PATH (repeatable)")
+	fs.Var(&c.allowNet, "allow-net", "grant net access to HOST[:PORT] (repeatable)")
+	fs.Var(&c.allowEnv, "allow-env", "grant reading env NAME (repeatable)")
+}
+
+// finish parses the duration and size flags that bind() left as strings.
+func (c *common) finish(fs *flag.FlagSet) error {
+	ts := fs.Lookup("timeout").Value.String()
+	d, err := units.Duration(ts)
+	if err != nil {
+		return err
+	}
+	c.timeout = d
+	h, err := units.SizeMB(fs.Lookup("max-heap").Value.String())
+	if err != nil {
+		return err
+	}
+	c.heapMB = h
+	m, err := units.SizeMB(fs.Lookup("max-rss").Value.String())
+	if err != nil {
+		return err
+	}
+	c.maxRSSMB = m
+	return nil
+}
+
+func newFlagSet(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	return fs
+}
+
+func cmdRun(args []string) int {
+	fs := newFlagSet("run")
+	var c common
+	c.bind(fs)
+	if err := fs.Parse(args); err != nil {
+		failf("run: %v", err)
+		return 2
+	}
+	if err := c.finish(fs); err != nil {
+		failf("run: %v", err)
+		return 2
+	}
+	rest := fs.Args()
+	if len(rest) == 0 {
+		failf("run: missing <entry>")
+		return 2
+	}
+	entry, argv := rest[0], rest[1:]
+	cwd, err := os.Getwd()
+	if err != nil {
+		failf("run: %v", err)
+		return 2
+	}
+	rtdPath, err := rtd.Discover()
+	if err != nil {
+		failf("%v", err)
+		return 2
+	}
+	out := func(raw []byte) {
+		os.Stdout.Write(raw)
+		os.Stdout.Write([]byte("\n"))
+	}
+	rn := runner.New(runner.Options{
+		RtdPath:       rtdPath,
+		Cwd:           cwd,
+		Timeout:       c.timeout,
+		HeapMB:        c.heapMB,
+		MaxRSSMB:      c.maxRSSMB,
+		Deterministic: c.deterministic,
+		AllowFS:       c.allowFS,
+		AllowNet:      c.allowNet,
+		AllowEnv:      c.allowEnv,
+		Stdout:        os.Stdout,
+		Stderr:        os.Stderr,
+		OnEvent:       out,
+	})
+	term := rn.Job(entry, argv)
+	rn.Close()
+
+	switch term.Ev {
+	case "job.result":
+		out(term.Raw)
+		if term.OK {
+			return 0
+		}
+		return 1
+	case "job.error":
+		out(term.Raw)
+		return 1
+	case "job.killed":
+		if term.Raw != nil {
+			out(term.Raw)
+		} else {
+			out(protocolKilled(1, term.Reason, term.MS))
+		}
+		return 1
+	default:
+		failf("run: %s", term.Internal)
+		return 2
+	}
+}
+
+func cmdTest(args []string) int {
+	fs := newFlagSet("test")
+	var c common
+	c.bind(fs)
+	verbose := fs.Bool("verbose", false, "also print the host's event lines")
+	if err := fs.Parse(args); err != nil {
+		failf("test: %v", err)
+		return 2
+	}
+	if err := c.finish(fs); err != nil {
+		failf("test: %v", err)
+		return 2
+	}
+	rest := fs.Args()
+	if len(rest) != 1 {
+		failf("test: want exactly one <dir>")
+		return 2
+	}
+	dir := rest[0]
+	files, err := runner.Discover(dir)
+	if err != nil {
+		failf("test: %v", err)
+		return 2
+	}
+	if len(files) == 0 {
+		failf("test: no .ts/.mts/.js/.mjs files under %s", dir)
+		return 2
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		failf("test: %v", err)
+		return 2
+	}
+	rtdPath, err := rtd.Discover()
+	if err != nil {
+		failf("%v", err)
+		return 2
+	}
+	var event func([]byte)
+	if *verbose {
+		event = func(raw []byte) {
+			os.Stdout.Write(raw)
+			os.Stdout.Write([]byte("\n"))
+		}
+	}
+	rn := runner.New(runner.Options{
+		RtdPath:       rtdPath,
+		Cwd:           cwd,
+		Timeout:       c.timeout,
+		HeapMB:        c.heapMB,
+		MaxRSSMB:      c.maxRSSMB,
+		Deterministic: c.deterministic,
+		AllowFS:       c.allowFS,
+		AllowNet:      c.allowNet,
+		AllowEnv:      c.allowEnv,
+		Workers:       c.workers,
+		Stdout:        os.Stdout,
+		Stderr:        os.Stderr,
+		OnEvent:       event,
+	})
+	start := time.Now()
+	results, testErr := rn.Test(files)
+	rn.Close()
+	wall := time.Since(start).Milliseconds()
+
+	var passed, failed, timeouts, killed, internal int
+	for _, res := range results {
+		line := struct {
+			V      int           `json:"v"`
+			Ev     string        `json:"ev"`
+			File   string        `json:"file"`
+			OK     bool          `json:"ok"`
+			MS     int64         `json:"ms"`
+			Code   string        `json:"code,omitempty"`
+			Reason string        `json:"reason,omitempty"`
+			Loc    *protocol.Loc `json:"loc,omitempty"`
+		}{protocolV, "test", res.File, res.OK, res.MS, res.Code, res.Reason, res.Loc}
+		b, err := json.Marshal(line)
+		if err != nil {
+			failf("test: %v", err)
+			return 2
+		}
+		fmt.Fprintln(os.Stdout, string(b))
+
+		switch {
+		case res.OK:
+			passed++
+		case res.Reason == "timeout":
+			timeouts++
+		case res.Reason != "":
+			killed++
+		case res.Code == "internal":
+			internal++
+		default:
+			failed++
+		}
+	}
+
+	mechanism := "none"
+	if c.maxRSSMB > 0 {
+		mechanism = "watchdog"
+	}
+	rep := struct {
+		V          int    `json:"v"`
+		Ev         string `json:"ev"`
+		Total      int    `json:"total"`
+		Passed     int    `json:"passed"`
+		Failed     int    `json:"failed"`
+		Timeouts   int    `json:"timeouts"`
+		Killed     int    `json:"killed"`
+		Hosts      int    `json:"hosts"`
+		PeakRSSMB  int64  `json:"peak_rss_mb"`
+		Mechanism  string `json:"mechanism"`
+		WallMS     int64  `json:"wall_ms"`
+		Workers    int    `json:"workers"`
+		Internal   int    `json:"internal"`
+		Kills      int    `json:"kills"`
+		MaxRSSMB   int64  `json:"max_rss_mb"`
+		RunnerPeak int64  `json:"runner_peak_rss_mb"`
+		Execution  string `json:"execution"`
+	}{
+		V: protocolV, Ev: "report",
+		Total: len(results), Passed: passed, Failed: failed,
+		Timeouts: timeouts, Killed: killed, Hosts: rn.Hosts(),
+		PeakRSSMB: rn.PeakRSSMB(), Mechanism: mechanism, WallMS: wall,
+		Workers: c.workers, Internal: internal, Kills: rn.Kills(),
+		MaxRSSMB: c.maxRSSMB, RunnerPeak: rn.SelfPeakRSSMB(),
+		Execution: "sequential",
+	}
+	b, err := json.Marshal(rep)
+	if err != nil {
+		failf("test: %v", err)
+		return 2
+	}
+	fmt.Fprintln(os.Stdout, string(b))
+
+	if testErr != nil {
+		failf("test: %v", testErr)
+		return 2
+	}
+	if passed != len(results) {
+		return 1
+	}
+	return 0
+}
+
+func cmdFetch(args []string) int {
+	fs := newFlagSet("fetch")
+	lock := fs.String("lock", "aetox.lock.json", "lockfile to install")
+	refresh := fs.Bool("refresh", false, "re-download even when the store matches")
+	if err := fs.Parse(args); err != nil {
+		failf("fetch: %v", err)
+		return 2
+	}
+	if fs.NArg() != 0 {
+		failf("fetch: unexpected argument %q", fs.Arg(0))
+		return 2
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		failf("fetch: %v", err)
+		return 2
+	}
+	entries, err := npmfetch.ReadLock(*lock)
+	if err != nil {
+		failf("fetch: %v", err)
+		return 2
+	}
+	store := npmfetch.OpenStore(cwd)
+	store.Refresh = *refresh
+	lines, fetchErr := store.Fetch(entries)
+	bad := 0
+	for _, l := range lines {
+		b, err := json.Marshal(l)
+		if err != nil {
+			failf("fetch: %v", err)
+			return 2
+		}
+		fmt.Fprintln(os.Stdout, string(b))
+		if !l.OK {
+			bad++
+			failf("fetch: %s@%s: %s", l.Name, l.Version, l.Error)
+		}
+	}
+	if fetchErr != nil {
+		return 1
+	}
+	if bad > 0 {
+		return 1
+	}
+	return 0
+}
+
+// protocolKilled builds the killed line used when the CLI, not the host,
+// ended the job.
+func protocolKilled(id int, reason string, ms int64) []byte {
+	l := struct {
+		V      int    `json:"v"`
+		Ev     string `json:"ev"`
+		ID     int    `json:"id"`
+		Reason string `json:"reason"`
+		MS     int64  `json:"ms"`
+	}{protocolV, "job.killed", id, reason, ms}
+	b, err := json.Marshal(l)
+	if err != nil {
+		return []byte(`{"v":0,"ev":"job.killed","id":0,"reason":"internal","ms":0}`)
+	}
+	return b
+}

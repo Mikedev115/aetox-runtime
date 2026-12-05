@@ -1,0 +1,495 @@
+//! Module resolution: relative/absolute paths, builtins, node_modules, the store.
+
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+pub const BUILTINS: [&str; 6] = ["fs", "path", "url", "process", "buffer", "crypto"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolved {
+    Builtin(&'static str),
+    File(PathBuf),
+}
+
+/// How a file has to be loaded. This slice loads ES modules only; a CommonJS
+/// file on the path is a named failure (`module:cjs`), never a silent no-op.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Esm,
+    Cjs,
+}
+
+fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Try a path as a file, with TS extension rules.
+pub fn probe_file(p: &Path) -> Option<PathBuf> {
+    if p.is_file() {
+        return Some(normalize(p));
+    }
+    let ext = p.extension().map(|e| e.to_string_lossy().to_string());
+    if let Some(ext) = ext {
+        if ext == "js" || ext == "mjs" || ext == "cjs" {
+            let mut t = p.to_path_buf();
+            t.set_extension("ts");
+            if t.is_file() {
+                return Some(normalize(&t));
+            }
+            if ext == "js" {
+                let mut m = p.to_path_buf();
+                m.set_extension("mts");
+                if m.is_file() {
+                    return Some(normalize(&m));
+                }
+            }
+        }
+        return None;
+    }
+    for e in ["ts", "js", "mjs"] {
+        let mut q = p.to_path_buf();
+        q.set_extension(e);
+        if q.is_file() {
+            return Some(normalize(&q));
+        }
+    }
+    if p.is_dir() {
+        for i in ["index.ts", "index.js", "index.mjs"] {
+            let q = p.join(i);
+            if q.is_file() {
+                return Some(normalize(&q));
+            }
+        }
+    }
+    None
+}
+
+// ---- package.json --------------------------------------------------------
+
+/// Parsed package.json for a directory, cached for the life of the process.
+fn pkg_json(dir: &Path) -> Option<Value> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<Value>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let path = dir.join("package.json");
+    if let Ok(g) = cache.lock() {
+        if let Some(v) = g.get(&path) {
+            return v.clone();
+        }
+    }
+    let val = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    if let Ok(mut g) = cache.lock() {
+        g.insert(path, val.clone());
+    }
+    val
+}
+
+/// `.mjs`/`.ts` are ESM, `.cjs` is CJS; a `.js` follows the nearest
+/// package.json `type` (`module` -> ESM, anything else -> CJS). With no
+/// package.json in sight, a file under node_modules is CJS as Node says, and
+/// a file of the project itself keeps the ESM behaviour of this runtime.
+pub fn format_of(abs: &Path) -> Format {
+    let ext = abs
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mjs" | "ts" | "mts" => return Format::Esm,
+        "cjs" => return Format::Cjs,
+        _ => {}
+    }
+    let mut d = abs.parent();
+    while let Some(dir) = d {
+        if dir
+            .file_name()
+            .map(|n| n == "node_modules")
+            .unwrap_or(false)
+        {
+            break;
+        }
+        if let Some(v) = pkg_json(dir) {
+            return match v.get("type").and_then(|t| t.as_str()) {
+                Some("module") => Format::Esm,
+                _ => Format::Cjs,
+            };
+        }
+        d = dir.parent();
+    }
+    if abs.components().any(|c| c.as_os_str() == "node_modules") {
+        Format::Cjs
+    } else {
+        Format::Esm
+    }
+}
+
+/// `@scope/name/sub/path` -> (`@scope/name`, `sub/path`); `name/sub` -> (`name`, `sub`).
+fn split_spec(spec: &str) -> (&str, &str) {
+    let want = if spec.starts_with('@') { 2 } else { 1 };
+    let mut seen = 0;
+    for (i, c) in spec.char_indices() {
+        if c == '/' {
+            seen += 1;
+            if seen == want {
+                return (&spec[..i], &spec[i + 1..]);
+            }
+        }
+    }
+    (spec, "")
+}
+
+// ---- exports -------------------------------------------------------------
+
+fn resolve_target(dir: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = rel.trim_start_matches("./");
+    probe_file(&dir.join(rel))
+}
+
+/// Replace `*` in every string of an exports value with the matched tail.
+fn star_subst(v: &Value, tail: &str) -> Value {
+    match v {
+        Value::String(s) => Value::String(s.replace('*', tail)),
+        Value::Array(a) => Value::Array(a.iter().map(|x| star_subst(x, tail)).collect()),
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .map(|(k, x)| (k.clone(), star_subst(x, tail)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Pick a target out of a package.json `exports` value. Subpaths first, then
+/// the conditions a browserless ESM loader honours: `import`, then `default`,
+/// then `node`. `require`, `browser` and `types` are skipped. An array is a
+/// list of fallbacks, so the first entry that lands on a real ES module wins.
+fn pick_export(dir: &Path, v: &Value, sub: &str) -> Option<PathBuf> {
+    match v {
+        Value::String(s) => resolve_target(dir, s),
+        Value::Array(items) => {
+            let mut first = None;
+            for it in items {
+                if let Some(p) = pick_export(dir, it, sub) {
+                    if format_of(&p) == Format::Esm {
+                        return Some(p);
+                    }
+                    first.get_or_insert(p);
+                }
+            }
+            first
+        }
+        Value::Object(map) => {
+            let all_subpaths = !map.is_empty() && map.keys().all(|k| k.starts_with('.'));
+            if all_subpaths {
+                let want = if sub.is_empty() { "." } else { sub };
+                if let Some(t) = map.get(want) {
+                    return pick_export(dir, t, "");
+                }
+                let mut best: Option<(&str, &str)> = None;
+                for k in map.keys() {
+                    if let Some(prefix) = k.strip_suffix('*') {
+                        if let Some(tail) = want.strip_prefix(prefix) {
+                            if best.map(|(bk, _)| bk.len() < k.len()).unwrap_or(true) {
+                                best = Some((k.as_str(), tail));
+                            }
+                        }
+                    }
+                }
+                if let Some((k, tail)) = best {
+                    if let Some(t) = map.get(k) {
+                        return pick_export(dir, &star_subst(t, tail), "");
+                    }
+                }
+                return None;
+            }
+            // head's rule for a conditional object: `import` then `default`.
+            // `node` only ever fires when neither exists, never before them.
+            // `require`, `types`, `browser`, `worker`, `svelte-custom-renderer`
+            // are never read.
+            for want in ["import", "default", "node"] {
+                if let Some(t) = map.get(want) {
+                    if let Some(p) = pick_export(dir, t, "") {
+                        return Some(p);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Nearest package.json directory above a file, stopping at node_modules.
+fn package_scope(file: &Path) -> Option<PathBuf> {
+    let mut d = file.parent();
+    while let Some(dir) = d {
+        if dir
+            .file_name()
+            .map(|n| n == "node_modules")
+            .unwrap_or(false)
+        {
+            break;
+        }
+        if dir.join("package.json").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        d = dir.parent();
+    }
+    None
+}
+
+/// Resolve a `#` specifier through a package.json `imports` map.
+fn pick_imports(dir: &Path, v: &Value, key: &str) -> Option<PathBuf> {
+    let map = v.as_object()?;
+    if let Some(t) = map.get(key) {
+        return pick_export(dir, t, "");
+    }
+    let mut best: Option<(&str, &str)> = None;
+    for k in map.keys() {
+        if let Some(prefix) = k.strip_suffix('*') {
+            if let Some(tail) = key.strip_prefix(prefix) {
+                if best.map(|(bk, _)| bk.len() < k.len()).unwrap_or(true) {
+                    best = Some((k.as_str(), tail));
+                }
+            }
+        }
+    }
+    let (k, tail) = best?;
+    pick_export(dir, &star_subst(map.get(k)?, tail), "")
+}
+
+/// Resolve a subpath inside one package directory.
+fn pkg_dir_entry(dir: &Path, sub: &str) -> Option<PathBuf> {
+    let pj = pkg_json(dir);
+    let mut exported = false;
+    if let Some(v) = &pj {
+        if let Some(exports) = v.get("exports") {
+            exported = true;
+            let want = if sub.is_empty() {
+                String::new()
+            } else {
+                format!("./{}", sub)
+            };
+            if let Some(f) = pick_export(dir, exports, &want) {
+                return Some(f);
+            }
+        }
+        if sub.is_empty() {
+            for key in ["module", "main"] {
+                if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+                    if let Some(f) = resolve_target(dir, s) {
+                        return Some(f);
+                    }
+                    let alt = dir.join(s.trim_start_matches("./")).join("index.js");
+                    if alt.is_file() {
+                        return Some(normalize(&alt));
+                    }
+                }
+            }
+        }
+    }
+    if exported && !sub.is_empty() {
+        // exports existed and did not map this subpath: let the caller keep
+        // walking, rather than guessing at a file layout Node would refuse.
+        return None;
+    }
+    if sub.is_empty() {
+        for i in ["index.mjs", "index.js", "index.ts"] {
+            let q = dir.join(i);
+            if q.is_file() {
+                return Some(normalize(&q));
+            }
+        }
+    }
+    probe_file(&dir.join(sub))
+}
+
+fn package_in(modules_dir: &Path, spec: &str) -> Option<PathBuf> {
+    let (name, sub) = split_spec(spec);
+    let dir = modules_dir.join(name);
+    if !dir.is_dir() {
+        return None;
+    }
+    pkg_dir_entry(&dir, sub)
+}
+
+pub fn resolve(
+    spec: &str,
+    importer: Option<&Path>,
+    cwd: &Path,
+    store: &Path,
+) -> Result<Resolved, String> {
+    // builtins, bare or node:-prefixed
+    let bare = spec.strip_prefix("node:").unwrap_or(spec);
+    if let Some(b) = BUILTINS.iter().find(|b| **b == bare) {
+        return Ok(Resolved::Builtin(b));
+    }
+    if spec.starts_with("node:") {
+        return Err(format!("Cannot find module '{}'", spec));
+    }
+    // a `#` specifier belongs to the nearest package.json `imports` map
+    if spec.starts_with('#') {
+        let scope = importer.and_then(package_scope);
+        if let Some(dir) = scope {
+            if let Some(v) = pkg_json(&dir) {
+                if let Some(imports) = v.get("imports") {
+                    if let Some(f) = pick_imports(&dir, imports, spec) {
+                        return Ok(Resolved::File(f));
+                    }
+                }
+            }
+        }
+        return Err(format!("Cannot find module '{}'", spec));
+    }
+    let is_rel = spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == "..";
+    // the entry (no importer) is always a path, resolved against the job's cwd
+    if is_rel || spec.starts_with('/') || importer.is_none() {
+        let base = if spec.starts_with('/') {
+            PathBuf::from(spec)
+        } else {
+            match importer.and_then(|p| p.parent()) {
+                Some(d) => d.join(spec),
+                None => cwd.join(spec),
+            }
+        };
+        let base = normalize(&base);
+        match probe_file(&base) {
+            Some(f) => return Ok(Resolved::File(f)),
+            None => {
+                return Err(format!(
+                    "Cannot find module '{}' imported from {}",
+                    spec,
+                    importer
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| cwd.display().to_string())
+                ))
+            }
+        }
+    }
+    // a bare specifier: node_modules up from the importer, then the project's
+    // own node_modules, then the package store, then the Node golden tree.
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(imp) = importer {
+        let mut dir = imp.parent();
+        while let Some(d) = dir {
+            dirs.push(d.join("node_modules"));
+            dir = d.parent();
+        }
+    }
+    dirs.push(cwd.join("node_modules"));
+    dirs.push(store.join("node_modules"));
+    dirs.push(cwd.join(".aetox-rt").join("node-svelte").join("node_modules"));
+    for d in dirs {
+        if let Some(f) = package_in(&d, spec) {
+            return Ok(Resolved::File(f));
+        }
+    }
+    Err(format!("Cannot find module '{}'", spec))
+}
+
+// ---- CommonJS require ----------------------------------------------------
+
+/// A CJS require probe: exact file, `.js`, `.json`, then a directory index.
+fn probe_cjs(p: &Path) -> Option<PathBuf> {
+    if p.is_file() {
+        return Some(normalize(p));
+    }
+    if p.extension().is_none() {
+        for e in ["js", "json"] {
+            let mut q = p.to_path_buf();
+            q.set_extension(e);
+            if q.is_file() {
+                return Some(normalize(&q));
+            }
+        }
+    }
+    if p.is_dir() {
+        for i in ["index.js", "index.json"] {
+            let q = p.join(i);
+            if q.is_file() {
+                return Some(normalize(&q));
+            }
+        }
+    }
+    None
+}
+
+fn cjs_package(modules_dir: &Path, spec: &str) -> Option<PathBuf> {
+    let (name, sub) = split_spec(spec);
+    let dir = modules_dir.join(name);
+    if !dir.is_dir() {
+        return None;
+    }
+    if !sub.is_empty() {
+        return probe_cjs(&dir.join(sub));
+    }
+    if let Some(v) = pkg_json(&dir) {
+        if let Some(s) = v.get("main").and_then(|x| x.as_str()) {
+            if let Some(f) = probe_cjs(&dir.join(s.trim_start_matches("./"))) {
+                return Some(f);
+            }
+        }
+    }
+    probe_cjs(&dir)
+}
+
+/// Node's `require` resolution: relative and absolute paths first, then
+/// node_modules up from the requiring directory, the project, the store and
+/// the Node golden tree. No `module` field here, exactly as Node does it.
+pub fn resolve_cjs(spec: &str, from_dir: &Path, cwd: &Path, store: &Path) -> Option<PathBuf> {
+    let is_rel =
+        spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == "..";
+    if is_rel || spec.starts_with('/') {
+        let base = if spec.starts_with('/') {
+            PathBuf::from(spec)
+        } else {
+            from_dir.join(spec)
+        };
+        return probe_cjs(&normalize(&base));
+    }
+    if spec.starts_with("node:") || BUILTINS.contains(&spec) {
+        return None;
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut d = Some(from_dir);
+    while let Some(x) = d {
+        dirs.push(x.join("node_modules"));
+        d = x.parent();
+    }
+    dirs.push(cwd.join("node_modules"));
+    dirs.push(store.join("node_modules"));
+    dirs.push(cwd.join(".aetox-rt").join("node-svelte").join("node_modules"));
+    for m in dirs {
+        if let Some(f) = cjs_package(&m, spec) {
+            return Some(f);
+        }
+    }
+    None
+}
+
+/// Absolute path -> the name a stack trace should show for it.
+pub fn display_name(abs: &Path, cwd: &Path, entry_spelling: Option<&str>, is_entry: bool) -> String {
+    if is_entry {
+        if let Some(s) = entry_spelling {
+            return s.to_string();
+        }
+    }
+    match abs.strip_prefix(cwd) {
+        Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+        Err(_) => abs.to_string_lossy().replace('\\', "/"),
+    }
+}

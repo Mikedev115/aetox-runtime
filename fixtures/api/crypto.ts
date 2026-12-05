@@ -1,0 +1,11 @@
+import { randomUUID, getRandomValues, randomBytes } from 'node:crypto';
+const id = randomUUID();
+const v4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+console.log('api crypto: uuid-v4-format=' + v4.test(id));
+console.log('api crypto: uuid-length=' + id.length);
+const arr = new Uint8Array(8);
+getRandomValues(arr);
+console.log('api crypto: gRV-len=' + arr.length + ' is-uint8=' + (arr instanceof Uint8Array));
+console.log('api crypto: gRV-has-nonzero=' + arr.some((v) => v !== 0));
+const rb = randomBytes(16);
+console.log('api crypto: randomBytes-is-buffer=' + Buffer.isBuffer(rb) + ' len=' + rb.length);

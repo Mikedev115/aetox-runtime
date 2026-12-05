@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["rust"]
+
+[profile.release]
+opt-level = 3
+codegen-units = 16

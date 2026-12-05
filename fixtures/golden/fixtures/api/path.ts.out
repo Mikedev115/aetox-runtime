@@ -1,0 +1,7 @@
+api path: join=a/b/c.txt
+api path: dirname=/x/y
+api path: basename=z.txt
+api path: extname=.txt
+api path: sep=/
+api path: resolve=/a/b
+api path: posix-join=a/c

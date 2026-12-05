@@ -1,0 +1,12 @@
+import { fileURLToPath, pathToFileURL } from 'node:url';
+const u = new URL('https://example.com/a/b?x=1#frag');
+console.log('api url: href=' + u.href);
+console.log('api url: pathname=' + u.pathname);
+console.log('api url: search=' + u.search);
+console.log('api url: hash=' + u.hash);
+console.log('api url: host=' + u.host);
+console.log('api url: proto=' + u.protocol);
+const f = pathToFileURL('/tmp/a b.txt');
+console.log('api url: to-file-url=' + f.href);
+console.log('api url: from-file-url=' + fileURLToPath(f));
+console.log('api url: relative=' + new URL('../c.ts', 'file:///x/y/z.ts').pathname);

@@ -1,0 +1,5 @@
+api crypto: uuid-v4-format=true
+api crypto: uuid-length=36
+api crypto: gRV-len=8 is-uint8=true
+api crypto: gRV-has-nonzero=true
+api crypto: randomBytes-is-buffer=true len=16

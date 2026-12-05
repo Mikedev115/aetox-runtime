@@ -1,0 +1,12 @@
+const src = { a: 1, b: [1, 2, 3], c: { d: 'x' }, n: null, ok: true };
+const c = structuredClone(src);
+console.log('api clone: same-ref=' + (c === src));
+console.log('api clone: nested-ref=' + (c.b === src.b));
+console.log('api clone: json=' + JSON.stringify(c));
+const m = new Map<string, number>([['k', 1]]);
+const cm = structuredClone(m);
+console.log('api clone: map=' + (cm instanceof Map) + ':' + cm.get('k'));
+const arr = new Uint8Array([1, 2, 3]);
+const ca = structuredClone(arr);
+console.log('api clone: typed=' + (ca instanceof Uint8Array) + ':' + ca.length + ':' + ca[0]);
+console.log('api clone: src-intact=' + JSON.stringify(src));

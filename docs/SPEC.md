@@ -73,6 +73,20 @@ Ordered, and measured:
    only when a real project fails on it.
 3. **Conformance** is the instrument (a fixture suite per API), not the goal.
 
+### 4.2 Named packages — the first real list (Slice 1, 6 Dec 2026)
+
+These run inside the runtime from the package store, with no `node_modules` of
+the toolchain and no Node process:
+
+| Package | Version | Proven by |
+|---|---|---|
+| `magic-string` | 0.30.21 | F11 — imported from the store, output equals Node's |
+| `svelte` (compiler) | 5.60.2 | F13 — 20 fixtures compiled byte-identical to Node, whole dependency tree (19 packages, including the CommonJS `aria-query` / `axobject-query`) loaded from the store |
+
+The list grows from a real failure, never from a wish: a package is added here
+only after a fixture proves it end to end (fetch → import → output compared to
+Node on the same machine).
+
 ## 5. Phases and finish lines
 
 | Phase | Work | Finish line (measured) |

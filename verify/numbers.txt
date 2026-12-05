@@ -1,0 +1,36 @@
+# F10 — Node vs aetox-rt, same machine, same inputs
+
+date: 2026-12-05T21:38:54Z
+machine: Linux 6.18.33.2-microsoft-standard-WSL2 x86_64, 16 cores, 7.8 GB RAM
+node: v22.22.1 at /mnt/d/Aetox/aetox-runtime/.tools/node/bin/node
+aetox-rt: /mnt/d/Aetox/aetox-runtime/bin/aetox-rt {"name":"aetox-rt","version":"0.1.0","protocol":0}
+server: up (fixtures/api/httproot on 127.0.0.1:8787)
+
+method: wall = monotonic clock around the run (timeout(1) on both sides);
+        peak_rss = sum of VmRSS over the whole process tree (cli + rust host +
+        children), sampled every 2 ms by verify/measure.py.
+        node corpus rows = N single-file runs (wall summed, rss = largest run);
+        aetox-rt corpus rows = one process for the whole corpus.
+        both binaries sit on the same drvfs (/mnt/d) mount, so process start-up
+        carries the same 9p cost on each side; node's start-up here is ~0.35 s
+        per process, confirmed against /usr/bin/time.
+
+| case | runtime | files | wall_ms | peak_rss_mb | exit | note |
+|---|---|---|---|---|---|---|
+| startup | node | 1 | 338.76 | 58.76 | 0 | fixtures/ts/empty.ts |
+| startup | aetox-rt | 1 | 180.84 | 31.9 | 0 | fixtures/ts/empty.ts |
+| esm | node | 10 | 4098.17 | 62.25 | 0 | sum of 10 single-file runs; peak = largest run |
+| esm | aetox-rt | 10 | 371.64 | 32.97 | 0 | one process: aetox-rt test fixtures/esm/ |
+| api | node | 12 | 4877.49 | 72.34 | 0 | sum of 12 single-file runs; peak = largest run |
+| api | aetox-rt | 12 | 374.35 | 35.23 | 0 | one process: aetox-rt test --allow-fs=/mnt/d/Aetox/aetox-runtime/.aetox-rt/tmp --allow-net=127.0.0.1:8787 --allow-env=PATH fixtures/api/ |
+
+exit codes — data, not a verdict. A corpus that exits non-zero is still
+measured here; the correctness lines are F5 and F12, not F10.
+  - startup node: exit 0 (one file)
+  - startup aetox-rt: exit 0 (one process)
+  - esm node: exit 0 (0 of 10 runs exited non-zero)
+  - esm aetox-rt: exit 0 (one process)
+  - api node: exit 0 (0 of 12 runs exited non-zero)
+  - api aetox-rt: exit 0 (one process)
+
+table: complete — startup + esm + api, both runtimes

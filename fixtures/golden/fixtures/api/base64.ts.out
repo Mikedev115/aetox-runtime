@@ -1,0 +1,5 @@
+api base64: btoa=aGVsbG8=
+api base64: btoa-len=8
+api base64: atob=hello
+api base64: roundtrip=true
+api base64: utf8-buffer=aMOpbGxv

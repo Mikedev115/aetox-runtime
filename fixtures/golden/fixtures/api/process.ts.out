@@ -1,0 +1,6 @@
+api process: platform=linux
+api process: cwd-is-string=true
+api process: argv-is-array=true
+api process: env-is-object=true
+api process: exit-is-function=true
+api process: versions-has-v8=true
