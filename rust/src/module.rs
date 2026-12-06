@@ -185,7 +185,7 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
         return m.get(scope, k.into());
     }
     if !j.allow_module(abs) {
-        let msg = format!("denied: fs {}", abs.display());
+        let msg = j.denied("fs", &abs.display().to_string());
         throw_code(scope, &msg, &msg);
         return None;
     }
@@ -296,7 +296,7 @@ fn cb_cjs_require(
         .unwrap_or_default();
     if ext == "json" {
         if !j.allow_module(&p) {
-            let msg = format!("denied: fs {}", p.display());
+            let msg = j.denied("fs", &p.display().to_string());
             throw_code(scope, &msg, &msg);
             return;
         }
@@ -446,7 +446,7 @@ fn load_one<'s>(
             }
         } else {
         if !is_entry && !j.allow_module(abs) {
-            let msg = format!("denied: fs {}", abs.display());
+            let msg = j.denied("fs", &abs.display().to_string());
             throw_code(scope, &msg, &msg);
             return None;
         }

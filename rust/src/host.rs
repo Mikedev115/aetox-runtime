@@ -246,6 +246,21 @@ impl Job {
     pub fn allow_real(&self, rp: &Path) -> bool {
         self.allow_fs.iter().any(|a| rp == a || rp.starts_with(a))
     }
+    /// The refusal a job gets when it reaches outside its grants. The path alone
+    /// does not say which grant is missing, so the roots it was given are
+    /// appended: that is the line the caller has to change.
+    pub fn denied(&self, kind: &str, what: &str) -> String {
+        let allowed: Vec<String> = match kind {
+            "fs" => self.allow_fs.iter().map(|p| p.display().to_string()).collect(),
+            "net" => self.allow_net.clone(),
+            _ => self.allow_env.clone(),
+        };
+        if allowed.is_empty() {
+            format!("denied: {} {} (allowed: nothing — no {} grant)", kind, what, kind)
+        } else {
+            format!("denied: {} {} (allowed: {})", kind, what, allowed.join(", "))
+        }
+    }
     /// Module sources come from the job's cwd, its granted roots, or the
     /// directory of the entry the caller asked to run. The loader is the
     /// largest reader in the runtime; before this gate it could read any file

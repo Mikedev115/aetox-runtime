@@ -336,6 +336,12 @@ def f6(text, rc, expect):
         if not m:
             problems.append('failure without "denied: net|fs|env <target>": %s' % blob[:140])
             continue
+        # §2.3 of the case: the message must say what the job was allowed, not
+        # only what it was refused; these runs hold no grants, so the word is
+        # "nothing", and a message without the parenthesis says neither.
+        if 'allowed:' not in blob:
+            problems.append('%s %s: denial does not state the grant' % (m.group(1), m.group(2)))
+            continue
         ms = ms_of(d)
         if ms is None:
             problems.append('%s %s: no ms field on the line' % (m.group(1), m.group(2)))
