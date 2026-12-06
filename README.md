@@ -1,13 +1,28 @@
-# Aetox Runtime
+<p align="center">
+  <img src="docs/assets/mark.svg" width="104" height="104" alt="Aetox Runtime">
+</p>
 
-An agent-first JavaScript / TypeScript runtime and toolchain.
-Built for the thing that runs code fifty times an hour: an AI agent.
+<h1 align="center">Aetox Runtime</h1>
 
-**Status: Slice 1 runs — one job, witnessed.** `verify/check.sh` prints
-`PASS` for **F1–F13** on WSL (Ubuntu 26.04, 16 cores, 7 GB, 6 Dec 2026), each
-line with the number it saw: the 20-fixture svelte parity line included.
+<p align="center">
+  <b>An agent-first JavaScript / TypeScript runtime and toolchain.</b><br>
+  Built for the thing that runs code fifty times an hour: an AI agent.
+</p>
 
-CLI `aetox-rt` · npm `aetox-runtime` · protocol v0 (`docs/RUN-01.md` §4)
+<p align="center">
+  <a href="verify/check.sh"><img alt="verify F1–F13 PASS" src="https://img.shields.io/badge/verify-F1--F13%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
+  <img alt="protocol v0" src="https://img.shields.io/badge/protocol-v0-4cc4f7?style=flat-square&labelColor=16212b">
+  <img alt="CLI Go" src="https://img.shields.io/badge/CLI-Go-00ADD8?style=flat-square&labelColor=16212b">
+  <img alt="host Rust + V8" src="https://img.shields.io/badge/host-Rust%20%2B%20V8-b7410e?style=flat-square&labelColor=16212b">
+  <img alt="license MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-4cc4f7?style=flat-square&labelColor=16212b">
+</p>
+
+<p align="center">
+  <b>Status: Slice 1 runs — one job, witnessed.</b> <code>verify/check.sh</code> prints
+  <code>PASS</code> for <b>F1–F13</b> on WSL (Ubuntu 26.04, 16 cores, 7 GB, 6 Dec 2026), each
+  line with the number it saw: the 20-fixture svelte parity line included.<br>
+  CLI <code>aetox-rt</code> · npm <code>aetox-runtime</code> · protocol v0 (<code>docs/RUN-01.md</code> §4)
+</p>
 
 > Aetox Runtime is a separate, open-source project.
 > The Aetox harness is not open source, and nothing in this repository changes that.
