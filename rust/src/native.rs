@@ -167,7 +167,7 @@ fn cb_env_get(
     let k = arg(scope, &a, 0);
     let j = job();
     if !j.allow_env_key(&k) {
-        deny(scope, &format!("denied: env {}", k));
+        deny(scope, &j.denied("env", &k));
         return;
     }
     match j.env.get(&k) {
@@ -232,12 +232,12 @@ fn fs_path(
     let raw = arg(scope, a, 0);
     let disp = j.resolve_path(&raw);
     let Some(real) = real_path(&disp) else {
-        let msg = format!("denied: fs {}", disp.display());
+        let msg = j.denied("fs", &disp.display().to_string());
         throw_code(scope, &msg, &msg);
         return None;
     };
     if !j.allow_real(&real) {
-        let msg = format!("denied: fs {}", disp.display());
+        let msg = j.denied("fs", &disp.display().to_string());
         throw_code(scope, &msg, &msg);
         return None;
     }
@@ -299,6 +299,7 @@ fn cb_read_file(
     a: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
+    let j = job();
     let Some((disp, real)) = fs_path(scope, &a) else { return };
     let mut f = match std::fs::File::open(&disp) {
         Ok(f) => f,
@@ -312,7 +313,7 @@ fn cb_read_file(
         }
     };
     if !same_file(&f, &real) {
-        let msg = format!("denied: fs {}", disp.display());
+        let msg = j.denied("fs", &disp.display().to_string());
         throw_code(scope, &msg, &msg);
         return;
     }
@@ -331,6 +332,7 @@ fn cb_write_file(
     a: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
+    let j = job();
     let Some((disp, real)) = fs_path(scope, &a) else { return };
     let data = raw_bytes(scope, a.get(1));
     let mut f = match std::fs::OpenOptions::new()
@@ -350,7 +352,7 @@ fn cb_write_file(
         }
     };
     if !same_file(&f, &real) {
-        let msg = format!("denied: fs {}", disp.display());
+        let msg = j.denied("fs", &disp.display().to_string());
         throw_code(scope, &msg, &msg);
         return;
     }
@@ -369,6 +371,7 @@ fn cb_append_file(
     a: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
+    let j = job();
     let Some((disp, real)) = fs_path(scope, &a) else { return };
     let data = raw_bytes(scope, a.get(1));
     let r = std::fs::OpenOptions::new()
@@ -385,7 +388,7 @@ fn cb_append_file(
             f.write_all(&data)
         });
     if let Err(e) = r {
-        let msg = format!("denied: fs {} ({})", disp.display(), e);
+        let msg = format!("{} ({})", j.denied("fs", &disp.display().to_string()), e);
         throw_code(scope, "error", &msg);
     }
 }
@@ -512,7 +515,7 @@ fn cb_rename(
     let j = job();
     let to = j.resolve_path(&arg(scope, &a, 1));
     if !j.allow_path(&to) {
-        let msg = format!("denied: fs {}", to.display());
+        let msg = j.denied("fs", &to.display().to_string());
         throw_code(scope, &msg, &msg);
         return;
     }
@@ -572,7 +575,7 @@ fn cb_fetch(
     let j = job();
     // permission first — no socket work before this
     if !(j.allow_host(&host) || j.allow_host(&hostport)) {
-        let msg = format!("denied: net {}", host);
+        let msg = j.denied("net", &host);
         throw_code(scope, &msg, &msg);
         return;
     }

@@ -507,11 +507,21 @@
     }
     envTarget[k] = N.envGet(k);
   });
+  // The refusal says which names the job was granted: "denied" alone leaves
+  // the reader guessing which line of the grant to add.
+  var envGranted = Object.keys(envTarget);
   var envProxy = new Proxy(envTarget, {
     get: function (t, k) {
       if (typeof k !== 'string') return t[k];
       if (Object.prototype.hasOwnProperty.call(t, k)) return t[k];
-      throw new Error('denied: env ' + k);
+      if (envAll) return undefined;
+      throw new Error(
+        'denied: env ' +
+          k +
+          (envGranted.length
+            ? ' (allowed: ' + envGranted.join(', ') + ')'
+            : ' (allowed: nothing — no env grant)')
+      );
     },
     has: function (t, k) {
       if (typeof k !== 'string') return false;
