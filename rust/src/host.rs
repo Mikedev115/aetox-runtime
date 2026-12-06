@@ -303,6 +303,23 @@ impl Caught {
     }
 }
 
+#[cfg(windows)]
+pub fn file_url(p: &Path) -> String {
+    // Windows paths need forward slashes and a drive letter behind three
+    // slashes: D:\\work\\a.ts -> file:///D:/work/a.ts. A UNC path keeps its
+    // server as the URL host: \\\\host\\share -> file://host/share.
+    let s = p.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//") {
+        return format!("file://{rest}");
+    }
+    format!("file:///{}", s.trim_start_matches('/'))
+}
+
+#[cfg(not(windows))]
+pub fn file_url(p: &Path) -> String {
+    format!("file://{}", p.display())
+}
+
 pub fn norm(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {

@@ -1083,13 +1083,20 @@
         }
       }
       if (host && host !== 'localhost') return '//' + host + decodeURIComponent(rest);
-      return decodeURIComponent(rest);
+      var path = decodeURIComponent(rest);
+      if (N.platform() === 'win32') {
+        if (/^\/[A-Za-z]:/.test(path)) path = path.slice(1);
+        return path.replace(/\//g, '\\');
+      }
+      return path;
     },
     pathToFileURL: function (p) {
       var s = String(p);
+      var win = N.platform() === 'win32';
+      if (win) s = s.replace(/\\/g, '/');
       if (s.charAt(0) !== '/') s = '/' + s;
       var enc = s.split('/').map(function (seg) {
-        return encodeURIComponent(seg).replace(/%2F/g, '/');
+        return encodeURIComponent(seg).replace(/%2F/g, '/').replace(/%3A/g, ':');
       }).join('/');
       return new URLShim('file://' + enc);
     },
