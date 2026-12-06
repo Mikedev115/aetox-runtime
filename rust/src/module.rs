@@ -8,13 +8,16 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 pub fn execute(scope: &mut v8::PinScope, spec: &JobSpec, _id: u64) -> Option<serde_json::Value> {
+    let t_exec = std::time::Instant::now();
     let j = job();
     let ctx = scope.get_current_context();
     crate::native::install_bridge(scope, ctx);
+    crate::host::timing("bridge", t_exec);
 
     if let Some(e) = run_prelude(scope) {
         return Some(j.error_event(Caught::internal(format!("prelude: {}", e))));
     }
+    crate::host::timing("prelude", t_exec);
 
     let entry_abs = match loader::resolve(&spec.entry, None, &j.cwd, &j.store) {
         Ok(Resolved::File(p)) => p,
@@ -42,6 +45,7 @@ pub fn execute(scope: &mut v8::PinScope, spec: &JobSpec, _id: u64) -> Option<ser
         Ok(m) => m,
         Err(c) => return Some(j.error_event(c)),
     };
+    crate::host::timing("load", t_exec);
 
     let fail = {
         v8::tc_scope!(let tc, scope);
@@ -57,6 +61,7 @@ pub fn execute(scope: &mut v8::PinScope, spec: &JobSpec, _id: u64) -> Option<ser
         return Some(j.error_event(c));
     }
 
+    crate::host::timing("instantiate", t_exec);
     let eval = {
         v8::tc_scope!(let tc, scope);
         match module.evaluate(tc) {
@@ -64,6 +69,7 @@ pub fn execute(scope: &mut v8::PinScope, spec: &JobSpec, _id: u64) -> Option<ser
             None => Err(caught(tc)),
         }
     };
+    crate::host::timing("evaluate", t_exec);
     let eval = match eval {
         Ok(v) => v,
         Err(c) => {
