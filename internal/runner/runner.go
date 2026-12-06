@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -236,8 +237,12 @@ func (r *Runner) spec(id int, entry string, argv []string) protocol.Job {
 // relative, and gives a bare relative path a "./" so the host resolves it
 // against the job's cwd instead of reading it as a package name. The path the
 // user typed is what the report shows either way.
+//
+// filepath.IsAbs is what makes "D:\work\a.ts" stay absolute on Windows; the
+// prefix tests alone would turn it into "./D:\work\a.ts" and the host would
+// look for that inside the job's cwd.
 func entryForHost(p string) string {
-	if p == "" || strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../") || strings.HasPrefix(p, "/") {
+	if p == "" || filepath.IsAbs(p) || strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../") {
 		return p
 	}
 	return "./" + p

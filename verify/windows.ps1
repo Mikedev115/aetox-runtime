@@ -1,0 +1,111 @@
+# The Windows gate: the same finish lines verify/check.sh decides, run on native
+# Windows against bin\aetox-rt.exe. F10 (numbers against Node) and F12 (byte
+# parity against Node) stay in check.sh, where both runtimes run on one side.
+#
+#   pwsh -File verify/windows.ps1
+#
+# Each line prints PASS or FAIL with what the command showed; exit 1 if any FAIL.
+$ErrorActionPreference = 'Continue'
+Set-Location (Split-Path -Parent $PSScriptRoot)
+$AETOX = Join-Path $PWD 'bin\aetox-rt.exe'
+if (-not (Test-Path $AETOX)) { throw 'bin\aetox-rt.exe is missing: run verify/build-windows.ps1 first' }
+$fail = 0
+
+function Record($n, $ok, $detail) {
+  if ($ok) { "PASS $n $detail" } else { $script:fail++; "FAIL $n $detail" }
+}
+
+function JsonLines($text) {
+  $text -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object {
+    try { $_ | ConvertFrom-Json } catch { }
+  }
+}
+
+function Report($events) { $events | Where-Object { $_.ev -eq 'report' } | Select-Object -Last 1 }
+
+# ------------------------------------------------------------------ F2
+$hello = & $AETOX run fixtures\ts\hello.ts 2>&1 | Out-String
+$throws = & $AETOX run fixtures\ts\throws.ts 2>&1 | Out-String
+$h = JsonLines $hello | Where-Object { $_.ev -eq 'job.result' }
+$t = JsonLines $throws | Where-Object { $_.ev -eq 'job.error' }
+Record 'F2' ($h.ok -and $t.loc.file -like '*throws.ts' -and $t.loc.line -eq 3) `
+  "hello ok=$($h.ok) ms=$($h.ms) | throws loc=$($t.loc.file):$($t.loc.line) exit=$LASTEXITCODE"
+
+# ------------------------------------------------------------------ F3
+$e3 = JsonLines (& $AETOX test fixtures\esm\ 2>&1 | Out-String)
+$r3 = Report $e3
+Record 'F3' ($r3.passed -eq 10 -and $r3.failed -eq 0) "passed=$($r3.passed)/$($r3.total) failed=$($r3.failed)"
+
+# ------------------------------------------------------------------ F4
+$e4 = JsonLines (& $AETOX test fixtures\strip\ 2>&1 | Out-String)
+$r4 = Report $e4
+$refused = @($e4 | Where-Object { $_.code -like 'unsupported-syntax:*' })
+Record 'F4' ($r4.passed -eq 12 -and $refused.Count -eq 4) `
+  "accepted $($r4.passed)/12, refused $($refused.Count)/4 named: $($refused.code -join ', ')"
+
+# ------------------------------------------------------------------ F5
+$srv = Start-Process python -ArgumentList '-m','http.server','8787','--bind','127.0.0.1','--directory','fixtures/api/httproot' -WindowStyle Hidden -PassThru
+Start-Sleep -Seconds 2
+try {
+  $e5 = JsonLines (& $AETOX test --allow-fs=$PWD\.aetox-rt\tmp --allow-net=127.0.0.1:8787 --allow-env=PATH fixtures\api\ 2>&1 | Out-String)
+  $r5 = Report $e5
+} finally {
+  Stop-Process -Id $srv.Id -ErrorAction SilentlyContinue
+}
+Record 'F5' ($r5.passed -eq 12 -and $r5.failed -eq 0) "passed=$($r5.passed)/$($r5.total) with fs+net+env grants"
+
+# ------------------------------------------------------------------ F6
+$e6 = JsonLines (& $AETOX test fixtures\perm\ 2>&1 | Out-String)
+$denied = @($e6 | Where-Object { $_.code -like 'denied: *' })
+Record 'F6' ($denied.Count -eq 3) "denials=$($denied.Count): $($denied.code -join ' | ')"
+
+# ------------------------------------------------------------------ F7
+$e7 = JsonLines (& $AETOX test --max-rss=256MB fixtures\budget\ 2>&1 | Out-String)
+$r7 = Report $e7
+$killed = $e7 | Where-Object { $_.ev -eq 'test' -and $_.reason }
+Record 'F7' ($r7.passed -eq 9 -and $r7.killed -eq 1 -and $killed.reason -eq 'rss') `
+  "9 pass, 1 killed reason=$($killed.reason), mechanism=$($r7.mechanism), peak=$($r7.peak_rss_mb) MB"
+
+# ------------------------------------------------------------------ F8
+$det = @()
+for ($i = 0; $i -lt 3; $i++) {
+  $t8 = & $AETOX test --deterministic fixtures\det\ 2>&1 | Out-String
+  $det += ($t8 -replace '"ms":\d+', '"ms":N' -replace '"wall_ms":\d+', '"wall_ms":N' -replace '"peak_rss_mb":\d+', '"peak_rss_mb":N')
+}
+$same = ($det[0] -eq $det[1]) -and ($det[1] -eq $det[2])
+Record 'F8' $same "test --deterministic x3 identical=$same"
+
+# ------------------------------------------------------------------ F9
+$e9 = JsonLines (& $AETOX test --timeout=1s fixtures\isolation\ 2>&1 | Out-String)
+$r9 = Report $e9
+Record 'F9' ($r9.passed -eq 19 -and $r9.timeouts -eq 1 -and $r9.hosts -eq 1) `
+  "passed=$($r9.passed)/$($r9.total), timeouts=$($r9.timeouts), hosts=$($r9.hosts)"
+
+# ------------------------------------------------------------------ F11
+& $AETOX fetch 2>&1 | Out-Null
+$e11 = JsonLines (& $AETOX test fixtures\pkg\ 2>&1 | Out-String)
+$r11 = Report $e11
+Record 'F11' ($r11.passed -eq 1) "fetch exit=$LASTEXITCODE, pkg passed=$($r11.passed)/$($r11.total)"
+
+# ------------------------------------------------------------------ F13
+$golden = Get-Content fixtures\golden\svelte.txt -Raw
+if (-not (Test-Path .aetox-rt\node-svelte)) {
+  Record 'F13' $false 'fixtures/golden/svelte.txt exists but .aetox-rt/node-svelte does not'
+} else {
+  $root = $PWD
+  Push-Location .aetox-rt\node-svelte
+  try {
+    $raw = & $AETOX run --allow-fs=$root --timeout=180s $root\fixtures\svelte\compile.mjs 2>&1 | Out-String
+  } finally {
+    Pop-Location
+  }
+  $text = (JsonLines $raw | Where-Object { $_.ev -eq 'out' } | ForEach-Object { $_.text }) -join "`n"
+  $want = ($golden -split "`r?`n" | Where-Object { $_ } ) -join "`n"
+  $digest = if ($text -match 'digest (\d+)') { $Matches[1] } else { '?' }
+  Record 'F13' ($text -eq $want) "digest=$digest, byte-identical to the golden=$($text -eq $want)"
+}
+
+# ------------------------------------------------------------------ summary
+'---'
+if ($fail -eq 0) { 'WINDOWS GATE GREEN' } else { "WINDOWS GATE RED: $fail line(s) failed" }
+exit $(if ($fail -eq 0) { 0 } else { 1 })

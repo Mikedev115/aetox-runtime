@@ -21,6 +21,7 @@
   <b>Status: Slice 1 runs — one job, witnessed.</b> <code>verify/check.sh</code> prints
   <code>PASS</code> for <b>F1–F13</b> on WSL (Ubuntu 26.04, 16 cores, 7 GB, 6 Dec 2026), each
   line with the number it saw: the 20-fixture svelte parity line included.<br>
+  Windows builds natively and passes <b>F2–F9, F11 and F13</b> (<code>verify/windows.ps1</code>, 6 Dec 2026).<br>
   CLI <code>aetox-rt</code> · npm <code>aetox-runtime</code> · protocol v0 (<code>docs/RUN-01.md</code> §4)
 </p>
 
@@ -49,8 +50,9 @@
 
 ## Build and run
 
-Everything builds and runs inside WSL; the `v8` crate does not build on native
-Windows here (`docs/RUN-01.md` §1).
+WSL is the reference build. Windows builds natively with the MSVC toolchain:
+Visual Studio Build Tools with the C++ workload, and
+`rustup toolchain install stable-x86_64-pc-windows-msvc`.
 
     wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && cargo build --release'
     wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && go build -o bin/aetox-rt ./cmd/aetox-rt'
@@ -62,6 +64,18 @@ Windows here (`docs/RUN-01.md` §1).
 The judge is one command:
 
     wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && bash verify/check.sh'
+
+On Windows:
+
+    pwsh -File verify/build-windows.ps1
+    pwsh -File verify/windows.ps1
+    .\bin\aetox-rt.exe run fixtures\ts\hello.ts
+
+`build-windows.ps1` keeps `CARGO_TARGET_DIR` on C: on purpose: the `v8` crate's
+build script symlinks `gn_root` into the target dir when that dir and the cargo
+registry sit on different drives, and a non-elevated Windows session may not
+create symlinks (`docs/RUN-01.md` §1). It copies `aetox-rtd.exe` into
+`target\release\` so `aetox-rt.exe` finds it.
 
 `clippy` and the official Node used as the parity oracle are project-local and
 git-ignored: `.tools/clippy/bin` (distro clippy 0.1.93 — this machine has no
@@ -114,7 +128,11 @@ pays for type stripping; ours strips in the same pass as the load.
   exercises it yet; the process-level RSS kill is the tested boundary.
 - TypeScript is strip-only: no enum, namespace, parameter properties or
   decorators — each refused with `unsupported-syntax:<what>` at file:line.
-- No Windows build, no daemon, no bundler, no dev server, no affected-only runs
+- Windows reads its RSS cap from `GetProcessMemoryInfo` on the host process —
+  the same watchdog, a different source; `verify/windows.ps1` runs F2–F9, F11
+  and F13 there. F10 and F12 stay WSL lines, and `clippy` does not run on
+  Windows yet.
+- No daemon, no bundler, no dev server, no affected-only runs
   (`docs/RUN-01.md` §3).
 
 ## Layout

@@ -165,12 +165,19 @@ fn cb_cwd(
     }
 }
 
+// Node names the platform win32 on Windows; a runtime that answers "windows"
+// would make every `process.platform === 'win32'` check in the wild fail.
+#[cfg(windows)]
+const PLATFORM: &str = "win32";
+#[cfg(not(windows))]
+const PLATFORM: &str = "linux";
+
 fn cb_platform(
     scope: &mut v8::PinScope,
     _a: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    rv.set(v8::String::new(scope, "linux").unwrap().into());
+    rv.set(v8::String::new(scope, PLATFORM).unwrap().into());
 }
 
 fn cb_versions(

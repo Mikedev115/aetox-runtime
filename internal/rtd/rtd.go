@@ -44,7 +44,7 @@ func Discover() (string, error) {
 	}
 	for _, dir := range starts {
 		for d := dir; ; {
-			cand := filepath.Join(d, "target", "release", "aetox-rtd")
+			cand := filepath.Join(d, "target", "release", hostBin)
 			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
 				return cand, nil
 			}

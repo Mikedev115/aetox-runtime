@@ -509,7 +509,7 @@ pub unsafe extern "C" fn import_meta_cb(
     v8::scope!(let scope, scope);
     let abs = importer_of(scope, module);
     let url = match abs {
-        Some(p) => format!("file://{}", p.display()),
+        Some(p) => crate::host::file_url(&p),
         None => String::new(),
     };
     if let (Some(k), Some(v)) = (v8::String::new(scope, "url"), v8::String::new(scope, &url)) {

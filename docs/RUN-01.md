@@ -13,6 +13,7 @@ Everything below is fixed before the seats start. A seat that needs a change to
 |---|---|---|
 | The `v8` crate does not build on native Windows here | `cargo build` → `symlink_dir failed: privilege not held`; a plain `New-Item -ItemType SymbolicLink` fails the same way (Developer Mode off, not elevated) | The run builds **on WSL only** (`Ubuntu 26.04`, cargo 1.93.1, 16 cores, 7 GB RAM) |
 | The `v8` crate builds on WSL | crate 158.0.0 compiled and linked; only our 15-line probe failed, on the 158 scope API | Rust + V8 is viable; pin `v8 = "=158.0.0"` |
+| Windows does build, once the target dir shares a drive with the cargo registry | the `symlink_dir ... privilege not held` above comes from the v8 build script's `gn_root` link, which it creates only when target and crate source sit on different drives; with `CARGO_TARGET_DIR` on C: the same crate 158.0.0 links with MSVC (14.44) | Native Windows build: `verify/build-windows.ps1`; gate `verify/windows.ps1` (F2–F9, F11, F13; added 6 Dec 2026, after this run) |
 | `svelte@5.60.2`'s compiler imports 9 third-party packages plus `Buffer` | `npm pack svelte@latest` → grep over `src/compiler`: esrap, estree-walker, is-reference, @jridgewell/remapping, @jridgewell/sourcemap-codec, locate-character, magic-string, zimmerframe, estree | Svelte parity cannot be a first-slice item; it needs the package store, so it is Wave B |
 
 ## 2. In this run
