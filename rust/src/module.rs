@@ -62,6 +62,15 @@ pub fn execute(scope: &mut v8::PinScope, spec: &JobSpec, _id: u64) -> Option<ser
     }
 
     crate::host::timing("instantiate", t_exec);
+    if std::env::var_os("AETOX_TIMING").is_some() {
+        eprintln!(
+            "timing modules        {:7.2} ms compile, {:7.2} ms read, {:7.2} ms resolve over {} modules",
+            j.compile_ms.get(),
+            j.read_ms.get(),
+            j.resolve_ms.get(),
+            j.module_count.get()
+        );
+    }
     let eval = {
         v8::tc_scope!(let tc, scope);
         match module.evaluate(tc) {
@@ -421,7 +430,11 @@ fn load_one<'s>(
                 None => return None,
             }
         } else {
-        let raw = match std::fs::read_to_string(abs) {
+        let t_read = std::time::Instant::now();
+        let read = std::fs::read_to_string(abs);
+        j.read_ms
+            .set(j.read_ms.get() + t_read.elapsed().as_secs_f64() * 1000.0);
+        let raw = match read {
             Ok(s) => s,
             Err(e) => {
                 throw_code(
@@ -466,8 +479,14 @@ fn load_one<'s>(
     let compiled = {
         v8::tc_scope!(let tc, scope);
         let mut source_ = v8::script_compiler::Source::new(src, Some(&origin));
+        let t_compile = std::time::Instant::now();
         match v8::script_compiler::compile_module(tc, &mut source_) {
-            Some(m) => Ok(m),
+            Some(m) => {
+                j.compile_ms
+                    .set(j.compile_ms.get() + t_compile.elapsed().as_secs_f64() * 1000.0);
+                j.module_count.set(j.module_count.get() + 1);
+                Ok(m)
+            }
             None => Err(caught(tc)),
         }
     };
@@ -634,22 +653,25 @@ fn resolve_cb<'s>(
 ) -> Option<v8::Local<'s, v8::Module>> {
     v8::callback_scope!(unsafe scope, context);
     let j = job();
+    let t_resolve = std::time::Instant::now();
     let spec = specifier.to_rust_string_lossy(scope);
     let importer_abs = importer_of(scope, referrer);
-    let importer_display = importer_abs
-        .as_ref()
-        .and_then(|p| {
-            j.abs_by_display
-                .borrow()
-                .iter()
-                .find(|(_, v)| *v == p)
-                .map(|(k, _)| k.clone())
-        })
-        .unwrap_or_else(|| "<entry>".into());
-    match loader::resolve(&spec, importer_abs.as_deref(), &j.cwd, &j.store) {
+    let out = match loader::resolve(&spec, importer_abs.as_deref(), &j.cwd, &j.store) {
         Ok(Resolved::Builtin(b)) => load_one(scope, Path::new(&format!("builtin:{}", b)), None),
         Ok(Resolved::File(p)) => load_one(scope, &p, None),
         Err(_) => {
+            // The display name costs a scan of every module seen so far, so it
+            // is built only on the path that turns it into an error message.
+            let importer_display = importer_abs
+                .as_ref()
+                .and_then(|p| {
+                    j.abs_by_display
+                        .borrow()
+                        .iter()
+                        .find(|(_, v)| *v == p)
+                        .map(|(k, _)| k.clone())
+                })
+                .unwrap_or_else(|| "<entry>".into());
             throw_code(
                 scope,
                 "module:not-found",
@@ -660,7 +682,11 @@ fn resolve_cb<'s>(
             );
             None
         }
-    }
+    };
+    j.resolve_ms
+        .set(j.resolve_ms.get() + t_resolve.elapsed().as_secs_f64() * 1000.0);
+    j.resolve_count.set(j.resolve_count.get() + 1);
+    out
 }
 
 // ---- error description ---------------------------------------------------

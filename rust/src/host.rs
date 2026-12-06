@@ -83,6 +83,11 @@ pub struct Job {
     pub timers: RefCell<Vec<Timer>>,
     pub timer_seq: Cell<u64>,
     pub started: Instant,
+    pub compile_ms: Cell<f64>,
+    pub module_count: Cell<u32>,
+    pub resolve_ms: Cell<f64>,
+    pub resolve_count: Cell<u32>,
+    pub read_ms: Cell<f64>,
     pub ansi_clock: Cell<f64>,
     pub isolate: Cell<*mut v8::Isolate>,
 }
@@ -163,6 +168,11 @@ impl Job {
             timers: RefCell::new(Vec::new()),
             timer_seq: Cell::new(0),
             started: Instant::now(),
+            compile_ms: Cell::new(0.0),
+            module_count: Cell::new(0),
+            resolve_ms: Cell::new(0.0),
+            resolve_count: Cell::new(0),
+            read_ms: Cell::new(0.0),
             ansi_clock: Cell::new(0.0),
             isolate: Cell::new(std::ptr::null_mut()),
         })
@@ -430,6 +440,7 @@ pub fn timing(label: &str, t0: std::time::Instant) {
 
 pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>) {
     let t_job = std::time::Instant::now();
+    crate::loader::clear_probes();
     let boxed = Job::new(&spec, id, cancel.clone(), tx.clone());
     timing("job-new", t_job);
     if spec.deterministic.is_none() {

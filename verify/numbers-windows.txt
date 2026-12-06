@@ -107,3 +107,24 @@ Bun's 183 ms. AETOX_TIMING=1 on this build splits the 422 ms as 304 ms in
 `instantiate` (V8 compiling the module graph), 64 ms in `evaluate`, and 5 ms
 everywhere else - so a module code cache is the one lever that can move this
 number, and ~200 ms is what it has to remove to reach Bun.
+
+after the loader change (same day, same harness)
+-----------------------------------------------
+AETOX_TIMING showed the svelte run spending 290 ms of its 403 ms inside
+`instantiate`, and only 27 ms of that was V8 compiling 258 modules; the rest was
+our loader: a per-import linear scan of every module seen so far (for an error
+message it almost never used) and a few thousand `is_file`/`is_dir` stats over
+long Windows paths. Both are gone — the scan only runs on the error path, and
+metadata answers are memoised per job (loader::clear_probes at job start).
+
+| case   | before ms | after ms |
+|--------|-----------|----------|
+| svelte |       403 |      279 |
+
+`svelte` after = min of 4 runs, digest 11396. Instantiate itself went 290 -> 180
+and execute 370 -> 244 ms with AETOX_TIMING=1. The Windows gate stays green
+(verify/windows.ps1, 10/10) and so does Linux (verify/check.sh, F1-F13).
+
+A V8 module code cache was tried and removed: compiling the graph costs 27 ms,
+so the cache saved nothing and the 258 extra file reads added 46 ms. Do not
+rebuild it without a workload whose compile time is larger than its I/O.
