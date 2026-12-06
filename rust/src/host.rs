@@ -59,6 +59,8 @@ pub struct Job {
     pub id: u64,
     pub cwd: PathBuf,
     pub store: PathBuf,
+    pub cwd_real: PathBuf,
+    pub entry_dir: Option<PathBuf>,
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub allow_fs: Vec<PathBuf>,
@@ -120,11 +122,12 @@ impl Job {
             .iter()
             .map(|p| {
                 let p = PathBuf::from(p);
-                if p.is_absolute() {
+                let p = if p.is_absolute() {
                     norm(&p)
                 } else {
                     norm(&cwd.join(p))
-                }
+                };
+                real_path(&p).unwrap_or(p)
             })
             .collect();
         let limits = spec.limits.clone().unwrap_or_default();
@@ -140,9 +143,20 @@ impl Job {
         let mut argv = Vec::new();
         argv.push(spec.entry.clone());
         argv.extend(spec.argv.iter().cloned());
+        // The entry is the program the caller chose to run, so its own
+        // directory stays readable: a run of ../proj/main.ts still resolves
+        // its siblings, while an import of any other path outside the cwd
+        // and the grants is refused.
+        let entry_dir = {
+            let e = PathBuf::from(&spec.entry);
+            let e = if e.is_absolute() { e } else { cwd.join(e) };
+            real_path(&e).and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        };
         Box::new(Job {
             id,
             cwd: cwd.clone(),
+            cwd_real: real_path(&cwd).unwrap_or_else(|| cwd.clone()),
+            entry_dir,
             store: cwd.join(".aetox-rt").join("store"),
             argv,
             env: spec.env.clone(),
@@ -220,8 +234,34 @@ impl Job {
     }
 
     // ---- permissions -----------------------------------------------------
+    /// Allowed when the path's real form sits under a granted root. The typed
+    /// path is not enough: a link inside a granted tree reaches anything the
+    /// process can read, which is the hole every such gate has had.
     pub fn allow_path(&self, p: &Path) -> bool {
-        self.allow_fs.iter().any(|a| p == a || p.starts_with(a))
+        match real_path(p) {
+            Some(rp) => self.allow_real(&rp),
+            None => false,
+        }
+    }
+    pub fn allow_real(&self, rp: &Path) -> bool {
+        self.allow_fs.iter().any(|a| rp == a || rp.starts_with(a))
+    }
+    /// Module sources come from the job's cwd, its granted roots, or the
+    /// directory of the entry the caller asked to run. The loader is the
+    /// largest reader in the runtime; before this gate it could read any file
+    /// the process could and run it.
+    pub fn allow_module(&self, p: &Path) -> bool {
+        match real_path(p) {
+            Some(rp) => {
+                rp.starts_with(&self.cwd_real)
+                    || self.allow_real(&rp)
+                    || self
+                        .entry_dir
+                        .as_ref()
+                        .is_some_and(|d| rp.starts_with(d))
+            }
+            None => false,
+        }
     }
     pub fn resolve_path(&self, s: &str) -> PathBuf {
         let p = PathBuf::from(s);
@@ -328,6 +368,32 @@ pub fn file_url(p: &Path) -> String {
 #[cfg(not(windows))]
 pub fn file_url(p: &Path) -> String {
     format!("file://{}", p.display())
+}
+
+/// The real path of `p`, with symlinks and junctions resolved. When `p` does
+/// not exist yet, the deepest existing ancestor is resolved and the rest is
+/// appended, so a write to a new file is checked against the directory it
+/// will land in instead of being refused for not existing.
+pub fn real_path(p: &Path) -> Option<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return Some(c);
+    }
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = p;
+    loop {
+        let parent = cur.parent()?;
+        if let Some(name) = cur.file_name() {
+            rest.push(name.to_os_string());
+        }
+        if let Ok(c) = std::fs::canonicalize(parent) {
+            let mut out = c;
+            for n in rest.iter().rev() {
+                out.push(n);
+            }
+            return Some(out);
+        }
+        cur = parent;
+    }
 }
 
 pub fn norm(p: &Path) -> PathBuf {

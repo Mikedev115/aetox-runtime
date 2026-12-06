@@ -204,7 +204,13 @@ fi
 timeout 300 "$AETOX" test fixtures/perm/ >"$TMP/f6.out" 2>&1
 rc=$?
 d=$(python3 verify/probe.py f6 "$TMP/f6.out" "$rc" 3); v=$?
-[ "$v" -eq 0 ] && record F6 PASS "$d" || record F6 FAIL "$d"
+bash verify/escape.sh >"$TMP/f6-escape.out" 2>&1
+esc=$?
+if [ "$v" -eq 0 ] && [ "$esc" -eq 0 ]; then
+  record F6 PASS "$d; escapes denied (link, import)"
+else
+  record F6 FAIL "$d; escape probe: $(tr '\n' ' ' <"$TMP/f6-escape.out" | tail -c 300)"
+fi
 
 # ------------------------------------------------------------------ F7
 python3 verify/measure.py --out "$TMP/f7-rss.json" -- \

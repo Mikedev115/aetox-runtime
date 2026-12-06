@@ -184,6 +184,11 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
         let k = v8::String::new(scope, "exports")?;
         return m.get(scope, k.into());
     }
+    if !j.allow_module(abs) {
+        let msg = format!("denied: fs {}", abs.display());
+        throw_code(scope, &msg, &msg);
+        return None;
+    }
     let raw = match std::fs::read_to_string(abs) {
         Ok(s) => s,
         Err(e) => {
@@ -289,6 +294,11 @@ fn cb_cjs_require(
         .map(|e| e.to_string_lossy().to_string())
         .unwrap_or_default();
     if ext == "json" {
+        if !j.allow_module(&p) {
+            let msg = format!("denied: fs {}", p.display());
+            throw_code(scope, &msg, &msg);
+            return;
+        }
         let text = match std::fs::read_to_string(&p) {
             Ok(t) => t,
             Err(e) => {
@@ -430,6 +440,11 @@ fn load_one<'s>(
                 None => return None,
             }
         } else {
+        if !is_entry && !j.allow_module(abs) {
+            let msg = format!("denied: fs {}", abs.display());
+            throw_code(scope, &msg, &msg);
+            return None;
+        }
         let t_read = std::time::Instant::now();
         let read = std::fs::read_to_string(abs);
         j.read_ms

@@ -1,9 +1,9 @@
 //! The `globalThis.__aetox` native bridge. Every function here enforces the
 //! job's permissions; nothing reaches the OS before a grant is checked.
 
-use crate::host::{job, js_str, throw_code, Job};
+use crate::host::{job, js_str, real_path, throw_code, Job};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 
 fn arg(scope: &v8::PinScope, a: &v8::FunctionCallbackArguments, i: i32) -> String {
     js_str(scope, a.get(i))
@@ -195,16 +195,77 @@ fn cb_versions(
 
 // ---- fs ------------------------------------------------------------------
 
-fn fs_path(scope: &mut v8::PinScope, a: &v8::FunctionCallbackArguments) -> Option<std::path::PathBuf> {
+/// The path as typed (for messages) and its real form (for the decision).
+/// The grant is checked on the real form; the opener then proves the handle
+/// is that same file, so a link swapped in between is refused, not followed.
+fn fs_path(
+    scope: &mut v8::PinScope,
+    a: &v8::FunctionCallbackArguments,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let j = job();
     let raw = arg(scope, a, 0);
-    let p = j.resolve_path(&raw);
-    if !j.allow_path(&p) {
-        let msg = format!("denied: fs {}", p.display());
+    let disp = j.resolve_path(&raw);
+    let Some(real) = real_path(&disp) else {
+        let msg = format!("denied: fs {}", disp.display());
+        throw_code(scope, &msg, &msg);
+        return None;
+    };
+    if !j.allow_real(&real) {
+        let msg = format!("denied: fs {}", disp.display());
         throw_code(scope, &msg, &msg);
         return None;
     }
-    Some(p)
+    Some((disp, real))
+}
+
+#[cfg(unix)]
+fn same_file(f: &std::fs::File, real: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (f.metadata(), std::fs::metadata(real)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn same_file(f: &std::fs::File, real: &std::path::Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let Ok(other) = std::fs::File::open(real) else {
+        return false;
+    };
+    match (file_id(f.as_raw_handle()), file_id(other.as_raw_handle())) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// (volume serial, file index) of an open handle. std exposes these only
+/// behind the unstable `windows_by_handle` feature, so ask the kernel.
+#[cfg(windows)]
+fn file_id(handle: *mut std::ffi::c_void) -> Option<(u32, u64)> {
+    #[repr(C)]
+    struct Info {
+        attributes: u32,
+        creation: [u32; 2],
+        access: [u32; 2],
+        write: [u32; 2],
+        volume: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    extern "system" {
+        fn GetFileInformationByHandle(h: *mut std::ffi::c_void, out: *mut Info) -> i32;
+    }
+    let mut out = std::mem::MaybeUninit::<Info>::uninit();
+    let ok = unsafe { GetFileInformationByHandle(handle, out.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
+    }
+    let o = unsafe { out.assume_init() };
+    Some((o.volume, ((o.index_high as u64) << 32) | o.index_low as u64))
 }
 
 fn cb_read_file(
@@ -212,19 +273,31 @@ fn cb_read_file(
     a: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(p) = fs_path(scope, &a) else { return };
-    match std::fs::read(&p) {
-        Ok(bytes) => {
-            let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-            let ab = v8::ArrayBuffer::with_backing_store(scope, &store);
-            rv.set(ab.into());
+    let Some((disp, real)) = fs_path(scope, &a) else { return };
+    let mut f = match std::fs::File::open(&disp) {
+        Ok(f) => f,
+        Err(e) => {
+            throw_code(
+                scope,
+                "error",
+                &format!("ENOENT: no such file or directory, open '{}' ({})", disp.display(), e.kind()),
+            );
+            return;
         }
-        Err(e) => throw_code(
-            scope,
-            "error",
-            &format!("ENOENT: no such file or directory, open '{}' ({})", p.display(), e.kind()),
-        ),
+    };
+    if !same_file(&f, &real) {
+        let msg = format!("denied: fs {}", disp.display());
+        throw_code(scope, &msg, &msg);
+        return;
     }
+    let mut bytes = Vec::new();
+    if let Err(e) = f.read_to_end(&mut bytes) {
+        throw_code(scope, "error", &format!("EIO: {} '{}'", e.kind(), disp.display()));
+        return;
+    }
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+    let ab = v8::ArrayBuffer::with_backing_store(scope, &store);
+    rv.set(ab.into());
 }
 
 fn cb_write_file(
@@ -232,20 +305,35 @@ fn cb_write_file(
     a: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(p) = fs_path(scope, &a) else { return };
+    let Some((disp, real)) = fs_path(scope, &a) else { return };
     let data = arg(scope, &a, 1);
-    let append = false;
-    let r = if append {
-        std::fs::OpenOptions::new().append(true).create(true).open(&p)
-    } else {
-        std::fs::File::create(&p)
+    let mut f = match std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&disp)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            throw_code(
+                scope,
+                "error",
+                &format!("ENOENT: no such file or directory, open '{}' ({})", disp.display(), e.kind()),
+            );
+            return;
+        }
     };
-    match r.and_then(|mut f| f.write_all(data.as_bytes())) {
+    if !same_file(&f, &real) {
+        let msg = format!("denied: fs {}", disp.display());
+        throw_code(scope, &msg, &msg);
+        return;
+    }
+    match f.set_len(0).and_then(|_| f.write_all(data.as_bytes())) {
         Ok(_) => {}
         Err(e) => throw_code(
             scope,
             "error",
-            &format!("ENOENT: no such file or directory, open '{}' ({})", p.display(), e.kind()),
+            &format!("ENOENT: no such file or directory, open '{}' ({})", disp.display(), e.kind()),
         ),
     }
 }
@@ -255,15 +343,24 @@ fn cb_append_file(
     a: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(p) = fs_path(scope, &a) else { return };
+    let Some((disp, real)) = fs_path(scope, &a) else { return };
     let data = arg(scope, &a, 1);
     let r = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
-        .open(&p)
-        .and_then(|mut f| f.write_all(data.as_bytes()));
+        .open(&disp)
+        .and_then(|mut f| {
+            if !same_file(&f, &real) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "link changed",
+                ));
+            }
+            f.write_all(data.as_bytes())
+        });
     if let Err(e) = r {
-        throw_code(scope, "error", &format!("EACCES: {}", e));
+        let msg = format!("denied: fs {} ({})", disp.display(), e);
+        throw_code(scope, "error", &msg);
     }
 }
 
@@ -283,7 +380,7 @@ fn cb_readdir(
     a: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(p) = fs_path(scope, &a) else { return };
+    let Some((p, _)) = fs_path(scope, &a) else { return };
     match std::fs::read_dir(&p) {
         Ok(rd) => {
             let mut names: Vec<String> = Vec::new();
@@ -303,7 +400,7 @@ fn cb_stat(
     a: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(p) = fs_path(scope, &a) else { return };
+    let Some((p, _)) = fs_path(scope, &a) else { return };
     match std::fs::metadata(&p) {
         Ok(md) => {
             let kind = if md.is_dir() { "dir" } else { "file" };
@@ -344,7 +441,7 @@ fn cb_mkdir(
     a: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(p) = fs_path(scope, &a) else { return };
+    let Some((p, _)) = fs_path(scope, &a) else { return };
     let recursive = js_str(scope, a.get(1)) == "true";
     let r = if recursive {
         std::fs::create_dir_all(&p)
@@ -361,7 +458,7 @@ fn cb_rm(
     a: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(p) = fs_path(scope, &a) else { return };
+    let Some((p, _)) = fs_path(scope, &a) else { return };
     let recursive = js_str(scope, a.get(1)) == "true";
     let force = js_str(scope, a.get(2)) == "true";
     let r = if p.is_dir() {
@@ -385,7 +482,7 @@ fn cb_rename(
     a: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(from) = fs_path(scope, &a) else { return };
+    let Some((from, _)) = fs_path(scope, &a) else { return };
     let j = job();
     let to = j.resolve_path(&arg(scope, &a, 1));
     if !j.allow_path(&to) {
@@ -461,11 +558,49 @@ fn cb_fetch(
         );
         return;
     }
-    match http_request(&method, &hostport, &path, &headers_json, &body) {
+    // Resolve once, check every address, then connect to the one checked:
+    // a name that resolves to a private address is how a name grant reaches
+    // the host's own services, and resolving again at connect time would let
+    // the answer change between the check and the socket.
+    let addrs: Vec<SocketAddr> = match hostport.to_socket_addrs() {
+        Ok(it) => it.collect(),
+        Err(e) => {
+            throw_code(scope, "error", &format!("fetch failed: {} does not resolve: {}", host, e));
+            return;
+        }
+    };
+    let named_ip = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok();
+    let Some(addr) = addrs.iter().copied().find(|a| named_ip || !private_addr(&a.ip())) else {
+        let msg = format!("denied: net {} resolves only to a private address", host);
+        throw_code(scope, &msg, &msg);
+        return;
+    };
+    match http_request(&method, &addr, &hostport, &path, &headers_json, &body) {
         Ok(out) => {
             rv.set(v8::String::new(scope, &out).unwrap().into());
         }
         Err(e) => throw_code(scope, "error", &format!("fetch failed: {}", e)),
+    }
+}
+
+/// Loopback, private, link-local and unspecified addresses. A grant names a
+/// host, not whatever its resolver returns; without this, a name pointed at
+/// 127.0.0.1 or a LAN address reaches services the caller never granted.
+fn private_addr(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
     }
 }
 
@@ -494,12 +629,14 @@ fn split_url(u: &str) -> Option<(String, String, String, String)> {
 
 fn http_request(
     method: &str,
+    addr: &SocketAddr,
     hostport: &str,
     path: &str,
     headers_json: &str,
     body: &str,
 ) -> Result<String, String> {
-    let mut stream = TcpStream::connect(hostport).map_err(|e| e.to_string())?;
+    let mut stream = TcpStream::connect_timeout(addr, std::time::Duration::from_secs(10))
+        .map_err(|e| e.to_string())?;
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .ok();
