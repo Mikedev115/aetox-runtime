@@ -357,7 +357,7 @@ d=$(timeout 600 bash verify/bundle.sh 2>&1); rc=$?
 # same file is part of the line.
 f15_bad=""
 f15_seen=""
-f15_one() { # $1=file $2=the API its message must name
+f15_one() { # $1=file $2=the API its message must name $3=the code a UI branches on
   local out err rc nrc
   out=$TMP/f15-"$1".out
   err=$TMP/f15-"$1".err
@@ -371,15 +371,19 @@ f15_one() { # $1=file $2=the API its message must name
     f15_bad="$f15_bad $1(no '$2')"
   elif ! grep -qiF "run with node" "$out" "$err"; then
     f15_bad="$f15_bad $1(no alternative)"
+  elif ! grep -qF "\"code\":\"$3\"" "$out" "$err"; then
+    # The screen decides on the code, not on the sentence: a missing machine
+    # field turns the "run with node" button into string parsing.
+    f15_bad="$f15_bad $1(no code '$3')"
   elif [ "$nrc" -ne 0 ]; then
     f15_bad="$f15_bad $1(node exit $nrc)"
   else
-    f15_seen="$f15_seen $1($2, node ok)"
+    f15_seen="$f15_seen $1($2 $3, node ok)"
   fi
 }
-f15_one worker.mjs "node:worker_threads"
-f15_one require-worker.cjs "node:worker_threads"
-f15_one missing-export.mjs "copyFileSync"
+f15_one worker.mjs "node:worker_threads" "unimplemented:node:worker_threads"
+f15_one require-worker.cjs "node:worker_threads" "unimplemented:node:worker_threads"
+f15_one missing-export.mjs "copyFileSync" "unimplemented:export:node:fs#copyFileSync"
 if [ -z "$f15_bad" ]; then
   record F15 PASS "named API + Node alternative:$f15_seen"
 else
