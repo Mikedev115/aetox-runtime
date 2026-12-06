@@ -140,7 +140,15 @@ impl Job {
             n ^ (std::process::id() << 7) ^ 0x9E37_79B9
         });
         let clock_base = det.map(|d| d.clock_ms).unwrap_or(0.0);
+        // Node's argv is [execPath, entry, ...args], and a script written for
+        // node reads its own arguments from argv.slice(2). Without the first
+        // element every such script receives the entry path as its first
+        // argument instead — a silent wrong answer that the harness components
+        // hit on 7 Dec. The name is the product's, not the host binary's path:
+        // argv[0] is printed by real scripts, and a machine path there would
+        // put a local directory into output that F12 compares verbatim.
         let mut argv = Vec::new();
+        argv.push("aetox-rt".to_string());
         argv.push(spec.entry.clone());
         argv.extend(spec.argv.iter().cloned());
         // The entry is the program the caller chose to run, so its own
