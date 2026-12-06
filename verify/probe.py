@@ -428,11 +428,15 @@ def f9(text, rc, expect):
         hosts = find_key(text_doc(text), 'host_processes')
     if hosts is None:
         hosts = find_key(text_doc(text), 'processes')
-    if hosts != 1:
-        problems.append('hosts=%r (want 1 host process)' % (hosts,))
+    # check.sh asks for --workers=4: four host processes is what that means now
+    # that the scheduler runs files in parallel. The invariant that used to be
+    # "one host" — no file sees another's globals — is checked by the
+    # fixtures/iso run beside this one.
+    if hosts != 4:
+        problems.append('hosts=%r (want 4: one per --workers)' % (hosts,))
     if problems:
         return fails('19 pass + 1 timeout over 20', problems)
-    return 0, 'passed=%s/%s, zz-endless timeout, hosts=1' % (c['passed'], c['total'])
+    return 0, 'passed=%s/%s, zz-endless timeout, hosts=4' % (c['passed'], c['total'])
 
 
 def f11(text, rc, expect):
@@ -563,8 +567,8 @@ def normalize(inp, outp):
                 # Drop measurement metadata only — every wall-clock and RSS field.
                 # They vary between two identical runs by nature and say nothing
                 # about determinism; everything program-visible stays byte-exact.
-                # `hosts` is kept: it is not a measurement, it is the invariant
-                # F9 asserts (one host process), so drift there must show up.
+                # `hosts` is kept: it is not a measurement but the shape of the
+                # run (one process per --workers), so drift there must show up.
                 def drop(k):
                     return (k in ('ms', 'wall', 'wall_ms', 'elapsed', 'elapsed_ms', 'duration', 'duration_ms')
                             or k.endswith('_ms') or k.endswith('_mb') or k in ('peak_heap', 'peak_rss'))

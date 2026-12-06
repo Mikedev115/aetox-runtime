@@ -20,6 +20,7 @@ import (
 	"github.com/aetox/aetox-runtime/internal/protocol"
 	"github.com/aetox/aetox-runtime/internal/rtd"
 	"github.com/aetox/aetox-runtime/internal/runner"
+	"github.com/aetox/aetox-runtime/internal/tests"
 	"github.com/aetox/aetox-runtime/internal/units"
 )
 
@@ -242,18 +243,30 @@ func cmdTest(args []string) int {
 		return 2
 	}
 	rest := fs.Args()
-	if len(rest) != 1 {
-		failf("test: want exactly one <dir>")
+	if len(rest) == 0 {
+		failf("test: want a <dir> or one or more files")
 		return 2
 	}
-	dir := rest[0]
-	files, err := runner.Discover(dir)
-	if err != nil {
-		failf("test: %v", err)
-		return 2
+	var files []string
+	for _, arg := range rest {
+		st, err := os.Stat(arg)
+		if err != nil {
+			failf("test: %v", err)
+			return 2
+		}
+		if !st.IsDir() {
+			files = append(files, arg)
+			continue
+		}
+		found, err := runner.Discover(arg)
+		if err != nil {
+			failf("test: %v", err)
+			return 2
+		}
+		files = append(files, found...)
 	}
 	if len(files) == 0 {
-		failf("test: no .ts/.mts/.js/.mjs files under %s", dir)
+		failf("test: no .ts/.mts/.js/.mjs files in %s", strings.Join(rest, " "))
 		return 2
 	}
 	cwd, err := os.Getwd()
@@ -288,9 +301,51 @@ func cmdTest(args []string) int {
 		Stderr:        os.Stderr,
 		OnEvent:       event,
 	})
+	// A file that imports 'vitest' is run by the test runner: the host answers
+	// 'vitest' itself and the driver reports every test. Everything else keeps
+	// the plain path — run the file, read the exit.
+	var plain []string
+	isSuite := map[string]bool{}
+	for _, f := range files {
+		raw, rerr := os.ReadFile(f)
+		if rerr == nil && tests.HasVitestImport(raw) {
+			isSuite[f] = true
+			continue
+		}
+		plain = append(plain, f)
+	}
+
 	start := time.Now()
-	results, testErr := rn.Test(files)
+	plainResults, testErr := rn.Test(plain)
 	rn.Close()
+
+	results := make([]runner.TestResult, 0, len(files))
+	next := 0
+	for _, f := range files {
+		if !isSuite[f] {
+			results = append(results, plainResults[next])
+			next++
+			continue
+		}
+		rep, err := tests.RunFile(rtdPath, cwd, f)
+		res := runner.TestResult{File: f}
+		switch {
+		case err != nil:
+			res.Code = "internal"
+			res.Internal = err.Error()
+		case rep.LoadError != "":
+			res.Code = "load"
+			res.Internal = rep.LoadError
+		case rep.Failed > 0:
+			res.Code = "tests"
+			if len(rep.Failures) > 0 {
+				res.Internal = rep.Failures[0].Name + ": " + rep.Failures[0].Message
+			}
+		default:
+			res.OK = true
+		}
+		results = append(results, res)
+	}
 	wall := time.Since(start).Milliseconds()
 
 	var passed, failed, timeouts, killed, internal int
@@ -428,6 +483,7 @@ func cmdBuild(args []string) int {
 	fs := newFlagSet("build")
 	out := fs.String("out", "dist", "output directory, relative to the project")
 	minify := fs.Bool("minify", false, "minify the output")
+	store := fs.String("store", "", "project whose package store holds svelte (default: the project)")
 	if err := fs.Parse(args); err != nil {
 		failf("build: %v", err)
 		return 2
@@ -436,11 +492,14 @@ func cmdBuild(args []string) int {
 		failf("build: want exactly one <dir>")
 		return 2
 	}
+	rtdPath, _ := rtd.Discover()
 	res, err := bundle.Build(bundle.Options{
 		Root:   fs.Arg(0),
 		OutDir: *out,
 		Minify: *minify,
 		Log:    os.Stderr,
+		Rtd:    rtdPath,
+		Store:  *store,
 	})
 	if err != nil {
 		failf("build: %v", err)

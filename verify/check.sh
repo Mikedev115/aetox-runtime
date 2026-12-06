@@ -259,7 +259,16 @@ fi
 timeout 300 "$AETOX" test --workers=4 --timeout=1s fixtures/isolation/ >"$TMP/f9.out" 2>&1
 rc=$?
 d=$(python3 verify/probe.py f9 "$TMP/f9.out" "$rc" 20); v=$?
-[ "$v" -eq 0 ] && record F9 PASS "$d" || record F9 FAIL "$d"
+# The invariant F9 is really about — a file cannot see another file's globals —
+# is checked directly: one file writes a global, the file beside it reads it.
+timeout 120 "$AETOX" test --workers=4 fixtures/iso/ >"$TMP/f9-iso.out" 2>&1
+iso_rc=$?
+iso_pass=$(grep -o '"passed":[0-9]*' "$TMP/f9-iso.out" | head -1 | cut -d: -f2)
+if [ "$v" -eq 0 ] && [ "$iso_rc" -eq 0 ] && [ "$iso_pass" = "2" ]; then
+  record F9 PASS "$d; isolation: 2/2 files sharing a global name"
+else
+  record F9 FAIL "$d; isolation run: rc=$iso_rc passed=${iso_pass:-none}"
+fi
 
 # ------------------------------------------------------------------ F10
 # F10 is a measurement line, not a correctness assertion (§6: "a table: wall
@@ -328,7 +337,44 @@ else
   if [ "$v" -eq 0 ] && [ "$rc" -eq 0 ]; then
     record F13 PASS "$d; exit 0, vs svelte 5.60.2 on node $($NODE --version)"
   else
-    record F13 FAIL "exit $rc; $d; logs $TMP/f13.out $TMP/f13.err$( [ -s "$TMP/f13.err" ] && printf ' last stderr: %s' "$(tail -2 "$TMP/f13.err" | tr '\n' ' ')")"
+    last=""
+    [ -s "$TMP/f13.err" ] && last=" last stderr: $(tail -2 "$TMP/f13.err" | tr '\n' ' ')"
+    record F13 FAIL "exit $rc; $d; logs $TMP/f13.out $TMP/f13.err$last"
+  fi
+fi
+
+# ------------------------------------------------------------------ F14
+# The build path: every fixture under fixtures/bundle/ builds, and each page
+# boots in a real headless browser showing the text it was written to produce.
+# Without a browser this line is red: a build nobody can render is not a pass.
+d=$(timeout 600 bash verify/bundle.sh 2>&1); rc=$?
+[ "$rc" -eq 0 ] && record F14 PASS "$d" || record F14 FAIL "$d"
+
+# ------------------------------------------------------------------ F15
+# AETOX-RT-CORE §2.4: an API this runtime does not have must name itself and
+# the next step. Every file here also runs on node — that is what makes "run
+# with node" an alternative instead of a slogan, so the node exit code on the
+# same file is part of the line.
+f15_bad=""
+f15_seen=""
+f15_one() { # $1=file $2=the API its message must name
+  local out err rc nrc
+  out=$TMP/f15-"$1".out
+  err=$TMP/f15-"$1".err
+  timeout 120 "$AETOX" run "fixtures/namedapi/$1" >"$out" 2>"$err"
+  rc=$?
+  timeout 60 "$NODE" "fixtures/namedapi/$1" >"$TMP/f15-$1.node.out" 2>&1
+  nrc=$?
+  if [ "$rc" -eq 0 ]; then
+    f15_bad="$f15_bad $1(exit 0)"
+  elif ! grep -qF "$2" "$out" "$err"; then
+    f15_bad="$f15_bad $1(no '$2')"
+  elif ! grep -qiF "run with node" "$out" "$err"; then
+    f15_bad="$f15_bad $1(no alternative)"
+  elif [ "$nrc" -ne 0 ]; then
+    f15_bad="$f15_bad $1(node exit $nrc)"
+  else
+    f15_seen="$f15_seen $1($2, node ok)"
   fi
 fi
 

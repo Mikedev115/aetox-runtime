@@ -124,8 +124,22 @@ fn cb_env_keys(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let j = job();
-    let arr = v8::Array::new(scope, j.allow_env.len() as i32);
-    for (i, k) in j.allow_env.iter().enumerate() {
+    // A wildcard grants every name the host holds, so the object process.env
+    // builds from this list has the values a test would look for.
+    // The wildcard travels to the prelude as a trailing "*" entry: the proxy
+    // there needs to know that a name it was not given is still allowed (it
+    // answers undefined, as Node does), rather than denied.
+    let wild = j.allow_env.iter().any(|e| e == "*");
+    let mut names: Vec<&str> = if wild {
+        j.env.keys().map(|k| k.as_str()).collect()
+    } else {
+        j.allow_env.iter().map(|k| k.as_str()).collect()
+    };
+    if wild {
+        names.push("*");
+    }
+    let arr = v8::Array::new(scope, names.len() as i32);
+    for (i, k) in names.iter().enumerate() {
         if let Some(s) = v8::String::new(scope, k) {
             let _ = arr.set_index(scope, i as u32, s.into());
         }

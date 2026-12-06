@@ -205,6 +205,17 @@ func (r *Runner) killHost() {
 func (r *Runner) spec(id int, entry string, argv []string) protocol.Job {
 	env := make(map[string]string, len(r.opts.AllowEnv))
 	for _, name := range r.opts.AllowEnv {
+		// "*" grants the whole environment by value: the host allows any name
+		// only if it holds a value for it, so copying the names alone would
+		// still deny every read.
+		if name == "*" {
+			for _, kv := range os.Environ() {
+				if k, v, ok := strings.Cut(kv, "="); ok {
+					env[k] = v
+				}
+			}
+			continue
+		}
 		if v, ok := os.LookupEnv(name); ok {
 			env[name] = v
 		}

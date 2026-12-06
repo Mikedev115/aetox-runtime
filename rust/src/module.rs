@@ -411,6 +411,10 @@ fn builtin_source(name: &str) -> &'static str {
         "url" => "const m = globalThis.__aetoxBuiltins.url;\nexport default m;\nexport const URL = m.URL;\nexport const URLSearchParams = m.URLSearchParams;\nexport const fileURLToPath = m.fileURLToPath;\nexport const pathToFileURL = m.pathToFileURL;\nexport const format = m.format;\n",
         "process" => "const m = globalThis.__aetoxBuiltins.process;\nexport default m;\nexport const argv = m.argv;\nexport const env = m.env;\nexport const exit = m.exit;\nexport const cwd = m.cwd;\nexport const platform = m.platform;\nexport const versions = m.versions;\nexport const nextTick = m.nextTick;\n",
         "buffer" => "const m = globalThis.__aetoxBuiltins.buffer;\nexport default m;\nexport const Buffer = m.Buffer;\nexport const constants = m.constants;\n",
+        // The test API the runtime answers itself: a test file's `from 'vitest'`
+        // must not reach the real vitest, which needs the Node process this
+        // runtime exists to replace.
+        "vitest" => include_str!("js/vitest.js"),
         "crypto" => "const m = globalThis.__aetoxBuiltins.crypto;\nexport default m;\nexport const randomUUID = m.randomUUID;\nexport const getRandomValues = m.getRandomValues;\nexport const randomBytes = m.randomBytes;\nexport const randomInt = m.randomInt;\n",
         _ => "",
     }
