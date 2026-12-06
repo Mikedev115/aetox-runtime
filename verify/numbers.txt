@@ -1,6 +1,6 @@
 # F10 — Node vs aetox-rt, same machine, same inputs
 
-date: 2026-12-06T13:47:13Z
+date: 2026-12-06T18:26:54Z
 machine: Linux 6.18.33.2-microsoft-standard-WSL2 x86_64, 16 cores, 7.8 GB RAM
 node: v22.22.1 at /mnt/d/Aetox/aetox-runtime/.tools/node/bin/node
 aetox-rt: /mnt/d/Aetox/aetox-runtime/bin/aetox-rt {"name":"aetox-rt","version":"0.1.0","protocol":0}
@@ -17,12 +17,12 @@ method: wall = monotonic clock around the run (timeout(1) on both sides);
 
 | case | runtime | files | wall_ms | peak_rss_mb | exit | note |
 |---|---|---|---|---|---|---|
-| startup | node | 1 | 359.78 | 58.92 | 0 | fixtures/ts/empty.ts |
-| startup | aetox-rt | 1 | 179.84 | 31.73 | 0 | fixtures/ts/empty.ts |
-| esm | node | 10 | 3543.86 | 62.16 | 0 | sum of 10 single-file runs; peak = largest run |
-| esm | aetox-rt | 10 | 307.46 | 32.75 | 0 | one process: aetox-rt test fixtures/esm/ |
-| api | node | 12 | 3978.82 | 72.57 | 0 | sum of 12 single-file runs; peak = largest run |
-| api | aetox-rt | 12 | 382.18 | 35.35 | 0 | one process: aetox-rt test --allow-fs=/mnt/d/Aetox/aetox-runtime/.aetox-rt/tmp --allow-net=127.0.0.1:8787 --allow-env=PATH fixtures/api/ |
+| startup | node | 1 | 517.16 | 58.79 | 0 | fixtures/ts/empty.ts |
+| startup | aetox-rt | 1 | 76.13 | 34.42 | 0 | fixtures/ts/empty.ts |
+| esm | node | 10 | 5413.14 | 62.22 | 0 | sum of 10 single-file runs; peak = largest run |
+| esm | aetox-rt | 10 | 243.07 | 17.73 | 0 | one process: aetox-rt test fixtures/esm/ |
+| api | node | 12 | 5562.2 | 72.26 | 0 | sum of 12 single-file runs; peak = largest run |
+| api | aetox-rt | 12 | 962.16 | 17.68 | 0 | one process: aetox-rt test --allow-fs=/mnt/d/Aetox/aetox-runtime/.aetox-rt/tmp --allow-net=127.0.0.1:8787 --allow-env=PATH fixtures/api/ |
 
 exit codes — data, not a verdict. A corpus that exits non-zero is still
 measured here; the correctness lines are F5 and F12, not F10.

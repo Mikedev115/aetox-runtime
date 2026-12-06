@@ -535,11 +535,15 @@ impl<'a> Strip<'a> {
             }
             if w == b":" {
                 if !self.is(i + 1, b":") {
-                    let l = ternary.len() - 1;
-                    if ternary[l] > 0 {
-                        ternary[l] -= 1;
-                        i += 1;
-                        continue;
+                    // A colon outside any ternary is an annotation or an object
+                    // key. Indexing the empty stack here read ternary[len-1] as
+                    // usize::MAX and aborted the host.
+                    if let Some(top) = ternary.last_mut() {
+                        if *top > 0 {
+                            *top -= 1;
+                            i += 1;
+                            continue;
+                        }
                     }
                     let ty = match ctx {
                         Ctx::Object => false,
@@ -885,6 +889,12 @@ impl<'a> Strip<'a> {
 
     fn try_generic(&self, i: usize) -> Option<usize> {
         let n = self.n();
+        // A type argument list cannot begin at byte 0: there is no token before
+        // it, and i - 1 there wraps to usize::MAX — the panic that killed the
+        // host on a file whose first word looked like one.
+        if i == 0 {
+            return None;
+        }
         let prev = i - 1;
         let pw = self.w(prev);
         let prev_ok = self.tok(prev).k == K::Ident

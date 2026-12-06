@@ -1,0 +1,9 @@
+@font-face {
+  font-family: KaTeX_Main;
+  src: url(./fonts/main.woff2) format("woff2"), url(./fonts/main.woff) format("woff"), url(./fonts/main.ttf) format("truetype");
+  font-weight: 400;
+}
+
+body {
+  font-family: KaTeX_Main, serif;
+}

@@ -497,7 +497,14 @@
   var exitCode = 0;
 
   var envTarget = {};
+  var envAll = false;
   N.envKeys().forEach(function (k) {
+    // A trailing '*' is the grant that allows any name; a name the host does
+    // not hold then reads as undefined, which is what Node returns.
+    if (k === '*') {
+      envAll = true;
+      return;
+    }
     envTarget[k] = N.envGet(k);
   });
   var envProxy = new Proxy(envTarget, {
@@ -508,6 +515,7 @@
     },
     has: function (t, k) {
       if (typeof k !== 'string') return false;
+      if (envAll) return true;
       return Object.prototype.hasOwnProperty.call(t, k);
     },
     set: function (t, k, v) {

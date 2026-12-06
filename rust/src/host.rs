@@ -272,7 +272,10 @@ impl Job {
         self.allow_net.iter().any(|g| g == host)
     }
     pub fn allow_env_key(&self, k: &str) -> bool {
-        self.allow_env.iter().any(|e| e == k)
+        // "*" is the grant a test runner asks for: a project's own tests read
+        // whatever name they like, the way they do under vitest, and the spec
+        // still says so in one token.
+        self.allow_env.iter().any(|e| e == k || e == "*")
     }
 
     // ---- events ----------------------------------------------------------

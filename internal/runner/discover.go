@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/aetox/aetox-runtime/internal/protocol"
 )
@@ -72,44 +73,116 @@ type TestResult struct {
 	Loc *protocol.Loc
 }
 
-// Test runs every file, one job at a time, over as few host processes as the
-// budget allows. It is sequential on purpose: Slice 1 has no scheduler, and
-// reporting --workers as if it did would be a lie.
-func (r *Runner) Test(files []string) ([]TestResult, error) {
-	out := make([]TestResult, 0, len(files))
-	for _, f := range files {
-		term := r.Job(f, nil)
-		res := TestResult{File: f, MS: term.MS}
-		switch term.Ev {
-		case "job.result":
-			res.OK = term.OK
-			if !term.OK {
-				res.Code = "not-ok"
-			}
-		case "job.error":
-			res.Code = term.Code
-			res.Loc = term.Loc
-			if res.Code == "" {
-				res.Code = "error"
-			}
-		case "job.killed":
-			res.Reason = term.Reason
-			res.Code = "killed:" + term.Reason
-		default:
-			res.Code = "internal"
-			res.Internal = term.Internal
+// testFile runs one file and folds the host's terminal event into a result.
+func (r *Runner) testFile(f string) (TestResult, error) {
+	term := r.Job(f, nil)
+	res := TestResult{File: f, MS: term.MS}
+	switch term.Ev {
+	case "job.result":
+		res.OK = term.OK
+		if !term.OK {
+			res.Code = "not-ok"
 		}
-		if !res.OK && res.Code == "" {
-			res.Code = "failed"
+	case "job.error":
+		res.Code = term.Code
+		res.Loc = term.Loc
+		if res.Code == "" {
+			res.Code = "error"
 		}
-		out = append(out, res)
-		if term.Ev != "internal" {
-			continue
-		}
+	case "job.killed":
+		res.Reason = term.Reason
+		res.Code = "killed:" + term.Reason
+	default:
+		res.Code = "internal"
+		res.Internal = term.Internal
+	}
+	if !res.OK && res.Code == "" {
+		res.Code = "failed"
+	}
+	if term.Ev == "internal" {
 		fmt.Fprintf(r.opts.Stderr, "aetox-rt: %s: %s\n", f, term.Internal)
 		if err := r.ensureHost(); err != nil {
-			return out, fmt.Errorf("restart aetox-rtd: %v", err)
+			return res, fmt.Errorf("restart aetox-rtd: %v", err)
 		}
 	}
-	return out, nil
+	return res, nil
+}
+
+// Test runs every file. With --workers=N it drives N host processes at once,
+// each with its own isolate, so one file's globals cannot reach another's; the
+// results come back in the order Discover gave the files, whatever order they
+// finished in. A single host is used when the count is 1.
+func (r *Runner) Test(files []string) ([]TestResult, error) {
+	n := r.opts.Workers
+	if n < 1 {
+		n = 1
+	}
+	if n > len(files) {
+		n = len(files)
+	}
+	if n <= 1 {
+		out := make([]TestResult, 0, len(files))
+		for _, f := range files {
+			res, err := r.testFile(f)
+			out = append(out, res)
+			if err != nil {
+				return out, err
+			}
+		}
+		return out, nil
+	}
+	return r.testParallel(files, n)
+}
+
+// testParallel hands files to n runners from one queue. Each runner owns a host
+// process, so the isolation is the operating system's, not a promise in a
+// scheduler; the peak is the sum, because the hosts ran side by side.
+func (r *Runner) testParallel(files []string, n int) ([]TestResult, error) {
+	runners := make([]*Runner, n)
+	runners[0] = r
+	for i := 1; i < n; i++ {
+		opts := r.opts
+		opts.Workers = 1
+		runners[i] = New(opts)
+	}
+	out := make([]TestResult, len(files))
+	var (
+		mu       sync.Mutex
+		next     int
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	wg.Add(n)
+	for _, rn := range runners {
+		go func(rn *Runner) {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				if next >= len(files) || firstErr != nil {
+					mu.Unlock()
+					return
+				}
+				i := next
+				next++
+				mu.Unlock()
+				res, err := rn.testFile(files[i])
+				out[i] = res
+				if err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
+				}
+			}
+		}(rn)
+	}
+	wg.Wait()
+	for i := 1; i < n; i++ {
+		runners[i].Close()
+		r.peak += runners[i].peak
+		r.hosts++
+	}
+	return out, firstErr
 }
