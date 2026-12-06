@@ -98,7 +98,10 @@ func (p *loaderPlugin) barePlugin() api.Plugin {
 				if args.Kind == api.ResolveEntryPoint {
 					return api.OnResolveResult{}, nil
 				}
-				if strings.HasPrefix(args.Path, "node:") {
+				// A module the host answers itself is not on disk to be found:
+				// resolving 'vitest' here would put the real package — and its
+				// Node process — inside the bundle that exists to replace it.
+				if isRuntimeModule(args.Path) {
 					return api.OnResolveResult{}, nil
 				}
 				pkg, rest := splitSpec(args.Path)

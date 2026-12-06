@@ -37,14 +37,56 @@ type Report struct {
 // OK reports whether the file passed: it loaded and every test in it passed.
 func (r Report) OK() bool { return r.LoadError == "" && r.Failed == 0 }
 
-// RunFile runs one test file in the host. The file keeps its own isolate, so a
-// global it writes cannot reach the next file.
-func RunFile(rtdPath, root, file string) (Report, error) {
+// Suite runs many test files through one host. The host is paid for once —
+// that is the whole point of a host that stays alive — and every file still
+// gets a fresh isolate, so a global one file writes cannot reach the next.
+// Files run one at a time, which is what lets out belong to the current job.
+type Suite struct {
+	rn   *runner.Runner
+	root string
+	rtd  string
+	out  []string // the running job's "out" lines, reset before each file
+}
+
+// NewSuite starts a suite over root. A test reads its project's environment the
+// way it does under vitest, so the grant is the ambient set in one token ("*");
+// the host answers undefined for a name that is not set, as Node does.
+func NewSuite(rtdPath, root string, timeout time.Duration) *Suite {
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
+	s := &Suite{root: root, rtd: rtdPath}
+	s.rn = runner.New(runner.Options{
+		RtdPath:  rtdPath,
+		Cwd:      root,
+		Timeout:  timeout,
+		HeapMB:   256,
+		AllowFS:  []string{root},
+		AllowEnv: []string{"*"},
+		OnEvent: func(line []byte) {
+			var ev protocol.Event
+			if json.Unmarshal(line, &ev) == nil && ev.Ev == "out" {
+				s.out = append(s.out, ev.Text)
+			}
+		},
+	})
+	return s
+}
+
+// Hosts is the number of host processes this suite started, for the report.
+func (s *Suite) Hosts() int { return s.rn.Hosts() }
+
+// Close shuts the host down and folds its peak RSS into the run total.
+func (s *Suite) Close() { s.rn.Close() }
+
+// RunFile runs one test file in the suite's host. The file keeps its own
+// isolate, so a global one file writes cannot reach the next.
+func (s *Suite) RunFile(file string) (Report, error) {
 	abs, err := filepath.Abs(file)
 	if err != nil {
 		return Report{}, err
 	}
-	tmp := filepath.Join(root, ".aetox-rt", "tmp", "tests")
+	tmp := filepath.Join(s.root, ".aetox-rt", "tmp", "tests")
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		return Report{}, err
 	}
@@ -58,39 +100,17 @@ func RunFile(rtdPath, root, file string) (Report, error) {
 	// become JavaScript this runtime can run. 'vitest' and 'node:*' stay
 	// imports, because the host answers them.
 	bundled, err := bundle.BuildEntry(bundle.Options{
-		Root:  root,
-		Store: root,
-		Rtd:   rtdPath,
+		Root:  s.root,
+		Store: s.root,
+		Rtd:   s.rtd,
 	}, abs, filepath.Join(tmp, "bundle.mjs"))
 	if err != nil {
 		return Report{LoadError: err.Error()}, nil
 	}
 
-	// A project's own tests read its environment (FORCE_TTY, NODE_ENV, PATH…),
-	// the way they do under vitest. The grant is the ambient set by name, so
-	// the spec still shows exactly what a test job may read.
-	// A test reads any name it likes — FORCE_TTY is probed by the app's own code
-	// and is usually not set at all. The grant says so in one token ("*") and
-	// the host answers undefined for a name that does not exist, as Node does.
-	env := []string{"*"}
-
-	var out []string
-	rn := runner.New(runner.Options{
-		RtdPath:  rtdPath,
-		Cwd:      root,
-		Timeout:  120 * time.Second,
-		HeapMB:   256,
-		AllowFS:  []string{root},
-		AllowEnv: env,
-		OnEvent: func(line []byte) {
-			var ev protocol.Event
-			if json.Unmarshal(line, &ev) == nil && ev.Ev == "out" {
-				out = append(out, ev.Text)
-			}
-		},
-	})
-	term := rn.Job(drv, []string{bundled})
-	rn.Close()
+	s.out = s.out[:0]
+	term := s.rn.Job(drv, []string{bundled})
+	out := s.out
 
 	switch term.Ev {
 	case "job.result":

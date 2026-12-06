@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -83,7 +84,7 @@ func usage(w io.Writer) {
                 <entry> [args...]
   aetox-rt test [--workers=4] [--timeout=30s] [--max-heap=64MB] [--max-rss=0]
                 [--deterministic] [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]...
-                [--allow-env=NAME]... [--verbose] <dir>
+                [--allow-env=NAME]... [--verbose] [--include=GLOB] <dir>...
   aetox-rt build [--out=dist] [--minify] <dir>
                 bundle every *.html at <dir> into <dir>/dist
   aetox-rt fetch [--lock=aetox.lock.json] [--refresh]
@@ -238,6 +239,7 @@ func cmdTest(args []string) int {
 	var c common
 	c.bind(fs)
 	verbose := fs.Bool("verbose", false, "also print the host's event lines")
+	include := fs.String("include", "", "only files whose name matches this glob, e.g. '*.test.ts'")
 	if err := fs.Parse(args); err != nil {
 		failf("test: %v", err)
 		return 2
@@ -268,6 +270,15 @@ func cmdTest(args []string) int {
 			return 2
 		}
 		files = append(files, found...)
+	}
+	if *include != "" {
+		kept := files[:0]
+		for _, f := range files {
+			if ok, _ := filepath.Match(*include, filepath.Base(f)); ok {
+				kept = append(kept, f)
+			}
+		}
+		files = kept
 	}
 	if len(files) == 0 {
 		failf("test: no .ts/.mts/.js/.mjs files in %s", strings.Join(rest, " "))
@@ -325,13 +336,17 @@ func cmdTest(args []string) int {
 
 	results := make([]runner.TestResult, 0, len(files))
 	next := 0
+	var suite *tests.Suite
 	for _, f := range files {
 		if !isSuite[f] {
 			results = append(results, plainResults[next])
 			next++
 			continue
 		}
-		rep, err := tests.RunFile(rtdPath, cwd, f)
+		if suite == nil {
+			suite = tests.NewSuite(rtdPath, cwd, c.timeout)
+		}
+		rep, err := suite.RunFile(f)
 		res := runner.TestResult{File: f}
 		switch {
 		case err != nil:
@@ -350,7 +365,14 @@ func cmdTest(args []string) int {
 		}
 		results = append(results, res)
 	}
+	if suite != nil {
+		suite.Close()
+	}
 	wall := time.Since(start).Milliseconds()
+	hosts := rn.Hosts()
+	if suite != nil {
+		hosts += suite.Hosts()
+	}
 
 	var passed, failed, timeouts, killed, internal int
 	for _, res := range results {
@@ -413,7 +435,7 @@ func cmdTest(args []string) int {
 	}{
 		V: protocolV, Ev: "report",
 		Total: len(results), Passed: passed, Failed: failed,
-		Timeouts: timeouts, Killed: killed, Hosts: rn.Hosts(),
+		Timeouts: timeouts, Killed: killed, Hosts: hosts,
 		PeakRSSMB: rn.PeakRSSMB(), Mechanism: mechanism, WallMS: wall,
 		Workers: c.workers, Internal: internal, Kills: rn.Kills(),
 		MaxRSSMB: c.maxRSSMB, RunnerPeak: rn.SelfPeakRSSMB(),
