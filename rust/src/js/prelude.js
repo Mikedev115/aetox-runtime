@@ -1078,6 +1078,176 @@
     };
   };
 
+  // ------------------------------------------------- events, abort, exceptions
+  // The DOM's event core without a DOM. Node has carried these as globals since
+  // v16, and Svelte's rune modules are built on them: a store that signals a
+  // change is an EventTarget subclass, so a module that never touches a document
+  // still needs this to load at all. Listeners run in registration order, a
+  // once listener is removed before it runs, and an error thrown by one listener
+  // is rethrown after the rest have run — the platform's shape, not a shortcut.
+  function AetoxEvent(type, init) {
+    if (arguments.length === 0) throw new TypeError("Failed to construct 'Event': 1 argument required");
+    init = init || {};
+    this.type = String(type);
+    this.bubbles = !!init.bubbles;
+    this.cancelable = !!init.cancelable;
+    this.composed = !!init.composed;
+    this.target = null;
+    this.currentTarget = null;
+    this.defaultPrevented = false;
+    this.eventPhase = 0;
+    this.isTrusted = false;
+    this.timeStamp = N.now();
+    this._stop = false;
+    this._stopNow = false;
+  }
+  AetoxEvent.NONE = 0;
+  AetoxEvent.CAPTURING_PHASE = 1;
+  AetoxEvent.AT_TARGET = 2;
+  AetoxEvent.BUBBLING_PHASE = 3;
+  AetoxEvent.prototype.preventDefault = function () {
+    if (this.cancelable) this.defaultPrevented = true;
+  };
+  AetoxEvent.prototype.stopPropagation = function () {
+    this._stop = true;
+  };
+  AetoxEvent.prototype.stopImmediatePropagation = function () {
+    this._stop = true;
+    this._stopNow = true;
+  };
+  AetoxEvent.prototype.composedPath = function () {
+    return this.currentTarget ? [this.currentTarget] : [];
+  };
+
+  function AetoxCustomEvent(type, init) {
+    AetoxEvent.call(this, type, init);
+    this.detail = init && init.detail !== undefined ? init.detail : null;
+  }
+  AetoxCustomEvent.prototype = Object.create(AetoxEvent.prototype);
+  AetoxCustomEvent.prototype.constructor = AetoxCustomEvent;
+
+  function listeners(self) {
+    return self._l || (self._l = Object.create(null));
+  }
+
+  function AetoxEventTarget() {}
+  AetoxEventTarget.prototype.addEventListener = function (type, cb, opts) {
+    if (cb == null) return;
+    var o = typeof opts === 'boolean' ? {capture: opts} : opts || {};
+    var signal = o.signal;
+    if (signal && signal.aborted) return;
+    var list = listeners(this)[String(type)] || (listeners(this)[String(type)] = []);
+    var capture = !!o.capture;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].cb === cb && list[i].capture === capture) return;
+    }
+    list.push({cb: cb, capture: capture, once: !!o.once});
+    if (signal) {
+      var self = this;
+      signal.addEventListener('abort', function () {
+        self.removeEventListener(type, cb, {capture: capture});
+      }, {once: true});
+    }
+  };
+  AetoxEventTarget.prototype.removeEventListener = function (type, cb, opts) {
+    var all = this._l;
+    var list = all && all[String(type)];
+    if (!list) return;
+    var capture = typeof opts === 'boolean' ? opts : !!(opts && opts.capture);
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].cb === cb && list[i].capture === capture) {
+        list.splice(i, 1);
+        return;
+      }
+    }
+  };
+  AetoxEventTarget.prototype.dispatchEvent = function (ev) {
+    if (!(ev instanceof AetoxEvent)) {
+      throw new TypeError("Failed to execute 'dispatchEvent': parameter 1 is not of type 'Event'.");
+    }
+    // A snapshot, so a listener that adds or removes one cannot change the set
+    // that this dispatch was given.
+    var list = (this._l && this._l[ev.type] ? this._l[ev.type] : []).slice();
+    ev.target = this;
+    ev.currentTarget = this;
+    ev.eventPhase = 2;
+    var thrown = null;
+    for (var i = 0; i < list.length; i++) {
+      var e = list[i];
+      if (e.once) this.removeEventListener(ev.type, e.cb, {capture: e.capture});
+      try {
+        if (typeof e.cb === 'function') e.cb.call(this, ev);
+        else if (e.cb && typeof e.cb.handleEvent === 'function') e.cb.handleEvent(ev);
+      } catch (err) {
+        if (!thrown) thrown = err;
+      }
+      if (ev._stopNow) break;
+    }
+    ev.eventPhase = 0;
+    ev.currentTarget = null;
+    if (thrown) throw thrown;
+    return !ev.defaultPrevented;
+  };
+
+  function AetoxDOMException(message, name) {
+    this.message = message === undefined ? '' : String(message);
+    this.name = name === undefined ? 'Error' : String(name);
+    if (Error.captureStackTrace) Error.captureStackTrace(this, AetoxDOMException);
+  }
+  AetoxDOMException.prototype = Object.create(Error.prototype);
+  AetoxDOMException.prototype.constructor = AetoxDOMException;
+  AetoxDOMException.prototype.toString = function () {
+    return this.name + ': ' + this.message;
+  };
+
+  function AetoxAbortSignal() {
+    this.aborted = false;
+    this.reason = undefined;
+    this.onabort = null;
+    this._l = Object.create(null);
+  }
+  AetoxAbortSignal.prototype = Object.create(AetoxEventTarget.prototype);
+  AetoxAbortSignal.prototype.constructor = AetoxAbortSignal;
+  AetoxAbortSignal.prototype.throwIfAborted = function () {
+    if (this.aborted) throw this.reason;
+  };
+  // One place sets aborted, so a signal made by abort() and one made by a
+  // controller's abort() cannot disagree about what the reason is.
+  function fireAbort(signal, reason) {
+    if (signal.aborted) return;
+    signal.aborted = true;
+    signal.reason = reason === undefined ? new AetoxDOMException('This operation was aborted', 'AbortError') : reason;
+    var ev = new AetoxEvent('abort');
+    if (typeof signal.onabort === 'function') signal.onabort(ev);
+    signal.dispatchEvent(ev);
+  }
+  AetoxAbortSignal.abort = function (reason) {
+    var s = new AetoxAbortSignal();
+    fireAbort(s, reason);
+    return s;
+  };
+  AetoxAbortSignal.timeout = function (ms) {
+    var s = new AetoxAbortSignal();
+    setTimeout(function () {
+      fireAbort(s, new AetoxDOMException('The operation was aborted due to timeout', 'TimeoutError'));
+    }, ms);
+    return s;
+  };
+
+  function AetoxAbortController() {
+    this.signal = new AetoxAbortSignal();
+  }
+  AetoxAbortController.prototype.abort = function (reason) {
+    fireAbort(this.signal, reason);
+  };
+
+  G.Event = AetoxEvent;
+  G.CustomEvent = AetoxCustomEvent;
+  G.EventTarget = AetoxEventTarget;
+  G.DOMException = AetoxDOMException;
+  G.AbortSignal = AetoxAbortSignal;
+  G.AbortController = AetoxAbortController;
+
   var url = {
     URL: URLShim,
     URLSearchParams: G.URLSearchParams,
