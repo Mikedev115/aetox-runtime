@@ -121,5 +121,49 @@ compile() { # $1 = label, $2.. = command
 compile aetox-compile "$AETOX" run --allow-fs="$ROOT" --timeout=120s fixtures/svelte/compile.mjs
 compile node-compile "$NODE" fixtures/svelte/compile.mjs
 
+# ---- family 5: eight jobs at once, the multi-agent case -------------------
+# AETOX-RT-CORE §6: eight isolates beside eight node processes, whole-tree
+# peak RSS. The floor corpus (no imports) is used, so the row is about what a
+# job costs rather than about a module graph, and both sides run every file of
+# it. Whole tree on both sides: measure.py sums the CLI, its hosts and every
+# child, so the eight-host row and the eight-process row are the same measure.
+eight_jobs() { # $1 = corpus dir, $2 = label
+  local dir=$1 label=$2 n
+  find "$dir" -name '*.js' -type f | sort >"$OUT/eight-$label.list"
+  n=$(wc -l <"$OUT/eight-$label.list")
+  if [ "$n" -eq 0 ]; then
+    printf 'skip\t8-concurrent-%s\t0\t0\n' "$label" >>"$FAMILIES"
+    return
+  fi
+  # node: eight processes over one eighth of the same list each, started
+  # together, so the peak is eight node processes alive at once.
+  cat >"$OUT/eight-node-$label.sh" <<'EOS'
+#!/usr/bin/env bash
+set -u
+node=$1
+list=$2
+for i in 0 1 2 3 4 5 6 7; do
+  ( awk -v i="$i" 'NR % 8 == i' "$list" | while read -r f; do "$node" "$f" >/dev/null 2>&1; done ) &
+done
+wait
+EOS
+  python3 verify/measure.py --out "$OUT/eight-aetox-$label.json" -- \
+    "$AETOX" test --workers=8 --allow-fs="$HOME_BENCH" "$dir" \
+    >"$OUT/eight-aetox-$label.log" 2>&1
+  python3 verify/measure.py --out "$OUT/eight-node-$label.json" -- \
+    bash "$OUT/eight-node-$label.sh" "$NODE" "$OUT/eight-$label.list" \
+    >"$OUT/eight-node-$label.log" 2>&1
+  printf '8-concurrent-%s\taetox\t%s\t%s\n' "$label" \
+    "$(grep -o '"wall_ms": [0-9.]*' "$OUT/eight-aetox-$label.json" | cut -d' ' -f2)" \
+    "$(grep -o '"peak_rss_mb": [0-9.]*' "$OUT/eight-aetox-$label.json" | cut -d' ' -f2)" >>"$FAMILIES"
+  printf '8-concurrent-%s\tnode\t%s\t%s\n' "$label" \
+    "$(grep -o '"wall_ms": [0-9.]*' "$OUT/eight-node-$label.json" | cut -d' ' -f2)" \
+    "$(grep -o '"peak_rss_mb": [0-9.]*' "$OUT/eight-node-$label.json" | cut -d' ' -f2)" >>"$FAMILIES"
+}
+
+if [ -d "$HOME_BENCH/node_modules/aria-query" ]; then
+  eight_jobs "$HOME_BENCH/node_modules/aria-query" aria
+fi
+
 printf 'family\tper_file_ms\twall_ms\tpeak_mb\n'
 sed 's/\t/ /g' "$FAMILIES"
