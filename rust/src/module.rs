@@ -720,6 +720,27 @@ fn resolve_code(spec: &str) -> String {
     }
 }
 
+/// The machine code for "this module lacks that export": the one failure a UI
+/// turns into a "run with node" button without reading English. V8's message
+/// names the module and the export, and both are already in it — the code is
+/// that pair, in a shape a caller can branch on:
+/// `unimplemented:export:node:fs#copyFileSync`.
+fn missing_export_code(text: &str) -> Option<String> {
+    let i = text.find("The requested module '")?;
+    let rest = &text[i + "The requested module '".len()..];
+    let j = rest.find('\'')?;
+    let spec = &rest[..j];
+    let bare = spec.strip_prefix("node:").unwrap_or(spec);
+    if !loader::BUILTINS.contains(&bare) {
+        return None;
+    }
+    let after = &rest[j..];
+    let k = after.find("does not provide an export named '")?;
+    let tail = &after[k + "does not provide an export named '".len()..];
+    let m = tail.find('\'')?;
+    Some(format!("unimplemented:export:{}#{}", spec, &tail[..m]))
+}
+
 /// V8 names the export a builtin does not carry but not the way out. When the
 /// module it names is one of ours, the way out is Node, so the sentence is
 /// added: `import { copyFileSync } from 'node:fs'` is the shape a caller meets
@@ -830,6 +851,8 @@ pub fn describe(scope: &v8::PinScope, exc: v8::Local<v8::Value>) -> Caught {
         code.clone()
     } else if message.starts_with("denied: ") {
         message.clone()
+    } else if let Some(c) = missing_export_code(&text) {
+        c
     } else {
         "error".to_string()
     };
