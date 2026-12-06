@@ -88,6 +88,8 @@ function show(v) {
 }
 
 function deepEqual(a, b) {
+  if (hasAsym(b)) return matchesAsym(a, b)
+  if (hasAsym(a)) return matchesAsym(b, a)
   if (Object.is(a, b)) return true
   if (typeof a !== typeof b) return false
   if (a === null || b === null || typeof a !== 'object') return false
@@ -100,6 +102,101 @@ function deepEqual(a, b) {
     if (!deepEqual(a[k], b[k])) return false
   }
   return true
+}
+
+// ------------------------------------------------------- asymmetric matchers
+//
+// expect.any(String) and its siblings describe a value instead of being one:
+// comparing them as objects would fail on the description's own keys, so every
+// comparison here asks what the description wants before it compares anything.
+
+function hasAsym(v) {
+  return !!(
+    v &&
+    typeof v === 'object' &&
+    (v.__any ||
+      v.__anything ||
+      v.__arrayContaining ||
+      v.__objectContaining ||
+      v.__stringContaining ||
+      v.__stringMatching)
+  )
+}
+
+function matchesAsym(actual, want) {
+  if (want.__anything) return actual !== null && actual !== undefined
+  if (want.__any) {
+    const C = want.__any
+    switch (C) {
+      case String:
+        return typeof actual === 'string' || actual instanceof String
+      case Number:
+        return typeof actual === 'number' || actual instanceof Number
+      case Boolean:
+        return typeof actual === 'boolean' || actual instanceof Boolean
+      case Function:
+        return typeof actual === 'function'
+      case Object:
+        return typeof actual === 'object' && actual !== null
+      case Array:
+        return Array.isArray(actual)
+      case Symbol:
+        return typeof actual === 'symbol'
+      case BigInt:
+        return typeof actual === 'bigint'
+      default:
+        return actual instanceof C
+    }
+  }
+  if (want.__stringContaining) {
+    return typeof actual === 'string' && actual.includes(want.__stringContaining)
+  }
+  if (want.__stringMatching) {
+    return typeof actual === 'string' && new RegExp(want.__stringMatching).test(actual)
+  }
+  if (want.__arrayContaining) {
+    const items = want.__arrayContaining
+    return (
+      actual != null &&
+      items.every((w) => Array.from(actual).some((a) => deepEqual(a, w)))
+    )
+  }
+  if (want.__objectContaining) {
+    const shape = want.__objectContaining
+    return (
+      actual != null &&
+      Object.keys(shape).every((k) => deepEqual(actual[k], shape[k]))
+    )
+  }
+  return false
+}
+
+// subset is toMatchObject's rule: every key it names must match, keys it does
+// not name are the actual value's own business.
+function subset(actual, want) {
+  if (hasAsym(want)) return matchesAsym(actual, want)
+  if (want === null || typeof want !== 'object') return Object.is(actual, want) || deepEqual(actual, want)
+  if (typeof actual !== 'object' || actual === null) return false
+  if (Array.isArray(want)) {
+    if (!Array.isArray(actual) || actual.length !== want.length) return false
+    return want.every((v, i) => subset(actual[i], v))
+  }
+  return Object.keys(want).every((k) => subset(actual[k], want[k]))
+}
+
+function callsOf(actual) {
+  if (actual && actual.mock && Array.isArray(actual.mock.calls)) return actual.mock.calls
+  throw new Error('expected a spy, got ' + show(actual))
+}
+
+// A property path in the form vitest accepts: 'a.b', 'a[0].b', or already an
+// array of keys.
+function propPath(path) {
+  if (Array.isArray(path)) return path
+  return String(path)
+    .replace(/\[(\d+)\]/g, '.$1')
+    .split('.')
+    .filter((s) => s !== '')
 }
 
 function matchers(actual, negated) {
@@ -149,10 +246,109 @@ function matchers(actual, negated) {
       verdict(ok, 'expected the function to throw ' + show(want) + ', got ' + (err ? show(message) : 'no error'))
     },
     toThrowError: (want) => matchers(actual, negated).toThrow(want),
+    toStrictEqual: (want) => matchers(actual, negated).toEqual(want),
+    toMatchObject: (want) => verdict(subset(actual, want), 'expected ' + show(actual) + ' to match ' + show(want)),
+    toContainEqual: (x) =>
+      verdict(
+        actual != null && Array.from(actual).some((v) => deepEqual(v, x)),
+        'expected ' + show(actual) + ' to contain an item equal to ' + show(x),
+      ),
+    toBeCloseTo: (n, digits) => {
+      const d = digits === undefined ? 2 : digits
+      verdict(Math.abs(actual - n) < Math.pow(10, -d) / 2, 'expected ' + show(actual) + ' to be close to ' + show(n))
+    },
+    toBeTypeOf: (t) => verdict(typeof actual === t, 'expected ' + show(actual) + ' to be of type ' + t),
+    toHaveProperty: (path, ...want) => {
+      let cur = actual
+      let found = true
+      for (const k of propPath(path)) {
+        if (cur === null || cur === undefined || !(k in Object(cur))) {
+          found = false
+          break
+        }
+        cur = cur[k]
+      }
+      if (!found) {
+        verdict(false, 'expected ' + show(actual) + ' to have property ' + show(path))
+        return
+      }
+      if (want.length > 0) {
+        verdict(deepEqual(cur, want[0]), 'expected property ' + show(path) + ' to be ' + show(want[0]) + ', got ' + show(cur))
+      } else {
+        verdict(true, '')
+      }
+    },
+    toHaveBeenCalled: () => {
+      const calls = callsOf(actual)
+      verdict(calls.length > 0, 'expected the spy to have been called, it was not')
+    },
+    toHaveBeenCalledTimes: (n) => {
+      const calls = callsOf(actual)
+      verdict(calls.length === n, 'expected ' + n + ' call(s), got ' + calls.length)
+    },
+    toHaveBeenCalledOnce: () => {
+      const calls = callsOf(actual)
+      verdict(calls.length === 1, 'expected 1 call, got ' + calls.length)
+    },
+    toHaveBeenCalledWith: (...want) => {
+      const calls = callsOf(actual)
+      verdict(calls.some((c) => deepEqual(c, want)), 'expected a call with ' + show(want) + ', calls were ' + show(calls))
+    },
+    toHaveBeenLastCalledWith: (...want) => {
+      const calls = callsOf(actual)
+      verdict(calls.length > 0 && deepEqual(calls[calls.length - 1], want), 'expected the last call to be ' + show(want) + ', got ' + show(calls[calls.length - 1]))
+    },
+    toHaveBeenNthCalledWith: (n, ...want) => {
+      const calls = callsOf(actual)
+      verdict(!!calls[n - 1] && deepEqual(calls[n - 1], want), 'expected call ' + n + ' to be ' + show(want) + ', got ' + show(calls[n - 1]))
+    },
+    toHaveBeenCalledExactlyOnceWith: (...want) => {
+      const calls = callsOf(actual)
+      verdict(calls.length === 1 && deepEqual(calls[0], want), 'expected exactly one call with ' + show(want) + ', got ' + show(calls))
+    },
     get not() {
       return matchers(actual, !negated)
     },
+    get resolves() {
+      return asyncMatchers(actual, negated, false)
+    },
+    get rejects() {
+      return asyncMatchers(actual, negated, true)
+    },
   }
+}
+
+// resolves/rejects settle the promise first and hand the value — or the
+// rejection — to the same matchers; only the timing differs, so a test that
+// awaits the assertion reads the same as the synchronous kind.
+function asyncMatchers(thenable, negated, wantRejection) {
+  return new Proxy(
+    {},
+    {
+      get(_target, name) {
+        if (typeof name !== 'string') return undefined
+        return async (...args) => {
+          let value
+          let err = null
+          try {
+            value = await thenable
+          } catch (e) {
+            err = e
+          }
+          if (wantRejection) {
+            if (negated) {
+              if (err !== null) throw new Error('expected the promise not to reject')
+              return
+            }
+            if (err === null) throw new Error('expected the promise to reject, it resolved to ' + show(value))
+            return matchers(err, false)[name](...args)
+          }
+          if (err !== null) throw err
+          return matchers(value, negated)[name](...args)
+        }
+      },
+    },
+  )
 }
 
 function expect(actual) {
@@ -160,6 +356,10 @@ function expect(actual) {
 }
 expect.any = (ctor) => ({ __any: ctor })
 expect.anything = () => ({ __anything: true })
+expect.objectContaining = (obj) => ({ __objectContaining: obj })
+expect.arrayContaining = (arr) => ({ __arrayContaining: arr })
+expect.stringContaining = (s) => ({ __stringContaining: String(s) })
+expect.stringMatching = (re) => ({ __stringMatching: re })
 
 // ---------------------------------------------------------------- mocks
 
