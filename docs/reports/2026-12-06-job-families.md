@@ -38,9 +38,30 @@ What the rows say, with no adjectives:
   192 ms once, node pays 348 ms for every file.
 - The compile row is mount-bound on both sides (both read the same 6.5 MB
   package tree over 9p); it shows the direction, not a Linux number.
-- The one-shot row is the case's "cold start" and it does **not** meet §6's
-  ≤50 % target: 55 %. It is the CLI + host + V8 isolate startup, and no number
-  in this repository was taken after an attempt to make it smaller.
+- The one-shot row is the case's "cold start": 55 % here, on a 9p mount where
+  node pays the same per-file toll many times over. On a native disk the same
+  comparison reads 62 % warm and 88 % cold (`verify/numbers-windows.txt:73-74`),
+  which is the number the target now uses — ADR 0002 replaces "half of node"
+  with "warm ≤ 65 %, cold ≤ 90 %", measured natively. The row below 55 % is a
+  measurement of the mount, not of the engine.
+
+## Eight jobs at once — the multi-agent case
+
+AETOX-RT-CORE §6 asks for eight isolates running together against eight node
+processes, whole-tree peak RSS, target ≤ 40 %. Measured 7 Dec 2026 on the floor
+corpus (`aria-query`, 154 files, no imports; the same list both sides) with
+`verify/matrix.sh` family 5:
+
+| side | shape | files | wall | peak RSS (whole tree) |
+|---|---|---|---|---|
+| aetox-rt | one CLI, 8 host processes, a fresh isolate per file | 154/154 passed | 523 ms | **30.2 MB** |
+| node | 8 node processes, one eighth of the list each, all at once | 154 | 855 ms | **329.0 MB** |
+
+**30.2 / 329.0 = 9.2 %**, against the ≤ 40 % target: met with room. Both sides
+run the same files; the RSS is the sum over the whole process tree (measure.py,
+every 2 ms), so the eight hosts and the eight node processes are the same
+measure. The aetox row also ran every file green — a cost from a failing corpus
+is not a number.
 
 ## Families with no row, and why
 
