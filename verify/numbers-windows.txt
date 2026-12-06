@@ -60,3 +60,50 @@ reading it
   svelte and deno last on startup.
 - Nothing here is a gate. The gate lines are verify/check.sh (Linux, F1–F13) and
   verify/windows.ps1 (Windows, F2–F9, F11, F13).
+
+cold vs warm (same machine, 6 Dec 2026)
+---------------------------------------
+Cold = that runtime's own cache cleared immediately before the run; warm = the
+best of the next two passes. Both passes read files the OS already has warm, so
+this isolates runtime caches, not disk. aetox-rt has no cache to clear, so its
+two columns are the same measurement twice.
+
+| case    | runtime | cold ms | warm ms |
+|---------|---------|---------|---------|
+| startup | aetox   |    58.3 |    38.4 |
+| startup | node    |    66.2 |    62.2 |
+| startup | bun     |    21.3 |    18.0 |
+| startup | deno    |   104.0 |    65.4 |
+| esm10   | aetox   |   195.1 |   191.3 |
+| esm10   | node    |  1277.0 |  1186.9 |
+| esm10   | bun     |   231.0 |   201.3 |
+| esm10   | deno    |  1717.5 |  1515.2 |
+| api12   | aetox   |   256.5 |   217.1 |
+| api12   | node    |  1458.1 |  1436.3 |
+| api12   | bun     |   330.2 |   253.9 |
+| api12   | deno    |  2236.8 |  1856.0 |
+| svelte  | aetox   |   428.8 |   422.4 |
+| svelte  | node    |   538.4 |   498.3 |
+| svelte  | bun     |   712.4 |   183.3 |
+| svelte  | deno    |   623.8 |   471.5 |
+
+The corpus rows in this table sum per-file invocations through one PowerShell
+harness, which adds roughly 30-40 ms per process; they sit higher than the table
+above. Compare cold against warm inside this table, and runtimes against each
+other in the table above.
+
+What Bun's svelte cold row is, and is not
+-----------------------------------------
+Right after its cache directory is wiped, Bun takes ~700 ms on its next run and
+recreates 91 files (1.8 MB) under %USERPROFILE%\.bun\install\cache; the runs
+after that take ~190 ms. It is not a compile cache that makes Bun fast, though:
+with BUN_INSTALL_CACHE_DIR pointed at an empty directory, Bun writes nothing
+there and still runs the same script in 196 / 180 / 194 ms. So its steady-state
+speed is the engine, and the wipe costs exactly one slow run - which a machine
+that has never run Bun will pay once.
+
+That leaves the svelte gap real, not a caching artefact: 422 ms warm against
+Bun's 183 ms. AETOX_TIMING=1 on this build splits the 422 ms as 304 ms in
+`instantiate` (V8 compiling the module graph), 64 ms in `evaluate`, and 5 ms
+everywhere else - so a module code cache is the one lever that can move this
+number, and ~200 ms is what it has to remove to reach Bun.
