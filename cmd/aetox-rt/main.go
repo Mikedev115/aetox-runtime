@@ -57,6 +57,10 @@ func run(args []string) int {
 	}
 }
 
+// runtimeTag names the runtime and its version on every result line: a report
+// that cannot say who ran the file cannot be reproduced (AETOX-RT-CORE §7.4).
+func runtimeTag() string { return "aetox-rt " + cliVersion }
+
 func cmdVersion() int {
 	b, err := json.Marshal(struct {
 		Name     string `json:"name"`
@@ -356,10 +360,12 @@ func cmdTest(args []string) int {
 			File   string        `json:"file"`
 			OK     bool          `json:"ok"`
 			MS     int64         `json:"ms"`
-			Code   string        `json:"code,omitempty"`
-			Reason string        `json:"reason,omitempty"`
-			Loc    *protocol.Loc `json:"loc,omitempty"`
-		}{protocolV, "test", res.File, res.OK, res.MS, res.Code, res.Reason, res.Loc}
+			Code    string        `json:"code,omitempty"`
+			Reason  string        `json:"reason,omitempty"`
+			Message string        `json:"message,omitempty"`
+			Loc     *protocol.Loc `json:"loc,omitempty"`
+			Runtime string        `json:"runtime"`
+		}{protocolV, "test", res.File, res.OK, res.MS, res.Code, res.Reason, res.Internal, res.Loc, runtimeTag()}
 		b, err := json.Marshal(line)
 		if err != nil {
 			failf("test: %v", err)
@@ -403,6 +409,7 @@ func cmdTest(args []string) int {
 		MaxRSSMB   int64  `json:"max_rss_mb"`
 		RunnerPeak int64  `json:"runner_peak_rss_mb"`
 		Execution  string `json:"execution"`
+		Runtime    string `json:"runtime"`
 	}{
 		V: protocolV, Ev: "report",
 		Total: len(results), Passed: passed, Failed: failed,
@@ -410,7 +417,8 @@ func cmdTest(args []string) int {
 		PeakRSSMB: rn.PeakRSSMB(), Mechanism: mechanism, WallMS: wall,
 		Workers: c.workers, Internal: internal, Kills: rn.Kills(),
 		MaxRSSMB: c.maxRSSMB, RunnerPeak: rn.SelfPeakRSSMB(),
-		Execution: "sequential",
+		Execution: executionMode(c.workers),
+		Runtime:   runtimeTag(),
 	}
 	b, err := json.Marshal(rep)
 	if err != nil {
@@ -539,9 +547,10 @@ func protocolKilled(id int, reason string, ms int64) []byte {
 		V      int    `json:"v"`
 		Ev     string `json:"ev"`
 		ID     int    `json:"id"`
-		Reason string `json:"reason"`
-		MS     int64  `json:"ms"`
-	}{protocolV, "job.killed", id, reason, ms}
+		Reason  string `json:"reason"`
+		MS      int64  `json:"ms"`
+		Runtime string `json:"runtime"`
+	}{protocolV, "job.killed", id, reason, ms, runtimeTag()}
 	b, err := json.Marshal(l)
 	if err != nil {
 		return []byte(`{"v":0,"ev":"job.killed","id":0,"reason":"internal","ms":0}`)

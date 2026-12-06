@@ -10,7 +10,7 @@ wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && bash verify/check.sh
 wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && bash verify/check.sh --skip-build'   # reuse built binaries
 ```
 
-Exit `0` only when **F1–F12** all pass. F13 is Wave B: it is printed as a line
+Exit `0` only when every Wave A line (F1–F12, F14–F17) passes. F13 is Wave B: it is printed as a line
 every run, and it gates only once `fixtures/svelte/` exists (RUN-01 §6: Wave B
 starts after every F1–F12 line is green). Every command runs under `timeout`
 (300 s per F-line, 1200 s for the two cold builds) so nothing can hang the gate.
@@ -22,7 +22,7 @@ per failure.
 
 | script | what it does |
 |---|---|
-| `check.sh` | the gate: builds, serves, then F1–F13 |
+| `check.sh` | the gate: builds, serves, then F1–F17 |
 | `numbers.sh` | F10: Node beside aetox-rt, same inputs, same machine → `verify/numbers.txt` |
 | `node-golden.sh` | prints / `--write`s / `--check`s `fixtures/golden/` from real Node |
 | `serve.sh start\|stop\|probe` | the one HTTP server (`fixtures/api/httproot` on 127.0.0.1:8787); kills only the PID it owns |
