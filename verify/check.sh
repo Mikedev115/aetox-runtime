@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # RUN-01 — every finish line, one command.
 #
-#   bash verify/check.sh              build first, then F1–F13
+#   bash verify/check.sh              build first, then F1–F18
 #   bash verify/check.sh --skip-build use the binaries already on disk
 #
 # One line per F-line: `PASS F4 <what it saw>` or `FAIL F4 <what it saw>`.
-# A red line never hides the next one. Exit 0 only when F1–F12 all pass (F13 is
-# Wave B: it is reported, and it gates only once fixtures/svelte/ exists). Every
+# A red line never hides the next one. Exit 0 only when every Wave A line
+# passes; F13 and F18 are Wave B — reported every run, and they gate only when
+# their input exists (the svelte fixtures, and the harness frontend this
+# machine happens to carry). Every
 # command is under `timeout` — 300 s per F-line, 1200 s for the two cold builds,
 # where V8 will not compile faster — so nothing can hang the gate.
 set -u
@@ -30,7 +32,7 @@ WAVE_B=0
 
 record() { # $1=Fn $2=PASS|FAIL $3=detail
   case "$1" in
-    F13) WAVE_B=1 ;;
+    F13 | F18) WAVE_B=1 ;;
     *) ;;
   esac
   if [ "$2" = PASS ]; then
@@ -41,7 +43,10 @@ record() { # $1=Fn $2=PASS|FAIL $3=detail
     FAILED="$FAILED $1"
     printf 'FAIL %s %s\n' "$1" "$3"
     printf '%s %s %s\n' "$1" "$3" >>"$LOG"
-    if [ "$1" != F13 ]; then WAVE_A_FAIL=$((WAVE_A_FAIL + 1)); fi
+    case "$1" in
+      F13 | F18) ;;
+      *) WAVE_A_FAIL=$((WAVE_A_FAIL + 1)) ;;
+    esac
   fi
 }
 
@@ -51,10 +56,10 @@ summary() {
   printf 'lines: %s passed, %s failed%s\n' "$NPASS" "$NFAIL" "${FAILED:+ (failed:$FAILED )}"
   printf 'logs: %s (per-line output), %s (one line per failure)\n' "$TMP" "$LOG"
   if [ "$WAVE_A_FAIL" -eq 0 ]; then
-    printf 'WAVE A GREEN: every Wave A line passes, F1–F12 and F14–F17 (F13: %s)\n' \
+    printf 'WAVE A GREEN: every Wave A line passes, F1–F12 and F14–F17 (Wave B F13/F18: %s)\n' \
       "$([ "$WAVE_B" = 1 ] && echo reported || echo not started)"
   else
-    printf 'WAVE A RED: %s line(s) failing (F13: %s)\n' "$WAVE_A_FAIL" \
+    printf 'WAVE A RED: %s line(s) failing (Wave B F13/F18: %s)\n' "$WAVE_A_FAIL" \
       "$([ "$WAVE_B" = 1 ] && echo reported || echo not started)"
   fi
 }
@@ -72,7 +77,7 @@ if [ -z "$BUILD_WHY" ] && [ ! -x "$AETOX" ]; then
   BUILD_WHY="bin/aetox-rt is not executable (pass --skip-build only when it exists)"
 fi
 if [ -n "$BUILD_WHY" ]; then
-  for n in F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13 F14 F15 F16 F17; do
+  for n in F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13 F14 F15 F16 F17 F18; do
     record "$n" FAIL "not runnable: $BUILD_WHY"
   done
   summary
@@ -435,6 +440,19 @@ if [ -z "$f17_bad" ]; then
 else
   record F17 FAIL "no runtime field:$f17_bad (logs $TMP/f17-*)"
 fi
+
+# ------------------------------------------------------------------ F18 (Wave B)
+# Every .svelte component of the harness frontend, preprocessed once on node and
+# then compiled by node and by this runtime on the same bytes. The tree is
+# outside this repository, so a machine without it records the reason instead of
+# a green line; the comparison itself lives in verify/harness-svelte.sh.
+timeout 900 bash verify/harness-svelte.sh >"$TMP/f18.out" 2>&1
+f18_rc=$?
+case "$f18_rc" in
+  0) record F18 PASS "$(tail -1 "$TMP/f18.out")" ;;
+  3) record F18 FAIL "not run: $(tail -1 "$TMP/f18.out")" ;;
+  *) record F18 FAIL "exit $f18_rc: $(tail -1 "$TMP/f18.out") (log $TMP/f18.out)" ;;
+esac
 
 summary
 [ "$WAVE_A_FAIL" -eq 0 ]
