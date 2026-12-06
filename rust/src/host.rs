@@ -418,8 +418,20 @@ unsafe extern "C" fn near_limit(_data: *mut std::ffi::c_void, cur: usize, _init:
 
 // ------------------------------------------------------------------ run
 
+pub fn timing(label: &str, t0: std::time::Instant) {
+    if std::env::var_os("AETOX_TIMING").is_some() {
+        eprintln!(
+            "timing {:<12} {:7.2} ms",
+            label,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
 pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>) {
+    let t_job = std::time::Instant::now();
     let boxed = Job::new(&spec, id, cancel.clone(), tx.clone());
+    timing("job-new", t_job);
     if spec.deterministic.is_none() {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -442,6 +454,7 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
 
     let params = v8::CreateParams::default().heap_limits(heap_init, heap_max);
     let isolate = &mut v8::Isolate::new(params);
+    timing("isolate", t_job);
     let iso_ptr: *mut v8::Isolate = &mut **isolate;
     unsafe { &*jp }.isolate.set(iso_ptr);
     let handle = isolate.thread_safe_handle();
@@ -480,8 +493,10 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
         let scope = std::pin::pin!(v8::HandleScope::new(isolate));
         let scope = &mut scope.init();
         let context = v8::Context::new(scope, Default::default());
+        timing("context", t_job);
         let scope = &mut v8::ContextScope::new(scope, context);
         outcome = run(scope, &spec, id);
+        timing("execute", t_job);
     }
 
     drop(dtx);

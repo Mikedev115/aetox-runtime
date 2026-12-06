@@ -21,9 +21,11 @@ enum Cmd {
 }
 
 fn main() {
+    let t_main = std::time::Instant::now();
     let platform = v8::new_default_platform(0, false).make_shared();
     v8::V8::initialize_platform(platform);
     v8::V8::initialize();
+    host::timing("v8-init", t_main);
 
     let (ctx_tx, ctx_rx) = mpsc::channel::<Cmd>();
     let (ev_tx, ev_rx) = mpsc::channel::<Ev>();
@@ -74,6 +76,7 @@ fn main() {
     let mut out = stdout.lock();
     let _ = writeln!(out, "{}", serde_json::json!({"v":0,"ev":"ready"}));
     let _ = out.flush();
+    host::timing("ready", t_main);
 
     let mut current: Option<(u64, Arc<Cancel>)> = None;
     let mut queue: Vec<(u64, Box<proto::JobSpec>)> = Vec::new();
