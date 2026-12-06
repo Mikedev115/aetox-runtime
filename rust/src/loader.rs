@@ -21,6 +21,23 @@ pub enum Format {
     Cjs,
 }
 
+/// `C:/x` and `C:\\x` name a path on Windows, not a package. Treating one
+/// as a bare specifier rejoins its pieces and loses the separator after the
+/// drive (`C:Users\\...`), so the parse has to happen before the package
+/// lookup, not after it fails.
+#[cfg(windows)]
+fn is_drive_abs(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3
+        && (b[0] as char).is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'/' || b[2] == b'\\')
+}
+#[cfg(not(windows))]
+fn is_drive_abs(_s: &str) -> bool {
+    false
+}
+
 fn normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
@@ -394,9 +411,10 @@ pub fn resolve(
         return Err(format!("Cannot find module '{}'", spec));
     }
     let is_rel = spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == "..";
+    let is_abs = spec.starts_with('/') || is_drive_abs(spec);
     // the entry (no importer) is always a path, resolved against the job's cwd
-    if is_rel || spec.starts_with('/') || importer.is_none() {
-        let base = if spec.starts_with('/') {
+    if is_rel || is_abs || importer.is_none() {
+        let base = if is_abs {
             PathBuf::from(spec)
         } else {
             match importer.and_then(|p| p.parent()) {
@@ -491,8 +509,9 @@ fn cjs_package(modules_dir: &Path, spec: &str) -> Option<PathBuf> {
 pub fn resolve_cjs(spec: &str, from_dir: &Path, cwd: &Path, store: &Path) -> Option<PathBuf> {
     let is_rel =
         spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == "..";
-    if is_rel || spec.starts_with('/') {
-        let base = if spec.starts_with('/') {
+    let is_abs = spec.starts_with('/') || is_drive_abs(spec);
+    if is_rel || is_abs {
+        let base = if is_abs {
             PathBuf::from(spec)
         } else {
             from_dir.join(spec)
