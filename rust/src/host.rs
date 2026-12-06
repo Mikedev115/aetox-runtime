@@ -295,7 +295,7 @@ impl Job {
 
     // ---- events ----------------------------------------------------------
     pub fn send(&self, v: serde_json::Value) {
-        let line = serde_json::to_string(&v).unwrap_or_else(|_| "{}".into());
+        let line = serde_json::to_string(&with_runtime(v)).unwrap_or_else(|_| "{}".into());
         let _ = self.tx.send(Ev::Line(line));
     }
     pub fn out_lines(&self, text: &str) {
@@ -512,6 +512,25 @@ unsafe extern "C" fn near_limit(_data: *mut std::ffi::c_void, cur: usize, _init:
 
 // ------------------------------------------------------------------ run
 
+/// Who ran the job, on every `job.*` line: a bug report that cannot name the
+/// runtime and its version is a report nobody can reproduce (AETOX-RT-CORE
+/// §7.4). `out`/`err` are the user's own bytes and are left alone.
+pub const RUNTIME: &str = concat!("aetox-rt ", env!("CARGO_PKG_VERSION"));
+
+pub fn with_runtime(mut v: serde_json::Value) -> serde_json::Value {
+    let job_event = v
+        .get("ev")
+        .and_then(|e| e.as_str())
+        .map(|e| e.starts_with("job."))
+        .unwrap_or(false);
+    if job_event {
+        if let Some(o) = v.as_object_mut() {
+            o.insert("runtime".into(), serde_json::json!(RUNTIME));
+        }
+    }
+    v
+}
+
 pub fn timing(label: &str, t0: std::time::Instant) {
     if std::env::var_os("AETOX_TIMING").is_some() {
         eprintln!(
@@ -610,7 +629,7 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
         drop(Box::from_raw(jp));
     }
     if let Some(ev) = outcome {
-        tx.send(Ev::Line(ev.to_string())).ok();
+        tx.send(Ev::Line(with_runtime(ev).to_string())).ok();
     }
     tx.send(Ev::Done).ok();
 }

@@ -51,7 +51,7 @@ summary() {
   printf 'lines: %s passed, %s failed%s\n' "$NPASS" "$NFAIL" "${FAILED:+ (failed:$FAILED )}"
   printf 'logs: %s (per-line output), %s (one line per failure)\n' "$TMP" "$LOG"
   if [ "$WAVE_A_FAIL" -eq 0 ]; then
-    printf 'WAVE A GREEN: F1-F12 all pass (F13: %s)\n' \
+    printf 'WAVE A GREEN: every Wave A line passes, F1–F12 and F14–F17 (F13: %s)\n' \
       "$([ "$WAVE_B" = 1 ] && echo reported || echo not started)"
   else
     printf 'WAVE A RED: %s line(s) failing (F13: %s)\n' "$WAVE_A_FAIL" \
@@ -72,7 +72,7 @@ if [ -z "$BUILD_WHY" ] && [ ! -x "$AETOX" ]; then
   BUILD_WHY="bin/aetox-rt is not executable (pass --skip-build only when it exists)"
 fi
 if [ -n "$BUILD_WHY" ]; then
-  for n in F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13; do
+  for n in F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13 F14 F15 F16 F17; do
     record "$n" FAIL "not runnable: $BUILD_WHY"
   done
   summary
