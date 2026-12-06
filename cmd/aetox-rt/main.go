@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aetox/aetox-runtime/internal/bundle"
 	"github.com/aetox/aetox-runtime/internal/npmfetch"
 	"github.com/aetox/aetox-runtime/internal/protocol"
 	"github.com/aetox/aetox-runtime/internal/rtd"
@@ -39,6 +40,8 @@ func run(args []string) int {
 		return cmdRun(args[1:])
 	case "test":
 		return cmdTest(args[1:])
+	case "build":
+		return cmdBuild(args[1:])
 	case "fetch":
 		return cmdFetch(args[1:])
 	case "version", "--version", "-V":
@@ -76,11 +79,16 @@ func usage(w io.Writer) {
   aetox-rt test [--workers=4] [--timeout=30s] [--max-heap=64MB] [--max-rss=0]
                 [--deterministic] [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]...
                 [--allow-env=NAME]... [--verbose] <dir>
+  aetox-rt build [--out=dist] [--minify] <dir>
+                bundle every *.html at <dir> into <dir>/dist
   aetox-rt fetch [--lock=aetox.lock.json] [--refresh]
   aetox-rt version
 
 Without an allow flag nothing is granted. The host is found via $AETOX_RTD or
 target/release/aetox-rtd. stdout is JSON lines only; human output is stderr.
+A bare --allow-net=HOST covers every port on that host; HOST:PORT covers one.
+A host name is refused when it resolves only to a loopback, private or
+link-local address unless the grant itself names such an address.
 `)
 }
 
@@ -410,6 +418,58 @@ func cmdFetch(args []string) int {
 	if bad > 0 {
 		return 1
 	}
+	return 0
+}
+
+// cmdBuild bundles a project: every *.html at its root is an entry, and the
+// modules those pages name are hashed into dist/assets. One JSON line per file
+// written, then one result line; stdout stays JSON-only like every other verb.
+func cmdBuild(args []string) int {
+	fs := newFlagSet("build")
+	out := fs.String("out", "dist", "output directory, relative to the project")
+	minify := fs.Bool("minify", false, "minify the output")
+	if err := fs.Parse(args); err != nil {
+		failf("build: %v", err)
+		return 2
+	}
+	if fs.NArg() != 1 {
+		failf("build: want exactly one <dir>")
+		return 2
+	}
+	res, err := bundle.Build(bundle.Options{
+		Root:   fs.Arg(0),
+		OutDir: *out,
+		Minify: *minify,
+		Log:    os.Stderr,
+	})
+	if err != nil {
+		failf("build: %v", err)
+		return 1
+	}
+	for _, f := range res.Files {
+		line, merr := json.Marshal(struct {
+			V    int    `json:"v"`
+			Ev   string `json:"ev"`
+			File string `json:"file"`
+		}{protocolV, "out", f})
+		if merr != nil {
+			failf("build: %v", merr)
+			return 2
+		}
+		fmt.Fprintln(os.Stdout, string(line))
+	}
+	line, merr := json.Marshal(struct {
+		V     int    `json:"v"`
+		Ev    string `json:"ev"`
+		OK    bool   `json:"ok"`
+		Files int    `json:"files"`
+		MS    int64  `json:"ms"`
+	}{protocolV, "build.result", true, len(res.Files), res.MS})
+	if merr != nil {
+		failf("build: %v", merr)
+		return 2
+	}
+	fmt.Fprintln(os.Stdout, string(line))
 	return 0
 }
 
