@@ -22,12 +22,13 @@ per failure.
 
 | script | what it does |
 |---|---|
-| `check.sh` | the gate: builds, serves, then F1–F17 |
+| `check.sh` | the gate: builds, serves, then F1–F18 |
 | `numbers.sh` | F10: Node beside aetox-rt, same inputs, same machine → `verify/numbers.txt` |
 | `node-golden.sh` | prints / `--write`s / `--check`s `fixtures/golden/` from real Node |
 | `serve.sh start\|stop\|probe` | the one HTTP server (`fixtures/api/httproot` on 127.0.0.1:8787); kills only the PID it owns |
 | `measure.py` | wall time + peak RSS of a whole process tree, sampled every 2 ms |
 | `probe.py` | reads what `aetox-rt` printed and answers one F-line question |
+| `harness-svelte.sh` | F18: every `.svelte` of the harness frontend, preprocessed once on node, compiled by node and by aetox-rt on the same bytes → `fixtures/harness-svelte/golden.txt` |
 | `selftest.sh` | proves `probe.py` discriminates: 24 synthetic cases, known right answers |
 
 `selftest.sh` is the reason to trust the gate: a parser that says yes to
@@ -165,6 +166,25 @@ cd .aetox-rt/node-svelte && ../../.tools/node/bin/node ../../fixtures/svelte/com
 
 Two runs of that command were byte-identical (sha256 of the file
 `f4f9232df9ab924676a4f183d142f3a24d5bbf0249c07ad143dfb0e9e7399a36`).
+
+### F18 — the harness's own components
+
+`docs/SPEC.md:95` asks for every `.svelte` file in the harness to compile
+byte-identical to node. There are 285 of them (`desktop/frontend/src`), and
+every one carries `<script lang="ts">`, so the comparison needs one shared
+preprocessing step: `harness-svelte-pre.mjs` runs the harness's own
+svelte-preprocess on node once, and both runtimes then compile those bytes.
+Comparing across two different TypeScript strippers would compare strippers.
+
+The work tree lives on ext4 (`$HOME/aetox-harness-svelte`): 285 compiled modules
+are ~10 MB, and writing that to `/mnt/d` took a minute by itself. The golden is
+one line per file — `<path> <bytes> <sha256>` — because the full text is
+megabytes; the live comparison at gate time is still full text, and the golden
+is the tripwire for a changed harness or compiler. It is a Wave B line like
+F13: a machine without the harness tree records the reason instead of a green
+line. The first run (7 Dec) found 284/285 identical; the one difference is a
+comment placed after `case` instead of before it — the finding, and what was
+ruled out, is `docs/reports/2026-12-07-f18-harness-svelte.md`.
 
 Nothing in `verify/` or `fixtures/` is generated at gate time except
 `.aetox-rt/tmp/**` (logs, measurements, the api scratch dir).
