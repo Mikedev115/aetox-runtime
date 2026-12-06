@@ -1,0 +1,62 @@
+F10-style comparison on native Windows — aetox-rt vs node vs bun vs deno
+=========================================================================
+
+date:    2026-12-06
+machine: Windows 11 Home 10.0.26300, Intel Core i5-14450HX, 16 logical CPUs,
+         32 GB RAM. Same machine as verify/numbers.txt (WSL rows).
+runtimes: aetox-rt 0.1.0 (protocol 0, msvc build, v8 15.8.62.23)
+          node v22.23.2 (--experimental-strip-types)
+          bun 1.4.5
+          deno 2.9.8 (run -A --node-modules-dir=manual)
+
+method
+------
+wall   a stopwatch around the process, invoked natively; min of 3 runs
+       (startup and svelte), 1 run per file for a corpus.
+peak   working set sampled every 5 ms; the aetox row sums the CLI and its host,
+       the others are one process. For a corpus row it is the largest single
+       file, not a sum.
+corpus aetox runs a directory in ONE process (`aetox-rt test <dir>`); node, bun
+       and deno have no directory mode here, so their corpus rows are the sum of
+       N separate processes — the same convention verify/numbers.txt uses.
+deno   refuses `import 'svelte/compiler'` with "not a dependency" because the
+       package is not declared in a package.json next to the script; with
+       --node-modules-dir=manual it reads the existing tree, which is what every
+       other runtime does here.
+svelte fixtures/svelte/node_modules is a junction to .aetox-rt/node-svelte's
+       tree so all four resolve the package from where the script sits. It is
+       created for the run and removed after it; nothing is committed.
+
+| case              | runtime | min ms | peak MB |
+|-------------------|---------|--------|---------|
+| startup (1 file)  | aetox   |   37.7 |    21.4 |
+| startup (1 file)  | node    |   57.8 |    56.8 |
+| startup (1 file)  | bun     |   18.0 |     6.0 |
+| startup (1 file)  | deno    |   62.4 |    30.0 |
+| esm 10 files      | aetox   |  189.0 |    23.0 |
+| esm 10 files      | node    |  729.0 |    57.9 |
+| esm 10 files      | bun     |  216.1 |    10.7 |
+| esm 10 files      | deno    |  688.2 |    31.0 |
+| api 12 files      | aetox   |  252.6 |    26.2 |
+| api 12 files      | node    |  917.1 |    59.4 |
+| api 12 files      | bun     |  300.6 |    19.0 |
+| api 12 files      | deno    | 1024.5 |    39.3 |
+| svelte 20 files   | aetox   |  402.8 |    44.9 |
+| svelte 20 files   | node    |  511.5 |    78.3 |
+| svelte 20 files   | bun     |  181.9 |    60.9 |
+| svelte 20 files   | deno    |  472.8 |    69.3 |
+
+correctness
+-----------
+All four compiled the 20 svelte fixtures to digest 11396 — byte-identical to
+fixtures/golden/svelte.txt, which svelte@5.60.2 on node generated.
+
+reading it
+----------
+- The corpus rows measure "what it costs to run this directory on this runtime",
+  not the engine alone: aetox pays one startup, the others pay N.
+- A per-file run (startup, svelte) is where the engines show themselves: bun
+  leads both, aetox is second on startup and second on svelte, node last on
+  svelte and deno last on startup.
+- Nothing here is a gate. The gate lines are verify/check.sh (Linux, F1–F13) and
+  verify/windows.ps1 (Windows, F2–F9, F11, F13).
