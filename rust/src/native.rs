@@ -9,6 +9,18 @@ fn arg(scope: &v8::PinScope, a: &v8::FunctionCallbackArguments, i: i32) -> Strin
     js_str(scope, a.get(i))
 }
 
+/// The bytes a JS string already carries. Binary data crosses the bridge as a
+/// latin1 string (`prelude.js` `latin1()`), one byte per code unit, so the
+/// inverse is one byte per character — `js_str` + `as_bytes()` re-encodes
+/// 0x80–0xFF as UTF-8 and writes 384 bytes where Node writes 256.
+fn raw_bytes(scope: &v8::PinScope, v: v8::Local<v8::Value>) -> Vec<u8> {
+    let s = v
+        .to_string(scope)
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    s.chars().map(|c| c as u32 as u8).collect()
+}
+
 fn deny(scope: &mut v8::PinScope, code: &str) {
     throw_code(scope, code, code);
 }
@@ -320,7 +332,7 @@ fn cb_write_file(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let Some((disp, real)) = fs_path(scope, &a) else { return };
-    let data = arg(scope, &a, 1);
+    let data = raw_bytes(scope, a.get(1));
     let mut f = match std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -342,7 +354,7 @@ fn cb_write_file(
         throw_code(scope, &msg, &msg);
         return;
     }
-    match f.set_len(0).and_then(|_| f.write_all(data.as_bytes())) {
+    match f.set_len(0).and_then(|_| f.write_all(&data)) {
         Ok(_) => {}
         Err(e) => throw_code(
             scope,
@@ -358,7 +370,7 @@ fn cb_append_file(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let Some((disp, real)) = fs_path(scope, &a) else { return };
-    let data = arg(scope, &a, 1);
+    let data = raw_bytes(scope, a.get(1));
     let r = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
@@ -370,7 +382,7 @@ fn cb_append_file(
                     "link changed",
                 ));
             }
-            f.write_all(data.as_bytes())
+            f.write_all(&data)
         });
     if let Err(e) = r {
         let msg = format!("denied: fs {} ({})", disp.display(), e);
