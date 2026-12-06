@@ -45,10 +45,18 @@ func Transform(rtdPath, workDir, storeRoot string, batch []SvelteSource) ([]Svel
 	if len(batch) == 0 {
 		return nil, nil
 	}
-	tmp := filepath.Join(workDir, ".aetox-rt", "tmp", "bundle")
-	if err := os.MkdirAll(tmp, 0o755); err != nil {
+	// A directory per call: esbuild loads components from several goroutines at
+	// once, and one shared batch.json had one call reading while the next wrote
+	// it — a JSON parse error naming a component that compiled fine.
+	base := filepath.Join(workDir, ".aetox-rt", "tmp")
+	if err := os.MkdirAll(base, 0o755); err != nil {
 		return nil, err
 	}
+	tmp, err := os.MkdirTemp(base, "bundle-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmp)
 	driver := filepath.Join(tmp, "transform.mjs")
 	if err := os.WriteFile(driver, transformDriver, 0o644); err != nil {
 		return nil, err
