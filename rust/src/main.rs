@@ -125,6 +125,16 @@ fn main() {
                     queue.retain(|(qid, _)| *qid != id);
                 }
                 Cmd::Shutdown => {
+                    // The CLI owns this host's stdin, so EOF means it is gone
+                    // and will never send another line. A job that never ends
+                    // has to die with it: waiting for the job is how a killed
+                    // gate left an aetox-rtd at 99 % CPU for 48 minutes
+                    // (docs/reports/2026-12-06-job-families.md:62-67).
+                    if let Some((_, c)) = &current {
+                        c.cancelled.store(true, Ordering::SeqCst);
+                        c.stop();
+                    }
+                    queue.clear();
                     shutting_down = true;
                     while let Ok(ev) = ev_rx.try_recv() {
                         match ev {
