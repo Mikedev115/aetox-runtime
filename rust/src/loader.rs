@@ -39,7 +39,7 @@ fn normalize(p: &Path) -> PathBuf {
 
 /// Try a path as a file, with TS extension rules.
 pub fn probe_file(p: &Path) -> Option<PathBuf> {
-    if p.is_file() {
+    if is_file_c(p) {
         return Some(normalize(p));
     }
     let ext = p.extension().map(|e| e.to_string_lossy().to_string());
@@ -47,13 +47,13 @@ pub fn probe_file(p: &Path) -> Option<PathBuf> {
         if ext == "js" || ext == "mjs" || ext == "cjs" {
             let mut t = p.to_path_buf();
             t.set_extension("ts");
-            if t.is_file() {
+            if is_file_c(&t) {
                 return Some(normalize(&t));
             }
             if ext == "js" {
                 let mut m = p.to_path_buf();
                 m.set_extension("mts");
-                if m.is_file() {
+                if is_file_c(&m) {
                     return Some(normalize(&m));
                 }
             }
@@ -63,19 +63,57 @@ pub fn probe_file(p: &Path) -> Option<PathBuf> {
     for e in ["ts", "js", "mjs"] {
         let mut q = p.to_path_buf();
         q.set_extension(e);
-        if q.is_file() {
+        if is_file_c(&q) {
             return Some(normalize(&q));
         }
     }
-    if p.is_dir() {
+    if is_dir_c(p) {
         for i in ["index.ts", "index.js", "index.mjs"] {
             let q = p.join(i);
-            if q.is_file() {
+            if is_file_c(&q) {
                 return Some(normalize(&q));
             }
         }
     }
     None
+}
+
+// ---- metadata probes -----------------------------------------------------
+//
+// A bare specifier walks node_modules upwards and stats every candidate. The
+// svelte graph asks for ~260 modules and pays a few thousand stats; on Windows
+// one stat through a long path costs tens of microseconds, which added up to
+// 250 ms of a 400 ms run. The answer cannot change inside one job, so it is
+// memoised and cleared when the job starts.
+
+thread_local! {
+    static STATS: std::cell::RefCell<HashMap<(PathBuf, bool), bool>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Drop the memoised metadata; one job must not trust the job before it.
+pub fn clear_probes() {
+    STATS.with(|c| c.borrow_mut().clear());
+}
+
+fn stat_cached(p: &Path, dir: bool) -> bool {
+    STATS.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(v) = c.get(&(p.to_path_buf(), dir)) {
+            return *v;
+        }
+        let v = if dir { p.is_dir() } else { p.is_file() };
+        c.insert((p.to_path_buf(), dir), v);
+        v
+    })
+}
+
+pub fn is_file_c<P: AsRef<Path>>(p: P) -> bool {
+    stat_cached(p.as_ref(), false)
+}
+
+pub fn is_dir_c<P: AsRef<Path>>(p: P) -> bool {
+    stat_cached(p.as_ref(), true)
 }
 
 // ---- package.json --------------------------------------------------------
@@ -244,7 +282,7 @@ fn package_scope(file: &Path) -> Option<PathBuf> {
         {
             break;
         }
-        if dir.join("package.json").is_file() {
+        if is_file_c(dir.join("package.json")) {
             return Some(dir.to_path_buf());
         }
         d = dir.parent();
@@ -295,7 +333,7 @@ fn pkg_dir_entry(dir: &Path, sub: &str) -> Option<PathBuf> {
                         return Some(f);
                     }
                     let alt = dir.join(s.trim_start_matches("./")).join("index.js");
-                    if alt.is_file() {
+                    if is_file_c(&alt) {
                         return Some(normalize(&alt));
                     }
                 }
@@ -310,7 +348,7 @@ fn pkg_dir_entry(dir: &Path, sub: &str) -> Option<PathBuf> {
     if sub.is_empty() {
         for i in ["index.mjs", "index.js", "index.ts"] {
             let q = dir.join(i);
-            if q.is_file() {
+            if is_file_c(&q) {
                 return Some(normalize(&q));
             }
         }
@@ -321,7 +359,7 @@ fn pkg_dir_entry(dir: &Path, sub: &str) -> Option<PathBuf> {
 fn package_in(modules_dir: &Path, spec: &str) -> Option<PathBuf> {
     let (name, sub) = split_spec(spec);
     let dir = modules_dir.join(name);
-    if !dir.is_dir() {
+    if !is_dir_c(&dir) {
         return None;
     }
     pkg_dir_entry(&dir, sub)
@@ -405,22 +443,22 @@ pub fn resolve(
 
 /// A CJS require probe: exact file, `.js`, `.json`, then a directory index.
 fn probe_cjs(p: &Path) -> Option<PathBuf> {
-    if p.is_file() {
+    if is_file_c(p) {
         return Some(normalize(p));
     }
     if p.extension().is_none() {
         for e in ["js", "json"] {
             let mut q = p.to_path_buf();
             q.set_extension(e);
-            if q.is_file() {
+            if is_file_c(&q) {
                 return Some(normalize(&q));
             }
         }
     }
-    if p.is_dir() {
+    if is_dir_c(p) {
         for i in ["index.js", "index.json"] {
             let q = p.join(i);
-            if q.is_file() {
+            if is_file_c(&q) {
                 return Some(normalize(&q));
             }
         }
@@ -431,7 +469,7 @@ fn probe_cjs(p: &Path) -> Option<PathBuf> {
 fn cjs_package(modules_dir: &Path, spec: &str) -> Option<PathBuf> {
     let (name, sub) = split_spec(spec);
     let dir = modules_dir.join(name);
-    if !dir.is_dir() {
+    if !is_dir_c(&dir) {
         return None;
     }
     if !sub.is_empty() {
