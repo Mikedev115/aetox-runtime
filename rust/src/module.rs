@@ -32,7 +32,7 @@ pub fn execute(scope: &mut v8::PinScope, spec: &JobSpec, _id: u64) -> Option<ser
         }
         Err(e) => {
             return Some(j.error_event(Caught {
-                code: "module:not-found".into(),
+                code: resolve_code(&spec.entry),
                 message: e,
                 file: Some(spec.entry.clone()),
                 line: 0,
@@ -251,12 +251,12 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
         }
     };
     if let Some(c) = fail {
-        throw_full(
-            scope,
-            &c.code,
-            &c.message,
-            c.file.map(|f| (f, c.line, c.col)),
-        );
+        // `caught` has already formatted the text as "<name>: <message>", so
+        // passing it whole to a new Error makes the outer catch print
+        // "Error: Error: …". Our own throw_full is the source of a rethrow
+        // here, so the leading "Error: " is the one to drop.
+        let msg = c.message.strip_prefix("Error: ").unwrap_or(&c.message);
+        throw_full(scope, &c.code, msg, c.file.map(|f| (f, c.line, c.col)));
         return None;
     }
     let k = v8::String::new(scope, "exports")?;
@@ -282,11 +282,12 @@ fn cb_cjs_require(
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"));
     let Some(p) = loader::resolve_cjs(&spec, &from, &j.cwd, &j.store) else {
-        throw_code(
-            scope,
-            "module:not-found",
-            &format!("Cannot find module '{}' required from {}", spec, from.display()),
-        );
+        // `require('node:worker_threads')` meets the same message the ESM path
+        // gives, not "Cannot find module": the module is real, ours is missing.
+        let msg = loader::unimplemented(&spec).unwrap_or_else(|| {
+            format!("Cannot find module '{}' required from {}", spec, from.display())
+        });
+        throw_code(scope, &resolve_code(&spec), &msg);
         return;
     };
     let ext = p
@@ -596,8 +597,9 @@ pub fn dyn_import_cb<'s>(
         Ok(Resolved::Builtin(b)) => PathBuf::from(format!("builtin:{}", b)),
         Ok(Resolved::File(p)) => p,
         Err(_) => {
-            let msg = format!("Cannot find module '{}' imported from {}", spec, name);
-            let e = error_value(scope, "module:not-found", &msg);
+            let msg = loader::unimplemented(&spec)
+                .unwrap_or_else(|| format!("Cannot find module '{}' imported from {}", spec, name));
+            let e = error_value(scope, &resolve_code(&spec), &msg);
             resolver.reject(scope, e);
             return Some(promise);
         }
@@ -691,14 +693,13 @@ fn resolve_cb<'s>(
                         .map(|(k, _)| k.clone())
                 })
                 .unwrap_or_else(|| "<entry>".into());
-            throw_code(
-                scope,
-                "module:not-found",
-                &format!(
+            let msg = loader::unimplemented(&spec).unwrap_or_else(|| {
+                format!(
                     "Cannot find module '{}' imported from {}",
                     spec, importer_display
-                ),
-            );
+                )
+            });
+            throw_code(scope, &resolve_code(&spec), &msg);
             None
         }
     };
@@ -706,6 +707,40 @@ fn resolve_cb<'s>(
         .set(j.resolve_ms.get() + t_resolve.elapsed().as_secs_f64() * 1000.0);
     j.resolve_count.set(j.resolve_count.get() + 1);
     out
+}
+
+/// The code a resolver failure carries. A `node:` module this runtime does not
+/// ship is its own class: "not found" points at fetching a package, which
+/// cannot fix it, and the caller needs to tell the two apart.
+fn resolve_code(spec: &str) -> String {
+    if loader::unimplemented(spec).is_some() {
+        format!("unimplemented:{}", spec)
+    } else {
+        "module:not-found".into()
+    }
+}
+
+/// V8 names the export a builtin does not carry but not the way out. When the
+/// module it names is one of ours, the way out is Node, so the sentence is
+/// added: `import { copyFileSync } from 'node:fs'` is the shape a caller meets
+/// when the API is real in Node and absent here.
+fn with_node_alternative(text: &str) -> String {
+    let Some(i) = text.find("The requested module '") else {
+        return text.to_string();
+    };
+    if !text.contains("does not provide an export named") {
+        return text.to_string();
+    }
+    let rest = &text[i + "The requested module '".len()..];
+    let Some(j) = rest.find('\'') else {
+        return text.to_string();
+    };
+    let spec = &rest[..j];
+    let bare = spec.strip_prefix("node:").unwrap_or(spec);
+    if !loader::BUILTINS.contains(&bare) {
+        return text.to_string();
+    }
+    format!("{} — run with node: node <entry>", text)
 }
 
 // ---- error description ---------------------------------------------------
@@ -786,7 +821,9 @@ pub fn describe(scope: &v8::PinScope, exc: v8::Local<v8::Value>) -> Caught {
         (false, true) => name.clone(),
         (false, false) => format!("{}: {}", name, message),
     };
+    let text = with_node_alternative(&text);
     let known = code.starts_with("denied: ")
+        || code.starts_with("unimplemented:")
         || code.starts_with("unsupported-syntax:")
         || matches!(code.as_str(), "module:not-found" | "canceled" | "internal");
     let final_code = if known {

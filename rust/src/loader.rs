@@ -5,7 +5,22 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-pub const BUILTINS: [&str; 6] = ["fs", "path", "url", "process", "buffer", "crypto"];
+pub const BUILTINS: [&str; 7] = ["fs", "path", "url", "process", "buffer", "crypto", "vitest"];
+
+/// The sentence a `node:` specifier this runtime does not ship gets. It sits
+/// next to BUILTINS so the list and the message cannot drift apart, and it
+/// names Node because for a script that needs the module that is the one next
+/// step that works: fetching a package cannot replace worker_threads.
+pub fn unimplemented(spec: &str) -> Option<String> {
+    let bare = spec.strip_prefix("node:")?;
+    if BUILTINS.contains(&bare) {
+        return None;
+    }
+    Some(format!(
+        "aetox-rt does not implement '{}' — run with node: node <entry>",
+        spec
+    ))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolved {
@@ -393,8 +408,8 @@ pub fn resolve(
     if let Some(b) = BUILTINS.iter().find(|b| **b == bare) {
         return Ok(Resolved::Builtin(b));
     }
-    if spec.starts_with("node:") {
-        return Err(format!("Cannot find module '{}'", spec));
+    if let Some(msg) = unimplemented(spec) {
+        return Err(msg);
     }
     // a `#` specifier belongs to the nearest package.json `imports` map
     if spec.starts_with('#') {

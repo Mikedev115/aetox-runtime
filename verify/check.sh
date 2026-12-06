@@ -376,6 +376,60 @@ f15_one() { # $1=file $2=the API its message must name
   else
     f15_seen="$f15_seen $1($2, node ok)"
   fi
+}
+f15_one worker.mjs "node:worker_threads"
+f15_one require-worker.cjs "node:worker_threads"
+f15_one missing-export.mjs "copyFileSync"
+if [ -z "$f15_bad" ]; then
+  record F15 PASS "named API + Node alternative:$f15_seen"
+else
+  record F15 FAIL "problems:$f15_bad (logs $TMP/f15-*)"
+fi
+
+# ------------------------------------------------------------------ F16
+# AETOX-RT-CORE §2.1: the job's output includes the files it wrote, not only
+# what it printed. The same script runs on both sides in two empty
+# directories, and the trees are diffed: a byte that differs is a red line.
+# The file count is asserted first, because two empty trees also "match".
+rm -rf "$TMP/writeback"
+mkdir -p "$TMP/writeback/aetox" "$TMP/writeback/node"
+( cd "$TMP/writeback/aetox" && timeout 120 "$AETOX" run --allow-fs="$TMP/writeback/aetox" \
+    "$ROOT/fixtures/writeback/write.mjs" ) >"$TMP/f16-aetox.out" 2>"$TMP/f16-aetox.err"
+F16_A=$?
+( cd "$TMP/writeback/node" && timeout 120 "$NODE" \
+    "$ROOT/fixtures/writeback/write.mjs" ) >"$TMP/f16-node.out" 2>&1
+F16_N=$?
+F16_AF=$(find "$TMP/writeback/aetox" -type f | wc -l)
+F16_NF=$(find "$TMP/writeback/node" -type f | wc -l)
+F16_D=$(diff -r "$TMP/writeback/aetox" "$TMP/writeback/node" 2>&1 | head -5)
+if [ "$F16_A" -ne 0 ] || [ "$F16_N" -ne 0 ]; then
+  record F16 FAIL "run: aetox exit $F16_A, node exit $F16_N (logs $TMP/f16-*)"
+elif [ "$F16_AF" -lt 3 ]; then
+  record F16 FAIL "only $F16_AF file(s) written on the aetox side — a parity over nothing is not a pass"
+elif [ "$F16_AF" -ne "$F16_NF" ]; then
+  record F16 FAIL "file count: aetox $F16_AF, node $F16_NF"
+elif [ -n "$F16_D" ]; then
+  record F16 FAIL "trees differ: $(printf '%s' "$F16_D" | tr '\n' ' ')"
+else
+  record F16 PASS "$F16_AF files, byte-identical trees (and stdout: $(tr -d '\n' <"$TMP/f16-aetox.out" | head -c 40))"
+fi
+
+# ------------------------------------------------------------------ F17
+# AETOX-RT-CORE §7.4: every result line names the runtime and its version, so
+# a bug report can be reproduced. Three shapes are checked — a passing run, a
+# refused call, and a test run whose per-file lines and summary the CLI builds.
+f17_bad=""
+timeout 120 "$AETOX" run fixtures/ts/hello.ts >"$TMP/f17-result.out" 2>&1
+grep -qE '"runtime":"aetox-rt [0-9]+\.[0-9]+' "$TMP/f17-result.out" || f17_bad="$f17_bad result"
+timeout 120 "$AETOX" run fixtures/perm/fs.ts >"$TMP/f17-error.out" 2>&1
+grep -qE '"runtime":"aetox-rt [0-9]+\.[0-9]+' "$TMP/f17-error.out" || f17_bad="$f17_bad error"
+timeout 120 "$AETOX" test fixtures/perm/ >"$TMP/f17-test.out" 2>&1
+grep -qE '"ev":"test".*"runtime":"aetox-rt [0-9]+\.[0-9]+' "$TMP/f17-test.out" || f17_bad="$f17_bad test-line"
+grep -qE '"ev":"report".*"runtime":"aetox-rt [0-9]+\.[0-9]+' "$TMP/f17-test.out" || f17_bad="$f17_bad report"
+if [ -z "$f17_bad" ]; then
+  record F17 PASS "runtime on result, error, test line and report: $(grep -oE '"runtime":"[^"]*"' "$TMP/f17-result.out" | tail -1)"
+else
+  record F17 FAIL "no runtime field:$f17_bad (logs $TMP/f17-*)"
 fi
 
 summary

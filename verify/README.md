@@ -71,6 +71,8 @@ package output, `throws.ts`).
 | `isolation/` (19 + `zz-endless.ts`) | 19 pass, the endless one is a timeout, one host process | F9 |
 | `pkg/pkg.ts` | `import 'magic-string'` resolves from `.aetox-rt/store` with no `node_modules` | F11 |
 | `api/httproot/` | two static files with stable bodies for `fetch.ts` | F5, F12 |
+| `namedapi/` (3 files) | a `node:` module and a named export this runtime lacks: the error names the API and offers Node (`run with node`), and the same file exits 0 on node | F15 |
+| `writeback/write.mjs` | the files a job writes, byte for byte: text, an appended line, a nested directory, and a 256-byte Buffer with every byte value — both sides run in an empty directory and the trees are diffed | F16 |
 
 Parity rule held by every fixture F12 touches: they print only strings and
 numbers via `console.log`, never objects, timings, randomness or machine paths.
