@@ -1,0 +1,136 @@
+name: release
+
+# A tag builds the four archives and attaches them to the Release; a manual run
+# builds the same archives and leaves them as artifacts, so the workflow can be
+# proven before anything is tagged.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: version the archives are named after, without the v
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, goos: linux, goarch: amd64 }
+          - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc, goos: windows, goarch: amd64 }
+          - { name: macos-arm64, os: macos-14, target: aarch64-apple-darwin, goos: darwin, goarch: arm64 }
+          - { name: macos-x64, os: macos-14, target: x86_64-apple-darwin, goos: darwin, goarch: amd64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # The v8 crate's build script symlinks gn_root under the target dir when it
+      # sits on another drive from the cargo registry, and a Windows process that
+      # is not elevated may not create symlinks. The runner's workspace is on D:,
+      # so the target dir is put on C: beside the registry.
+      - name: "put the cargo target dir on C:"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "CARGO_TARGET_DIR=C:\cargo-target" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: build the host
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          ext=""
+          if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
+          if [ "${{ github.event_name }}" = "push" ]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="${{ inputs.version }}"
+          fi
+          troot="${CARGO_TARGET_DIR:-target}"
+          if [ -n "${CARGO_TARGET_DIR:-}" ] && command -v cygpath >/dev/null 2>&1; then
+            troot="$(cygpath -u "$CARGO_TARGET_DIR")"
+          fi
+          host="$troot/${{ matrix.target }}/release/aetox-rtd$ext"
+          if [ ! -f "$host" ]; then
+            echo "the host was not built: $host" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
+            go build -trimpath -ldflags "-s -w" -o "dist/aetox-rt$ext" ./cmd/aetox-rt
+          # The binary is run only where it is native: an x86_64 archive built on
+          # an arm64 runner would need Rosetta to answer, and the source it was
+          # built from is the same one the native job checked.
+          if [ "${{ matrix.goos }}/${{ matrix.goarch }}" = "$(go env GOOS)/$(go env GOARCH)" ]; then
+            got=$("dist/aetox-rt$ext" version | sed -E 's/.*"version":"([^"]+)".*/\1/')
+            if [ "${{ github.event_name }}" = "push" ] && [ "$got" != "$ver" ]; then
+              echo "the tag says $ver but the binary says $got" >&2
+              exit 1
+            fi
+          else
+            echo "cross-built: ${{ matrix.goos }}/${{ matrix.goarch }} not run here"
+          fi
+          name="aetox-rt-$ver-${{ matrix.name }}"
+          mkdir -p "$name"
+          cp "dist/aetox-rt$ext" "$host" LICENSE NOTICE README.md "$name/"
+          if [ "$ext" = ".exe" ]; then
+            powershell -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath 'dist/$name.zip'"
+            file="dist/$name.zip"
+          else
+            tar -czf "dist/$name.tar.gz" "$name"
+            file="dist/$name.tar.gz"
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            ( cd dist && sha256sum "$(basename "$file")" > "$(basename "$file").sha256" )
+          else
+            ( cd dist && shasum -a 256 "$(basename "$file")" > "$(basename "$file").sha256" )
+          fi
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+          # A release without notes does not ship: the file is named after the tag.
+          body_path: docs/releases/${{ github.ref_name }}.md
