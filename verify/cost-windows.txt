@@ -1,4 +1,4 @@
-per-file cost — 2026-12-06 22:32
+per-file cost — 2026-12-07 21:54
 cwd:    D:\Aetox\Aetox\desktop\frontend
 node:   v22.23.2   aetox: {"name":"aetox-rt","version":"0.1.0","protocol":0}
 
@@ -6,51 +6,51 @@ aetox-rt test — corpus A
 D:\Aetox\Aetox\desktop\frontend\node_modules\svelte\src\compiler
 
 run  wall_ms  host_peak_mb  passed/failed  files  median_ms  p90_ms  p99_ms  max_ms
-  1     5491            33          227/0    227       10.0    18.0   154.0   253.0
-  2     5626            34          227/0    227       10.0    19.0   161.0   248.0
+  1     7335            36          227/0    227       12.0    24.0   192.0   319.0
+  2     7531            35          227/0    227       13.0    28.0   225.0   354.0
 
 per-file phases (mean over every job of the last run, ms)
-  setup       1.8   job-new 0.4 · isolate 1.0 · context 0.4 · bridge 0.04
-  env         1.2   prelude
-  import     11.7   load 0.6 before it; inside: resolve 11.6 · read 1.7 · compile 2.2 (overlapping timers)
-  body        0.4   evaluate
+  setup       2.4   job-new 0.4 · isolate 1.4 · context 0.5 · bridge 0.09
+  env         1.9   prelude
+  import     15.9   load 0.8 before it; inside: resolve 0.4 · read 3.1 · compile 3.6 (overlapping timers)
+  body        0.5   evaluate
   modules per file: mean 14.8, max 249
 
-node — one process per file: 227 files, 227/227 passed, median 108.4 ms, p90 133.9, p99 345.2, max 575.3
-  peak RSS per process: median 37.1 MB, max 63.9 MB
-  per file, median: aetox 10.0 ms vs node 108.4 ms = 9% of node
-  host peak: aetox 34 MB (one host) vs node 63.9 MB (one process)
+node — one process per file: 227 files, 227/227 passed, median 153.7 ms, p90 288.4, p99 735.9, max 1,158.2
+  peak RSS per process: median 47.0 MB, max 76.3 MB
+  per file, median: aetox 13.0 ms vs node 153.7 ms = 8% of node
+  host peak: aetox 35 MB (one host) vs node 76.3 MB (one process)
 
 aetox-rt test — corpus B (floor)
 D:\Aetox\Aetox\desktop\frontend\node_modules\aria-query
 
 run  wall_ms  host_peak_mb  passed/failed  files  median_ms  p90_ms  p99_ms  max_ms
-  1     2738            21          154/0    154        3.0     3.0    52.0    56.0
+  1     2751            23          154/0    154        3.0     4.0    60.0    61.0
 
 per-file phases (mean over every job of the last run, ms)
-  setup       1.7   job-new 0.3 · isolate 1.0 · context 0.3 · bridge 0.04
-  env         1.1   prelude
-  import      0.0   load 2.1 before it; inside: resolve 0.0 · read 0.0 · compile 0.0 (overlapping timers)
+  setup       1.9   job-new 0.2 · isolate 1.2 · context 0.4 · bridge 0.07
+  env         1.5   prelude
+  import      0.0   load 2.4 before it; inside: resolve 0.0 · read 0.0 · compile 0.0 (overlapping timers)
   body        0.0   evaluate
   modules per file: mean 1.0, max 1
 
-node — one process per file: 154 files, 154/154 passed, median 91.7 ms, p90 108.4, p99 155.1, max 157.4
-  peak RSS per process: median 34.0 MB, max 40.3 MB
-  per file, median: aetox 3.0 ms vs node 91.7 ms = 3% of node
-  host peak: aetox 21 MB (one host) vs node 40.3 MB (one process)
+node — one process per file: 154 files, 154/154 passed, median 122.8 ms, p90 151.5, p99 203.6, max 210.6
+  peak RSS per process: median 44.4 MB, max 49.7 MB
+  per file, median: aetox 3.0 ms vs node 122.8 ms = 2% of node
+  host peak: aetox 23 MB (one host) vs node 49.7 MB (one process)
 
 corpus C — F13 compile.mjs, one job, 258 modules
-  total 375.0 ms   setup 3.4 · env 2.3 · load 0.5 · instantiate 290.4 (resolve 289.3 · compile 35.9 · read 28.3) · body 78.4
+  total 551.8 ms   setup 3.7 · env 8.8 · load 0.5 · instantiate 414.6 (resolve 61.2 · compile 48.6 · read 39.8) · body 124.2
 
 budget — docs/RUN-02.md §5 (hold: a capability that breaks one is not done)
-PASS C1 corpus A per-file median 10.0 ms (≤15), p90 19.0 ms (≤30)
-PASS C2 corpus A host peak 34 MB for 227 files (≤40)
-PASS C3 corpus B floor median 3.0 ms (≤4), host peak 21 MB (≤32)
-PASS C4 env per file 1.2 ms (≤5) — the room a DOM environment may take
+PASS C1 corpus A per-file median 13.0 ms (≤15), p90 28.0 ms (≤30)
+PASS C2 corpus A host peak 35 MB for 227 files (≤40)
+PASS C3 corpus B floor median 3.0 ms (≤4), host peak 23 MB (≤32)
+PASS C4 env per file 1.9 ms (≤5) — the room a DOM environment may take
 PASS C5 all files pass: A 227/227, B 154/154
 
 targets (printed, never fail the run)
-T1 resolve per file on corpus A: 11.6 ms (target ≤3)
-T2 per-file median against node: 9% (target ≤10%)
-T3 corpus C module load against body: 291 vs 78 ms = 3.7x (target ≤2x)
-T4 per-file median against node warm, no isolation: 3.6x (target ≤2x) — node 2.76 ms/file, wall 668 ms for 227 files
+T1 resolve per file on corpus A: 0.4 ms (target ≤3)
+T2 per-file median against node: 8% (target ≤10%)
+T3 corpus C module load against body: 415 vs 124 ms = 3.3x (target ≤2x)
+T4 per-file median against node warm, no isolation: 3.2x (target ≤2x) — node 4.04 ms/file, wall 975 ms for 227 files

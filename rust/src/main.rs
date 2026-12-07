@@ -4,8 +4,10 @@ mod host;
 mod loader;
 mod module;
 mod native;
+mod osinfo;
 mod proto;
 mod strip;
+mod tls;
 
 use host::{Cancel, Ev};
 use proto::InMsg;

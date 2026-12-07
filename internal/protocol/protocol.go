@@ -16,6 +16,11 @@ type Allow struct {
 	FS  []string `json:"fs"`
 	Net []string `json:"net"`
 	Env []string `json:"env"`
+	Run []string `json:"run"`
+	// Native names the .node addons the job may load, by path (a file or a
+	// folder) or `*`. Loading one runs machine code in the host process, so
+	// the fs grant that reads the bytes does not cover it.
+	Native []string `json:"native"`
 }
 
 // Limits are the per-job caps; the host enforces both.

@@ -44,7 +44,11 @@ without ours.
 ### 3.1 Budgets and crashes
 
 - A worker process hosts many isolates; the process count follows the core count.
-- **Hard cap at the process** (RSS via Windows Job Object / Linux cgroup).
+- **Hard cap at the process** by a watchdog: the host's RSS is sampled every
+  2 ms (`/proc/<pid>/statm` on Linux, `GetProcessMemoryInfo` on Windows) and the
+  process is killed when the tree crosses it. cgroup v2 is not delegated to the
+  user on the reference machine, so no cgroup backs this; the report says
+  `"mechanism":"watchdog"` and `README.md` says the same.
 - **Soft cap at the isolate** (V8 heap limit), with a clear thrown error.
 - A job that trips its cap dies alone; the queue reschedules the rest.
 
@@ -60,7 +64,8 @@ first failure in full, the rest one line each.
 
 ### 3.4 Permissions
 
-Per job: `fs`, `net`, `env`, `run`, `worker`. Denied calls return a named error
+Per job: `fs`, `net`, `env`, `run`. `run` names the programs `child_process`
+may start — a base name (`node`, `git`) or `*`. Denied calls return a named error
 (`denied: net api.example.com`), never a hang. Documented honestly: this is a
 guardrail; the security boundary is the OS-level process sandbox.
 

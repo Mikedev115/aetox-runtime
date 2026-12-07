@@ -105,6 +105,23 @@ if (-not (Test-Path .aetox-rt\node-svelte)) {
   Record 'F13' ($text -eq $want) "digest=$digest, byte-identical to the golden=$($text -eq $want)"
 }
 
+# ------------------------------------------------------------------ F23
+# TLS both ways against a real node, and refusing a chain nobody trusts.
+$tlsOut = & pwsh -NoProfile -File verify\tls-wire.ps1 2>&1 | Out-String
+$tlsLast = ($tlsOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1)
+Record 'F23' ($LASTEXITCODE -eq 0) "tls-wire: $tlsLast"
+if ($LASTEXITCODE -ne 0) { Write-Output $tlsOut }
+
+# ------------------------------------------------------------------ F24
+# child_process: stdio, exit codes, and the run grant refusing what it did not
+# name. The grant list is the one the fixture documents.
+$childOut = & $AETOX run --allow-run=node --allow-run=cmd --allow-run=aetox-no-such-program `
+  --allow-fs=. --timeout=60s fixtures\child\spawn.mjs 2>&1 | Out-String
+$childText = (JsonLines $childOut | Where-Object { $_.ev -eq 'out' } | ForEach-Object { $_.text }) -join "`n"
+$childSummary = ($childText -split "`r?`n" | Where-Object { $_ -match '^child-spawn ' })
+Record 'F24' ($LASTEXITCODE -eq 0 -and $childSummary -match ' ok ') $childSummary
+if ($LASTEXITCODE -ne 0) { Write-Output $childText }
+
 # ------------------------------------------------------------------ summary
 '---'
 if ($fail -eq 0) { 'WINDOWS GATE GREEN' } else { "WINDOWS GATE RED: $fail line(s) failed" }

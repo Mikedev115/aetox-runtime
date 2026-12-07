@@ -1,14 +1,35 @@
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
+/// A grant list that may arrive as `null`: a Go nil slice marshals to null, and
+/// a spec refused over one empty list would surface as a job that never starts
+/// rather than as a message, which is what happened the first time a grant was
+/// added without this.
+fn list_or_empty<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct Allow {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "list_or_empty")]
     pub fs: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "list_or_empty")]
     pub net: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "list_or_empty")]
     pub env: Vec<String>,
+    /// Programs `child_process` may start: a base name (`node`, `git`) or
+    /// `*`. A grant is checked once per spawn, before the process exists.
+    #[serde(default, deserialize_with = "list_or_empty")]
+    pub run: Vec<String>,
+    /// Native addons a job may load: a path (a file or a folder), or `*`. A
+    /// `.node` file runs its own machine code inside this process, so loading
+    /// one is a permission of its own — the fs grant that lets the loader read
+    /// the bytes is not the grant that lets them run.
+    #[serde(default, deserialize_with = "list_or_empty")]
+    pub native: Vec<String>,
 }
 
 fn d_heap() -> u64 {

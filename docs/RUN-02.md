@@ -40,6 +40,23 @@ corpus.
 
 ## 3. The numbers
 
+### 3.0 The per-file number this document and the bench report both cite
+
+per file = the whole run's wall ÷ files, every row on one disk, by
+`verify/bench` (`docs/reports/2026-12-07-bench-native.md`):
+
+| corpus | disk | aetox-rt | node | bun |
+|---|---|---|---|---|
+| floor, 154 files | NTFS | 16.9 ms | 55.7 ms | 33.0 ms |
+| floor, 154 files | ext4 | 10.4 ms | 13.1 ms | 8.1 ms |
+| esm, 227 files | NTFS | 21.5 ms | 82.9 ms | 44.2 ms |
+| esm, 227 files | ext4 | 11.5 ms | 23.6 ms | 14.6 ms |
+
+The **median per job** used below is a different statistic: the middle job
+inside one run, which leaves out the host's one-time startup and is what C1
+and C3 gate. The 2.0 ms and 14.1 ms rows of 6–7 Dec were both "per file" by
+different arithmetic on the same corpus; the table above is the one number.
+
 ### 3.1 Corpus A — eleven runs, one host per run
 
 | measure | spread over eleven runs |
@@ -115,10 +132,14 @@ by paying 108 ms a file, or 2.4 ms by giving isolation up.
    ms, context 0.3–0.4 ms, prelude 1.1–1.2 ms — a file costs 2.7–3.1 ms before
    anything is read. This is the number a DOM environment will be charged
    against.
-2. **The cost is module resolution, not V8.** resolve is 11.1–12.9 of the
-   11.2–13.1 ms import phase on corpus A — 0.75–0.87 ms per module. V8's
-   compile is 2.2–2.6 ms per file, and the earlier code-cache attempt failed
-   because it attacked exactly that (`verify/numbers-windows.txt:128-130`).
+2. **The cost is loading, and the timer used to hide that.** Until 7 Dec the
+   `resolve` timer wrapped `load_one` as well as the walk, so "resolve 11.1–12.9
+   ms" was really read + strip + compile of every module. Timed apart
+   (`rust/src/module.rs`, `resolve_cb`), the walk is **0.3 ms a file** with the
+   resolve cache on and loading is the rest: compile 2.2–2.6 ms, read 1.6–1.9
+   ms. The earlier code-cache attempt failed because it attacked compile; the
+   thing that was actually repeatable across files was the walk, and that is
+   what the cache now removes.
 3. **Resolution is paid again for every file.** The metadata memo is cleared
    at job start (`rust/src/loader.rs:100-114`, `rust/src/host.rs:509`) so one
    job never trusts the job before it. Correctness aside, 227 files re-stat
@@ -151,7 +172,7 @@ Target lines — the base getting better, not merely cheaper than node:
 
 | # | line | today | target |
 |---|---|---|---|
-| T1 | corpus A resolve per file | 11.1–12.9 ms | **≤ 3 ms** → per-file median ≤ 6 ms |
+| T1 | corpus A resolve per file | **0.3 ms** (7 Dec, resolve cache on) | **≤ 3 ms** — met; the per-file median it was meant to pull to ≤ 6 ms is 10.0 ms, because resolve was never the larger half |
 | T2 | corpus A per-file median against node process-per-file | 7–11% | **≤ 10%** |
 | T4 | corpus A per-file median against node warm (no isolation) | 3.6–4.2× | **≤ 2×** — isolation without the isolation price |
 | T3 | corpus C module load against body | 3.7–4.0× | **≤ 2×** (module load ≤ 155–195 ms for a 77–97 ms body) |

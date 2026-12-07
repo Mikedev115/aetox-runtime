@@ -88,10 +88,11 @@ func usage(w io.Writer) {
 
   aetox-rt run  [--deterministic] [--timeout=30s] [--max-heap=64MB]
                 [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]... [--allow-env=NAME]...
-                <entry> [args...]
+                [--allow-run=PROGRAM]... [--allow-native=PATH]... <entry> [args...]
   aetox-rt test [--workers=4] [--timeout=30s] [--max-heap=64MB] [--max-rss=0]
                 [--deterministic] [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]...
-                [--allow-env=NAME]... [--verbose] [--include=GLOB] <dir>...
+                [--allow-env=NAME]... [--allow-run=PROGRAM]... [--allow-native=PATH]...
+                [--verbose] [--include=GLOB] <dir>...
   aetox-rt build [--out=dist] [--minify] <dir>
                 bundle every *.html at <dir> into <dir>/dist
   aetox-rt check [--project=tsconfig.json] [--timeout=300s] <dir>
@@ -134,6 +135,8 @@ type common struct {
 	allowFS       stringList
 	allowNet      stringList
 	allowEnv      stringList
+	allowRun      stringList
+	allowNative   stringList
 }
 
 func (c *common) bind(fs *flag.FlagSet) {
@@ -145,6 +148,8 @@ func (c *common) bind(fs *flag.FlagSet) {
 	fs.Var(&c.allowFS, "allow-fs", "grant fs access to PATH (repeatable)")
 	fs.Var(&c.allowNet, "allow-net", "grant net access to HOST[:PORT] (repeatable)")
 	fs.Var(&c.allowEnv, "allow-env", "grant reading env NAME (repeatable)")
+	fs.Var(&c.allowRun, "allow-run", "grant child_process access to PROGRAM (repeatable, * for any)")
+	fs.Var(&c.allowNative, "allow-native", "grant loading a .node addon at PATH (repeatable, * for any)")
 }
 
 // finish parses the duration and size flags that bind() left as strings.
@@ -216,6 +221,8 @@ func cmdRun(args []string) int {
 		AllowFS:       c.allowFS,
 		AllowNet:      c.allowNet,
 		AllowEnv:      c.allowEnv,
+		AllowRun:      c.allowRun,
+		AllowNative:   c.allowNative,
 		Stdout:        os.Stdout,
 		Stderr:        os.Stderr,
 		OnEvent:       out,
@@ -324,6 +331,8 @@ func cmdTest(args []string) int {
 		AllowFS:       c.allowFS,
 		AllowNet:      c.allowNet,
 		AllowEnv:      c.allowEnv,
+		AllowRun:      c.allowRun,
+		AllowNative:   c.allowNative,
 		Workers:       c.workers,
 		Stdout:        os.Stdout,
 		Stderr:        os.Stderr,

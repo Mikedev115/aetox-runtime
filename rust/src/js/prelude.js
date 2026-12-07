@@ -492,24 +492,81 @@
   var G = globalThis;
 
   // -------------------------------------------------------------- process
-  var argvArr = JSON.parse(N.argvJson());
+  // What is read here has to survive being read once for a whole process. A
+  // startup snapshot runs this file once and restores the result into every job
+  // after it, so a value read at load time is the snapshot's job frozen into
+  // all the later ones. argv, the env grant and the job's clock are the job's
+  // and are answered at the moment they are asked for, from the bridge, which
+  // always speaks for the job that is running. The two machine facts (the
+  // versions, the platform) cannot change between jobs and are kept.
   var versions = JSON.parse(N.versionsJson());
   var exitCode = 0;
 
+  // ---- platform
+  var platformName = null;
+  function jobPlatform() {
+    if (platformName === null) platformName = String(N.platform());
+    return platformName;
+  }
+  G.__aetoxPlatform = jobPlatform;
+
+  // ---- argv
+  // The array is what JSON.parse made of the text the bridge answered, and it
+  // is handed back unchanged while the bridge keeps answering with that text:
+  // `process.argv === process.argv` is Node's behaviour, and a job that pushes
+  // onto its argv keeps what it pushed. The bridge decides, so an array
+  // restored from a snapshot that belongs to another job is replaced on the
+  // first read instead of served — argv[1] is the entry, so two jobs never
+  // agree on it.
+  var argvRaw = null;
+  var argvArr = null;
+  function jobArgv() {
+    var raw = N.argvJson();
+    if (argvArr === null || raw !== argvRaw) {
+      argvRaw = raw;
+      argvArr = JSON.parse(raw);
+      if (!Array.isArray(argvArr)) argvArr = [];
+    }
+    return argvArr;
+  }
+
+  // ---- env
+  // One proxy for the isolate's life (Node hands back the same object on every
+  // read) over one target the traps read. The target is refilled when the job
+  // changes — the bridge's grant list, its argv or its cwd — and dropped by
+  // __aetoxResetJob, which the host calls at the start of every job. A write
+  // the job makes to process.env lives in the target and survives every read;
+  // it does not survive into the next job, which is what Node does too.
   var envTarget = {};
   var envAll = false;
-  N.envKeys().forEach(function (k) {
-    // A trailing '*' is the grant that allows any name; a name the host does
-    // not hold then reads as undefined, which is what Node returns.
-    if (k === '*') {
-      envAll = true;
-      return;
+  var envGranted = [];
+  var envStamp = null;
+  function envRefresh() {
+    var keys = N.envKeys();
+    var names = Array.isArray(keys) ? keys : [];
+    var stamp = N.argvJson() + '\u0000' + N.cwd() + '\u0000' + names.join('\u0000');
+    if (stamp === envStamp) return;
+    var fresh = {};
+    var all = false;
+    for (var i = 0; i < names.length; i++) {
+      // A trailing '*' is the grant that allows any name; a name the host does
+      // not hold then reads as undefined, which is what Node returns.
+      if (names[i] === '*') {
+        all = true;
+        continue;
+      }
+      fresh[names[i]] = N.envGet(names[i]);
     }
-    envTarget[k] = N.envGet(k);
-  });
-  // The refusal says which names the job was granted: "denied" alone leaves
-  // the reader guessing which line of the grant to add.
-  var envGranted = Object.keys(envTarget);
+    var had = Object.keys(envTarget);
+    for (var h = 0; h < had.length; h++) delete envTarget[had[h]];
+    var now = Object.keys(fresh);
+    for (var n = 0; n < now.length; n++) envTarget[now[n]] = fresh[now[n]];
+    // The refusal says which names the job was granted: "denied" alone leaves
+    // the reader guessing which line of the grant to add.
+    envGranted = now;
+    envAll = all;
+    envStamp = stamp;
+  }
   var envProxy = new Proxy(envTarget, {
     get: function (t, k) {
       if (typeof k !== 'string') return t[k];
@@ -544,6 +601,19 @@
     },
   });
 
+  function jobEnv() {
+    envRefresh();
+    return envProxy;
+  }
+
+  // The host calls this at the start of every job: everything that belongs to
+  // one job and could otherwise be served from the snapshot is dropped here.
+  G.__aetoxResetJob = function () {
+    envStamp = null;
+    argvRaw = null;
+    argvArr = null;
+  };
+
   var stdout = {
     write: function (s) {
       N.print(String(s));
@@ -562,9 +632,15 @@
   };
 
   var processObj = {
-    argv: argvArr,
-    argv0: argvArr[0],
-    env: envProxy,
+    get argv() {
+      return jobArgv();
+    },
+    get argv0() {
+      return jobArgv()[0];
+    },
+    get env() {
+      return jobEnv();
+    },
     exit: function (code) {
       var c = code === undefined ? (exitCode || 0) : Number(code) | 0;
       N.exit(c);
@@ -575,8 +651,27 @@
     chdir: function () {
       throw new Error('AetoxUnsupported: process.chdir is not implemented');
     },
-    platform: N.platform(),
+    get platform() {
+      return jobPlatform();
+    },
     arch: 'x64',
+    // A job is not given extra flags and has no crash reporter. Both exist
+    // because packages read them while loading — rollup asks for
+    // process.report, typescript for process.execArgv — and the guard that
+    // should stop a permission is the wrong tool for a missing stub.
+    execArgv: [],
+    // typescript reads this while loading; a job is not record-replaying.
+    recordreplay: undefined,
+    report: {
+      directory: '',
+      compact: false,
+      getReport: function () {
+        return {header: {event: 'report', processId: 1}, javascriptStack: {}};
+      },
+      writeReport: function () {
+        return '';
+      },
+    },
     pid: 1,
     ppid: 0,
     version: 'v' + versions.node,
@@ -668,7 +763,11 @@
     now: function () {
       return N.perf();
     },
-    timeOrigin: N.now(),
+    // The job's clock starts where the job says it does (a fixed clock_ms
+    // under a deterministic block), so this is read when it is asked for.
+    get timeOrigin() {
+      return N.now();
+    },
   };
 
   // --------------------------------------------------------------- timers
@@ -892,9 +991,32 @@
     return s;
   }
 
+  // Node takes a path, a Buffer or a file: URL wherever it takes a filename.
+  // `String(url)` is not a path: it is 'file:///D:/x', and the host turns
+  // that into 'D:x'. A SvelteKit config that reads `new URL('./x', import.meta.url)`
+  // lands here, so every fs entry goes through this first.
+  function toPath(p) {
+    if (p && typeof p === 'object') {
+      if (typeof p.href === 'string' && p.href.indexOf('file:') === 0) return url.fileURLToPath(p);
+      if (isBufferLike(p)) return p.toString();
+    }
+    return String(p);
+  }
+  // nodecompat.js is a second script with its own scope: a path rule that
+  // lived only here would be re-typed there, and the two would drift.
+  G.__aetoxToPath = toPath;
+
+  // The one shape for "this runtime does not have that": a name that exists so
+  // the import resolves, and an error that names it when it is called.
+  function unsupportedFn(what) {
+    return function () {
+      throw new Error('AetoxUnsupported: ' + what + ' is not implemented');
+    };
+  }
+
   var fs = {
     readFileSync: function (p, enc) {
-      var ab = N.readFile(String(p));
+      var ab = N.readFile(toPath(p));
       var u8 = new Uint8Array(ab);
       if (enc) {
         var e = typeof enc === 'string' ? enc : enc.encoding;
@@ -904,17 +1026,17 @@
     },
     writeFileSync: function (p, data, enc) {
       var u8 = globalThis.__aetoxToBytes(data, typeof enc === 'string' ? enc : enc && enc.encoding);
-      N.writeFile(String(p), latin1(u8));
+      N.writeFile(toPath(p), latin1(u8));
     },
     appendFileSync: function (p, data, enc) {
       var u8 = globalThis.__aetoxToBytes(data, typeof enc === 'string' ? enc : enc && enc.encoding);
-      N.appendFile(String(p), latin1(u8));
+      N.appendFile(toPath(p), latin1(u8));
     },
     existsSync: function (p) {
-      return N.exists(String(p));
+      return N.exists(toPath(p));
     },
     readdirSync: function (p, opts) {
-      var list = JSON.parse(N.readdir(String(p)));
+      var list = JSON.parse(N.readdir(toPath(p)));
       if (opts && (opts.withFileTypes === true)) {
         return list.map(function (n) {
           return { name: n, isFile: function () { return true; }, isDirectory: function () { return false; } };
@@ -923,23 +1045,23 @@
       return list;
     },
     statSync: function (p) {
-      return mkStat(JSON.parse(N.stat(String(p))));
+      return mkStat(JSON.parse(N.stat(toPath(p))));
     },
     lstatSync: function (p) {
-      return mkStat(JSON.parse(N.stat(String(p))));
+      return mkStat(JSON.parse(N.stat(toPath(p))));
     },
     mkdirSync: function (p, opts) {
-      N.mkdir(String(p), !!(opts && opts.recursive));
-      return opts && opts.recursive ? String(p) : undefined;
+      N.mkdir(toPath(p), !!(opts && opts.recursive));
+      return opts && opts.recursive ? toPath(p) : undefined;
     },
     rmSync: function (p, opts) {
-      N.rm(String(p), !!(opts && opts.recursive), !!(opts && opts.force));
+      N.rm(toPath(p), !!(opts && opts.recursive), !!(opts && opts.force));
     },
     unlinkSync: function (p) {
-      N.rm(String(p), false, false);
+      N.rm(toPath(p), false, false);
     },
     renameSync: function (a, b) {
-      N.rename(String(a), String(b));
+      N.rename(toPath(a), toPath(b));
     },
     constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 },
   };
@@ -949,8 +1071,26 @@
     return s;
   }
   fs.realpathSync = function (p) {
-    return String(p);
+    return toPath(p);
   };
+  // Every name Node's `fs` has and this one does not. They exist because a
+  // package graph says `import { openSync } from 'node:fs'` at load time, and
+  // a module that cannot resolve that import is a module that never runs —
+  // while a function that throws when it is called is a sentence the caller
+  // can act on. `nodecompat.js` fills in the async half afterwards.
+  [
+    'openSync', 'open', 'readSync', 'read', 'writeSync', 'write', 'closeSync',
+    'close', 'fstatSync', 'fstat', 'fsyncSync', 'fsync', 'fdatasyncSync',
+    'ftruncateSync', 'truncateSync', 'truncate', 'createReadStream',
+    'createWriteStream', 'watch', 'watchFile', 'unwatchFile', 'chmodSync',
+    'chmod', 'chownSync', 'chown', 'lchownSync', 'lchown', 'lchmodSync',
+    'lchmod', 'linkSync', 'link', 'symlinkSync', 'symlink', 'mkdtempSync',
+    'mkdtemp', 'cpSync', 'cp', 'opendirSync', 'opendir', 'utimesSync', 'utimes',
+    'lutimesSync', 'lutimes', 'futimesSync', 'rmdirSync', 'rmdir', 'readvSync',
+    'readv', 'writevSync', 'writev', 'statfsSync', 'statfs', 'futimes',
+  ].forEach(function (k) {
+    if (fs[k] === undefined) fs[k] = unsupportedFn('fs.' + k);
+  });
   fs.promises = undefined;
   delete fs.promises;
 
@@ -1258,6 +1398,31 @@
   var url = {
     URL: URLShim,
     URLSearchParams: G.URLSearchParams,
+    // The shape `http.request` takes from a URL, which is what a client builds
+    // a request out of. Real, because it is pure mapping and every field is
+    // already on the URL object.
+    urlToHttpOptions: function (u) {
+      var o = {
+        protocol: u.protocol,
+        hostname: u.hostname,
+        hash: u.hash,
+        search: u.search,
+        pathname: u.pathname,
+        path: (u.pathname || '/') + (u.search || ''),
+        href: u.href,
+      };
+      if (u.port !== undefined && u.port !== '') o.port = u.port;
+      if (u.username) o.auth = u.username + (u.password ? ':' + u.password : '');
+      return o;
+    },
+    domainToASCII: function (d) {
+      return String(d);
+    },
+    domainToUnicode: function (d) {
+      return String(d);
+    },
+    resolve: unsupportedFn('url.resolve'),
+    parse: unsupportedFn('url.parse'),
     fileURLToPath: function (u) {
       var s = typeof u === 'string' ? u : u.href;
       if (s.indexOf('file://') !== 0) throw new TypeError('The URL must be of scheme file');
@@ -1279,7 +1444,7 @@
       }
       if (host && host !== 'localhost') return '//' + host + decodeURIComponent(rest);
       var path = decodeURIComponent(rest);
-      if (N.platform() === 'win32') {
+      if (jobPlatform() === 'win32') {
         if (/^\/[A-Za-z]:/.test(path)) path = path.slice(1);
         return path.replace(/\//g, '\\');
       }
@@ -1287,7 +1452,7 @@
     },
     pathToFileURL: function (p) {
       var s = String(p);
-      var win = N.platform() === 'win32';
+      var win = jobPlatform() === 'win32';
       if (win) s = s.replace(/\\/g, '/');
       if (s.charAt(0) !== '/') s = '/' + s;
       var enc = s.split('/').map(function (seg) {
@@ -1340,13 +1505,112 @@
     createHash: function () {
       throw new Error('AetoxUnsupported: crypto.createHash is not implemented');
     },
+    randomFillSync: function (buf, offset, size) {
+      var view = new Uint8Array(buf.buffer || buf, buf.byteOffset || 0, buf.byteLength);
+      var start = offset || 0;
+      var len = size === undefined ? view.length - start : size;
+      var src = new Uint8Array(N.randBytes(len));
+      view.set(src, start);
+      return buf;
+    },
+    // The inventories answer what this runtime can actually do. There is no
+    // codec and no cipher here, so the lists are empty rather than a copy of
+    // Node's: a caller that checks for a name gets the truth and can fall back.
+    getHashes: function () {
+      return [];
+    },
+    getCiphers: function () {
+      return [];
+    },
+    getCurves: function () {
+      return [];
+    },
     webcrypto: null,
   };
+  // Every other name Node's `crypto` has. A package reads them at import time
+  // (`const { createHash } = require('node:crypto')`), and the guard below
+  // would otherwise answer that access with a throw before the module even
+  // finished loading. Present and named, they fail where they are used.
+  [
+    'createHmac', 'createSign', 'createVerify', 'createCipheriv', 'createDecipheriv',
+    'createDiffieHellman', 'createECDH', 'createSecretKey', 'createPrivateKey',
+    'createPublicKey', 'generateKey', 'generateKeyPair', 'generateKeyPairSync',
+    'generateKeySync', 'pbkdf2', 'pbkdf2Sync', 'scrypt', 'scryptSync', 'hkdf',
+    'hkdfSync', 'sign', 'verify', 'timingSafeEqual', 'getCipherInfo',
+    'getFips', 'setFips', 'getDiffieHellman',
+    'diffieHellman', 'privateDecrypt', 'privateEncrypt', 'publicDecrypt',
+    'publicEncrypt', 'randomFill', 'webcipher', 'X509Certificate', 'Certificate',
+    'KeyObject', 'checkPrime', 'checkPrimeSync', 'hash',
+  ].forEach(function (k) {
+    if (crypto[k] === undefined) crypto[k] = unsupportedFn('crypto.' + k);
+  });
   crypto.webcrypto = crypto;
   G.crypto = crypto;
 
   // --------------------------------------------------------------- buffer
-  var bufferMod = { Buffer: G.Buffer, constants: { MAX_LENGTH: 4294967296 } };
+  // `isUtf8` is a real check, not a decode-and-hope: a byte sequence is valid
+  // UTF-8 when every continuation byte follows a lead byte of the right
+  // length and no overlong or surrogate form appears. `ws` calls it on every
+  // text frame, so a wrong answer corrupts messages rather than failing loudly.
+  function isUtf8Bytes(u8) {
+    var i = 0;
+    var n = u8.length;
+    while (i < n) {
+      var b = u8[i];
+      if (b < 0x80) {
+        i++;
+        continue;
+      }
+      var need;
+      var lo = 0x80;
+      var hi = 0xbf;
+      if (b >= 0xc2 && b <= 0xdf) {
+        need = 1;
+      } else if (b === 0xe0) {
+        need = 2;
+        lo = 0xa0;
+      } else if ((b >= 0xe1 && b <= 0xec) || b === 0xee || b === 0xef) {
+        need = 2;
+      } else if (b === 0xed) {
+        need = 2;
+        hi = 0x9f;
+      } else if (b === 0xf0) {
+        need = 3;
+        lo = 0x90;
+      } else if (b >= 0xf1 && b <= 0xf3) {
+        need = 3;
+      } else if (b === 0xf4) {
+        need = 3;
+        hi = 0x8f;
+      } else {
+        return false;
+      }
+      if (i + need > n - 1) return false;
+      if (u8[i + 1] < lo || u8[i + 1] > hi) return false;
+      for (var k = 2; k <= need; k++) {
+        if (u8[i + k] < 0x80 || u8[i + k] > 0xbf) return false;
+      }
+      i += need + 1;
+    }
+    return true;
+  }
+  var bufferMod = {
+    Buffer: G.Buffer,
+    constants: { MAX_LENGTH: 4294967296 },
+    isUtf8: function (buf) {
+      return isUtf8Bytes(buf instanceof Uint8Array ? buf : toBytes(buf));
+    },
+    isAscii: function (buf) {
+      var u8 = buf instanceof Uint8Array ? buf : toBytes(buf);
+      for (var i = 0; i < u8.length; i++) if (u8[i] > 0x7f) return false;
+      return true;
+    },
+    atob: G.atob,
+    btoa: G.btoa,
+    transcode: function (src, from, to) {
+      return G.Buffer.from(G.Buffer.from(src, from).toString(to), 'latin1');
+    },
+  };
 
   // ----------------------------------------------------------------- fetch
   function Response_(o) {

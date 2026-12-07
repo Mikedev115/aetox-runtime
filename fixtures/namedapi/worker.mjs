@@ -1,6 +1,11 @@
-// AETOX-RT-CORE §2.4: a module this runtime does not implement must name
-// itself in the error and offer Node. This file exits 0 on node, which is what
-// makes that offer real rather than a slogan.
+// A worker needs a second isolate, which this runtime does not start, so the
+// constructor refuses by name and carries the code a screen branches on. On
+// node the same file starts a worker and exits 0, which is what makes "run with
+// node" an alternative instead of a slogan.
 import { Worker } from 'node:worker_threads';
 
-console.log('worker_threads:', typeof Worker);
+const worker = new Worker(new URL('./worker-child.mjs', import.meta.url));
+worker.on('online', () => {
+  console.log('worker_threads: online');
+  worker.terminate();
+});

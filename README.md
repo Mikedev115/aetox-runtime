@@ -41,7 +41,9 @@
   per file, a per-test timeout that kills the isolate and not the host, JSON
   lines per test, and a final report with the RSS watchdog's mechanism.
   `--max-rss=256MB` kills the one job that crosses the cap and lets the other
-  nine pass; `--workers=N` is accepted, Slice 1 executes sequentially.
+  nine pass; `--workers=N` drives N host processes at once, and the report says
+  `"hosts":N`, `"execution":"parallel"` — the peak it prints is the sum over
+  those hosts, so it scales with N.
 - `aetox-rt fetch` — lockfile → store: npm tarballs into
   `.aetox-rt/store/node_modules`, sha512 verified, idempotent. Proven with
   `magic-string` (F11) and the 19-package `svelte@5.60.2` tree (F13), including
@@ -57,7 +59,13 @@
   (F19); three of the harness's own tests run there unchanged (F20).
 - The surface: `process`, `console`, `Buffer`, `fs`, `path`, `URL`/`url`,
   timers, `crypto`, `TextEncoder`/`TextDecoder`, `structuredClone`, `atob`/`btoa`,
-  `fetch` behind the `net` grant. Anything outside it fails with a named error.
+  `fetch` behind the `net` grant (HTTP/1.1 over `http:` and `https:`), and the
+  36 `node:` builtins a package graph reaches for — the base set (`events`,
+  `stream`, `util`, `os`, `async_hooks`, `module`), the socket stack (`net`,
+  `http`, `tls`, `https`, `dns`) and `child_process` behind the `run` grant.
+  `fixtures/nodecompat/`, `fixtures/net/`, `fixtures/tls/` and
+  `fixtures/child/` are their tests; the surface fixture is byte-identical to
+  Node, ESM and CJS. Anything outside it fails with a named error.
 
 ## Download and run
 
@@ -153,9 +161,19 @@ pays for type stripping; ours strips in the same pass as the load.
 - The RSS cap is a **watchdog** (poll `/proc/<pid>/statm` every 2 ms, SIGKILL),
   not a cgroup or job object — cgroup v2 is not delegated to the user on this
   machine, and the report says `"mechanism":"watchdog"`.
-- `--workers=N` is recorded but Slice 1 runs jobs sequentially in one host.
-- `fetch` speaks HTTP/1.1 over `http:` only; `https:` returns a named
-  `AetoxUnsupported` error instead of opening a socket.
+- `--workers=N` is real parallelism: N host processes, each with its own
+  isolate. The budget line above is about **one** host (17 MB on the esm
+  corpus); four workers cost four hosts, and the report's `peak_rss_mb` is the
+  sum (`docs/reports/2026-12-07-bench-native.md`).
+- TLS is rustls on the socket thread with Mozilla's root set: `tls.connect`,
+  `tls.createServer` and `https.request`/`get`/`createServer` verify the chain
+  by default and refuse a server they cannot verify. `getPeerCertificate()`
+  answers `{}` — no X.509 parsing is linked — and there are no client
+  certificates and no ALPN.
+- `child_process` starts a program only when the `run` grant names it
+  (`--allow-run=node`, `--allow-run=*`); an unnamed program is refused before
+  the process exists. `kill()` ends the direct child, not its tree, and
+  `fork()` needs an IPC channel this runtime does not have.
 - The heap-kill path (`job.killed reason:"heap"`) is wired but no fixture
   exercises it yet; the process-level RSS kill is the tested boundary.
 - TypeScript is strip-only: no enum, namespace, parameter properties or
@@ -175,7 +193,7 @@ pays for type stripping; ours strips in the same pass as the load.
 
 ## Layout
 
-    cmd/aetox-rt/       Go CLI: run | test | fetch | version
+    cmd/aetox-rt/       Go CLI: run | test | build | dev | check | fetch
     internal/           protocol client, runner, RSS watchdog, store
     rust/src/           V8 host: loader, TS strip, Node surface, permissions
     fixtures/           the corpus each F-line runs (owned by the judge)

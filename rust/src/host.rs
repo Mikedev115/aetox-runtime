@@ -3,13 +3,17 @@
 use crate::proto::{Deterministic, JobSpec};
 use serde_json::json;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-pub const PRELUDE: &str = include_str!("js/prelude.js");
+pub const PRELUDE: &str = concat!(
+    include_str!("js/prelude.js"),
+    "\n;\n",
+    include_str!("js/nodecompat.js")
+);
 
 pub enum Ev {
     Line(String),
@@ -55,6 +59,152 @@ pub struct Timer {
     pub interval: f64,
 }
 
+// ---- sockets -------------------------------------------------------------
+//
+// The shape Bun uses, translated to std. A socket thread does blocking IO and
+// never touches V8; it pushes what happened onto a queue the JS thread owns.
+// `pump()` is the only reader of that queue, so every call into JS still
+// happens on the isolate thread, in the one place the event loop already was.
+//
+// `kind` is one of: open, data, end, close, error, listen, connection, lookup.
+
+pub struct NetEvent {
+    pub id: u32,
+    pub kind: &'static str,
+    pub data: Vec<u8>,
+}
+
+/// What the JS thread tells a socket's writer to do. The channel is unbounded,
+/// so a write that arrives before the connect finished is queued, not lost —
+/// which is exactly Node's contract for `socket.write()` before 'connect'.
+pub enum SockCmd {
+    Data(Vec<u8>),
+    End,
+    Close,
+}
+
+pub struct SockEntry {
+    pub tx: Mutex<Option<mpsc::Sender<SockCmd>>>,
+    /// A listener stops accepting when this is set; `netClose` sets it.
+    pub stop: AtomicBool,
+}
+
+impl SockEntry {
+    pub fn new() -> Arc<SockEntry> {
+        Arc::new(SockEntry {
+            tx: Mutex::new(None),
+            stop: AtomicBool::new(false),
+        })
+    }
+    pub fn set_tx(&self, tx: mpsc::Sender<SockCmd>) {
+        if let Ok(mut slot) = self.tx.lock() {
+            *slot = Some(tx);
+        }
+    }
+    /// A socket that is still connecting has no writer thread yet, but the
+    /// channel exists from the moment the socket does, so `socket.write()`
+    /// before 'connect' is queued and leaves in order — that is Node's
+    /// contract, and every HTTP client depends on it.
+    pub fn send(&self, cmd: SockCmd) {
+        if let Ok(slot) = self.tx.lock() {
+            if let Some(tx) = slot.as_ref() {
+                let _ = tx.send(cmd);
+            }
+        }
+    }
+}
+
+pub struct NetState {
+    pub queue: Mutex<VecDeque<NetEvent>>,
+    /// Wakes the event loop the moment an event is queued, so the 2 ms poll is
+    /// a ceiling and not a latency floor.
+    pub cv: Condvar,
+    /// Sockets (and in-flight lookups) still open. `pump()` keeps looping while
+    /// this is above zero even with no timers left.
+    pub live: AtomicU64,
+    pub socks: Mutex<HashMap<u32, Arc<SockEntry>>>,
+    next: AtomicU32,
+}
+
+impl NetState {
+    fn new() -> Arc<NetState> {
+        Arc::new(NetState {
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            live: AtomicU64::new(0),
+            socks: Mutex::new(HashMap::new()),
+            next: AtomicU32::new(0),
+        })
+    }
+    pub fn push(&self, id: u32, kind: &'static str, data: Vec<u8>) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.push_back(NetEvent { id, kind, data });
+        }
+        self.cv.notify_all();
+    }
+    pub fn pop(&self) -> Option<NetEvent> {
+        self.queue.lock().ok().and_then(|mut q| q.pop_front())
+    }
+    pub fn queued(&self) -> bool {
+        self.queue.lock().map(|q| !q.is_empty()).unwrap_or(false)
+    }
+    pub fn new_id(&self) -> u32 {
+        self.next.fetch_add(1, Ordering::SeqCst) + 1
+    }
+    pub fn opened(&self) {
+        self.live.fetch_add(1, Ordering::SeqCst);
+    }
+    pub fn closed(&self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+    pub fn live(&self) -> u64 {
+        self.live.load(Ordering::SeqCst)
+    }
+    pub fn register(&self, id: u32, e: Arc<SockEntry>) {
+        if let Ok(mut m) = self.socks.lock() {
+            m.insert(id, e);
+        }
+    }
+    pub fn get(&self, id: u32) -> Option<Arc<SockEntry>> {
+        self.socks.lock().ok().and_then(|m| m.get(&id).cloned())
+    }
+    pub fn forget(&self, id: u32) {
+        if let Ok(mut m) = self.socks.lock() {
+            m.remove(&id);
+        }
+    }
+    /// Block on the queue for at most `ms`, returning early when an event is
+    /// pushed. This is the "waker": the event loop sleeps, the socket thread
+    /// calls `push`, the loop wakes with the event already in the queue.
+    pub fn wait(&self, ms: u64) {
+        if let Ok(g) = self.queue.lock() {
+            let _ = self
+                .cv
+                .wait_timeout(g, Duration::from_millis(ms.max(1)));
+        }
+    }
+    /// Job end: nothing the job opened may outlive it, or a `test` run of many
+    /// files in one host leaks a thread per socket.
+    pub fn close_all(&self) {
+        let entries: Vec<Arc<SockEntry>> = match self.socks.lock() {
+            Ok(m) => m.values().cloned().collect(),
+            Err(_) => Vec::new(),
+        };
+        for e in entries {
+            e.stop.store(true, Ordering::SeqCst);
+            e.send(SockCmd::Close);
+        }
+        self.cv.notify_all();
+        for _ in 0..200 {
+            if self.live() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
 pub struct Job {
     pub id: u64,
     pub cwd: PathBuf,
@@ -66,6 +216,10 @@ pub struct Job {
     pub allow_fs: Vec<PathBuf>,
     pub allow_net: Vec<String>,
     pub allow_env: Vec<String>,
+    pub allow_run: Vec<String>,
+    /// Real paths of the granted native addons (a file or a folder), plus `*`.
+    pub allow_native: Vec<PathBuf>,
+    pub allow_native_any: bool,
     pub heap_max: usize,
     pub clock_base: Cell<f64>,
     pub clock: Cell<f64>,
@@ -90,8 +244,10 @@ pub struct Job {
     pub resolve_ms: Cell<f64>,
     pub resolve_count: Cell<u32>,
     pub read_ms: Cell<f64>,
+    pub load_ms: Cell<f64>,
     pub ansi_clock: Cell<f64>,
     pub isolate: Cell<*mut v8::Isolate>,
+    pub net: Arc<NetState>,
 }
 
 static JOB: AtomicPtr<Job> = AtomicPtr::new(std::ptr::null_mut());
@@ -127,7 +283,7 @@ impl Job {
                 } else {
                     norm(&cwd.join(p))
                 };
-                real_path(&p).unwrap_or(p)
+                cached_real(&p).unwrap_or(p)
             })
             .collect();
         let limits = spec.limits.clone().unwrap_or_default();
@@ -163,7 +319,7 @@ impl Job {
         Box::new(Job {
             id,
             cwd: cwd.clone(),
-            cwd_real: real_path(&cwd).unwrap_or_else(|| cwd.clone()),
+            cwd_real: cached_real(&cwd).unwrap_or_else(|| cwd.clone()),
             entry_dir,
             store: cwd.join(".aetox-rt").join("store"),
             argv,
@@ -171,6 +327,26 @@ impl Job {
             allow_fs,
             allow_net: spec.allow.net.clone(),
             allow_env: spec.allow.env.clone(),
+            allow_run: spec.allow.run.clone(),
+            // Resolved the way the fs grants are: the real path is what a
+            // grant is compared against, so a link cannot smuggle a .node
+            // past it.
+            allow_native: spec
+                .allow
+                .native
+                .iter()
+                .filter(|g| g.as_str() != "*")
+                .map(|p| {
+                    let p = PathBuf::from(p);
+                    let p = if p.is_absolute() {
+                        norm(&p)
+                    } else {
+                        norm(&cwd.join(p))
+                    };
+                    cached_real(&p).unwrap_or(p)
+                })
+                .collect(),
+            allow_native_any: spec.allow.native.iter().any(|g| g == "*"),
             heap_max: (limits.heap_mb as usize).saturating_mul(1024 * 1024),
             clock_base: Cell::new(clock_base),
             clock: Cell::new(clock_base),
@@ -195,9 +371,15 @@ impl Job {
             resolve_ms: Cell::new(0.0),
             resolve_count: Cell::new(0),
             read_ms: Cell::new(0.0),
+            load_ms: Cell::new(0.0),
             ansi_clock: Cell::new(0.0),
             isolate: Cell::new(std::ptr::null_mut()),
+            net: NetState::new(),
         })
+    }
+
+    pub fn net_live(&self) -> u64 {
+        self.net.live()
     }
 
     // ---- clock -----------------------------------------------------------
@@ -261,6 +443,15 @@ impl Job {
         let allowed: Vec<String> = match kind {
             "fs" => self.allow_fs.iter().map(|p| p.display().to_string()).collect(),
             "net" => self.allow_net.clone(),
+            "run" => self.allow_run.clone(),
+            "native" => {
+                let mut v: Vec<String> =
+                    self.allow_native.iter().map(|p| p.display().to_string()).collect();
+                if self.allow_native_any {
+                    v.insert(0, "*".to_string());
+                }
+                v
+            }
             _ => self.allow_env.clone(),
         };
         if allowed.is_empty() {
@@ -286,6 +477,20 @@ impl Job {
             None => false,
         }
     }
+    /// A native addon is granted by path: `*`, or a file, or a folder holding
+    /// it. The comparison is on the real path, so a grant for a directory
+    /// covers the addons inside it and nothing a link points at outside.
+    pub fn allow_native(&self, p: &Path) -> bool {
+        if self.allow_native_any {
+            return true;
+        }
+        let Some(rp) = real_path(p) else {
+            return false;
+        };
+        self.allow_native
+            .iter()
+            .any(|a| rp == *a || rp.starts_with(a))
+    }
     pub fn resolve_path(&self, s: &str) -> PathBuf {
         let p = PathBuf::from(s);
         let p = if p.is_absolute() { p } else { self.cwd.join(p) };
@@ -293,6 +498,23 @@ impl Job {
     }
     pub fn allow_host(&self, host: &str) -> bool {
         self.allow_net.iter().any(|g| g == host)
+    }
+    /// A grant names a program, not a path: `node`, `git`, or `*`. The base
+    /// name is compared without its extension, so `--allow-run=node` covers
+    /// node.exe on Windows, and case folds there because the filesystem does.
+    pub fn allow_run(&self, exe: &str) -> bool {
+        let base = Path::new(exe)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| exe.to_string());
+        self.allow_run.iter().any(|g| {
+            g == "*"
+                || if cfg!(windows) {
+                    g.eq_ignore_ascii_case(&base)
+                } else {
+                    g == &base
+                }
+        })
     }
     pub fn allow_env_key(&self, k: &str) -> bool {
         // "*" is the grant a test runner asks for: a project's own tests read
@@ -394,6 +616,29 @@ pub fn file_url(p: &Path) -> String {
 #[cfg(not(windows))]
 pub fn file_url(p: &Path) -> String {
     format!("file://{}", p.display())
+}
+
+/// `real_path` for a grant root, memoised for the process.
+///
+/// A `test` run is one job per file and every job canonicalises the same cwd
+/// and the same granted roots; on Windows that is a handful of stat calls each
+/// time, and it was 1 ms of every floor-corpus file's ~5 ms. Only successes are
+/// cached, and only roots — a path an operation is about to open still gets
+/// resolved fresh, so the link-swap check keeps its meaning.
+fn cached_real(p: &Path) -> Option<PathBuf> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(m) = cache.lock() {
+        if let Some(hit) = m.get(p) {
+            return Some(hit.clone());
+        }
+    }
+    let real = real_path(p)?;
+    if let Ok(mut m) = cache.lock() {
+        m.insert(p.to_path_buf(), real.clone());
+    }
+    Some(real)
 }
 
 /// The real path of `p`, with symlinks and junctions resolved. When `p` does
@@ -629,6 +874,11 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
     GUARD.with(|g| *g.borrow_mut() = None);
     {
         let j = unsafe { &*jp };
+        // Every socket this job opened is closed here, after the loop has
+        // stopped draining: a job that ends with a server still listening must
+        // not leave a thread (or a bound port) behind for the next job.
+        j.net.close_all();
+        crate::native::kill_children();
         j.pending.borrow_mut().clear();
         j.modules.borrow_mut().clear();
     }

@@ -1,9 +1,14 @@
 //! The `globalThis.__aetox` native bridge. Every function here enforces the
 //! job's permissions; nothing reaches the OS before a grant is checked.
 
-use crate::host::{job, js_str, real_path, throw_code, Job};
+use crate::host::{
+    job, js_str, real_path, throw_code, Job, NetState, SockCmd, SockEntry,
+};
+use crate::tls;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc};
 
 fn arg(scope: &v8::PinScope, a: &v8::FunctionCallbackArguments, i: i32) -> String {
     js_str(scope, a.get(i))
@@ -334,6 +339,9 @@ fn cb_write_file(
 ) {
     let j = job();
     let Some((disp, real)) = fs_path(scope, &a) else { return };
+    // Any write can move what a specifier resolves to, so the resolve cache's
+    // generation advances before the write happens, not after it.
+    crate::loader::fs_changed();
     let data = raw_bytes(scope, a.get(1));
     let mut f = match std::fs::OpenOptions::new()
         .write(true)
@@ -373,6 +381,7 @@ fn cb_append_file(
 ) {
     let j = job();
     let Some((disp, real)) = fs_path(scope, &a) else { return };
+    crate::loader::fs_changed();
     let data = raw_bytes(scope, a.get(1));
     let r = std::fs::OpenOptions::new()
         .append(true)
@@ -471,6 +480,7 @@ fn cb_mkdir(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let Some((p, _)) = fs_path(scope, &a) else { return };
+    crate::loader::fs_changed();
     let recursive = js_str(scope, a.get(1)) == "true";
     let r = if recursive {
         std::fs::create_dir_all(&p)
@@ -488,6 +498,7 @@ fn cb_rm(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let Some((p, _)) = fs_path(scope, &a) else { return };
+    crate::loader::fs_changed();
     let recursive = js_str(scope, a.get(1)) == "true";
     let force = js_str(scope, a.get(2)) == "true";
     let r = if p.is_dir() {
@@ -512,6 +523,7 @@ fn cb_rename(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let Some((from, _)) = fs_path(scope, &a) else { return };
+    crate::loader::fs_changed();
     let j = job();
     let to = j.resolve_path(&arg(scope, &a, 1));
     if !j.allow_path(&to) {
@@ -579,11 +591,11 @@ fn cb_fetch(
         throw_code(scope, &msg, &msg);
         return;
     }
-    if scheme != "http" {
+    if scheme != "http" && scheme != "https" {
         throw_code(
             scope,
             "error",
-            &format!("AetoxUnsupported: the fetch grant for {} only covers http", host),
+            &format!("AetoxUnsupported: fetch speaks http and https, not {}", scheme),
         );
         return;
     }
@@ -608,7 +620,8 @@ fn cb_fetch(
         throw_code(scope, &msg, &msg);
         return;
     };
-    match http_request(&method, &addr, &hostport, &path, &headers_json, &body) {
+    let tls_name = if scheme == "https" { Some(host.as_str()) } else { None };
+    match http_request(&method, &addr, tls_name, &hostport, &path, &headers_json, &body) {
         Ok(out) => {
             rv.set(v8::String::new(scope, &out).unwrap().into());
         }
@@ -659,16 +672,27 @@ fn split_url(u: &str) -> Option<(String, String, String, String)> {
 fn http_request(
     method: &str,
     addr: &SocketAddr,
+    tls_name: Option<&str>,
     hostport: &str,
     path: &str,
     headers_json: &str,
     body: &str,
 ) -> Result<String, String> {
-    let mut stream = TcpStream::connect_timeout(addr, std::time::Duration::from_secs(10))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-        .ok();
+    // Thirty seconds, not ten: a model endpoint answers when it answers, and a
+    // fetch that gives up at ten is the one failure nobody can retry into.
+    let mut stream: Box<dyn tls::Conn> = if let Some(server_name) = tls_name {
+        let s = tls::connect_addr(*addr, server_name, tls::default_client())?;
+        let _ = s
+            .sock
+            .set_read_timeout(Some(std::time::Duration::from_secs(30)));
+        Box::new(s)
+    } else {
+        let s = TcpStream::connect_timeout(addr, std::time::Duration::from_secs(10))
+            .map_err(|e| e.to_string())?;
+        s.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .ok();
+        Box::new(s)
+    };
     let headers: serde_json::Value =
         serde_json::from_str(headers_json).unwrap_or(serde_json::Value::Null);
     let mut req = format!("{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n", method, path, hostport);
@@ -775,6 +799,851 @@ fn b64(bytes: &[u8]) -> String {
     out
 }
 
+// ---- sockets -------------------------------------------------------------
+//
+// Every function here only touches the socket thread's queue or one channel;
+// none of them waits for IO, so the isolate thread never blocks on a peer.
+// Errors are events, not exceptions: Node's contract is that a failed connect
+// is an 'error' event on the socket, and the JS layer above re-emits it.
+
+fn net_addr(scope: &v8::PinScope, a: &v8::FunctionCallbackArguments) -> (String, u16) {
+    let host = arg(scope, a, 0);
+    let port = js_str(scope, a.get(1)).parse::<u16>().unwrap_or(0);
+    (host, port)
+}
+
+/// The writer half: one thread per socket draining the command channel. It
+/// owns a duplicate handle, so a blocked `write_all` (peer not reading) parks
+/// this thread and not the event loop.
+fn spawn_writer(mut s: TcpStream, rx: mpsc::Receiver<SockCmd>) {
+    std::thread::spawn(move || {
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                SockCmd::Data(d) => {
+                    if s.write_all(&d).is_err() {
+                        break;
+                    }
+                }
+                SockCmd::End => {
+                    let _ = s.shutdown(std::net::Shutdown::Write);
+                }
+                SockCmd::Close => {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// The reader half. EOF is 'end' then 'close'; a read error is 'error' then
+/// 'close'. The live count is decremented in exactly one place per socket —
+/// here, for every socket that got this far — so it cannot drift.
+fn spawn_reader(st: Arc<NetState>, id: u32, mut s: TcpStream) {
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => st.push(id, "data", buf[..n].to_vec()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    st.push(id, "error", format!("read {}: {}", e.kind(), e).into_bytes());
+                    break;
+                }
+            }
+        }
+        st.push(id, "end", Vec::new());
+        st.push(id, "close", Vec::new());
+        st.forget(id);
+        st.closed();
+    });
+}
+
+/// Hands a connected stream to the two threads. `rx` was created with the
+/// socket, so anything written before the connect finished is already in it
+/// and the writer drains it first. Fails only when the duplicate handle cannot
+/// be made.
+fn wire(
+    st: &Arc<NetState>,
+    id: u32,
+    s: TcpStream,
+    rx: mpsc::Receiver<SockCmd>,
+) -> Result<(), String> {
+    let w = s.try_clone().map_err(|e| e.to_string())?;
+    let _ = w.set_nodelay(true);
+    spawn_writer(w, rx);
+    spawn_reader(st.clone(), id, s);
+    Ok(())
+}
+
+/// `netConnect(host, port)` — returns the id at once; open/error arrive later.
+fn cb_net_connect(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let st = j.net.clone();
+    let (host, port) = net_addr(scope, &a);
+    let id = st.new_id();
+    rv.set(v8::Number::new(scope, id as f64).into());
+    let hostport = format!("{}:{}", host, port);
+    if !j.allow_host(&host) {
+        // The same sentence `fetch` produces for the same refusal.
+        let msg = j.denied("net", &hostport);
+        st.push(id, "error", msg.into_bytes());
+        st.push(id, "close", Vec::new());
+        return;
+    }
+    let entry = SockEntry::new();
+    let (tx, rx) = mpsc::channel::<SockCmd>();
+    entry.set_tx(tx);
+    st.register(id, entry.clone());
+    st.opened();
+    let st2 = st.clone();
+    std::thread::spawn(move || {
+        let mut rx = Some(rx);
+        let stream = match TcpStream::connect((host.as_str(), port)) {
+            Ok(s) => s,
+            Err(e) => {
+                st2.push(
+                    id,
+                    "error",
+                    format!("connect {} {}: {}", e.kind(), hostport, e).into_bytes(),
+                );
+                st2.push(id, "close", Vec::new());
+                st2.forget(id);
+                st2.closed();
+                return;
+            }
+        };
+        let peer = stream
+            .peer_addr()
+            .map(|p| p.to_string())
+            .unwrap_or_else(|_| hostport.clone());
+        // A destroy that landed while the connect was in flight: honour it.
+        if entry.stop.load(Ordering::SeqCst) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        let rx = rx.take().expect("receiver taken once");
+        match wire(&st2, id, stream, rx) {
+            Ok(_) => st2.push(id, "open", peer.into_bytes()),
+            Err(e) => {
+                st2.push(id, "error", format!("connect {} failed: {}", hostport, e).into_bytes());
+                st2.push(id, "close", Vec::new());
+                st2.forget(id);
+                st2.closed();
+            }
+        }
+    });
+}
+
+// ---- TLS sockets ---------------------------------------------------------
+//
+// Same queue, same event names, same thread-per-socket rule as the plain
+// sockets above: the only difference is that the bytes travel through rustls,
+// and that 'open' is pushed after the handshake instead of after the TCP
+// connect. The JS side turns that one event into 'secureConnect'.
+
+/// What `tls.connect` passes down: a CA bundle override and the switch that
+/// turns verification off. Both are Node options and neither leaves this file.
+#[derive(serde::Deserialize)]
+struct TlsOpts {
+    #[serde(default)]
+    ca: String,
+    #[serde(rename = "rejectUnauthorized", default = "yes")]
+    reject_unauthorized: bool,
+}
+
+impl Default for TlsOpts {
+    fn default() -> Self {
+        TlsOpts {
+            ca: String::new(),
+            reject_unauthorized: true,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// One thread owns the rustls state: it drains the write queue without
+/// blocking, reads with a 20 ms timeout, and pushes decrypted bytes onto the
+/// same queue the plain sockets use. The read timeout is what lets a write in
+/// from the JS side while the peer is silent — the cost is a wake-up every
+/// 20 ms per open TLS socket, which is why the plain path keeps its two threads.
+fn tls_pump<S: tls::TlsIo>(
+    st: Arc<NetState>,
+    id: u32,
+    entry: Arc<SockEntry>,
+    mut s: S,
+    rx: mpsc::Receiver<SockCmd>,
+) {
+    s.set_read_timeout(std::time::Duration::from_millis(20));
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if entry.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let mut closed = false;
+        loop {
+            match rx.try_recv() {
+                Ok(SockCmd::Data(d)) => {
+                    if s.write_all(&d).and_then(|_| s.flush()).is_err() {
+                        closed = true;
+                        break;
+                    }
+                }
+                Ok(SockCmd::End) => {
+                    s.send_close_notify();
+                    let _ = s.flush();
+                }
+                Ok(SockCmd::Close) => {
+                    closed = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                // The JS side forgot this id (job end): keep reading so the
+                // peer still sees a clean close, and stop waiting on commands.
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        if closed {
+            break;
+        }
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                st.push(id, "data", buf[..n].to_vec());
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => {
+                st.push(id, "error", format!("read {}: {}", e.kind(), e).into_bytes());
+                break;
+            }
+        }
+        match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok(SockCmd::Data(d)) => {
+                if s.write_all(&d).and_then(|_| s.flush()).is_err() {
+                    break;
+                }
+            }
+            Ok(SockCmd::End) => {
+                s.send_close_notify();
+                let _ = s.flush();
+            }
+            Ok(SockCmd::Close) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+    }
+    st.push(id, "end", Vec::new());
+    st.push(id, "close", Vec::new());
+    st.forget(id);
+    st.closed();
+}
+
+/// `netConnectTls(host, port, servername, optsJson)` — the same contract as
+/// `netConnect`, with 'open' meaning the handshake finished and the chain was
+/// accepted.
+fn cb_net_connect_tls(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let st = j.net.clone();
+    let (host, mut port) = net_addr(scope, &a);
+    if port == 0 {
+        port = 443;
+    }
+    let mut server_name = js_str(scope, a.get(2));
+    if server_name.is_empty() {
+        server_name = host.clone();
+    }
+    let opts: TlsOpts = serde_json::from_str(&js_str(scope, a.get(3))).unwrap_or_default();
+    let id = st.new_id();
+    rv.set(v8::Number::new(scope, id as f64).into());
+    let hostport = format!("{}:{}", host, port);
+    if !j.allow_host(&host) {
+        let msg = j.denied("net", &hostport);
+        st.push(id, "error", msg.into_bytes());
+        st.push(id, "close", Vec::new());
+        return;
+    }
+    let cfg = if opts.ca.is_empty() && opts.reject_unauthorized {
+        Ok(tls::default_client())
+    } else {
+        tls::build_client(&opts.ca, opts.reject_unauthorized)
+    };
+    let cfg = match cfg {
+        Ok(c) => c,
+        Err(e) => {
+            st.push(id, "error", e.into_bytes());
+            st.push(id, "close", Vec::new());
+            return;
+        }
+    };
+    let entry = SockEntry::new();
+    let (tx, rx) = mpsc::channel::<SockCmd>();
+    entry.set_tx(tx);
+    st.register(id, entry.clone());
+    st.opened();
+    let st2 = st.clone();
+    std::thread::spawn(move || match tls::connect(&host, port, &server_name, cfg) {
+        Ok(c) => {
+            if entry.stop.load(Ordering::SeqCst) {
+                let _ = c.stream.sock.shutdown(std::net::Shutdown::Both);
+            }
+            st2.push(id, "open", c.peer.into_bytes());
+            tls_pump(st2, id, entry, c.stream, rx);
+        }
+        Err(e) => {
+            st2.push(id, "error", e.into_bytes());
+            st2.push(id, "close", Vec::new());
+            st2.forget(id);
+            st2.closed();
+        }
+    });
+}
+
+/// `netListenTls(host, port, certPem, keyPem)` — a listener whose accepted
+/// sockets finished their handshake before 'connection' is pushed, so the JS
+/// side wraps a socket that already speaks TLS.
+fn cb_net_listen_tls(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let st = j.net.clone();
+    let (host, port) = net_addr(scope, &a);
+    let cert = js_str(scope, a.get(2));
+    let key = js_str(scope, a.get(3));
+    let id = st.new_id();
+    rv.set(v8::Number::new(scope, id as f64).into());
+    let hostport = format!("{}:{}", host, port);
+    if !j.allow_host(&host) {
+        let msg = j.denied("net", &hostport);
+        st.push(id, "error", msg.into_bytes());
+        st.push(id, "close", Vec::new());
+        return;
+    }
+    let cfg = match tls::build_server(&cert, &key) {
+        Ok(c) => c,
+        Err(e) => {
+            st.push(id, "error", e.into_bytes());
+            st.push(id, "close", Vec::new());
+            return;
+        }
+    };
+    let listener = match std::net::TcpListener::bind((host.as_str(), port)) {
+        Ok(l) => l,
+        Err(e) => {
+            st.push(
+                id,
+                "error",
+                format!("listen {} {}: {}", e.kind(), hostport, e).into_bytes(),
+            );
+            st.push(id, "close", Vec::new());
+            return;
+        }
+    };
+    let actual = listener.local_addr().map(|x| x.port()).unwrap_or(port);
+    let _ = listener.set_nonblocking(true);
+    let entry = SockEntry::new();
+    st.register(id, entry.clone());
+    st.opened();
+    let st2 = st.clone();
+    std::thread::spawn(move || {
+        st2.push(id, "listen", actual.to_string().into_bytes());
+        loop {
+            if entry.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            match listener.accept() {
+                Ok((sock, peer)) => {
+                    let _ = sock.set_nonblocking(false);
+                    let peer_s = peer.to_string();
+                    let sid = st2.new_id();
+                    let se = SockEntry::new();
+                    let (stx, srx) = mpsc::channel::<SockCmd>();
+                    se.set_tx(stx);
+                    st2.register(sid, se.clone());
+                    st2.opened();
+                    // The handshake runs on its own thread: a client that
+                    // stalls mid-handshake must not stop the listener.
+                    let cfg2 = cfg.clone();
+                    let st3 = st2.clone();
+                    std::thread::spawn(move || match tls::accept(sock, cfg2) {
+                        Ok(s) => {
+                            st3.push(
+                                id,
+                                "connection",
+                                format!("{}|{}", sid, peer_s).into_bytes(),
+                            );
+                            st3.push(sid, "open", peer_s.into_bytes());
+                            tls_pump(st3, sid, se, s, srx);
+                        }
+                        Err(e) => {
+                            // Node calls this 'tlsClientError': the server
+                            // keeps accepting, and the message names the reason.
+                            st3.push(id, "tls-error", e.into_bytes());
+                            st3.push(sid, "close", Vec::new());
+                            st3.forget(sid);
+                            st3.closed();
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => st2.wait(2),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    st2.push(id, "error", format!("accept {}: {}", e.kind(), e).into_bytes());
+                    break;
+                }
+            }
+        }
+        st2.push(id, "close", Vec::new());
+        st2.forget(id);
+        st2.closed();
+    });
+}
+
+/// `netWrite(id, latin1)` — bytes are queued for the socket's writer thread.
+fn cb_net_write(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = js_str(scope, a.get(0)).parse::<u32>().unwrap_or(0);
+    let data = raw_bytes(scope, a.get(1));
+    if let Some(e) = job().net.get(id) {
+        e.send(SockCmd::Data(data));
+    }
+}
+
+fn cb_net_end(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = js_str(scope, a.get(0)).parse::<u32>().unwrap_or(0);
+    if let Some(e) = job().net.get(id) {
+        e.send(SockCmd::End);
+    }
+}
+
+fn cb_net_destroy(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = js_str(scope, a.get(0)).parse::<u32>().unwrap_or(0);
+    if let Some(e) = job().net.get(id) {
+        e.stop.store(true, Ordering::SeqCst);
+        // Close, not just shutdown: the writer thread drops its handle and the
+        // reader wakes on EOF, so 'close' still comes through the queue.
+        e.send(SockCmd::Close);
+    }
+}
+
+/// `netClose(id)` — stops an accepting listener. Idempotent.
+fn cb_net_close(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = js_str(scope, a.get(0)).parse::<u32>().unwrap_or(0);
+    let st = job().net.clone();
+    if let Some(e) = st.get(id) {
+        e.stop.store(true, Ordering::SeqCst);
+        st.cv.notify_all();
+    }
+}
+
+/// `netListen(host, port)` — bind and accept. The 'listen' event carries the
+/// port the OS actually assigned, which is the whole point of asking for 0.
+fn cb_net_listen(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let st = j.net.clone();
+    let (host, port) = net_addr(scope, &a);
+    let id = st.new_id();
+    rv.set(v8::Number::new(scope, id as f64).into());
+    let hostport = format!("{}:{}", host, port);
+    if !j.allow_host(&host) {
+        let msg = j.denied("net", &hostport);
+        st.push(id, "error", msg.into_bytes());
+        st.push(id, "close", Vec::new());
+        return;
+    }
+    let listener = match std::net::TcpListener::bind((host.as_str(), port)) {
+        Ok(l) => l,
+        Err(e) => {
+            st.push(
+                id,
+                "error",
+                format!("listen {} {}: {}", e.kind(), hostport, e).into_bytes(),
+            );
+            st.push(id, "close", Vec::new());
+            return;
+        }
+    };
+    let actual = listener.local_addr().map(|x| x.port()).unwrap_or(port);
+    // A non-blocking listener plus a 2 ms wait is what lets `netClose` stop an
+    // accept loop without a dummy connection: there is no portable way to
+    // interrupt a blocking accept from another thread in std.
+    let _ = listener.set_nonblocking(true);
+    let entry = SockEntry::new();
+    st.register(id, entry.clone());
+    st.opened();
+    let st2 = st.clone();
+    std::thread::spawn(move || {
+        st2.push(id, "listen", actual.to_string().into_bytes());
+        loop {
+            if entry.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            match listener.accept() {
+                Ok((sock, peer)) => {
+                    let _ = sock.set_nonblocking(false);
+                    let peer_s = peer.to_string();
+                    let sid = st2.new_id();
+                    let se = SockEntry::new();
+                    let (stx, srx) = mpsc::channel::<SockCmd>();
+                    se.set_tx(stx);
+                    st2.register(sid, se.clone());
+                    st2.opened();
+                    match wire(&st2, sid, sock, srx) {
+                        Ok(_) => {
+                            // 'connection' first: the JS side registers the new
+                            // socket object when it sees this, and only then can
+                            // the 'open' that follows find it. The peer travels
+                            // with it so `remoteAddress` is already right when
+                            // the connection handler runs, as it is in Node.
+                            st2.push(
+                                id,
+                                "connection",
+                                format!("{}|{}", sid, peer_s).into_bytes(),
+                            );
+                            st2.push(sid, "open", peer_s.into_bytes());
+                        }
+                        Err(e) => {
+                            st2.push(sid, "error", e.into_bytes());
+                            st2.push(sid, "close", Vec::new());
+                            st2.forget(sid);
+                            st2.closed();
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => st2.wait(2),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    st2.push(id, "error", format!("accept {}: {}", e.kind(), e).into_bytes());
+                    break;
+                }
+            }
+        }
+        st2.push(id, "close", Vec::new());
+        st2.forget(id);
+        st2.closed();
+    });
+}
+
+/// `netLookup(host)` — a blocking resolver on its own thread, answering on the
+/// same queue as the sockets. Counted as live so the loop waits for it.
+fn cb_net_lookup(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let st = job().net.clone();
+    let host = arg(scope, &a, 0);
+    let id = st.new_id();
+    rv.set(v8::Number::new(scope, id as f64).into());
+    st.opened();
+    std::thread::spawn(move || {
+        let out = lookup_text(&host);
+        st.push(id, "lookup", out.into_bytes());
+        st.closed();
+    });
+}
+
+/// `netLookupSync(host)` — the same answer, without the thread. `dns.lookupSync`
+/// is a real Node API and the "localhost" case must not round-trip a thread.
+fn cb_net_lookup_sync(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let host = arg(scope, &a, 0);
+    let out = lookup_text(&host);
+    rv.set(v8::String::new(scope, &out).unwrap().into());
+}
+
+/// "4|1.2.3.4", "6|::1" or "E|the error". `|` cannot appear in either half.
+fn lookup_text(host: &str) -> String {
+    match (host, 0u16).to_socket_addrs() {
+        Ok(mut it) => match it.next() {
+            Some(sa) => format!("{}|{}", if sa.is_ipv4() { 4 } else { 6 }, sa.ip()),
+            None => "E|ENOTFOUND no addresses".to_string(),
+        },
+        Err(e) => format!("E|{} {}", e.kind(), e),
+    }
+}
+
+// ---- child processes -----------------------------------------------------
+//
+// A child is socket-shaped here: an id, a queue entry, and events that arrive
+// through the same pump the sockets use. The grant is checked once, at spawn,
+// against the program's base name. stdin rides the writer channel every socket
+// already has, so `netWrite` is the write path and only spawn and kill are new.
+
+type ChildSlot = Arc<std::sync::Mutex<std::process::Child>>;
+
+fn child_table() -> &'static std::sync::Mutex<std::collections::HashMap<u32, ChildSlot>> {
+    static T: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u32, ChildSlot>>,
+    > = std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Job end: a child that outlived the job would keep writing into a queue
+/// nobody drains, and on Windows it would keep the console alive with it.
+pub fn kill_children() {
+    let procs: Vec<ChildSlot> = match child_table().lock() {
+        Ok(mut m) => m.drain().map(|(_, c)| c).collect(),
+        Err(_) => Vec::new(),
+    };
+    for c in procs {
+        if let Ok(mut child) = c.lock() {
+            let _ = child.kill();
+        }
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+struct ChildOpts {
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    env: Option<Vec<(String, String)>>,
+}
+
+fn latin1(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| *b as char).collect()
+}
+
+fn child_command(exe: &str, args: &[String], opts: &ChildOpts) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args);
+    if let Some(d) = opts.cwd.as_deref() {
+        if !d.is_empty() {
+            cmd.current_dir(d);
+        }
+    }
+    if let Some(env) = opts.env.as_ref() {
+        cmd.env_clear();
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+    }
+    cmd
+}
+
+fn child_reader<R: Read + Send + 'static>(
+    st: Arc<NetState>,
+    id: u32,
+    kind: &'static str,
+    mut r: R,
+    open: Arc<std::sync::atomic::AtomicU32>,
+) {
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => st.push(id, kind, buf[..n].to_vec()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        open.fetch_sub(1, Ordering::SeqCst);
+    });
+}
+
+/// `spawnProcess(exe, argsJson, optsJson)` — returns the id at once. 'spawn'
+/// carries the pid; 'stdout'/'stderr' carry bytes; 'exit' carries the code and
+/// 'close' follows once both pipes have drained, which is Node's order.
+fn cb_spawn(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let st = j.net.clone();
+    let exe = arg(scope, &a, 0);
+    let args: Vec<String> = serde_json::from_str(&js_str(scope, a.get(1))).unwrap_or_default();
+    let opts: ChildOpts = serde_json::from_str(&js_str(scope, a.get(2))).unwrap_or_default();
+    let id = st.new_id();
+    rv.set(v8::Number::new(scope, id as f64).into());
+    if !j.allow_run(&exe) {
+        let msg = j.denied("run", &exe);
+        st.push(id, "error", msg.into_bytes());
+        st.push(id, "close", Vec::new());
+        return;
+    }
+    let mut cmd = child_command(&exe, &args, &opts);
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let tag = if e.kind() == std::io::ErrorKind::NotFound {
+                "ENOENT: "
+            } else {
+                ""
+            };
+            st.push(id, "error", format!("spawn {}{}: {}", tag, exe, e).into_bytes());
+            st.push(id, "close", Vec::new());
+            return;
+        }
+    };
+    let pid = child.id();
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let entry = SockEntry::new();
+    let (tx, rx) = mpsc::channel::<SockCmd>();
+    entry.set_tx(tx);
+    st.register(id, entry);
+    st.opened();
+    st.push(id, "spawn", pid.to_string().into_bytes());
+    let slot: ChildSlot = Arc::new(std::sync::Mutex::new(child));
+    if let Ok(mut m) = child_table().lock() {
+        m.insert(id, slot.clone());
+    }
+    if let Some(mut sin) = stdin {
+        std::thread::spawn(move || {
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    SockCmd::Data(d) => {
+                        if sin.write_all(&d).is_err() {
+                            break;
+                        }
+                    }
+                    // 'end' closes the pipe, which is the child's EOF.
+                    _ => break,
+                }
+            }
+        });
+    }
+    let open = Arc::new(std::sync::atomic::AtomicU32::new(2));
+    if let Some(o) = stdout {
+        child_reader(st.clone(), id, "stdout", o, open.clone());
+    } else {
+        open.fetch_sub(1, Ordering::SeqCst);
+    }
+    if let Some(e) = stderr {
+        child_reader(st.clone(), id, "stderr", e, open.clone());
+    } else {
+        open.fetch_sub(1, Ordering::SeqCst);
+    }
+    let st2 = st.clone();
+    std::thread::spawn(move || {
+        let mut code: Option<i32> = None;
+        loop {
+            // try_wait, not wait: the mutex is shared with kill(), and holding
+            // it across a blocking wait would make a kill wait for the exit it
+            // is trying to cause.
+            let done = match slot.lock() {
+                Ok(mut c) => match c.try_wait() {
+                    Ok(Some(status)) => {
+                        code = status.code();
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(_) => true,
+                },
+                Err(_) => true,
+            };
+            if done {
+                break;
+            }
+            st2.wait(10);
+        }
+        if let Ok(mut m) = child_table().lock() {
+            m.remove(&id);
+        }
+        st2.push(id, "exit", code.unwrap_or(-1).to_string().into_bytes());
+        while open.load(Ordering::SeqCst) > 0 {
+            st2.wait(2);
+        }
+        st2.push(id, "close", Vec::new());
+        st2.forget(id);
+        st2.closed();
+    });
+}
+
+/// `killProcess(id)` — SIGTERM's Windows stand-in is the same call.
+fn cb_child_kill(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = js_str(scope, a.get(0)).parse::<u32>().unwrap_or(0);
+    let slot = child_table()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&id).cloned());
+    if let Some(c) = slot {
+        if let Ok(mut child) = c.lock() {
+            let _ = child.kill();
+        }
+    }
+}
+
+/// `spawnProcessSync(exe, argsJson, optsJson)` — the blocking form, for the
+/// callers that cannot wait for an event. Output crosses as latin1, one byte
+/// per character, the same convention every other binary path uses.
+fn cb_spawn_sync(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let exe = arg(scope, &a, 0);
+    let args: Vec<String> = serde_json::from_str(&js_str(scope, a.get(1))).unwrap_or_default();
+    let opts: ChildOpts = serde_json::from_str(&js_str(scope, a.get(2))).unwrap_or_default();
+    let out = if !j.allow_run(&exe) {
+        serde_json::json!({"denied": j.denied("run", &exe)})
+    } else {
+        let mut cmd = child_command(&exe, &args, &opts);
+        match cmd.output() {
+            Ok(o) => serde_json::json!({
+                "status": o.status.code(),
+                "stdout": latin1(&o.stdout),
+                "stderr": latin1(&o.stderr),
+            }),
+            Err(e) => serde_json::json!({
+                "error": format!("spawn {}: {}", exe, e),
+                "code": if e.kind() == std::io::ErrorKind::NotFound { "ENOENT" } else { "EIO" },
+            }),
+        }
+    };
+    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+}
+
 // ---- install -------------------------------------------------------------
 
 macro_rules! put {
@@ -816,8 +1685,55 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "timerAdd", cb_timer_add);
     put!(scope, obj, "timerClear", cb_timer_clear);
     put!(scope, obj, "fetch", cb_fetch);
+    put!(scope, obj, "osInfo", cb_os_info);
+    put!(scope, obj, "netConnect", cb_net_connect);
+    put!(scope, obj, "netConnectTls", cb_net_connect_tls);
+    put!(scope, obj, "netListenTls", cb_net_listen_tls);
+    put!(scope, obj, "spawnProcess", cb_spawn);
+    put!(scope, obj, "spawnProcessSync", cb_spawn_sync);
+    put!(scope, obj, "killProcess", cb_child_kill);
+    put!(scope, obj, "netWrite", cb_net_write);
+    put!(scope, obj, "netEnd", cb_net_end);
+    put!(scope, obj, "netDestroy", cb_net_destroy);
+    put!(scope, obj, "netListen", cb_net_listen);
+    put!(scope, obj, "netClose", cb_net_close);
+    put!(scope, obj, "netLookup", cb_net_lookup);
+    put!(scope, obj, "netLookupSync", cb_net_lookup_sync);
+    put!(scope, obj, "makeRequire", cb_make_require);
     put!(scope, obj, "cjsExports", crate::module::cb_cjs_exports);
     let _ = global.set(scope, v8::String::new(scope, "__aetox").unwrap().into(), obj.into());
+}
+
+/// The machine facts `os` reports, as one JSON object: a single crossing for a
+/// module whose methods are read once and cached by the prelude.
+fn cb_os_info(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let text = crate::osinfo::info().to_string();
+    if let Some(s) = v8::String::new(scope, &text) {
+        rv.set(s.into());
+    }
+}
+
+/// `module.createRequire(dir)` — the CJS `require` the loader already builds
+/// for a wrapped file, handed to JavaScript with that directory as its base.
+fn cb_make_require(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let dir = a.get(0).to_rust_string_lossy(scope);
+    let Some(s) = v8::String::new(scope, &dir) else {
+        return;
+    };
+    if let Some(f) = v8::Function::builder(crate::module::cb_cjs_require)
+        .data(s.into())
+        .build(scope)
+    {
+        rv.set(f.into());
+    }
 }
 
 #[allow(dead_code)]

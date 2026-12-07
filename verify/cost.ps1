@@ -73,12 +73,15 @@ function Read-Timing([string]$Path) {
   $jobs = @()
   $cur = $null
   foreach ($line in (Get-Content -LiteralPath $Path)) {
-    if ($line -match '^timing modules\s+([0-9.]+) ms compile,\s+([0-9.]+) ms read,\s+([0-9.]+) ms resolve over (\d+) modules') {
+    if ($line -match '^timing modules\s+([0-9.]+) ms compile,\s+([0-9.]+) ms read,\s+([0-9.]+) ms resolve,\s+([0-9.]+) ms load over (\d+) modules \(cache (\d+) hits, (\d+) misses\)') {
       if ($null -ne $cur) {
         $cur['compile'] = [double]$Matches[1]
         $cur['read'] = [double]$Matches[2]
         $cur['resolve'] = [double]$Matches[3]
-        $cur['modules'] = [int]$Matches[4]
+        $cur['loadone'] = [double]$Matches[4]
+        $cur['modules'] = [int]$Matches[5]
+        $cur['hits'] = [int]$Matches[6]
+        $cur['misses'] = [int]$Matches[7]
       }
       continue
     }

@@ -390,7 +390,7 @@ f15_one() { # $1=file $2=the API its message must name $3=the code a UI branches
 }
 f15_one worker.mjs "node:worker_threads" "unimplemented:node:worker_threads"
 f15_one require-worker.cjs "node:worker_threads" "unimplemented:node:worker_threads"
-f15_one missing-export.mjs "copyFileSync" "unimplemented:export:node:fs#copyFileSync"
+f15_one missing-export.mjs "openAsBlob" "unimplemented:export:node:fs#openAsBlob"
 if [ -z "$f15_bad" ]; then
   record F15 PASS "named API + Node alternative:$f15_seen"
 else
@@ -510,7 +510,18 @@ done
 if [ -z "$f21_url" ]; then
   record F21 FAIL "the dev server printed no address: $(tail -1 "$TMP/f21.err" | cut -c1-200)"
 else
-  f21_code=$(timeout 30 curl -s -o "$TMP/f21.html" -w '%{http_code}' "$f21_url/")
+  # The listener is bound before the address is printed, but a freshly started
+  # server under a loaded machine still loses the odd connection; one attempt
+  # turned that into a red line twice. The line asserts the page *is* served,
+  # so it retries, and keeps curl's own exit code for the failure message.
+  f21_code=""
+  f21_rc=0
+  for _ in $(seq 1 20); do
+    f21_code=$(timeout 30 curl -s -o "$TMP/f21.html" -w '%{http_code}' "$f21_url/")
+    f21_rc=$?
+    [ "$f21_code" = 200 ] && break
+    sleep 1
+  done
   f21_st1=$(timeout 30 curl -s "$f21_url/__aetox/status")
   sleep 1
   touch fixtures/bundle/svelte/src/App.svelte
@@ -527,11 +538,34 @@ else
   if [ "$f21_code" = 200 ] && [ "$f21_reload" -ge 1 ] && [ "$f21_st1" != "$f21_st2" ]; then
     record F21 PASS "page $f21_code with the reload client; rebuilt after a touch ($f21_st2)"
   else
-    record F21 FAIL "page $f21_code, reload client $f21_reload, status '$f21_st1' -> '$f21_st2'"
+    record F21 FAIL "page $f21_code (curl exit $f21_rc), reload client $f21_reload, status '$f21_st1' -> '$f21_st2'"
   fi
 fi
 kill "$f21_pid" 2>/dev/null
 wait "$f21_pid" 2>/dev/null
+
+# ---- F22: the node: modules a package graph asks for first ----------------
+# The same file runs on node and on the runtime, and the lines they print must
+# match byte for byte. ESM and CJS, because a package that has not been ported
+# still says require('events'). extract_text.py is the only reader of the
+# host's JSON lines; a shell regex would lose the escaped quotes in them.
+f22_bad=""
+f22_seen=0
+for f22_file in fixtures/nodecompat/surface.mjs fixtures/nodecompat/surface.cjs; do
+  f22_base=$(basename "$f22_file")
+  timeout 120 "$NODE" "$f22_file" >"$TMP/f22-node-$f22_base.txt" 2>&1 || f22_bad="$f22_bad node:$f22_base"
+  timeout 120 "$AETOX" run --allow-fs="$ROOT" "$f22_file" >"$TMP/f22-rt-$f22_base.jsonl" 2>&1 || f22_bad="$f22_bad aetox:$f22_base"
+  python3 "$ROOT/verify/extract_text.py" "$TMP/f22-rt-$f22_base.jsonl" >"$TMP/f22-rt-$f22_base.txt"
+  if ! cmp -s "$TMP/f22-node-$f22_base.txt" "$TMP/f22-rt-$f22_base.txt"; then
+    f22_bad="$f22_bad differs:$f22_base"
+  fi
+  f22_seen=$((f22_seen + $(wc -l <"$TMP/f22-rt-$f22_base.txt")))
+done
+if [ -z "$f22_bad" ]; then
+  record F22 PASS "$f22_seen lines identical to node across events/stream/util/os/async_hooks/module (ESM and CJS)"
+else
+  record F22 FAIL "$f22_bad"
+fi
 
 summary
 [ "$WAVE_A_FAIL" -eq 0 ]

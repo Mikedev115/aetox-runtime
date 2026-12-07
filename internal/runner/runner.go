@@ -37,6 +37,8 @@ type Options struct {
 	AllowFS       []string
 	AllowNet      []string
 	AllowEnv      []string
+	AllowRun      []string
+	AllowNative   []string
 	Workers       int
 	Stdout        io.Writer
 	Stderr        io.Writer
@@ -229,6 +231,8 @@ func (r *Runner) spec(id int, entry string, argv []string) protocol.Job {
 			FS:  nonNil(r.opts.AllowFS),
 			Net: nonNil(r.opts.AllowNet),
 			Env: nonNil(r.opts.AllowEnv),
+			Run:    nonNil(r.opts.AllowRun),
+			Native: nonNil(r.opts.AllowNative),
 		},
 		Limits: protocol.Limits{
 			HeapMB:    int(r.opts.HeapMB),
