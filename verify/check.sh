@@ -32,7 +32,7 @@ WAVE_B=0
 
 record() { # $1=Fn $2=PASS|FAIL $3=detail
   case "$1" in
-    F13 | F18) WAVE_B=1 ;;
+    F13 | F18 | F19 | F20) WAVE_B=1 ;;
     *) ;;
   esac
   if [ "$2" = PASS ]; then
@@ -44,7 +44,7 @@ record() { # $1=Fn $2=PASS|FAIL $3=detail
     printf 'FAIL %s %s\n' "$1" "$3"
     printf '%s %s %s\n' "$1" "$3" >>"$LOG"
     case "$1" in
-      F13 | F18) ;;
+      F13 | F18 | F19 | F20) ;;
       *) WAVE_A_FAIL=$((WAVE_A_FAIL + 1)) ;;
     esac
   fi
@@ -97,7 +97,9 @@ f1() {
   local why=""
   ( cd rust && PATH="$ROOT/.tools/clippy/bin:$PATH" timeout 300 cargo clippy --release -- -D warnings ) \
     >"$TMP/f1-clippy.log" 2>&1 || why="$why clippy-exit!=0"
-  ( cd rust && timeout 300 cargo build --release ) >"$TMP/f1-rust.log" 2>&1 || why="$why cargo-build-exit!=0"
+  # The V8 link alone passed 300 s on this machine once clippy had invalidated
+  # the fingerprint; the line asserts a clean build, not a fast one.
+  ( cd rust && timeout 1200 cargo build --release ) >"$TMP/f1-rust.log" 2>&1 || why="$why cargo-build-exit!=0"
   timeout 300 go build ./... >"$TMP/f1-go.log" 2>&1 || why="$why go-build-exit!=0"
   timeout 300 go vet ./... >"$TMP/f1-vet.log" 2>&1 || why="$why go-vet-exit!=0"
   if grep -qE '^warning(:|\[)' "$TMP/f1-clippy.log" "$TMP/f1-rust.log" 2>/dev/null; then
@@ -453,6 +455,83 @@ case "$f18_rc" in
   3) record F18 FAIL "not run: $(tail -1 "$TMP/f18.out")" ;;
   *) record F18 FAIL "exit $f18_rc: $(tail -1 "$TMP/f18.out") (log $TMP/f18.out)" ;;
 esac
+
+# ------------------------------------------------------------------ F19
+# A DOM test runs in a real browser page (docs/adr/0003): the fixture mounts a
+# svelte component, clicks it and reads the DOM back through the shim. There is
+# no faked document here — without a browser the line is red, with the reason.
+if [ -n "${AETOX_SKIP_BROWSER:-}" ]; then
+  record F19 FAIL "skipped by AETOX_SKIP_BROWSER, so no DOM assertion ran"
+else
+  timeout 300 "$AETOX" test --dom=always fixtures/dom/ >"$TMP/f19.out" 2>&1
+  f19_rc=$?
+  if [ "$f19_rc" -eq 0 ]; then
+    record F19 PASS "$(grep -oE '"browser":"[^"]*"' "$TMP/f19.out" | head -1 | cut -d'"' -f4) ran the dom fixture green"
+  else
+    record F19 FAIL "exit $f19_rc: $(tail -1 "$TMP/f19.out" | cut -c1-200)"
+  fi
+fi
+
+# ------------------------------------------------------------------ F20
+# The same path on real files: three harness tests the runtime already answers
+# (one needs node:fs, one a component tree) run in Edge. The harness frontend is
+# not part of this repository, so a machine without it records that as the
+# reason it did not run — the same rule as F18.
+if [ -z "${AETOX_HARNESS:-}" ]; then
+  record F20 FAIL "not run: AETOX_HARNESS is not set (the harness frontend lives outside this repository)"
+else
+  ( cd "$AETOX_HARNESS" && timeout 900 "$AETOX" test --dom=always --timeout=25s \
+      src/test/aboutYou.test.ts src/test/busySignal.test.ts src/test/chatStatsVisibility.test.ts ) \
+      >"$TMP/f20.out" 2>&1
+  f20_rc=$?
+  f20_pass=$(grep -c '"ok":true' "$TMP/f20.out" || true)
+  if [ "$f20_rc" -eq 0 ] && [ "$f20_pass" = 3 ]; then
+    record F20 PASS "3/3 harness tests in $(grep -oE '"browser":"[^"]*"' "$TMP/f20.out" | head -1 | cut -d'"' -f4)"
+  else
+    record F20 FAIL "exit $f20_rc, $f20_pass/3 passed: $(grep -oE '"message":"[^"]{0,120}' "$TMP/f20.out" | head -1)"
+  fi
+fi
+
+# ------------------------------------------------------------------ F21
+# The dev server serves the built page and rebuilds when a source file moves.
+# A server that answers a page but never rebuilds looks exactly like a working
+# one until the second edit, so the rebuild is what this line asserts.
+"$AETOX" dev --store="$ROOT" fixtures/bundle/svelte >"$TMP/f21.out" 2>"$TMP/f21.err" &
+f21_pid=$!
+# The server prints its address only after the first build, and that build
+# resolves the svelte store over 9p: 19.8 s on the run of 12:23, 40 s on the
+# run of 15:52. The wait is 120 s; what the line asserts is unchanged.
+f21_url=""
+for _ in $(seq 1 240); do
+  f21_url=$(grep -oE '"url":"[^"]+"' "$TMP/f21.out" 2>/dev/null | head -1 | cut -d'"' -f4)
+  [ -n "$f21_url" ] && break
+  sleep 0.5
+done
+if [ -z "$f21_url" ]; then
+  record F21 FAIL "the dev server printed no address: $(tail -1 "$TMP/f21.err" | cut -c1-200)"
+else
+  f21_code=$(timeout 30 curl -s -o "$TMP/f21.html" -w '%{http_code}' "$f21_url/")
+  f21_st1=$(timeout 30 curl -s "$f21_url/__aetox/status")
+  sleep 1
+  touch fixtures/bundle/svelte/src/App.svelte
+  # The rebuild is what this line waits for, and on this mount a build takes
+  # tens of seconds; a fixed short sleep would report the first build as the
+  # second one.
+  f21_st2=$f21_st1
+  for _ in $(seq 1 120); do
+    f21_st2=$(timeout 30 curl -s "$f21_url/__aetox/status")
+    [ "$f21_st2" != "$f21_st1" ] && break
+    sleep 1
+  done
+  f21_reload=$(grep -c '__aetox/reload' "$TMP/f21.html" || true)
+  if [ "$f21_code" = 200 ] && [ "$f21_reload" -ge 1 ] && [ "$f21_st1" != "$f21_st2" ]; then
+    record F21 PASS "page $f21_code with the reload client; rebuilt after a touch ($f21_st2)"
+  else
+    record F21 FAIL "page $f21_code, reload client $f21_reload, status '$f21_st1' -> '$f21_st2'"
+  fi
+fi
+kill "$f21_pid" 2>/dev/null
+wait "$f21_pid" 2>/dev/null
 
 summary
 [ "$WAVE_A_FAIL" -eq 0 ]
