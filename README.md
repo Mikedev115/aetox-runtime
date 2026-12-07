@@ -14,7 +14,7 @@
   <img alt="protocol v0" src="https://img.shields.io/badge/protocol-v0-4cc4f7?style=flat-square&labelColor=16212b">
   <img alt="CLI Go" src="https://img.shields.io/badge/CLI-Go-00ADD8?style=flat-square&labelColor=16212b">
   <img alt="host Rust + V8" src="https://img.shields.io/badge/host-Rust%20%2B%20V8-b7410e?style=flat-square&labelColor=16212b">
-  <img alt="license MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-4cc4f7?style=flat-square&labelColor=16212b">
+  <img alt="license MIT" src="https://img.shields.io/badge/license-MIT-4cc4f7?style=flat-square&labelColor=16212b">
 </p>
 
 <p align="center">
@@ -146,4 +146,6 @@ pays for type stripping; ours strips in the same pass as the load.
 
 ## Licence
 
-MIT OR Apache-2.0, at your option.
+MIT — see [LICENSE](LICENSE), which also carries the terms of the libraries
+this runtime links into its binaries (V8 under BSD 3-Clause, rusty_v8, esbuild,
+`golang.org/x/sys`), in the same shape Bun and Node use.
