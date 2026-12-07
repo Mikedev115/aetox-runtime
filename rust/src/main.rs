@@ -21,6 +21,20 @@ enum Cmd {
 }
 
 fn main() {
+    // --print-module <name> prints the source the host answers for a bare
+    // specifier and exits before V8 is set up: the browser test page serves the
+    // same shim the host does, and there is one copy of it in this binary.
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.len() == 3 && argv[1] == "--print-module" {
+        let src = module::builtin_source(&argv[2]);
+        if src.is_empty() {
+            eprintln!("aetox-rtd: no module named {:?}", argv[2]);
+            std::process::exit(2);
+        }
+        print!("{}", src);
+        return;
+    }
+
     let t_main = std::time::Instant::now();
     let platform = v8::new_default_platform(0, false).make_shared();
     v8::V8::initialize_platform(platform);

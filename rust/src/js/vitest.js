@@ -341,7 +341,11 @@ function asyncMatchers(thenable, negated, wantRejection) {
               return
             }
             if (err === null) throw new Error('expected the promise to reject, it resolved to ' + show(value))
-            return matchers(err, false)[name](...args)
+            // .rejects.toThrow(msg) asks about the rejection reason, not about a
+            // function: toThrow's own contract is "this call throws", so the
+            // reason is handed to it as a call that does exactly that.
+            const target = name === 'toThrow' || name === 'toThrowError' ? () => { throw err } : err
+            return matchers(target, false)[name](...args)
           }
           if (err !== null) throw err
           return matchers(value, negated)[name](...args)
@@ -474,6 +478,44 @@ function useRealTimers() {
 // file, and this registry is where the answer lands.
 const mockRegistry = new Map()
 
+// stubGlobal puts a global in place and unstubAllGlobals puts it back. "It was
+// not there at all" is remembered as well as its value: code that asks
+// `name in globalThis` sees a different world from code that reads undefined.
+const stubs = new Map()
+function unstub() {
+  for (const [name, was] of stubs) {
+    if (was.had) globalThis[name] = was.was
+    else delete globalThis[name]
+  }
+  stubs.clear()
+}
+
+// poll is waitFor and waitUntil: the callback is retried until the wait's own
+// timeout runs out. Under fake timers the clock is moved by hand, because
+// waiting on a timer that only the test can advance would hang that test.
+async function poll(fn, opts, untilTruthy) {
+  const timeout = (opts && opts.timeout) || 1000
+  const interval = (opts && opts.interval) || 50
+  const deadline = Date.now() + timeout
+  let last = null
+  for (;;) {
+    try {
+      const v = await fn()
+      if (!untilTruthy || v) return v
+      last = new Error('waitUntil: the callback kept returning a falsy value')
+    } catch (e) {
+      last = e
+    }
+    if (Date.now() >= deadline) throw last
+    if (clock) {
+      advanceTimers(interval)
+      await Promise.resolve()
+    } else {
+      await new Promise((r) => setTimeout(r, interval))
+    }
+  }
+}
+
 const vi = {
   fn: (impl) => makeSpy(impl),
   spyOn,
@@ -493,6 +535,24 @@ const vi = {
   advanceTimersByTime: advanceTimers,
   runOnlyPendingTimers: () => advanceTimers(0),
   useRealTimers,
+  stubGlobal: (name, value) => {
+    if (!stubs.has(name)) stubs.set(name, { had: name in globalThis, was: globalThis[name] })
+    globalThis[name] = value
+    return vi
+  },
+  unstubGlobals: () => unstub(),
+  unstubAllGlobals: () => unstub(),
+  hoisted: (fn) => fn(),
+  waitFor: (fn, opts) => poll(fn, opts, false),
+  waitUntil: (fn, opts) => poll(fn, opts, true),
+  // A file's module graph is evaluated once and stays; re-running a module
+  // inside the file would keep the old state and make the next assertion a lie,
+  // so this names the limit instead of pretending to reset anything.
+  resetModules: () => {
+    throw new Error(
+      "vi.resetModules: this runtime evaluates a file's module graph once. Run the file on its own instead of re-importing a module inside it.",
+    )
+  },
 }
 
 // ---------------------------------------------------------------- running
@@ -511,9 +571,15 @@ function fullName(suite, testName) {
   return parts.join(' > ')
 }
 
+// The guard around one test must not be a fake timer. A test that calls
+// vi.useFakeTimers and then waits forever would freeze the very clock that is
+// meant to end it, and the run hangs with no name on it — captured here, at
+// load, so the swap cannot reach it.
+const realSetTimeout = globalThis.setTimeout
+
 function withTimeout(fn, ms) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('timed out after ' + ms + ' ms')), ms)
+    const timer = realSetTimeout(() => reject(new Error('timed out after ' + ms + ' ms')), ms)
     Promise.resolve()
       .then(fn)
       .then(
@@ -550,6 +616,11 @@ async function runSuite(suite, inherited, out) {
   for (const child of suite.children) await runSuite(child, before, out)
   for (const fn of suite.afterAll) await fn()
 }
+
+// A mocked module is built as CommonJS and reads vi from here: the factory a
+// test wrote runs inside that module, and a vi.mock factory is expected to be
+// able to call vi.fn().
+globalThis.__aetoxVi = { vi }
 
 globalThis.__aetoxVitest = {
   run: async () => {

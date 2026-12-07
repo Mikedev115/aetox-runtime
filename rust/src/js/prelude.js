@@ -645,6 +645,13 @@
     umask: function () {
       return 0o22;
     },
+    // Node defines this as undefined and browserify-era code tests it before
+    // choosing a shim; the guard around process would otherwise throw on it,
+    // which is how the TypeScript compiler stopped.
+    browser: undefined,
+    release: { name: 'node' },
+    title: 'aetox-rt',
+    features: {},
   };
   Object.defineProperty(processObj, 'exitCode', {
     get: function () {

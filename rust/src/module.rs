@@ -281,6 +281,25 @@ fn cb_cjs_require(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"));
+    // A CommonJS package requires a builtin by name ('fs', 'path', 'node:fs'),
+    // and that call has to land on the same object the ESM stub re-exports.
+    // The TypeScript compiler is the first real caller: its lib is CommonJS
+    // from top to bottom, and it starts with require('fs').
+    let bare = spec.trim_start_matches("node:");
+    if loader::BUILTINS.contains(&bare) && bare != "vitest" {
+        let global = scope.get_current_context().global(scope);
+        let key = v8::String::new(scope, "__aetoxBuiltins").expect("static key");
+        let builtins = global.get(scope, key.into());
+        if let Some(builtins) = builtins.and_then(|b| b.to_object(scope)) {
+            let name = v8::String::new(scope, bare).expect("builtin name");
+            if let Some(v) = builtins.get(scope, name.into()) {
+                if v.is_object() {
+                    rv.set(v);
+                    return;
+                }
+            }
+        }
+    }
     let Some(p) = loader::resolve_cjs(&spec, &from, &j.cwd, &j.store) else {
         // `require('node:worker_threads')` meets the same message the ESM path
         // gives, not "Cannot find module": the module is real, ours is missing.
@@ -405,7 +424,9 @@ fn load_one_checked<'s>(
     }
 }
 
-fn builtin_source(name: &str) -> &'static str {
+/// The source the host answers for a bare specifier. Public so the browser test
+/// page can serve the same `vitest` shim the host does, from one copy.
+pub fn builtin_source(name: &str) -> &'static str {
     match name {
         "fs" => "const m = globalThis.__aetoxBuiltins.fs;\nexport default m;\nexport const readFileSync = m.readFileSync;\nexport const writeFileSync = m.writeFileSync;\nexport const appendFileSync = m.appendFileSync;\nexport const existsSync = m.existsSync;\nexport const readdirSync = m.readdirSync;\nexport const statSync = m.statSync;\nexport const lstatSync = m.lstatSync;\nexport const mkdirSync = m.mkdirSync;\nexport const rmSync = m.rmSync;\nexport const unlinkSync = m.unlinkSync;\nexport const renameSync = m.renameSync;\nexport const realpathSync = m.realpathSync;\nexport const constants = m.constants;\n",
         "path" => "const m = globalThis.__aetoxBuiltins.path;\nexport default m;\nexport const join = m.join;\nexport const resolve = m.resolve;\nexport const dirname = m.dirname;\nexport const basename = m.basename;\nexport const extname = m.extname;\nexport const sep = m.sep;\nexport const delimiter = m.delimiter;\nexport const posix = m.posix;\nexport const normalize = m.normalize;\nexport const isAbsolute = m.isAbsolute;\nexport const relative = m.relative;\nexport const parse = m.parse;\n",

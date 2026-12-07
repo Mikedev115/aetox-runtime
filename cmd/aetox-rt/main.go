@@ -16,12 +16,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aetox/aetox-runtime/internal/browser"
 	"github.com/aetox/aetox-runtime/internal/bundle"
+	"github.com/aetox/aetox-runtime/internal/dev"
 	"github.com/aetox/aetox-runtime/internal/npmfetch"
 	"github.com/aetox/aetox-runtime/internal/protocol"
 	"github.com/aetox/aetox-runtime/internal/rtd"
 	"github.com/aetox/aetox-runtime/internal/runner"
 	"github.com/aetox/aetox-runtime/internal/tests"
+	"github.com/aetox/aetox-runtime/internal/tscheck"
 	"github.com/aetox/aetox-runtime/internal/units"
 )
 
@@ -44,6 +47,10 @@ func run(args []string) int {
 		return cmdTest(args[1:])
 	case "build":
 		return cmdBuild(args[1:])
+	case "dev":
+		return cmdDev(args[1:])
+	case "check":
+		return cmdCheck(args[1:])
 	case "fetch":
 		return cmdFetch(args[1:])
 	case "version", "--version", "-V":
@@ -87,11 +94,16 @@ func usage(w io.Writer) {
                 [--allow-env=NAME]... [--verbose] [--include=GLOB] <dir>...
   aetox-rt build [--out=dist] [--minify] <dir>
                 bundle every *.html at <dir> into <dir>/dist
+  aetox-rt check [--project=tsconfig.json] [--timeout=300s] <dir>
+                the project's own TypeScript compiler, run as a job
+  aetox-rt dev [--addr=127.0.0.1:0] [--out=<dir>/.aetox-rt/dev] <dir>
+                serve the project, rebuild on change, reload the page
   aetox-rt fetch [--lock=aetox.lock.json] [--refresh]
   aetox-rt version
 
-Without an allow flag nothing is granted. The host is found via $AETOX_RTD or
-target/release/aetox-rtd. stdout is JSON lines only; human output is stderr.
+Without an allow flag nothing is granted. The host is found via $AETOX_RTD, else
+beside aetox-rt, else in target/release. stdout is JSON lines only; human output
+is stderr.
 A bare --allow-net=HOST covers every port on that host; HOST:PORT covers one.
 A host name is refused when it resolves only to a loopback, private or
 link-local address unless the grant itself names such an address.
@@ -240,6 +252,7 @@ func cmdTest(args []string) int {
 	c.bind(fs)
 	verbose := fs.Bool("verbose", false, "also print the host's event lines")
 	include := fs.String("include", "", "only files whose name matches this glob, e.g. '*.test.ts'")
+	dom := fs.String("dom", "auto", "send a test that needs a DOM to a real browser: auto|always|never")
 	if err := fs.Parse(args); err != nil {
 		failf("test: %v", err)
 		return 2
@@ -321,10 +334,19 @@ func cmdTest(args []string) int {
 	// the plain path — run the file, read the exit.
 	var plain []string
 	isSuite := map[string]bool{}
+	isDOM := map[string]bool{}
 	for _, f := range files {
 		raw, rerr := os.ReadFile(f)
 		if rerr == nil && tests.HasVitestImport(raw) {
 			isSuite[f] = true
+			switch *dom {
+			case "always":
+				isDOM[f] = true
+			case "never":
+			default:
+				// auto: the import that asks for a document is the signal.
+				isDOM[f] = tests.NeedsDOM(raw)
+			}
 			continue
 		}
 		plain = append(plain, f)
@@ -337,36 +359,42 @@ func cmdTest(args []string) int {
 	results := make([]runner.TestResult, 0, len(files))
 	next := 0
 	var suite *tests.Suite
+	var domRunner *browser.Runner
+	var browserPath string
 	for _, f := range files {
 		if !isSuite[f] {
 			results = append(results, plainResults[next])
 			next++
 			continue
 		}
+		if isDOM[f] {
+			if domRunner == nil {
+				domRunner, err = browser.NewRunner(browser.Options{Root: cwd, Rtd: rtdPath})
+				if err != nil {
+					failf("test: %v", err)
+					return 2
+				}
+				browserPath = domRunner.Browser()
+			}
+			raw, berr := domRunner.RunFile(f)
+			var rep tests.Report
+			if berr == nil {
+				berr = json.Unmarshal(raw, &rep)
+			}
+			results = append(results, reportResult(f, rep, berr))
+			continue
+		}
 		if suite == nil {
 			suite = tests.NewSuite(rtdPath, cwd, c.timeout)
 		}
-		rep, err := suite.RunFile(f)
-		res := runner.TestResult{File: f}
-		switch {
-		case err != nil:
-			res.Code = "internal"
-			res.Internal = err.Error()
-		case rep.LoadError != "":
-			res.Code = "load"
-			res.Internal = rep.LoadError
-		case rep.Failed > 0:
-			res.Code = "tests"
-			if len(rep.Failures) > 0 {
-				res.Internal = rep.Failures[0].Name + ": " + rep.Failures[0].Message
-			}
-		default:
-			res.OK = true
-		}
-		results = append(results, res)
+		rep, serr := suite.RunFile(f)
+		results = append(results, reportResult(f, rep, serr))
 	}
 	if suite != nil {
 		suite.Close()
+	}
+	if domRunner != nil {
+		domRunner.Close()
 	}
 	wall := time.Since(start).Milliseconds()
 	hosts := rn.Hosts()
@@ -377,11 +405,11 @@ func cmdTest(args []string) int {
 	var passed, failed, timeouts, killed, internal int
 	for _, res := range results {
 		line := struct {
-			V      int           `json:"v"`
-			Ev     string        `json:"ev"`
-			File   string        `json:"file"`
-			OK     bool          `json:"ok"`
-			MS     int64         `json:"ms"`
+			V       int           `json:"v"`
+			Ev      string        `json:"ev"`
+			File    string        `json:"file"`
+			OK      bool          `json:"ok"`
+			MS      int64         `json:"ms"`
 			Code    string        `json:"code,omitempty"`
 			Reason  string        `json:"reason,omitempty"`
 			Message string        `json:"message,omitempty"`
@@ -431,6 +459,7 @@ func cmdTest(args []string) int {
 		MaxRSSMB   int64  `json:"max_rss_mb"`
 		RunnerPeak int64  `json:"runner_peak_rss_mb"`
 		Execution  string `json:"execution"`
+		Browser    string `json:"browser,omitempty"`
 		Runtime    string `json:"runtime"`
 	}{
 		V: protocolV, Ev: "report",
@@ -440,6 +469,7 @@ func cmdTest(args []string) int {
 		Workers: c.workers, Internal: internal, Kills: rn.Kills(),
 		MaxRSSMB: c.maxRSSMB, RunnerPeak: rn.SelfPeakRSSMB(),
 		Execution: executionMode(c.workers),
+		Browser:   browserPath,
 		Runtime:   runtimeTag(),
 	}
 	b, err := json.Marshal(rep)
@@ -457,6 +487,117 @@ func cmdTest(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// reportResult folds what a test file's report said into one result line: a
+// run that could not happen, a load that failed, the first test that failed, or
+// the pass — in that order, because only the first is the reason.
+func reportResult(file string, rep tests.Report, err error) runner.TestResult {
+	res := runner.TestResult{File: file}
+	switch {
+	case err != nil:
+		res.Code = "internal"
+		res.Internal = err.Error()
+	case rep.LoadError != "":
+		res.Code = "load"
+		res.Internal = rep.LoadError
+	case rep.Failed > 0:
+		res.Code = "tests"
+		if len(rep.Failures) > 0 {
+			res.Internal = rep.Failures[0].Name + ": " + rep.Failures[0].Message
+		}
+	default:
+		res.OK = true
+	}
+	return res
+}
+
+// cmdCheck runs the project's TypeScript compiler as a job and reports its
+// diagnostics. It exits 1 when the compiler found an error, 0 when it found
+// none, and 2 when the check could not run at all — the three answers a caller
+// waiting on a type check must be able to tell apart.
+func cmdCheck(args []string) int {
+	fs := newFlagSet("check")
+	project := fs.String("project", "tsconfig.json", "the tsconfig to compile")
+	timeout := fs.String("timeout", "300s", "how long the compiler may take")
+	if err := fs.Parse(args); err != nil {
+		failf("check: %v", err)
+		return 2
+	}
+	if fs.NArg() != 1 {
+		failf("check: want exactly one <dir>")
+		return 2
+	}
+	d, derr := units.Duration(*timeout)
+	if derr != nil {
+		failf("check: %v", derr)
+		return 2
+	}
+	rtdPath, err := rtd.Discover()
+	if err != nil {
+		failf("%v", err)
+		return 2
+	}
+	root := fs.Arg(0)
+	res, err := tscheck.Run(rtdPath, root, *project, d)
+	if err != nil {
+		failf("check: %v", err)
+		return 2
+	}
+	line, _ := json.Marshal(struct {
+		V       int      `json:"v"`
+		Ev      string   `json:"ev"`
+		OK      bool     `json:"ok"`
+		Errors  int      `json:"errors"`
+		Files   int      `json:"files"`
+		First   []string `json:"first,omitempty"`
+		Runtime string   `json:"runtime"`
+	}{protocolV, "check", res.Errors == 0, res.Errors, res.Files, res.First, runtimeTag()})
+	fmt.Fprintln(os.Stdout, string(line))
+	if res.Errors > 0 {
+		return 1
+	}
+	return 0
+}
+
+// cmdDev serves a project and keeps the build current. It prints the address as
+// one JSON line and then runs until it is killed: stdout stays JSON-only like
+// every other verb.
+func cmdDev(args []string) int {
+	fs := newFlagSet("dev")
+	addr := fs.String("addr", "127.0.0.1:0", "listen address")
+	out := fs.String("out", "", "where builds land (default <dir>/.aetox-rt/dev)")
+	store := fs.String("store", "", "project whose store holds svelte (default: the project)")
+	if err := fs.Parse(args); err != nil {
+		failf("dev: %v", err)
+		return 2
+	}
+	if fs.NArg() != 1 {
+		failf("dev: want exactly one <dir>")
+		return 2
+	}
+	rtdPath, _ := rtd.Discover()
+	s, err := dev.Start(dev.Options{
+		Root:  fs.Arg(0),
+		Out:   *out,
+		Rtd:   rtdPath,
+		Store: *store,
+		Addr:  *addr,
+		Log:   os.Stderr,
+	})
+	if err != nil {
+		failf("dev: %v", err)
+		return 1
+	}
+	line, _ := json.Marshal(struct {
+		V       int    `json:"v"`
+		Ev      string `json:"ev"`
+		URL     string `json:"url"`
+		Root    string `json:"root"`
+		Runtime string `json:"runtime"`
+	}{protocolV, "dev", s.URL(), fs.Arg(0), runtimeTag()})
+	fmt.Fprintln(os.Stdout, string(line))
+	select {}
 }
 
 func cmdFetch(args []string) int {
@@ -566,9 +707,9 @@ func cmdBuild(args []string) int {
 // ended the job.
 func protocolKilled(id int, reason string, ms int64) []byte {
 	l := struct {
-		V      int    `json:"v"`
-		Ev     string `json:"ev"`
-		ID     int    `json:"id"`
+		V       int    `json:"v"`
+		Ev      string `json:"ev"`
+		ID      int    `json:"id"`
 		Reason  string `json:"reason"`
 		MS      int64  `json:"ms"`
 		Runtime string `json:"runtime"`
