@@ -19,11 +19,12 @@ import (
 )
 
 // ErrNotBuilt is returned when no aetox-rtd binary can be found.
-var ErrNotBuilt = errors.New("aetox-rtd not built: run cargo build --release")
+var ErrNotBuilt = errors.New("aetox-rtd not found: put it beside aetox-rt, as the release archive does, or set AETOX_RTD to its path")
 
-// Discover finds the host binary: $AETOX_RTD when set, else
+// Discover finds the host binary: $AETOX_RTD when set, else the one beside
+// aetox-rt — the layout a release archive unpacks to — else
 // target/release/aetox-rtd walking up from the working directory and then from
-// this binary's directory.
+// this binary's directory, the layout a build tree has.
 func Discover() (string, error) {
 	if p := os.Getenv("AETOX_RTD"); p != "" {
 		st, err := os.Stat(p)
@@ -39,14 +40,42 @@ func Discover() (string, error) {
 	if wd, err := os.Getwd(); err == nil {
 		starts = append(starts, wd)
 	}
+	// The binary's own directory first: a release puts the two files side by
+	// side, and the directory the CLI was started from belongs to a project
+	// whose files this process must not pick up as its host.
+	exeDir := ""
 	if exe, err := os.Executable(); err == nil {
-		starts = append(starts, filepath.Dir(exe))
+		// A CLI reached through a symlink (~/bin/aetox-rt, /usr/local/bin) has
+		// its host beside the file it points at, not beside the link.
+		if real, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+			exe = real
+		}
+		exeDir = filepath.Dir(exe)
 	}
-	for _, dir := range starts {
+	search := make([]string, 0, 3)
+	if exeDir != "" {
+		search = append(search, exeDir)
+	}
+	search = append(search, starts...)
+	if p := discoverIn(search); p != "" {
+		return p, nil
+	}
+	return "", ErrNotBuilt
+}
+
+// discoverIn is Discover's search over the directories it is given: the host
+// beside each one, then target/release/<host> under it and each of its parents.
+func discoverIn(dirs []string) string {
+	for _, dir := range dirs {
+		if cand := filepath.Join(dir, hostBin); isFile(cand) {
+			return cand
+		}
+	}
+	for _, dir := range dirs {
 		for d := dir; ; {
 			cand := filepath.Join(d, "target", "release", hostBin)
-			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-				return cand, nil
+			if isFile(cand) {
+				return cand
 			}
 			parent := filepath.Dir(d)
 			if parent == d {
@@ -55,7 +84,12 @@ func Discover() (string, error) {
 			d = parent
 		}
 	}
-	return "", ErrNotBuilt
+	return ""
+}
+
+func isFile(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
 }
 
 // Msg is one parsed line from the host, with the raw bytes kept so the caller
