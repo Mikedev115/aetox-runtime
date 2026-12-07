@@ -42,10 +42,11 @@ func (r Report) OK() bool { return r.LoadError == "" && r.Failed == 0 }
 // gets a fresh isolate, so a global one file writes cannot reach the next.
 // Files run one at a time, which is what lets out belong to the current job.
 type Suite struct {
-	rn   *runner.Runner
-	root string
-	rtd  string
-	out  []string // the running job's "out" lines, reset before each file
+	rn    *runner.Runner
+	root  string
+	rtd   string
+	cache *bundle.SvelteCache
+	out   []string // the running job's "out" lines, reset before each file
 }
 
 // NewSuite starts a suite over root. A test reads its project's environment the
@@ -55,7 +56,10 @@ func NewSuite(rtdPath, root string, timeout time.Duration) *Suite {
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
-	s := &Suite{root: root, rtd: rtdPath}
+	// One component cache for the whole suite: every file imports the same app
+	// components, and compiling them once per file is what made a 40-file chunk
+	// run for half an hour.
+	s := &Suite{root: root, rtd: rtdPath, cache: bundle.NewSvelteCache(root, "", rtdPath)}
 	s.rn = runner.New(runner.Options{
 		RtdPath:  rtdPath,
 		Cwd:      root,
@@ -103,6 +107,7 @@ func (s *Suite) RunFile(file string) (Report, error) {
 		Root:  s.root,
 		Store: s.root,
 		Rtd:   s.rtd,
+		Cache: s.cache,
 	}, abs, filepath.Join(tmp, "bundle.mjs"))
 	if err != nil {
 		return Report{LoadError: err.Error()}, nil
@@ -139,6 +144,13 @@ func (s *Suite) RunFile(file string) (Report, error) {
 		}
 	}
 	return rep, nil
+}
+
+// NeedsDOM reports whether a file asks for @testing-library/svelte: that import
+// is the one thing that decides a test needs a real page, and it is what
+// --dom=auto reads.
+func NeedsDOM(src []byte) bool {
+	return strings.Contains(string(src), "@testing-library/svelte")
 }
 
 // HasVitestImport reports whether a file asks for the test API, which is the

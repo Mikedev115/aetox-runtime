@@ -29,6 +29,9 @@ type Options struct {
 	// Store is the project whose package store holds svelte. Empty means Root:
 	// a project carries its own store.
 	Store string
+	// Cache is the compiled-component cache one run shares across its builds.
+	// Nil means this build makes its own and throws it away.
+	Cache *SvelteCache
 }
 
 // Result is what the build wrote.
@@ -90,29 +93,32 @@ func Build(opt Options) (Result, error) {
 	if store == "" {
 		store = root
 	}
-	cache := &svelteCache{root: root, store: store, rtd: opt.Rtd, comps: map[string]SvelteOut{}}
+	cache := opt.Cache
+	if cache == nil {
+		cache = NewSvelteCache(root, store, opt.Rtd)
+	}
 	if err := cache.compileAll(); err != nil {
 		return Result{}, err
 	}
 	loaders := newLoaderPlugin(root, outdir, store, opt.Minify)
 
 	res := api.Build(api.BuildOptions{
-		AbsWorkingDir: root,
-		EntryPoints:   entryPoints,
-		Outdir:        outdir,
-		Bundle:        true,
-		Splitting:     true,
-		Format:        api.FormatESModule,
-		Platform:      api.PlatformBrowser,
-		Target:        api.ES2022,
-		MinifyWhitespace: opt.Minify,
+		AbsWorkingDir:     root,
+		EntryPoints:       entryPoints,
+		Outdir:            outdir,
+		Bundle:            true,
+		Splitting:         true,
+		Format:            api.FormatESModule,
+		Platform:          api.PlatformBrowser,
+		Target:            api.ES2022,
+		MinifyWhitespace:  opt.Minify,
 		MinifyIdentifiers: opt.Minify,
 		MinifySyntax:      opt.Minify,
-		EntryNames:    "assets/[name]-[hash]",
-		ChunkNames:    "assets/[name]-[hash]",
-		AssetNames:    "assets/[name]-[hash]",
-		PublicPath:    "/",
-		Loader:        assetLoaders,
+		EntryNames:        "assets/[name]-[hash]",
+		ChunkNames:        "assets/[name]-[hash]",
+		AssetNames:        "assets/[name]-[hash]",
+		PublicPath:        "/",
+		Loader:            assetLoaders,
 		Plugins: []api.Plugin{
 			loaders.barePlugin(),
 			globPlugin{}.plugin(),
@@ -124,7 +130,7 @@ func Build(opt Options) (Result, error) {
 		// what makes `svelte/internal/client` in compiled output findable
 		// without a node_modules of our own.
 		NodePaths: []string{filepath.Join(store, ".aetox-rt", "store", "node_modules")},
-		Define: bundleDefines,
+		Define:    bundleDefines,
 		// A package reached through a pnpm junction on Windows: resolving the
 		// link's target makes esbuild open the package directory as a file.
 		// Keeping the link is also what the page needs, since both paths are

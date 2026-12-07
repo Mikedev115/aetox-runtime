@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/evanw/esbuild/pkg/api"
 )
@@ -25,18 +26,58 @@ type svelteCache struct {
 	store string
 	rtd   string
 	comps map[string]SvelteOut
-	mu    sync.Mutex
+	// seen remembers when each component was compiled, so a dev rebuild redoes
+	// only what changed instead of compiling the project again.
+	seen map[string]time.Time
+	mu   sync.Mutex
+	// compile serialises the host jobs: esbuild asks for several components at
+	// once, and one host per component put eight 250 MB processes on the machine
+	// for a single test file.
+	compile sync.Mutex
+}
+
+// SvelteCache keeps compiled components for one run. A suite builds every test
+// file on its own, and without a cache shared across those builds each file
+// compiles the same components again.
+type SvelteCache = svelteCache
+
+// NewSvelteCache is the cache one run shares across its builds.
+func NewSvelteCache(root, store, rtd string) *SvelteCache {
+	// Absolute here, once: the transform job runs with the store as its cwd and
+	// takes a path to its script, so a relative root became
+	// ./<root>/<root>/.aetox-rt/... and the host could not find its own driver.
+	if abs, err := filepath.Abs(root); err == nil {
+		root = abs
+	}
+	if store == "" {
+		store = root
+	} else if abs, err := filepath.Abs(store); err == nil {
+		store = abs
+	}
+	return &svelteCache{root: root, store: store, rtd: rtd, comps: map[string]SvelteOut{}, seen: map[string]time.Time{}}
+}
+
+// get reads the cache under its own lock, the way put writes it.
+func (c *svelteCache) get(path string) (SvelteOut, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out, ok := c.comps[filepath.ToSlash(path)]
+	return out, ok
 }
 
 // compileOne compiles a component the pre-pass did not see — the entry build
 // starts from one file, so only what it imports is worth compiling.
 func (c *svelteCache) compileOne(path string) (SvelteOut, error) {
-	c.mu.Lock()
-	if out, ok := c.comps[filepath.ToSlash(path)]; ok {
-		c.mu.Unlock()
+	if out, ok := c.get(path); ok {
 		return out, nil
 	}
-	c.mu.Unlock()
+	c.compile.Lock()
+	defer c.compile.Unlock()
+	// The first lock may have been held by the goroutine that compiled this very
+	// component, so the answer is looked for again before the host is paid for.
+	if out, ok := c.get(path); ok {
+		return out, nil
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return SvelteOut{}, err
@@ -71,6 +112,12 @@ func (c *svelteCache) compileOne(path string) (SvelteOut, error) {
 func (c *svelteCache) put(o SvelteOut) {
 	c.mu.Lock()
 	c.comps[filepath.ToSlash(o.File)] = o
+	if info, err := os.Stat(o.File); err == nil {
+		if c.seen == nil {
+			c.seen = map[string]time.Time{}
+		}
+		c.seen[filepath.ToSlash(o.File)] = info.ModTime()
+	}
 	c.mu.Unlock()
 }
 
@@ -81,6 +128,7 @@ func (c *svelteCache) compileAll() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var files []string
+	stamps := map[string]time.Time{}
 	err := filepath.WalkDir(c.root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -100,12 +148,19 @@ func (c *svelteCache) compileAll() error {
 		}
 		switch {
 		case strings.EqualFold(filepath.Ext(name), ".svelte"):
-			files = append(files, p)
 		case isRuneModule(name):
 			// A rune module is a .js/.ts file ending in .svelte; the svelte
 			// compiler owns it, not esbuild.
-			files = append(files, p)
+		default:
+			return nil
 		}
+		if info, serr := d.Info(); serr == nil {
+			stamps[filepath.ToSlash(p)] = info.ModTime()
+			if _, done := c.comps[filepath.ToSlash(p)]; done && c.seen[filepath.ToSlash(p)].Equal(info.ModTime()) {
+				return nil // already compiled from this exact file
+			}
+		}
+		files = append(files, p)
 		return nil
 	})
 	if err != nil {
@@ -115,7 +170,12 @@ func (c *svelteCache) compileAll() error {
 	if len(files) > 0 && c.rtd == "" {
 		return fmt.Errorf("%d .svelte files need the aetox-rtd host, and none was found (set AETOX_RTD)", len(files))
 	}
-	c.comps = make(map[string]SvelteOut, len(files))
+	if c.comps == nil {
+		c.comps = make(map[string]SvelteOut, len(files))
+	}
+	if c.seen == nil {
+		c.seen = make(map[string]time.Time, len(files))
+	}
 
 	for i := 0; i < len(files); i += batchSize {
 		end := i + batchSize
@@ -131,8 +191,8 @@ func (c *svelteCache) compileAll() error {
 			if isRuneModule(filepath.Base(f)) {
 				// The whole file is TypeScript, no <script> block around it.
 				res := api.Transform(string(raw), api.TransformOptions{
-					Loader:     api.LoaderTS,
-					Target:     api.ES2022,
+					Loader:      api.LoaderTS,
+					Target:      api.ES2022,
 					TsconfigRaw: `{"compilerOptions":{"verbatimModuleSyntax":true}}`,
 				})
 				if len(res.Errors) > 0 {
@@ -158,6 +218,9 @@ func (c *svelteCache) compileAll() error {
 			// Keyed with forward slashes: the paths esbuild hands OnLoad carry
 			// them even on Windows, and a backslash key never matches.
 			c.comps[filepath.ToSlash(o.File)] = o
+			if t, ok := stamps[filepath.ToSlash(o.File)]; ok {
+				c.seen[filepath.ToSlash(o.File)] = t
+			}
 		}
 	}
 	return nil
