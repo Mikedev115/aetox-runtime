@@ -10,7 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="verify/check.sh"><img alt="verify F1–F13 PASS" src="https://img.shields.io/badge/verify-F1--F13%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
+  <a href="verify/check.sh"><img alt="verify F1–F17, F19–F21 PASS; F18 open" src="https://img.shields.io/badge/verify-F1--F17%20%C2%B7%20F19--F21%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
+  <a href="docs/reports/2026-12-07-f18-harness-svelte.md"><img alt="F18 284/285" src="https://img.shields.io/badge/F18-284%2F285-d29922?style=flat-square&labelColor=16212b"></a>
   <img alt="protocol v0" src="https://img.shields.io/badge/protocol-v0-4cc4f7?style=flat-square&labelColor=16212b">
   <img alt="CLI Go" src="https://img.shields.io/badge/CLI-Go-00ADD8?style=flat-square&labelColor=16212b">
   <img alt="host Rust + V8" src="https://img.shields.io/badge/host-Rust%20%2B%20V8-b7410e?style=flat-square&labelColor=16212b">
@@ -18,10 +19,11 @@
 </p>
 
 <p align="center">
-  <b>Status: Slice 1 runs — one job, witnessed.</b> <code>verify/check.sh</code> prints
-  <code>PASS</code> for <b>F1–F13</b> on WSL (Ubuntu 26.04, 16 cores, 7 GB, 6 Dec 2026), each
-  line with the number it saw: the 20-fixture svelte parity line included.<br>
-  Windows builds natively and passes <b>F2–F9, F11 and F13</b> (<code>verify/windows.ps1</code>, 6 Dec 2026).<br>
+  <b>Status: Slice 1 and its toolchain run — witnessed.</b> <code>verify/check.sh</code> passes
+  <b>F1–F12, F14–F17 and F21</b> on WSL (Ubuntu 26.04, 16 cores, 7 Dec 2026); the two DOM lines
+  <b>F19/F20</b> pass on Windows, where Edge is — <code>1/1</code> fixture, <code>3/3</code> harness tests.<br>
+  <b>F18 is open</b>: 284 of 285 harness components compile byte-identical to Node, and one
+  comment placement differs by 4 bytes (<code>docs/reports/2026-12-07-f18-harness-svelte.md</code>).<br>
   CLI <code>aetox-rt</code> · npm <code>aetox-runtime</code> · protocol v0 (<code>docs/RUN-01.md</code> §4)
 </p>
 
@@ -44,9 +46,39 @@
   `.aetox-rt/store/node_modules`, sha512 verified, idempotent. Proven with
   `magic-string` (F11) and the 19-package `svelte@5.60.2` tree (F13), including
   the CommonJS packages on the compiler's path (`aria-query`, `axobject-query`).
+- `aetox-rt build <dir>` — every `*.html` entry bundled with esbuild, Svelte and
+  the loaders the harness uses; each page boots in a real browser showing the
+  text it was built to produce (F14).
+- `aetox-rt dev <dir>` — serves that build, rebuilds on change and reloads the
+  page (F21). Full reload, not HMR.
+- `aetox-rt check <dir>` — the project's own TypeScript compiler, run as a job.
+- `aetox-rt test --dom=auto` — a file that imports `@testing-library/svelte`
+  runs inside a real headless browser page and its result comes back over CDP
+  (F19); three of the harness's own tests run there unchanged (F20).
 - The surface: `process`, `console`, `Buffer`, `fs`, `path`, `URL`/`url`,
   timers, `crypto`, `TextEncoder`/`TextDecoder`, `structuredClone`, `atob`/`btoa`,
   `fetch` behind the `net` grant. Anything outside it fails with a named error.
+
+## Download and run
+
+Every release carries one archive per platform, with the CLI and its host side by side:
+
+| platform | archive |
+|---|---|
+| Windows x64 | `aetox-rt-<version>-windows-x64.zip` |
+| Linux x64 | `aetox-rt-<version>-linux-x64.tar.gz` |
+| macOS Apple silicon | `aetox-rt-<version>-macos-arm64.tar.gz` |
+| macOS Intel | `aetox-rt-<version>-macos-x64.tar.gz` |
+
+Unpack it and run from that directory — no Node, no Rust toolchain, no install step:
+
+    ./aetox-rt run hello.ts
+    ./aetox-rt test --dom=auto .
+
+The CLI finds `aetox-rtd` beside itself, which is the archive's layout; a
+`target/release` build tree works too, and `AETOX_RTD=/path/to/aetox-rtd`
+overrides both. Each archive has a `.sha256` beside it on the release page. The
+npm name `aetox-runtime` is reserved and carries no binaries yet.
 
 ## Build and run
 
@@ -132,8 +164,14 @@ pays for type stripping; ours strips in the same pass as the load.
   the same watchdog, a different source; `verify/windows.ps1` runs F2–F9, F11
   and F13 there. F10 and F12 stay WSL lines, and `clippy` does not run on
   Windows yet.
-- No daemon, no bundler, no dev server, no affected-only runs
-  (`docs/RUN-01.md` §3).
+- No daemon and no affected-only runs (`docs/RUN-01.md` §3); `build`, `dev`
+  and `check` run one job at a time.
+- On macOS the RSS cap is not enforced: the sampler is a stub there
+  (`internal/rtd/sampler_other.go`), so `--max-rss` neither reports a peak nor
+  kills a job. Linux and Windows enforce it.
+- `--dom` needs a browser: Edge or Chrome on Windows, a PATH entry or an
+  `/Applications` bundle on macOS, Chromium/Chrome on Linux. A machine without
+  one gets a named failure, never a passing file.
 
 ## Layout
 
