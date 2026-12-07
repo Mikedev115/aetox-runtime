@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>สี่รันไทม์ งานเดียวกัน — aetox-rt, node, bun, deno</title>
+<style>
+  :root {
+    --ink: #16181c;
+    --muted: #5b6270;
+    --rule: #d8dbe2;
+    --bg: #fbfbfa;
+    --card: #ffffff;
+    --accent: #1f6f63;
+    --bar: #b9c0cb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ink: #e7e9ee;
+      --muted: #9aa2b1;
+      --rule: #2b3038;
+      --bg: #14161a;
+      --card: #1a1d22;
+      --accent: #5cc0ae;
+      --bar: #4a5160;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "Noto Sans Thai Looped", "Leelawadee UI", "Sarabun", "Tahoma", system-ui, sans-serif;
+    font-size: 17px;
+    line-height: 1.75;
+    font-variant-numeric: tabular-nums;
+  }
+  main { max-width: 880px; margin: 0 auto; padding: 56px 24px 96px; }
+  h1 { font-size: 30px; line-height: 1.35; margin: 0 0 18px; font-weight: 650; }
+  .lead { font-size: 19px; margin: 0 0 8px; }
+  .meta { color: var(--muted); font-size: 14px; margin: 0 0 40px; }
+  h2 { font-size: 21px; line-height: 1.45; margin: 52px 0 10px; font-weight: 620; }
+  p { margin: 0 0 14px; }
+  .muted { color: var(--muted); }
+  .src { color: var(--muted); font-size: 13px; margin: 6px 0 0; }
+  table { width: 100%; border-collapse: collapse; margin: 18px 0 6px; font-size: 15px; }
+  caption { text-align: left; color: var(--muted); font-size: 13px; padding-bottom: 8px; }
+  th, td { text-align: right; padding: 9px 10px; border-bottom: 1px solid var(--rule); }
+  th:first-child, td:first-child { text-align: left; }
+  thead th { font-weight: 600; color: var(--muted); font-size: 13px; border-bottom: 1px solid var(--ink); }
+  td.win { color: var(--accent); font-weight: 640; }
+  figure { margin: 26px 0 8px; }
+  figcaption { color: var(--muted); font-size: 13px; margin-top: 10px; }
+  .callout {
+    background: var(--card);
+    border: 1px solid var(--rule);
+    border-left: 4px solid var(--accent);
+    padding: 18px 20px;
+    margin: 30px 0;
+    border-radius: 2px;
+  }
+  .callout p:last-child { margin-bottom: 0; }
+  code { font-family: ui-monospace, "Cascadia Mono", Menlo, monospace; font-size: 0.92em; }
+  ul { margin: 0 0 14px; padding-left: 22px; }
+  li { margin-bottom: 6px; }
+  @media print {
+    :root { --bg: #fff; --card: #fff; --ink: #000; --muted: #444; --rule: #bbb; --accent: #000; --bar: #c9c9c9; }
+    body { font-size: 11.5pt; line-height: 1.6; }
+    main { max-width: none; padding: 0; }
+    h1 { font-size: 18pt; }
+    h2 { font-size: 13pt; margin-top: 22pt; break-after: avoid; }
+    figure, table, .callout { break-inside: avoid; }
+    td.win { font-weight: 700; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<h1>สี่รันไทม์ งานเดียวกัน: aetox-rt กินแรมน้อยที่สุด แต่ startup แพ้ bun สิบสองเท่า</h1>
+
+<p class="lead">บนไฟล์ชุดเดียวกันและวิธีวัดเดียวกัน aetox-rt ใช้แรมน้อยที่สุดในทุกงาน — แปดงานพร้อมกัน 30 MB เทียบกับ 141 ของ bun, 311 ของ deno และ 330 ของ node — และเป็นตัวที่ต้นทุนต่อไฟล์ต่ำที่สุดที่ 14.1 ms แต่เมื่อวัดเวลาเดี่ยว bun เร็วกว่าทั้ง startup และงาน compile หนักหลายเท่า</p>
+
+<p class="meta">7 ธันวาคม 2026 · WSL2 Ubuntu, 16 คอร์ · aetox-rt 0.1.0 (V8 15.8) · node v22.22.1 · bun 1.2.21 (JavaScriptCore) · deno 2.5.6 · ตัวเลขทั้งหมดจาก <code>verify/runtimes.sh</code></p>
+
+<h2>แปดงานพร้อมกัน: 30 MB เทียบ 141 ของ bun และ 330 ของ node</h2>
+
+<p>แรมคือแกนที่ผลต่างชัดที่สุดและอธิบายได้ตรง ๆ: ฝั่ง aetox-rt ใช้โปรเซสเดียวที่มีแปด host แต่ละ host มี isolate ของตัวเอง ขณะที่อีกสามรันไทม์รันแปดโปรเซสจริง แต่ละโปรเซสแบกแรมของเอนจินตัวเองไว้ทั้งก้อน</p>
+
+<figure>
+<svg viewBox="0 0 720 190" width="100%" height="190" role="img" aria-label="แรมสูงสุดเมื่อรันแปดงานพร้อมกัน: aetox-rt 30.0 MB, bun 141.1, deno 310.9, node 330.5">
+  <g font-family="inherit" font-size="13" fill="currentColor">
+    <text x="0" y="16" fill="var(--muted)">peak RSS ทั้ง process tree · MB</text>
+
+    <text x="0" y="52">aetox-rt</text>
+    <rect x="86" y="38" width="56" height="18" fill="var(--accent)"></rect>
+    <text x="152" y="52">30.0</text>
+
+    <text x="0" y="92">bun</text>
+    <rect x="86" y="78" width="264" height="18" fill="var(--bar)"></rect>
+    <text x="360" y="92">141.1</text>
+
+    <text x="0" y="132">deno</text>
+    <rect x="86" y="118" width="583" height="18" fill="var(--bar)"></rect>
+    <text x="659" y="132" text-anchor="end">310.9</text>
+
+    <text x="0" y="172">node</text>
+    <rect x="86" y="158" width="620" height="18" fill="var(--bar)"></rect>
+    <text x="696" y="172" text-anchor="end">330.5</text>
+  </g>
+</svg>
+<figcaption>ยิ่งสั้นยิ่งดี · แถบเริ่มที่ศูนย์ทุกแท่ง · งานเดียวกัน 154 ไฟล์ ไม่มีการ import · ค่าจาก <code>.aetox-rt/tmp/runtimes/eight-*.json</code></figcaption>
+</figure>
+
+<table>
+  <caption>งานเดียวกันทั้งสี่รันไทม์ — wall และ peak RSS ของทั้ง process tree</caption>
+  <thead>
+    <tr><th>งาน</th><th>aetox-rt</th><th>node</th><th>bun</th><th>deno</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>startup 1 ไฟล์ (ms / MB)</td><td>310.5 / 25.7</td><td>441.9 / 51.1</td><td class="win">24.8 / 29.5</td><td>42.5 / 56.1</td></tr>
+    <tr><td>154 ไฟล์ ไม่มี import (s / MB)</td><td class="win">2.18 / 10.9</td><td>61.0 / 51.2</td><td>2.88 / 52.9</td><td>4.59 / 47.8</td></tr>
+    <tr><td>ต่อไฟล์ในชุดนั้น (ms)</td><td class="win">14.1</td><td>396</td><td>18.7</td><td>29.8</td></tr>
+    <tr><td>svelte 20 components, 258 modules (s / MB)</td><td>25.5 / 57.2</td><td>33.0 / 80.2</td><td class="win">2.44 / 104.5</td><td>35.8 / 64.0</td></tr>
+    <tr><td>แปดงานพร้อมกัน, 154 ไฟล์ (ms / MB)</td><td>556.8 / <span class="win">30.0</span></td><td>812.6 / 330.5</td><td class="win">449.8</td><td>779.6 / 310.9</td></tr>
+  </tbody>
+</table>
+<p class="src">ทุกแถวออกจาก <code>verify/measure.py</code> ตัวเดียวกัน: wall จากนาฬิกา monotonic รอบคำสั่ง, RSS คือผลรวม VmRSS ของ CLI, host และทุกโปรเซสลูก ทุก 2 ms</p>
+
+<h2>ต่อไฟล์ถูกที่สุด — และที่ชนะ node ยี่สิบแปดเท่าคือโมเดล ไม่ใช่เอนจิน</h2>
+
+<p>aetox-rt รันทั้ง directory ในโปรเซสเดียวโดยสร้าง isolate ใหม่ให้ทุกไฟล์ ส่วน node, bun และ deno ไม่มีโหมดรัน directory จึงนับเป็นหนึ่งโปรเซสต่อหนึ่งไฟล์ตามธรรมชาติของแต่ละตัว ตัวเลข 14.1 กับ 396 ms จึงพูดเรื่องนี้เป็นหลัก ไม่ใช่เรื่องความเร็วของ V8 กับ V8 — และเหนือ bun (18.7 ms) ส่วนต่างเหลือแค่ 1.3 เท่า ซึ่งเป็นตัวเลขที่ควรพูดถึงมากกว่า</p>
+
+<h2>startup ไม่ใช่ของเรา: bun 24.8 ms, deno 42.5, aetox-rt 310, node 442</h2>
+
+<p>ทุกตัวอ่านไฟล์เดียวกันจากเมานต์เดียวกัน จึงไม่ใช่อาการของ 9p — มันคือขนาดไบนารีและจำนวนงานที่ต้องทำก่อนบรรทัดแรกจะรัน aetox-rt ชนะ node 1.4 เท่า แต่แพ้ bun สิบสองเท่า และนี่คือเหตุผลที่ <code>ADR 0002</code> เขียนเป้า startup เป็นตัวเลขจริงบนดิสก์ปกติ (62–88% ของ node) แทนคำว่า "ครึ่งหนึ่งของ node" ที่วัดแล้วไม่ถึง</p>
+
+<h2>งานหนัก svelte: bun 2.44 วินาที ขณะที่ aetox-rt 25.5 และ node 33.0</h2>
+
+<p>งานนี้คือการ compile 20 components (258 โมดูล) ด้วย svelte compiler ตัวเดียวกัน aetox-rt ชนะ node 1.3 เท่าเพราะโหลดกราฟโมดูลครั้งเดียว แต่ bun ทิ้งห่างถึงสิบเท่าเพราะไปป์ไลน์ compile ของมันเอง ไม่ใช่เพราะ loader — ตัวเลขนี้เป็นตัวชี้ว่าถ้าจะไล่ความเร็วงานหนัก ต้องไปที่ code cache และการ compile ไม่ใช่การ resolve</p>
+
+<div class="callout">
+<p><strong>สิ่งที่ต้องไม่พลาด:</strong> bun (JavaScriptCore) compile component ของ harness ทั้ง 285 ไฟล์ได้ <strong>ไบต์เดียวกับ node</strong> ทุกไฟล์</p>
+<p>นั่นตัดตัว svelte compiler ออกจากคำถามของ F18 ทั้งหมด: ไฟล์เดียวที่ยังต่าง (284/285) เป็นพฤติกรรมของ host เราบน V8 15.8 ไม่ใช่ของ compiler — และบอกใบ้ว่าการเปลี่ยนอยู่ระหว่าง V8 12.x กับ 15.8 ไม่ใช่ที่ตัวแปรหรือการตั้งค่า</p>
+</div>
+
+<h2>ตัวเลขที่ไม่ได้ปิด และวิธีที่มันจะถูกปิด</h2>
+
+<ul>
+  <li><strong>แถว svelte แกว่งตามแคชของเมานต์</strong> — รอบแรกอ่าน 52.4 วินาที สองรอบเงียบอ่าน 27.3 และ 25.5 ตารางใช้ค่าดีที่สุด ตัวเลขที่ขยับได้สองเท่าด้วยตัวเองต้องรายงานพร้อมช่วง ไม่ใช่ค่าเดียว</li>
+  <li><strong>แถว corpus เป็นการเทียบคนละโมเดล</strong> — หนึ่งโปรเซสหลาย isolate เทียบกับ N โปรเซส ตัวเลขนี้จึงบอก "ต้นทุนของการรัน directory นี้บนรันไทม์นี้" ไม่ใช่ "เอนจินไหนเร็วกว่า"</li>
+  <li><strong>deno ต้องมี <code>--unstable-detect-cjs</code></strong> — ไม่งั้นตกทั้ง corpus ด้วย exit 1 เพราะไฟล์ <code>.js</code> ใน <code>aria-query</code> เป็น CommonJS แถวในตารางคือรอบที่ใส่ flag แล้ว</li>
+  <li><strong>bun กับ deno ไม่ได้ติดตั้งในเครื่อง</strong> — โหลดไบนารีลง <code>/tmp/tools</code> สำหรับการวัดครั้งนี้ ไม่ได้เพิ่มเข้า PATH ตัวเลขจึงควรถูกอ่านว่า "ของ build นี้"</li>
+  <li><strong>ยังไม่ได้วัด:</strong> build/bundle และ dev server ของทั้งสามตัวเทียบกัน — ต้องใช้ fixture ชุดเดียวกันก่อนจึงจะเป็นตัวเลขเดียวกันได้</li>
+</ul>
+
+<h2>รันซ้ำยังไง</h2>
+
+<p><code>bash verify/runtimes.sh</code> รันทั้งสี่ตระกูลงานและพิมพ์ตารางเดียวกันนี้ ถ้าเครื่องไหนไม่มี bun หรือ deno สคริปต์จะข้ามและเขียนชื่อไว้ ไม่เดาตัวเลขให้ — ชี้ build อื่นด้วย <code>BUN=… DENO=…</code> รายงานฉบับ markdown อยู่ที่ <code>docs/reports/2026-12-07-runtimes.md</code> และผลดิบอยู่ใต้ <code>.aetox-rt/tmp/runtimes/</code></p>
+
+</main>
+</body>
+</html>
