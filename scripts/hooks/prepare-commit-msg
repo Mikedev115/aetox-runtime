@@ -1,0 +1,67 @@
+#!/bin/sh
+# Co-author trailer for the assistant that wrote the commit with its owner.
+#
+# Owner, 2 พ.ย. 2026: *"ผมอยากให้ Aetox ไปแสดงแบบนี้ด้วย"* — he pointed at a
+# repo whose Contributors list shows `claude` beside him, and asked for the same
+# for Aetox, folded into the release he was about to cut.
+#
+# Owner, 3 พ.ย. 2026: *"ทำเหมือน Claude Code ทั้งหมด"* — the way Claude Code
+# appears there is a co-author line with nothing behind it: the commits are the
+# owner's, the name sits in the message, and no account holds the address. So
+# this trailer is now the only trace the assistant leaves. Authorship is not
+# taken anywhere: scripts/publish-public.ps1 commits as the owner, like every
+# other commit in the repository.
+#
+# The address is the noreply of the Aetox-harness account, whose shape GitHub
+# fixes and resolves to that account with nothing set up on a clone:
+# `<account id>+<login>@users.noreply.github.com`. The id is written here rather
+# than read from `git config aetox.coauthor` for the same reason — a fresh clone
+# has no account to learn it from.
+#
+# Owner, 17 พ.ย. 2026: *"ผมไม่อยากให้เมลมันแสดงแบบนี้ ... อยากให้มันแสดงสวยกว่านี้อ่ะ"*
+# — on the reserved TLD this line used to carry (RFC 2606, 3 พ.ย. 2026) GitHub
+# could not match the address to anything, so the second author drew as a ghost
+# with no avatar and no link. He wants the Aetox mark sitting beside his own name
+# the way Claude Code's sits beside the people who commit with it, and that needs
+# an account behind the address.
+#
+# What that changes: this trailer now counts as co-authored work on the
+# Aetox-harness profile, which is the point of it. Authorship is still not taken
+# anywhere — scripts/publish-public.ps1 commits as the owner, and this hook only
+# appends a trailer to a message git was already given.
+#
+# Two shapes are left alone on purpose. A merge or a squash carries a message git
+# generates, and appending to it lands inside the comment block git strips — the
+# trailer would be invisible in the commit. And a message that already has the
+# line (an amend, a template, a cherry-pick of a commit made here) is not given a
+# second one.
+set -u
+
+addr='Aetox <325798566+Aetox-harness@users.noreply.github.com>'
+
+case "${2:-}" in
+  merge|squash) exit 0 ;;
+esac
+
+msg="${1:-}"
+[ -z "$msg" ] || [ ! -f "$msg" ] && exit 0
+
+grep -qi '^Co-Authored-By: Aetox' "$msg" && exit 0
+
+# The trailer belongs before git's own comment block, not after it, and after a
+# blank line, which is what makes it a trailer block rather than a last
+# paragraph of the message.
+tmp="$msg.aetox-coauthor"
+awk -v addr="$addr" '
+  BEGIN { placed = 0 }
+  !placed && /^#/ {
+    printf "\nCo-Authored-By: %s\n", addr
+    placed = 1
+  }
+  { print }
+  END {
+    if (!placed) printf "\nCo-Authored-By: %s\n", addr
+  }
+' "$msg" > "$tmp" && mv "$tmp" "$msg"
+
+exit 0

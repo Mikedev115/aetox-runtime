@@ -1,0 +1,4 @@
+# The assistant's co-author hook is a shell script. With core.autocrlf=true a
+# fresh clone would write CRLF into it, and /bin/sh reads the shebang
+# `#!/bin/sh<CR>` as a missing interpreter - the hook then fails every commit.
+scripts/hooks/* text eol=lf
