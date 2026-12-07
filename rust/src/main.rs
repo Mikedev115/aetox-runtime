@@ -3,9 +3,11 @@
 mod host;
 mod loader;
 mod module;
+mod napi;
 mod native;
 mod osinfo;
 mod proto;
+mod snapshot;
 mod strip;
 mod tls;
 

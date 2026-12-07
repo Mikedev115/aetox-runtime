@@ -1,0 +1,16 @@
+[package]
+name = "hello-addon"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Its own workspace: the repo root is one, and a crate inside it that is not a
+# member would not build on its own.
+[workspace]
+
+[lib]
+name = "hello_addon"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 2

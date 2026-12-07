@@ -11,9 +11,23 @@ path = "src/main.rs"
 
 [dependencies]
 v8 = "=158.0.0"
+libloading = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# Named directly so `crypto.createHash` can reach the digest it already links
+# through rustls, rather than carrying a second SHA implementation.
+ring = "0.17"
 rustls-pemfile = "2.2.0"
 webpki-roots = "1.0.12"
+
+[build-dependencies]
+# build.rs reads rust/napi/symbols.json: the export list and the list of
+# symbols still waiting for a real implementation.
+serde_json = "1"
+
+[target.'cfg(windows)'.build-dependencies]
+# build.rs writes the host's version resource out and has rc.exe compile it:
+# the icon and the display name Task Manager reads from the exe itself.
+embed-resource = "3"
 

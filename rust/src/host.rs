@@ -15,6 +15,33 @@ pub const PRELUDE: &str = concat!(
     include_str!("js/nodecompat.js")
 );
 
+/// Jobs this process has run. The second one is where the prelude's context is
+/// snapshotted, so a one-file run never pays for a blob it cannot amortise.
+static JOBS: AtomicU32 = AtomicU32::new(0);
+
+/// The prelude's context as a startup blob, built once and shared by every job.
+/// `None` is a real answer — V8 can refuse — and a job then runs on the compile
+/// path instead of failing.
+static SNAPSHOT: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+
+fn snapshot_bytes() -> Option<&'static [u8]> {
+    // The A/B the snapshot's budget line is measured with: set AETOX_NO_SNAPSHOT
+    // and every job runs the prelude from source again, on the same binary.
+    if std::env::var_os("AETOX_NO_SNAPSHOT").is_some() {
+        return None;
+    }
+    SNAPSHOT
+        .get_or_init(|| {
+            let blob = crate::snapshot::create_with(
+                PRELUDE,
+                crate::native::external_references(),
+                crate::native::install_bridge,
+            )?;
+            Some(crate::snapshot::bytes(&blob))
+        })
+        .as_deref()
+}
+
 pub enum Ev {
     Line(String),
     Done,
@@ -248,6 +275,10 @@ pub struct Job {
     pub ansi_clock: Cell<f64>,
     pub isolate: Cell<*mut v8::Isolate>,
     pub net: Arc<NetState>,
+    /// Completions an addon's async work and threadsafe functions post. Same
+    /// shape as `net`: a worker thread queues, the job thread drains in
+    /// `pump`, and `live()` keeps the loop alive while anything is outstanding.
+    pub napi: Arc<crate::napi::async_work::State>,
 }
 
 static JOB: AtomicPtr<Job> = AtomicPtr::new(std::ptr::null_mut());
@@ -375,6 +406,7 @@ impl Job {
             ansi_clock: Cell::new(0.0),
             isolate: Cell::new(std::ptr::null_mut()),
             net: NetState::new(),
+            napi: crate::napi::async_work::State::new(),
         })
     }
 
@@ -428,7 +460,7 @@ impl Job {
     /// path is not enough: a link inside a granted tree reaches anything the
     /// process can read, which is the hole every such gate has had.
     pub fn allow_path(&self, p: &Path) -> bool {
-        match real_path(p) {
+        match real_path_cached(p) {
             Some(rp) => self.allow_real(&rp),
             None => false,
         }
@@ -465,7 +497,7 @@ impl Job {
     /// largest reader in the runtime; before this gate it could read any file
     /// the process could and run it.
     pub fn allow_module(&self, p: &Path) -> bool {
-        match real_path(p) {
+        match real_path_cached(p) {
             Some(rp) => {
                 rp.starts_with(&self.cwd_real)
                     || self.allow_real(&rp)
@@ -484,7 +516,7 @@ impl Job {
         if self.allow_native_any {
             return true;
         }
-        let Some(rp) = real_path(p) else {
+        let Some(rp) = real_path_cached(p) else {
             return false;
         };
         self.allow_native
@@ -544,6 +576,21 @@ impl Job {
         self.started.elapsed().as_millis() as u64
     }
     pub fn sample_heap(&self, _scope: &v8::PinScope) {
+        // V8's own queued foreground work, run once per turn of the event loop.
+        //
+        // Asynchronous WebAssembly compilation does not finish on the thread
+        // that started it: V8 compiles on a platform worker and posts a
+        // completion task to the platform's foreground task runner, and the
+        // promise settles when that task runs. Nothing in this host ran those
+        // tasks, so `WebAssembly.instantiate()` never resolved — sync
+        // compilation worked and the async form hung, which is
+        // es-module-lexer's `init`, which is every module Vite transforms.
+        // (`fixtures/vite/probe-wasm.mjs` is that comparison, and
+        // verify/vite.ps1 runs it.) `sample_heap` is the one hook that runs on
+        // every turn of `pump()` in module.rs, so the pump lives here.
+        let platform = v8::V8::get_current_platform();
+        let iso: &v8::Isolate = self.iso();
+        v8::Platform::pump_message_loop(&platform, iso, false);
         let st = self.iso().get_heap_statistics();
         let used = st.used_heap_size();
         if used > self.heap_peak.get() {
@@ -637,6 +684,45 @@ fn cached_real(p: &Path) -> Option<PathBuf> {
     let real = real_path(p)?;
     if let Ok(mut m) = cache.lock() {
         m.insert(p.to_path_buf(), real.clone());
+    }
+    Some(real)
+}
+
+/// The real path of `p`, remembered until something writes.
+///
+/// `std::fs::canonicalize` on Windows opens the file and asks for its final
+/// path: ~100 µs, against ~7 µs for the metadata call it is guarding. Vite's
+/// build makes tens of thousands of these (measured: `fs.statSync` 137 µs here
+/// against node's 7 µs, and the build 10× slower than node's), so the answer is
+/// kept and dropped whenever the job writes anything (`loader::fs_changed`,
+/// which every write, mkdir, rm and rename already bumps).
+///
+/// What that does not weaken: an operation that *opens* a file still proves the
+/// handle it got is the file this path names (`same_file` in native.rs), so a
+/// link swapped between the cached answer and the open is refused at the open.
+/// What it does change: `stat`/`exists` answer from the cache, so a link swapped
+/// from outside the process inside one write-free window can make a `stat`
+/// report the old target. It is a deliberate trade — see the report.
+pub fn real_path_cached(p: &Path) -> Option<PathBuf> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<(u64, HashMap<PathBuf, PathBuf>)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((0, HashMap::new())));
+    let gen = crate::loader::FS_GEN.load(std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut g) = cache.lock() {
+        if g.0 != gen {
+            g.0 = gen;
+            g.1.clear();
+        }
+        if let Some(hit) = g.1.get(p) {
+            return Some(hit.clone());
+        }
+    }
+    let real = real_path(p)?;
+    if let Ok(mut g) = cache.lock() {
+        if g.1.len() > 1 << 16 {
+            g.1.clear();
+        }
+        g.1.insert(p.to_path_buf(), real.clone());
     }
     Some(real)
 }
@@ -819,11 +905,31 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
     let heap_max = unsafe { &*jp }.heap_max.max(8 * 1024 * 1024);
     let heap_init = (heap_max / 8).max(1024 * 1024);
 
-    let params = v8::CreateParams::default().heap_limits(heap_init, heap_max);
-    let isolate = &mut v8::Isolate::new(params);
+    // The prelude's context is the same in every job, so once one job has paid
+    // for it the process keeps it as a V8 startup blob and every later job
+    // starts from that: 1.8-2.1 ms per job against 4.6-5.7 ms measured, blob and
+    // numbers in docs/reports/2026-12-08-prelude-snapshot.md. The first job
+    // stays on the old path on purpose — a one-file run must not pay the ~26 ms
+    // the blob costs to build.
+    let jobs = JOBS.fetch_add(1, Ordering::SeqCst) + 1;
+    let blob = if jobs >= 2 { snapshot_bytes() } else { None };
+    let from_snapshot = blob.is_some();
+    let isolate = match blob {
+        Some(bytes) => &mut crate::snapshot::isolate_bytes(
+            bytes,
+            crate::native::external_references(),
+            heap_init,
+            heap_max,
+        ),
+        None => {
+            let params = v8::CreateParams::default().heap_limits(heap_init, heap_max);
+            &mut v8::Isolate::new(params)
+        }
+    };
     timing("isolate", t_job);
     let iso_ptr: *mut v8::Isolate = &mut **isolate;
     unsafe { &*jp }.isolate.set(iso_ptr);
+    crate::napi::async_work::install(unsafe { &*jp }.napi.clone());
     let handle = isolate.thread_safe_handle();
     if let Ok(mut g) = cancel.handle.lock() {
         *g = Some(handle.clone());
@@ -862,7 +968,7 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
         let context = v8::Context::new(scope, Default::default());
         timing("context", t_job);
         let scope = &mut v8::ContextScope::new(scope, context);
-        outcome = run(scope, &spec, id);
+        outcome = run(scope, &spec, id, from_snapshot);
         timing("execute", t_job);
     }
 
@@ -878,6 +984,16 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
         // stopped draining: a job that ends with a server still listening must
         // not leave a thread (or a bound port) behind for the next job.
         j.net.close_all();
+        // Nothing an addon owns outlives its isolate: pending async work is
+        // cancelled (its worker stops calling back in), then every env runs its
+        // cleanup hooks and finalizers while V8 is still alive.
+        let left = crate::napi::job_end();
+        if left > 0 {
+            j.err_lines(&format!(
+                "aetox-rt: native: async work still pending at job end ({} cancelled)",
+                left
+            ));
+        }
         crate::native::kill_children();
         j.pending.borrow_mut().clear();
         j.modules.borrow_mut().clear();
@@ -892,6 +1008,11 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
     tx.send(Ev::Done).ok();
 }
 
-pub fn run(scope: &mut v8::PinScope, spec: &JobSpec, id: u64) -> Option<serde_json::Value> {
-    crate::module::execute(scope, spec, id)
+pub fn run(
+    scope: &mut v8::PinScope,
+    spec: &JobSpec,
+    id: u64,
+    from_snapshot: bool,
+) -> Option<serde_json::Value> {
+    crate::module::execute(scope, spec, id, from_snapshot)
 }

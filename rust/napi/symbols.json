@@ -1,0 +1,800 @@
+{
+  "source": "nodejs/node v22.23.2 src/js_native_api.h + src/node_api.h",
+  "napiVersion": 10,
+  "count": 158,
+  "symbols": [
+    {
+      "name": "napi_acquire_threadsafe_function",
+      "version": 4,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_add_async_cleanup_hook",
+      "version": 8,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_add_env_cleanup_hook",
+      "version": 3,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_add_finalizer",
+      "version": 5,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_adjust_external_memory",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_async_destroy",
+      "version": 1,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_async_init",
+      "version": 1,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_call_function",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_call_threadsafe_function",
+      "version": 4,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_cancel_async_work",
+      "version": 1,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_check_object_type_tag",
+      "version": 8,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_close_callback_scope",
+      "version": 3,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_close_escapable_handle_scope",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_close_handle_scope",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_coerce_to_bool",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_coerce_to_number",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_coerce_to_object",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_coerce_to_string",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_array",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_array_with_length",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_arraybuffer",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_async_work",
+      "version": 1,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_create_bigint_int64",
+      "version": 6,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_bigint_uint64",
+      "version": 6,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_bigint_words",
+      "version": 6,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_buffer",
+      "version": 1,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_create_buffer_copy",
+      "version": 1,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_create_dataview",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_date",
+      "version": 5,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_double",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_error",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_external",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_external_arraybuffer",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_external_buffer",
+      "version": 1,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_create_function",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_int32",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_int64",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_object",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_promise",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_range_error",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_reference",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_string_latin1",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_string_utf16",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_string_utf8",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_symbol",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_threadsafe_function",
+      "version": 4,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_create_type_error",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_typedarray",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_create_uint32",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_define_class",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_define_properties",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_delete_async_work",
+      "version": 1,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_delete_element",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_delete_property",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_delete_reference",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_detach_arraybuffer",
+      "version": 7,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_escape_handle",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_fatal_error",
+      "version": 1,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_fatal_exception",
+      "version": 3,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_get_all_property_names",
+      "version": 6,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_and_clear_last_exception",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_array_length",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_arraybuffer_info",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_boolean",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_buffer_info",
+      "version": 1,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_get_cb_info",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_dataview_info",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_date_value",
+      "version": 5,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_element",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_global",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_instance_data",
+      "version": 6,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_last_error_info",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_named_property",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_new_target",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_node_version",
+      "version": 1,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_get_null",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_property",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_property_names",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_prototype",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_reference_value",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_threadsafe_function_context",
+      "version": 4,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_get_typedarray_info",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_undefined",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_uv_event_loop",
+      "version": 2,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_get_value_bigint_int64",
+      "version": 6,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_value_bigint_uint64",
+      "version": 6,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_value_bigint_words",
+      "version": 6,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_value_bool",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_value_double",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_value_external",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_value_int32",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_value_int64",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_value_string_latin1",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_value_string_utf16",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_value_string_utf8",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_value_uint32",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_get_version",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_has_element",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_has_named_property",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_has_own_property",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_has_property",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_instanceof",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_is_array",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_is_arraybuffer",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_is_buffer",
+      "version": 1,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_is_dataview",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_is_date",
+      "version": 5,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_is_detached_arraybuffer",
+      "version": 7,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_is_error",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_is_exception_pending",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_is_promise",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_is_typedarray",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_make_callback",
+      "version": 1,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_module_register",
+      "version": 1,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_new_instance",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_object_freeze",
+      "version": 8,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_object_seal",
+      "version": 8,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_open_callback_scope",
+      "version": 3,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_open_escapable_handle_scope",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_open_handle_scope",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_queue_async_work",
+      "version": 1,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_ref_threadsafe_function",
+      "version": 4,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_reference_ref",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_reference_unref",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_reject_deferred",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_release_threadsafe_function",
+      "version": 4,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_remove_async_cleanup_hook",
+      "version": 8,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_remove_env_cleanup_hook",
+      "version": 3,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_remove_wrap",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_resolve_deferred",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_run_script",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_set_element",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_set_instance_data",
+      "version": 6,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_set_named_property",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_set_property",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_strict_equals",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_throw",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_throw_error",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_throw_range_error",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_throw_type_error",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_type_tag_object",
+      "version": 8,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_typeof",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_unref_threadsafe_function",
+      "version": 4,
+      "header": "node_api.h"
+    },
+    {
+      "name": "napi_unwrap",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "napi_wrap",
+      "version": 1,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "node_api_create_buffer_from_arraybuffer",
+      "version": 10,
+      "header": "node_api.h"
+    },
+    {
+      "name": "node_api_create_external_string_latin1",
+      "version": 10,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "node_api_create_external_string_utf16",
+      "version": 10,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "node_api_create_property_key_latin1",
+      "version": 10,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "node_api_create_property_key_utf16",
+      "version": 10,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "node_api_create_property_key_utf8",
+      "version": 10,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "node_api_create_sharedarraybuffer",
+      "version": 1,
+      "experimental": true,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "node_api_create_syntax_error",
+      "version": 9,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "node_api_get_module_file_name",
+      "version": 9,
+      "header": "node_api.h"
+    },
+    {
+      "name": "node_api_is_sharedarraybuffer",
+      "version": 1,
+      "experimental": true,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "node_api_post_finalizer",
+      "version": 1,
+      "experimental": true,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "node_api_symbol_for",
+      "version": 9,
+      "header": "js_native_api.h"
+    },
+    {
+      "name": "node_api_throw_syntax_error",
+      "version": 9,
+      "header": "js_native_api.h"
+    }
+  ]
+}
