@@ -78,14 +78,16 @@ jobs:
             echo "the host was not built: $host" >&2
             exit 1
           fi
-          mkdir -p dist
+          # dist/ is what the release attaches, so only archives and their
+          # checksums land there; the CLI is built into build/.
+          mkdir -p build dist
           CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
-            go build -trimpath -ldflags "-s -w" -o "dist/aetox-rt$ext" ./cmd/aetox-rt
+            go build -trimpath -ldflags "-s -w" -o "build/aetox-rt$ext" ./cmd/aetox-rt
           # The binary is run only where it is native: an x86_64 archive built on
           # an arm64 runner would need Rosetta to answer, and the source it was
           # built from is the same one the native job checked.
           if [ "${{ matrix.goos }}/${{ matrix.goarch }}" = "$(go env GOOS)/$(go env GOARCH)" ]; then
-            got=$("dist/aetox-rt$ext" version | sed -E 's/.*"version":"([^"]+)".*/\1/')
+            got=$("build/aetox-rt$ext" version | sed -E 's/.*"version":"([^"]+)".*/\1/')
             if [ "${{ github.event_name }}" = "push" ] && [ "$got" != "$ver" ]; then
               echo "the tag says $ver but the binary says $got" >&2
               exit 1
@@ -95,7 +97,7 @@ jobs:
           fi
           name="aetox-rt-$ver-${{ matrix.name }}"
           mkdir -p "$name"
-          cp "dist/aetox-rt$ext" "$host" LICENSE NOTICE README.md "$name/"
+          cp "build/aetox-rt$ext" "$host" LICENSE NOTICE README.md "$name/"
           if [ "$ext" = ".exe" ]; then
             powershell -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath 'dist/$name.zip'"
             file="dist/$name.zip"
