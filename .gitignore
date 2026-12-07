@@ -1,6 +1,7 @@
 # Rust
 /target/
-Cargo.lock
+# Cargo.lock is tracked on purpose: a released binary is built with --locked
+# from this file, so two builds of one tag link the same crate versions.
 
 # Go
 *.exe
