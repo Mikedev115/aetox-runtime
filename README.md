@@ -146,6 +146,6 @@ pays for type stripping; ours strips in the same pass as the load.
 
 ## Licence
 
-MIT — see [LICENSE](LICENSE), which also carries the terms of the libraries
-this runtime links into its binaries (V8 under BSD 3-Clause, rusty_v8, esbuild,
-`golang.org/x/sys`), in the same shape Bun and Node use.
+MIT — see [LICENSE](LICENSE). The terms of the libraries linked into the
+binaries (V8 under BSD 3-Clause, rusty_v8, esbuild, `golang.org/x/sys`) are in
+[NOTICE](NOTICE), where Node and Bun carry theirs.
