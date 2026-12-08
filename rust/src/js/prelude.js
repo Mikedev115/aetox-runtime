@@ -336,6 +336,19 @@
       if (e === 'base64') return b64decode(v);
       if (e === 'latin1' || e === 'binary') return latin1Encode(v);
       if (e === 'ascii') return latin1Encode(v);
+      // 'utf16le' is not a luxury: es-module-lexer's JS parser carries the
+      // module text in a Buffer made with it, and Vite parses every transformed
+      // module through that parser.
+      if (e === 'utf16le' || e === 'utf-16le' || e === 'ucs2' || e === 'ucs-2') {
+        var out16 = new Uint8Array(v.length * 2);
+        for (var i = 0; i < v.length; i++) {
+          var c = v.charCodeAt(i);
+          out16[i * 2] = c & 0xff;
+          out16[i * 2 + 1] = c >> 8;
+        }
+        return out16;
+      }
+      if (e === 'base64url') return b64decode(String(v).replace(/-/g, '+').replace(/_/g, '/'));
       throw new TypeError('Unknown encoding: ' + enc);
     }
     return new Uint8Array(v.buffer || v, v.byteOffset || 0, v.byteLength);
@@ -343,10 +356,23 @@
 
   // ---------------------------------------------------------------- Buffer
   var BufferCtor = function Buffer(arg, enc, len) {
+    // The three-argument form is `new Buffer(arrayBuffer, byteOffset, length)`
+    // (node's Uint8Array subclass semantics). Node's own Buffer is a Uint8Array
+    // subclass and `ws` builds its views with `new Buffer[Symbol.species](…)`,
+    // so both the constructor and the species have to be the Buffer itself.
+    if (arg instanceof ArrayBuffer) {
+      return setBuf(new Uint8Array(arg, enc === undefined ? 0 : enc | 0, len === undefined ? arg.byteLength - (enc | 0) : len | 0));
+    }
     return Buffer.from(arg, enc);
   };
   G.Buffer = BufferCtor;
   BufferCtor.__aetoxBuffer = true;
+  Object.defineProperty(BufferCtor, Symbol.species, {
+    configurable: true,
+    get: function () {
+      return BufferCtor;
+    },
+  });
 
   BufferCtor.prototype = Object.create(Uint8Array.prototype);
   Object.defineProperty(BufferCtor.prototype, 'constructor', {
@@ -451,6 +477,11 @@
     if (e === 'ascii') return latin1Decode(u8);
     if (e === 'base64url')
       return b64encode(u8).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    if (e === 'utf16le' || e === 'utf-16le' || e === 'ucs2' || e === 'ucs-2') {
+      var s16 = '';
+      for (var j = 0; j + 1 < u8.length; j += 2) s16 += String.fromCharCode(u8[j] | (u8[j + 1] << 8));
+      return s16;
+    }
     throw new TypeError('Unknown encoding: ' + enc);
   };
   BufferCtor.prototype.slice = function (start, end) {
@@ -463,6 +494,83 @@
     if (this.length !== other.length) return false;
     for (var i = 0; i < this.length; i++) if (this[i] !== other[i]) return false;
     return true;
+  };
+  // `compare` is what Vite asks a Buffer for on every asset it reads
+  // (`content.subarray(0, 8).compare(PREFIX) === 0` when it checks for a Git
+  // LFS pointer), and it is the ordering `Buffer.compare` and `.sort()` use.
+  BufferCtor.prototype.compare = function (other, targetStart, targetEnd, sourceStart, sourceEnd) {
+    var b = other instanceof Uint8Array ? other : BufferCtor.from(other);
+    var ts = targetStart === undefined ? 0 : targetStart | 0;
+    var te = targetEnd === undefined ? b.length : Math.min(targetEnd | 0, b.length);
+    var ss = sourceStart === undefined ? 0 : sourceStart | 0;
+    var se = sourceEnd === undefined ? this.length : Math.min(sourceEnd | 0, this.length);
+    var n = Math.min(te - ts, se - ss);
+    for (var i = 0; i < n; i++) {
+      var x = this[ss + i];
+      var y = b[ts + i];
+      if (x !== y) return x < y ? -1 : 1;
+    }
+    var la = se - ss;
+    var lb = te - ts;
+    if (la === lb) return 0;
+    return la < lb ? -1 : 1;
+  };
+  BufferCtor.compare = function (a, b) {
+    return BufferCtor.from(a).compare(BufferCtor.from(b));
+  };
+  BufferCtor.isEncodingUnused = function (enc) {
+    if (typeof enc !== 'string') return false;
+    var e = enc.toLowerCase();
+    return (
+      e === 'utf8' || e === 'utf-8' || e === 'hex' || e === 'base64' ||
+      e === 'base64url' || e === 'latin1' || e === 'binary' || e === 'ascii' ||
+      e === 'ucs2' || e === 'ucs-2' || e === 'utf16le' || e === 'utf-16le'
+    );
+  };
+  BufferCtor.prototype.fillUnused = function (value, start, end, enc) {
+    var s = start === undefined ? 0 : start | 0;
+    var e = end === undefined ? this.length : end | 0;
+    var pattern;
+    if (typeof value === 'number') {
+      pattern = [value & 0xff];
+    } else {
+      var src = typeof value === 'string' ? BufferCtor.from(value, enc || 'utf8') : BufferCtor.from(value);
+      if (src.length === 0) {
+        pattern = [0];
+      } else {
+        pattern = Array.prototype.slice.call(src);
+      }
+    }
+    for (var i = s; i < e; i++) this[i] = pattern[(i - s) % pattern.length];
+    return this;
+  };
+  BufferCtor.prototype.copyUnused = function (target, targetStart, sourceStart, sourceEnd) {
+    var ts = targetStart === undefined ? 0 : targetStart | 0;
+    var ss = sourceStart === undefined ? 0 : sourceStart | 0;
+    var se = sourceEnd === undefined ? this.length : Math.min(sourceEnd | 0, this.length);
+    var n = Math.max(0, Math.min(se - ss, target.length - ts));
+    for (var i = 0; i < n; i++) target[ts + i] = this[ss + i];
+    return n;
+  };
+  BufferCtor.prototype.indexOfUnused = function (value, byteOffset, enc) {
+    var needle =
+      typeof value === 'number' ? Uint8Array.of(value & 0xff) : typeof value === 'string' ? BufferCtor.from(value, enc || 'utf8') : value;
+    var from = byteOffset === undefined ? 0 : byteOffset | 0;
+    if (from < 0) from = Math.max(0, this.length + from);
+    for (var i = from; i + needle.length <= this.length; i++) {
+      var hit = true;
+      for (var j = 0; j < needle.length; j++) {
+        if (this[i + j] !== needle[j]) {
+          hit = false;
+          break;
+        }
+      }
+      if (hit) return i;
+    }
+    return -1;
+  };
+  BufferCtor.prototype.includesUnused = function (value, byteOffset, enc) {
+    return this.indexOfUnused(value, byteOffset, enc) !== -1;
   };
   BufferCtor.prototype.toJSON = function () {
     return { type: 'Buffer', data: Array.prototype.slice.call(this) };
@@ -759,14 +867,17 @@
   G.process = processObj;
   G.global = G;
 
+  // One clock, one object. `now()` is milliseconds since the job started —
+  // the same `N.perf` `process.hrtime` reads — and `timeOrigin` is the epoch
+  // at which that clock read zero, so `timeOrigin + now()` is `Date.now()`.
+  // That identity is what a timing line is built from; with the current clock
+  // in its place, every `now()` is off by the age of the job.
   G.performance = {
     now: function () {
       return N.perf();
     },
-    // The job's clock starts where the job says it does (a fixed clock_ms
-    // under a deterministic block), so this is read when it is asked for.
     get timeOrigin() {
-      return N.now();
+      return N.now() - N.perf();
     },
   };
 
@@ -865,7 +976,7 @@
     return r === '' ? '.' : r;
   }
 
-  var path = {
+  var pathPosix = {
     sep: '/',
     delimiter: ':',
     join: function () {
@@ -879,21 +990,15 @@
     },
     resolve: function () {
       var resolved = '';
-      var abs = false;
       for (var i = arguments.length - 1; i >= 0; i--) {
         var p = String(arguments[i]);
         if (p === '') continue;
         resolved = resolved ? p + '/' + resolved : p;
-        if (p.charAt(0) === '/') {
-          abs = true;
-          break;
-        }
+        if (p.charAt(0) === '/') break;
       }
       if (!resolved) resolved = N.cwd();
       if (resolved.charAt(0) !== '/') resolved = N.cwd() + '/' + resolved;
-      var r = normParts(resolved);
-      void abs;
-      return r;
+      return normParts(resolved);
     },
     dirname: function (p) {
       p = String(p);
@@ -911,12 +1016,14 @@
       p = String(p).replace(/\/+$/, '');
       if (p === '') return '';
       var b = p.slice(p.lastIndexOf('/') + 1);
-      if (ext && b.length > ext.length && b.endsWith(ext)) return b.slice(0, b.length - ext.length);
+      if (ext && b.length > ext.length && b.slice(b.length - ext.length) === ext) {
+        return b.slice(0, b.length - ext.length);
+      }
       if (ext && b === ext) return b;
       return b;
     },
     extname: function (p) {
-      var b = path.basename(p);
+      var b = pathPosix.basename(p);
       var i = b.lastIndexOf('.');
       if (i <= 0) return '';
       return b.slice(i);
@@ -928,8 +1035,8 @@
       return normParts(String(p));
     },
     relative: function (from, to) {
-      var f = path.resolve(from).split('/').filter(Boolean);
-      var t = path.resolve(to).split('/').filter(Boolean);
+      var f = pathPosix.resolve(from).split('/').filter(Boolean);
+      var t = pathPosix.resolve(to).split('/').filter(Boolean);
       var i = 0;
       while (i < f.length && i < t.length && f[i] === t[i]) i++;
       var up = [];
@@ -937,17 +1044,210 @@
       return up.concat(t.slice(i)).join('/');
     },
     parse: function (p) {
-      var dir = path.dirname(p);
-      var base = path.basename(p);
-      var ext = path.extname(p);
-      return { root: String(p).charAt(0) === '/' ? '/' : '', dir: dir, base: base, ext: ext, name: base.slice(0, base.length - ext.length) };
+      var dir = pathPosix.dirname(p);
+      var base = pathPosix.basename(p);
+      var ext = pathPosix.extname(p);
+      return {
+        root: String(p).charAt(0) === '/' ? '/' : '',
+        dir: dir,
+        base: base,
+        ext: ext,
+        name: base.slice(0, base.length - ext.length),
+      };
+    },
+    format: function (o) {
+      var dir = o.dir || o.root || '';
+      var base = o.base || (o.name || '') + (o.ext || '');
+      if (!dir) return base;
+      return dir.charAt(dir.length - 1) === '/' ? dir + base : dir + '/' + base;
     },
     toNamespacedPath: function (p) {
       return p;
     },
   };
-  path.posix = path;
-  path.win32 = path;
+
+  // ---- win32 ---------------------------------------------------------------
+  // A drive letter, a UNC share and a backslash separator are three different
+  // roots, and a path that starts with one of them is already absolute:
+  // `resolve('D:/x', 'y')` that treats `D:/x` as relative answers
+  // `<cwd>\D:\x` — which is not a path anywhere, and is what Vite's
+  // CLIENT_ENTRY chain did before this was written out (it reads its own
+  // install directory to decide whether the filesystem is case-insensitive).
+  var WIN_SEP = '\\';
+  function isSep(c) {
+    return c === 47 /* / */ || c === 92 /* \ */;
+  }
+  // The length of the root: 0 for a relative path, 1 for '\', 3 for 'D:\',
+  // 2 for 'D:' (drive-relative), and through the share for '\\srv\share\'.
+  function winRootLen(p) {
+    var n = p.length;
+    if (n === 0) return 0;
+    if (isSep(p.charCodeAt(0))) {
+      var i = 1;
+      while (i < n && isSep(p.charCodeAt(i))) i++;
+      if (i === 1) return 1;
+      var seen = 0;
+      while (i < n) {
+        if (isSep(p.charCodeAt(i))) {
+          seen++;
+          if (seen === 2) return i + 1;
+        }
+        i++;
+      }
+      return n;
+    }
+    if (n >= 2 && p.charCodeAt(1) === 58 /* : */) {
+      if (n > 2 && isSep(p.charCodeAt(2))) return 3;
+      return 2;
+    }
+    return 0;
+  }
+  function winIsAbsolute(p) {
+    p = String(p);
+    var r = winRootLen(p);
+    if (r === 0) return false;
+    if (r === 2 && p.charCodeAt(1) === 58) return false;
+    return isSep(p.charCodeAt(r - 1));
+  }
+  function winNormalize(p) {
+    p = String(p);
+    if (p === '') return '.';
+    var rootLen = winRootLen(p);
+    var root = p.slice(0, rootLen).split('/').join(WIN_SEP);
+    var abs = winIsAbsolute(p);
+    var segs = p.slice(rootLen).split(/[\\/]+/);
+    var out = [];
+    for (var i = 0; i < segs.length; i++) {
+      var s = segs[i];
+      if (s === '' || s === '.') continue;
+      if (s === '..') {
+        if (out.length && out[out.length - 1] !== '..') out.pop();
+        else if (!abs) out.push('..');
+        continue;
+      }
+      out.push(s);
+    }
+    var body = out.join(WIN_SEP);
+    var r = root + body;
+    var trailing = out.length > 0 && /[\\/]$/.test(p);
+    if (trailing && r !== '' && !isSep(r.charCodeAt(r.length - 1))) r += WIN_SEP;
+    return r === '' ? '.' : r;
+  }
+  function winJoin() {
+    var parts = [];
+    for (var i = 0; i < arguments.length; i++) {
+      var a = String(arguments[i]);
+      if (a === '') continue;
+      parts.push(a);
+    }
+    if (parts.length === 0) return '.';
+    return winNormalize(parts.join(WIN_SEP));
+  }
+  function winResolve() {
+    var resolved = '';
+    for (var i = arguments.length - 1; i >= 0; i--) {
+      var p = String(arguments[i]);
+      if (p === '') continue;
+      resolved = resolved ? p + WIN_SEP + resolved : p;
+      if (winIsAbsolute(p)) break;
+    }
+    if (!winIsAbsolute(resolved)) resolved = N.cwd() + WIN_SEP + resolved;
+    return winNormalize(resolved);
+  }
+  function winDirname(p) {
+    p = String(p);
+    if (p === '') return '.';
+    var rootLen = winRootLen(p);
+    var end = p.length;
+    while (end > rootLen && isSep(p.charCodeAt(end - 1))) end--;
+    if (end <= rootLen) {
+      if (rootLen === 2 && p.charCodeAt(1) === 58) return p.slice(0, 2);
+      return p.slice(0, rootLen) || '.';
+    }
+    var i = end - 1;
+    while (i >= rootLen && !isSep(p.charCodeAt(i))) i--;
+    if (i < rootLen) return rootLen ? p.slice(0, rootLen) : '.';
+    var j = i;
+    while (j > rootLen && isSep(p.charCodeAt(j - 1))) j--;
+    if (j < rootLen) j = rootLen;
+    return p.slice(0, j) || (rootLen ? p.slice(0, rootLen) : '.');
+  }
+  function winBasename(p, ext) {
+    p = String(p);
+    var end = p.length;
+    var rootLen = winRootLen(p);
+    while (end > rootLen && isSep(p.charCodeAt(end - 1))) end--;
+    var start = end;
+    while (start > rootLen && !isSep(p.charCodeAt(start - 1))) start--;
+    var b = p.slice(start, end);
+    if (ext && b.length > ext.length && b.slice(b.length - ext.length) === ext) {
+      return b.slice(0, b.length - ext.length);
+    }
+    return b;
+  }
+  function winExtname(p) {
+    var b = winBasename(p);
+    var i = b.lastIndexOf('.');
+    if (i <= 0) return '';
+    return b.slice(i);
+  }
+  var pathWin32 = {
+    sep: WIN_SEP,
+    delimiter: ';',
+    join: winJoin,
+    resolve: winResolve,
+    dirname: winDirname,
+    basename: winBasename,
+    extname: winExtname,
+    isAbsolute: winIsAbsolute,
+    normalize: winNormalize,
+    relative: function (from, to) {
+      var f = winResolve(from);
+      var t = winResolve(to);
+      var fr = winRootLen(f);
+      var tr = winRootLen(t);
+      var fRoot = f.slice(0, fr).toLowerCase();
+      var tRoot = t.slice(0, tr).toLowerCase();
+      if (fRoot !== tRoot) return t;
+      var fs2 = f.slice(fr).split(/[\\/]+/).filter(Boolean);
+      var ts = t.slice(tr).split(/[\\/]+/).filter(Boolean);
+      var i = 0;
+      while (i < fs2.length && i < ts.length && fs2[i].toLowerCase() === ts[i].toLowerCase()) i++;
+      var up = [];
+      for (var j = i; j < fs2.length; j++) up.push('..');
+      return up.concat(ts.slice(i)).join(WIN_SEP);
+    },
+    parse: function (p) {
+      p = String(p);
+      var rootLen = winRootLen(p);
+      var dir = winDirname(p);
+      var base = winBasename(p);
+      var ext = winExtname(p);
+      return {
+        root: p.slice(0, rootLen),
+        dir: dir,
+        base: base,
+        ext: ext,
+        name: base.slice(0, base.length - ext.length),
+      };
+    },
+    format: function (o) {
+      var dir = o.dir || o.root || '';
+      var base = o.base || (o.name || '') + (o.ext || '');
+      if (!dir) return base;
+      return isSep(dir.charCodeAt(dir.length - 1)) ? dir + base : dir + WIN_SEP + base;
+    },
+    toNamespacedPath: function (p) {
+      return p;
+    },
+  };
+
+  // Which of the two is `path` is the platform's answer, as in Node: a job on
+  // Windows gets the win32 rules from `require('path')`, and both flavours stay
+  // reachable as `path.posix` and `path.win32` wherever it runs.
+  var path = N.platform() === 'win32' ? pathWin32 : pathPosix;
+  path.posix = pathPosix;
+  path.win32 = pathWin32;
 
   // ------------------------------------------------------------------- fs
   var StatProto = {
@@ -973,6 +1273,40 @@
       return false;
     },
   };
+  // `fs.Stats` and `fs.Dirent` are constructors, not just the shapes returned:
+  // `etag` (which Vite bundles) writes `require('fs').Stats` and then tests
+  // `stat instanceof Stats`, and a runtime that only ever returns look-alike
+  // objects fails that test silently, by treating every stat as not-a-stat.
+  function Stats() {}
+  Stats.prototype = StatProto;
+  Object.defineProperty(StatProto, 'constructor', { value: Stats, writable: true, configurable: true });
+  function Dirent() {}
+  var DirentProto = {
+    isFile: function () {
+      return this.__t === 'file';
+    },
+    isDirectory: function () {
+      return this.__t === 'dir';
+    },
+    isSymbolicLink: function () {
+      return this.__t === 'link';
+    },
+    isBlockDevice: function () {
+      return false;
+    },
+    isCharacterDevice: function () {
+      return false;
+    },
+    isFIFO: function () {
+      return false;
+    },
+    isSocket: function () {
+      return false;
+    },
+  };
+  Dirent.prototype = DirentProto;
+  Object.defineProperty(DirentProto, 'constructor', { value: Dirent, writable: true, configurable: true });
+
   function mkStat(o) {
     var s = {
       size: o.size,
@@ -1036,10 +1370,29 @@
       return N.exists(toPath(p));
     },
     readdirSync: function (p, opts) {
-      var list = JSON.parse(N.readdir(toPath(p)));
+      var dir = toPath(p);
+      var list = JSON.parse(N.readdir(dir));
       if (opts && (opts.withFileTypes === true)) {
+        // A Dirent has to answer what a caller walks a tree with. readdirp
+        // (chokidar's walker, and so Vite's) branches on `isDirectory()` and
+        // recurses only where it is true: a Dirent that answers "file" for
+        // everything is a corpus that watches one level of `src/` and reports
+        // every edit below it as no change at all.
         return list.map(function (n) {
-          return { name: n, isFile: function () { return true; }, isDirectory: function () { return false; } };
+          var full = path.join(dir, n);
+          var t = 'file';
+          try {
+            t = JSON.parse(N.stat(full)).type;
+          } catch (e) {
+            /* a dangling link: not a file and not a directory */
+            t = 'other';
+          }
+          var d = Object.create(DirentProto);
+          d.name = n;
+          d.parentPath = dir;
+          d.path = dir;
+          d.__t = t;
+          return d;
         });
       }
       return list;
@@ -1065,6 +1418,8 @@
     },
     constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 },
   };
+  fs.Stats = Stats;
+  fs.Dirent = Dirent;
   function latin1(u8) {
     var s = '';
     for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
@@ -1073,6 +1428,11 @@
   fs.realpathSync = function (p) {
     return toPath(p);
   };
+  // Node's `realpathSync` carries `.native` (the same call without a JS
+  // fallback). Vite reads `fs.realpathSync.native` and calls it on every module
+  // it resolves — `safeRealpathSync` — so its absence is not "a slower path",
+  // it is `undefined is not a function` on the second import of a build.
+  fs.realpathSync.native = fs.realpathSync;
   // Every name Node's `fs` has and this one does not. They exist because a
   // package graph says `import { openSync } from 'node:fs'` at load time, and
   // a module that cannot resolve that import is a module that never runs —
@@ -1117,36 +1477,28 @@
     this.username = '';
     this.password = '';
     this.origin = m[2] ? this.protocol + '//' + this.host : 'null';
+    // `url.searchParams` is a URLSearchParams, built from `search` the first
+    // time it is asked for and writing back through the same field, so
+    // `u.searchParams.set('t', 1)` moves `u.search` as it does in Node.
     var self = this;
-    var params = null;
-    this.searchParams = {
-      get: function (k) {
-        if (!params) params = parseSearch(self.search);
-        var v = params.get(k);
-        return v === null ? null : v;
+    Object.defineProperty(this, 'searchParams', {
+      configurable: true,
+      enumerable: true,
+      get: function () {
+        var sp = new URLSearchParamsShim(self.search);
+        sp.onChange = function () {
+          var s = sp.toString();
+          self.search = s ? '?' + s : '';
+        };
+        Object.defineProperty(self, 'searchParams', {
+          configurable: true,
+          enumerable: true,
+          value: sp,
+          writable: false,
+        });
+        return sp;
       },
-      has: function (k) {
-        if (!params) params = parseSearch(self.search);
-        return params.has(k);
-      },
-      set: function (k, v) {
-        if (!params) params = parseSearch(self.search);
-        params.set(k, v);
-        self.search = buildSearch(params);
-      },
-      append: function (k, v) {
-        if (!params) params = parseSearch(self.search);
-        params.append(k, v);
-        self.search = buildSearch(params);
-      },
-      toString: function () {
-        return self.search.replace(/^\?/, '');
-      },
-      [Symbol.iterator]: function () {
-        if (!params) params = parseSearch(self.search);
-        return params.entries();
-      },
-    };
+    });
   }
   function parseSearch(s) {
     var m = new Map();
@@ -1204,26 +1556,148 @@
     return this.protocol + '//' + this.host + normParts(dir + rel.split(/[?#]/)[0]);
   };
   G.URL = URLShim;
-  G.URLSearchParams = function (init) {
-    var m = parseSearch(String(init || ''));
-    return {
-      get: function (k) {
-        return m.has(k) ? m.get(k) : null;
-      },
-      has: function (k) {
-        return m.has(k);
-      },
-      set: function (k, v) {
-        m.set(k, v);
-      },
-      append: function (k, v) {
-        m.set(k, v);
-      },
-      toString: function () {
-        return buildSearch(m).replace(/^\?/, '');
+  // A real URLSearchParams: ordered pairs, repeats kept, and iterable.
+  // `Object.fromEntries(new URLSearchParams(query))` is the ordinary way a
+  // Vite plugin reads a request's query string (@sveltejs/vite-plugin-svelte
+  // does it on every module id), and it needs Symbol.iterator, not get().
+  function URLSearchParamsShim(init) {
+    this._p = [];
+    this.onChange = null;
+    if (typeof init === 'string') {
+      var q = init.replace(/^\?/, '');
+      if (q) {
+        var parts = q.split('&');
+        for (var i = 0; i < parts.length; i++) {
+          if (!parts[i]) continue;
+          var eq = parts[i].indexOf('=');
+          var k = eq < 0 ? parts[i] : parts[i].slice(0, eq);
+          var v = eq < 0 ? '' : parts[i].slice(eq + 1);
+          this._p.push([
+            decodeURIComponent(String(k).replace(/\+/g, ' ')),
+            decodeURIComponent(String(v).replace(/\+/g, ' ')),
+          ]);
+        }
+      }
+    } else if (init && typeof init[Symbol.iterator] === 'function') {
+      var it = init[Symbol.iterator]();
+      for (var step = it.next(); !step.done; step = it.next()) {
+        var pair = step.value;
+        if (!pair || typeof pair[Symbol.iterator] !== 'function') {
+          throw new TypeError('Each query pair must be an iterable [name, value] tuple');
+        }
+        this._p.push([String(pair[0]), String(pair[1])]);
+      }
+    } else if (init && typeof init === 'object') {
+      for (var key in init) {
+        if (Object.prototype.hasOwnProperty.call(init, key)) this._p.push([key, String(init[key])]);
+      }
+    }
+  }
+  var SP = URLSearchParamsShim.prototype;
+  SP._changed = function () {
+    if (typeof this.onChange === 'function') this.onChange();
+  };
+  SP.append = function (k, v) {
+    this._p.push([String(k), String(v)]);
+    this._changed();
+  };
+  SP.delete = function (k) {
+    k = String(k);
+    this._p = this._p.filter(function (p) {
+      return p[0] !== k;
+    });
+    this._changed();
+  };
+  SP.get = function (k) {
+    k = String(k);
+    for (var i = 0; i < this._p.length; i++) if (this._p[i][0] === k) return this._p[i][1];
+    return null;
+  };
+  SP.getAll = function (k) {
+    k = String(k);
+    return this._p.filter(function (p) {
+      return p[0] === k;
+    }).map(function (p) {
+      return p[1];
+    });
+  };
+  SP.has = function (k) {
+    k = String(k);
+    for (var i = 0; i < this._p.length; i++) if (this._p[i][0] === k) return true;
+    return false;
+  };
+  SP.set = function (k, v) {
+    k = String(k);
+    v = String(v);
+    var seen = false;
+    var out = [];
+    for (var i = 0; i < this._p.length; i++) {
+      if (this._p[i][0] !== k) {
+        out.push(this._p[i]);
+      } else if (!seen) {
+        out.push([k, v]);
+        seen = true;
+      }
+    }
+    if (!seen) out.push([k, v]);
+    this._p = out;
+    this._changed();
+  };
+  SP.sort = function () {
+    this._p.sort(function (a, b) {
+      return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+    });
+    this._changed();
+  };
+  // One `next()` behind keys, values and entries. Three copies of this loop is
+  // how `entries` came to be the one without the `i++`: `[...params]` then
+  // yields the first pair forever, and a build that reads a query string with
+  // `Object.fromEntries(new URLSearchParams(q))` — vite-plugin-svelte, on every
+  // module — dies of heap exhaustion instead of an error anyone can read.
+  function paramIterator(p, pick) {
+    var i = 0;
+    var iter = {
+      next: function () {
+        return i < p.length ? { value: pick(p[i++]), done: false } : { value: undefined, done: true };
       },
     };
+    iter[Symbol.iterator] = function () {
+      return iter;
+    };
+    return iter;
+  }
+  SP.entries = function () {
+    return paramIterator(this._p, function (pair) {
+      return [pair[0], pair[1]];
+    });
   };
+  SP.keys = function () {
+    return paramIterator(this._p, function (pair) {
+      return pair[0];
+    });
+  };
+  SP.values = function () {
+    return paramIterator(this._p, function (pair) {
+      return pair[1];
+    });
+  };
+  SP.forEach = function (fn, thisArg) {
+    for (var i = 0; i < this._p.length; i++) fn.call(thisArg, this._p[i][1], this._p[i][0], this);
+  };
+  SP.toString = function () {
+    var out = [];
+    for (var i = 0; i < this._p.length; i++) {
+      out.push(encodeURIComponent(this._p[i][0]) + '=' + encodeURIComponent(this._p[i][1]));
+    }
+    return out.join('&');
+  };
+  Object.defineProperty(SP, 'size', {
+    get: function () {
+      return this._p.length;
+    },
+  });
+  SP[Symbol.iterator] = SP.entries;
+  G.URLSearchParams = URLSearchParamsShim;
 
   // ------------------------------------------------- events, abort, exceptions
   // The DOM's event core without a DOM. Node has carried these as globals since
@@ -1395,6 +1869,21 @@
   G.AbortSignal = AetoxAbortSignal;
   G.AbortController = AetoxAbortController;
 
+  // The legacy `Url` shape: every field null until `parse` fills it in.
+  function Url() {
+    this.protocol = null;
+    this.slashes = null;
+    this.auth = null;
+    this.host = null;
+    this.port = null;
+    this.hostname = null;
+    this.hash = null;
+    this.search = null;
+    this.query = null;
+    this.pathname = null;
+    this.path = null;
+    this.href = null;
+  }
   var url = {
     URL: URLShim,
     URLSearchParams: G.URLSearchParams,
@@ -1422,7 +1911,80 @@
       return String(d);
     },
     resolve: unsupportedFn('url.resolve'),
-    parse: unsupportedFn('url.parse'),
+    // The legacy parser, and the `Url` class it answers with. Express's
+    // `parseurl` — which Vite's dev server runs on every request — writes
+    // `var Url = require('url').Url` and tests `instanceof`, so `parse` has to
+    // return a real instance of it and not an object that merely looks like one.
+    parse: function (input, parseQueryString, slashesDenoteHost) {
+      if (input instanceof Url) return input;
+      var s = String(input);
+      var u = new Url();
+      var rest = s;
+      var m = /^([a-zA-Z][a-zA-Z0-9+.\-]*):/.exec(rest);
+      if (m) {
+        u.protocol = m[1].toLowerCase() + ':';
+        rest = rest.slice(m[0].length);
+      }
+      var hashAt = rest.indexOf('#');
+      if (hashAt >= 0) {
+        u.hash = rest.slice(hashAt);
+        rest = rest.slice(0, hashAt);
+      }
+      var qAt = rest.indexOf('?');
+      var search = '';
+      if (qAt >= 0) {
+        search = rest.slice(qAt);
+        rest = rest.slice(0, qAt);
+      }
+      u.search = search === '' ? null : search;
+      if (parseQueryString) {
+        var obj = Object.create(null);
+        var params = parseSearch(search);
+        params.forEach(function (v, k) {
+          obj[k] = v;
+        });
+        u.query = obj;
+      } else {
+        u.query = search === '' ? null : search.slice(1);
+      }
+      var authority = null;
+      var slashes = rest.slice(0, 2) === '//' || (u.protocol !== null && (slashesDenoteHost || slashesDenoteHost === undefined && u.protocol !== null));
+      if (rest.slice(0, 2) === '//') {
+        rest = rest.slice(2);
+        var slash = rest.indexOf('/');
+        if (slash >= 0) {
+          authority = rest.slice(0, slash);
+          rest = rest.slice(slash);
+        } else {
+          authority = rest;
+          rest = '';
+        }
+      }
+      if (authority !== null) {
+        u.slashes = true;
+        var at = authority.lastIndexOf('@');
+        if (at >= 0) {
+          u.auth = authority.slice(0, at);
+          authority = authority.slice(at + 1);
+        }
+        u.host = authority;
+        var colon = authority.lastIndexOf(':');
+        if (colon > 0 && authority.indexOf(']') < colon) {
+          u.hostname = authority.slice(0, colon);
+          u.port = authority.slice(colon + 1);
+        } else {
+          u.hostname = authority;
+          u.port = null;
+        }
+      } else if (slashes && !u.protocol) {
+        u.slashes = slashesDenoteHost ? false : null;
+      }
+      u.pathname = rest === '' ? (u.protocol ? '/' : null) : rest;
+      u.path = (u.pathname || '') + (u.search || '');
+      u.href = (u.protocol ? u.protocol + '//' : '') + (u.host || '') + (u.path || '');
+      return u;
+    },
+    Url: Url,
     fileURLToPath: function (u) {
       var s = typeof u === 'string' ? u : u.href;
       if (s.indexOf('file://') !== 0) throw new TypeError('The URL must be of scheme file');
@@ -1469,6 +2031,346 @@
   function randBytes(n) {
     return globalThis.__aetoxSetBuf(new Uint8Array(N.randBytes(n)));
   }
+  // The object `crypto.createHash` returns. Node's contract, in full: `update`
+  // chains and takes an encoding, `digest` may be called exactly once, and
+  // `copy` continues from the same state without spending the original.
+  function Hash(algo) {
+    this._id = N.hashNew(String(algo).toLowerCase());
+    if (!this._id) {
+      var e = new Error('Digest method not supported: ' + algo);
+      e.code = 'ERR_OSSL_EVP_UNSUPPORTED';
+      throw e;
+    }
+    this._done = false;
+  }
+  Hash.prototype.update = function (data, enc) {
+    if (this._done) throw new Error('Digest already called');
+    var u8 = globalThis.__aetoxToBytes(data, typeof enc === 'string' ? enc : undefined);
+    N.hashUpdate(this._id, latin1(u8));
+    return this;
+  };
+  Hash.prototype.digest = function (enc) {
+    if (this._done) throw new Error('Digest already called');
+    this._done = true;
+    var buf = globalThis.__aetoxSetBuf(new Uint8Array(N.hashDigest(this._id)));
+    return enc ? buf.toString(enc) : buf;
+  };
+  Hash.prototype.copy = function () {
+    if (this._done) throw new Error('Digest already called');
+    var h = Object.create(Hash.prototype);
+    h._id = N.hashCopy(this._id);
+    h._done = false;
+    return h;
+  };
+  // ---- the keyed half of `crypto` -----------------------------------------
+  //
+  // The primitives are the host's (`native.rs`: `hmacNew` … `x509Parse`); this
+  // half is Node's surface over them — the object a caller drives, the
+  // encodings it asks for, and the names a package imports.
+  function toU8(v, enc) {
+    return globalThis.__aetoxToBytes(v, typeof enc === 'string' ? enc : enc && enc.encoding);
+  }
+  function mkBuf(u8) {
+    return globalThis.__aetoxSetBuf(u8);
+  }
+  function bufOf(ab) {
+    return globalThis.__aetoxSetBuf(new Uint8Array(ab));
+  }
+  function cryptErr(code, msg) {
+    var e = new Error(msg);
+    e.code = code;
+    return e;
+  }
+  function utf8Of(u8) {
+    return globalThis.__aetoxDecodeUtf8(u8);
+  }
+  function concatU8(list) {
+    var n = 0;
+    var i;
+    for (i = 0; i < list.length; i++) n += list[i].length;
+    var out = new Uint8Array(n);
+    var at = 0;
+    for (i = 0; i < list.length; i++) {
+      out.set(list[i], at);
+      at += list[i].length;
+    }
+    return out;
+  }
+  function equalBytes(a, b) {
+    if (a.length !== b.length) return false;
+    for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+  // `RSA-SHA256`, `sha-256`, `ecdsa-with-SHA256` and `sha256` are one name here:
+  // the host picks the digest by it, and its own parser is what decides whether
+  // it has that one.
+  function digestName(alg) {
+    var a = String(alg).toLowerCase();
+    if (a.indexOf('rsa-') === 0) a = a.slice(4);
+    if (a.indexOf('ecdsa-with-') === 0) a = a.slice(11);
+    return a.replace(/-/g, '');
+  }
+  function keyBytes(key) {
+    if (key && key.__aetoxKey) {
+      if (key.type !== 'secret') throw cryptErr('ERR_CRYPTO_INVALID_KEYTYPE', 'an asymmetric key cannot be used here');
+      return key._secret;
+    }
+    return toU8(key);
+  }
+  function pemOf(k) {
+    if (k && k.__aetoxKey) {
+      if (k.type === 'secret') throw cryptErr('ERR_CRYPTO_INVALID_KEYTYPE', 'a secret key cannot be used here');
+      return k.type === 'private' ? k._info.private : k._info.public;
+    }
+    var u8;
+    var text;
+    if (typeof k === 'string') {
+      if (k.indexOf('-----BEGIN') >= 0) return k;
+      return '-----BEGIN KEY-----\n' + k.replace(/\s+/g, '') + '\n-----END KEY-----\n';
+    }
+    u8 = toU8(k);
+    text = utf8Of(u8);
+    if (text.indexOf('-----BEGIN') >= 0) return text;
+    // A DER buffer: the host reads the label only to find the base64 body, and
+    // the DER itself is what says which kind of key it is.
+    var b = globalThis.__aetoxB64.encode(u8);
+    var lines = [];
+    for (var i = 0; i < b.length; i += 64) lines.push(b.slice(i, i + 64));
+    return '-----BEGIN KEY-----\n' + lines.join('\n') + '\n-----END KEY-----\n';
+  }
+  function pemDer(text) {
+    var s = String(text);
+    var b = s.indexOf('-----BEGIN');
+    if (b < 0) return null;
+    var nl = s.indexOf('\n', b);
+    if (nl < 0) return null;
+    var e = s.indexOf('-----END', nl);
+    if (e < 0) return null;
+    return globalThis.__aetoxB64.decode(s.slice(nl + 1, e).replace(/\s+/g, ''));
+  }
+  function infoOf(pem) {
+    var s = N.keyInfo(pem);
+    return s ? JSON.parse(s) : null;
+  }
+
+  // The object `crypto.createHmac` returns; `digest` may be called once, and
+  // `copy` continues from the same state without spending the original.
+  function Hmac(alg, key) {
+    this._id = N.hmacNew(digestName(alg), latin1(keyBytes(key)));
+    if (!this._id) throw cryptErr('ERR_OSSL_EVP_UNSUPPORTED', 'Digest method not supported: ' + alg);
+    this._done = false;
+  }
+  Hmac.prototype.update = function (data, enc) {
+    if (this._done) throw new Error('Digest already called');
+    N.hmacUpdate(this._id, latin1(toU8(data, enc)));
+    return this;
+  };
+  Hmac.prototype.digest = function (enc) {
+    if (this._done) throw new Error('Digest already called');
+    this._done = true;
+    var buf = bufOf(N.hmacDigest(this._id));
+    return enc ? buf.toString(enc) : buf;
+  };
+  Hmac.prototype.copy = function () {
+    if (this._done) throw new Error('Digest already called');
+    var h = Object.create(Hmac.prototype);
+    h._id = N.hmacCopy(this._id);
+    h._done = false;
+    return h;
+  };
+
+  // `createCipheriv`/`createDecipheriv`. The host buffers what `update` is given
+  // and answers with the whole result at `final`; a caller concatenates the
+  // pieces the same way either side of that, so the plaintext and the
+  // ciphertext are Node's byte for byte.
+  function Cipher(alg, key, iv, decrypt) {
+    var kb = keyBytes(key);
+    var ivb = iv === null || iv === undefined ? new Uint8Array(0) : toU8(iv);
+    this._id = N.cipherNew(String(alg).toLowerCase(), latin1(kb), latin1(ivb), decrypt ? '0' : '1');
+    if (!this._id) throw cryptErr('ERR_CRYPTO_UNKNOWN_CIPHER', 'Unknown cipher: ' + alg);
+  }
+  Cipher.prototype.update = function (data, inEnc, outEnc) {
+    var buf = bufOf(N.cipherUpdate(this._id, latin1(toU8(data, inEnc))));
+    return outEnc && outEnc !== 'buffer' ? buf.toString(outEnc) : buf;
+  };
+  Cipher.prototype['final'] = function (outEnc) {
+    var buf = bufOf(N.cipherFinal(this._id));
+    return outEnc && outEnc !== 'buffer' ? buf.toString(outEnc) : buf;
+  };
+  Cipher.prototype.setAutoPadding = function (on) {
+    N.cipherPadding(this._id, on === false ? '0' : '1');
+    return this;
+  };
+  Cipher.prototype.setAAD = function (aad) {
+    N.cipherAad(this._id, latin1(toU8(aad)));
+    return this;
+  };
+  Cipher.prototype.getAuthTag = function () {
+    return bufOf(N.cipherTag(this._id));
+  };
+  Cipher.prototype.setAuthTag = function (tag) {
+    N.cipherSetTag(this._id, latin1(toU8(tag)));
+    return this;
+  };
+
+  // A key, as `createPublicKey`, `createPrivateKey` and the key-pair
+  // generators hand it out. Everything the export forms need is read once,
+  // when the object is made, so `export` is a string lookup.
+  function KeyObject(o) {
+    this.type = o.type;
+    this._info = o.info || null;
+    this._secret = o.secret || null;
+    if (o.type === 'secret') {
+      this.symmetricKeySize = this._secret.length;
+      this.asymmetricKeyType = undefined;
+      this.asymmetricKeyDetails = undefined;
+    } else {
+      this.symmetricKeySize = undefined;
+      this.asymmetricKeyType = o.info.asymmetricKeyType;
+      this.asymmetricKeyDetails =
+        o.info.asymmetricKeyType === 'rsa'
+          ? { modulusLength: o.info.bits, publicExponent: 65537 }
+          : { namedCurve: o.info.namedCurve };
+    }
+  }
+  Object.defineProperty(KeyObject.prototype, '__aetoxKey', { value: true });
+  KeyObject.prototype.export = function (opts) {
+    var o = typeof opts === 'string' ? { format: opts } : opts || {};
+    var format = String(o.format || 'pem').toLowerCase();
+    if (this.type === 'secret') {
+      if (format === 'der' || format === 'buffer') return mkBuf(this._secret.slice());
+      throw cryptErr('ERR_CRYPTO_INVALID_KEYTYPE', 'a secret key has no ' + format + ' form');
+    }
+    var info = this._info;
+    var type = o.type || (this.type === 'private' ? 'pkcs8' : 'spki');
+    var pem;
+    if (this.type === 'private') {
+      if (type === 'pkcs8') pem = info.private;
+      else if (type === 'pkcs1') pem = info.privatePkcs1;
+      else throw cryptErr('ERR_CRYPTO_INVALID_KEYTYPE', type + ' is not an export form this runtime has for a private key');
+    } else if (type === 'spki') pem = info.public;
+    else if (type === 'pkcs1') pem = info.publicPkcs1;
+    else throw cryptErr('ERR_CRYPTO_INVALID_KEYTYPE', type + ' is not an export form this runtime has for a public key');
+    if (!pem) throw cryptErr('ERR_CRYPTO_INVALID_KEYTYPE', 'this key has no ' + type + ' form');
+    if (format === 'pem') return pem;
+    if (format === 'der' || format === 'buffer') return mkBuf(pemDer(pem));
+    throw cryptErr('ERR_INVALID_ARG_VALUE', 'Unknown format: ' + format);
+  };
+  KeyObject.prototype.equals = function (other) {
+    if (!other || !other.__aetoxKey || other.type !== this.type) return false;
+    if (this.type === 'secret') return equalBytes(this._secret, other._secret);
+    var a = toU8(this.export({ format: 'der' }));
+    var b = toU8(other.export({ format: 'der' }));
+    return equalBytes(a, b);
+  };
+  KeyObject.prototype.toString = function () {
+    return '[KeyObject ' + this.type + ']';
+  };
+
+  function createPrivateKey(k) {
+    var info = infoOf(pemOf(k));
+    if (!info) throw cryptErr('ERR_CRYPTO_INVALID_KEYTYPE', 'error:1E08010C:DECODER routines::unsupported');
+    if (!info.isPrivate) throw cryptErr('ERR_CRYPTO_INVALID_KEYTYPE', 'the key given is not a private key');
+    return new KeyObject({ type: 'private', info: info });
+  }
+  function createPublicKey(k) {
+    var info = infoOf(pemOf(k));
+    if (!info) throw cryptErr('ERR_CRYPTO_INVALID_KEYTYPE', 'error:1E08010C:DECODER routines::unsupported');
+    return new KeyObject({
+      type: 'public',
+      info: {
+        type: info.type,
+        isPrivate: false,
+        asymmetricKeyType: info.asymmetricKeyType,
+        namedCurve: info.namedCurve,
+        bits: info.bits,
+        private: '',
+        privatePkcs1: '',
+        public: info.public,
+        publicPkcs1: info.publicPkcs1,
+      },
+    });
+  }
+
+  // The object `createSign`/`createVerify` return. Both take everything Node
+  // takes for a key: a PEM, a DER buffer, or a KeyObject of either kind.
+  function Signer(alg, verifying) {
+    this._alg = digestName(alg);
+    this._verify = !!verifying;
+    this._chunks = [];
+  }
+  Signer.prototype.update = function (data, enc) {
+    this._chunks.push(toU8(data, enc));
+    return this;
+  };
+  Signer.prototype.end = function () {};
+  Signer.prototype.sign = function (key, enc) {
+    var data = concatU8(this._chunks);
+    var buf = bufOf(N.signKey(this._alg, pemOf(key), latin1(data)));
+    return enc ? buf.toString(enc) : buf;
+  };
+  Signer.prototype.verify = function (key, sig, enc) {
+    var data = concatU8(this._chunks);
+    var s = typeof sig === 'string' ? toU8(sig, enc) : toU8(sig);
+    return !!N.verifyKey(this._alg, pemOf(key), latin1(data), latin1(s));
+  };
+
+  function encodeKey(info, priv, enc) {
+    var pub = priv
+      ? info
+      : {
+          type: info.type,
+          isPrivate: false,
+          asymmetricKeyType: info.asymmetricKeyType,
+          namedCurve: info.namedCurve,
+          bits: info.bits,
+          private: '',
+          privatePkcs1: '',
+          public: info.public,
+          publicPkcs1: info.publicPkcs1,
+        };
+    if (enc === null || enc === undefined) return new KeyObject({ type: priv ? 'private' : 'public', info: pub });
+    var o = typeof enc === 'string' ? { format: enc } : enc;
+    var format = String(o.format || 'pem').toLowerCase();
+    var type = o.type || (priv ? (info.type === 'rsa' ? 'pkcs1' : 'pkcs8') : 'spki');
+    var kind = new KeyObject({ type: priv ? 'private' : 'public', info: pub });
+    if (format === 'pem') return kind.export({ type: type, format: 'pem' });
+    return kind.export({ type: type, format: 'der' });
+  }
+
+  function keyPair(type, options) {
+    var o = options || {};
+    var t = String(type).toLowerCase();
+    if (t !== 'rsa' && t !== 'ec') {
+      throw cryptErr('ERR_CRYPTO_UNSUPPORTED_OPERATION', 'generateKeyPair: ' + type + ' is not supported');
+    }
+    var param = t === 'rsa' ? String(o.modulusLength || 2048) : String(o.namedCurve || 'prime256v1');
+    var info = JSON.parse(N.keygen(t, param));
+    return {
+      publicKey: encodeKey(info, false, o.publicKeyEncoding),
+      privateKey: encodeKey(info, true, o.privateKeyEncoding),
+    };
+  }
+
+  // `X509Certificate`: the fields a caller reads off a certificate, parsed from
+  // the DER by the host, and `raw` kept as the bytes it was made from.
+  function X509Certificate(pem) {
+    var text = typeof pem === 'string' ? pem : utf8Of(toU8(pem));
+    var o = JSON.parse(N.x509Parse(text));
+    this.subject = o.subject;
+    this.issuer = o.issuer;
+    this.validFrom = o.validFrom;
+    this.validTo = o.validTo;
+    this.serialNumber = o.serialNumber;
+    this.fingerprint = o.fingerprint;
+    this.fingerprint256 = o.fingerprint256;
+    this.fingerprint512 = '';
+    this.ca = o.ca;
+    this.keyUsage = undefined;
+    this.subjectAltName = undefined;
+    this.raw = mkBuf(globalThis.__aetoxB64.decode(o.raw));
+  }
+
   var crypto = {
     randomUUID: function () {
       var b = randBytes(16);
@@ -1502,8 +2404,22 @@
       var r = N.rand();
       return min + Math.floor(r * (max - min));
     },
-    createHash: function () {
-      throw new Error('AetoxUnsupported: crypto.createHash is not implemented');
+    // The digest runs in the host (`native.rs`, `hashNew`): the SHA family is
+    // the `ring` this runtime already links through rustls, and MD5 is the one
+    // algorithm written out there. Bytes cross as latin1, the digest comes back
+    // as an ArrayBuffer, and every output encoding is Buffer's own — so
+    // 'hex', 'base64', 'base64url' and 'latin1' cannot disagree with the rest
+    // of the runtime about what they mean.
+    createHash: function (algo) {
+      return new Hash(algo);
+    },
+    // Node 20's one-shot form. Vite calls exactly this (`getHash` in
+    // vite/dist/node) for the filename half of every asset it emits, so a
+    // runtime with only `createHash` would build nothing at all.
+    hash: function (algo, data, enc) {
+      var h = new Hash(algo);
+      h.update(data);
+      return h.digest(enc);
     },
     randomFillSync: function (buf, offset, size) {
       var view = new Uint8Array(buf.buffer || buf, buf.byteOffset || 0, buf.byteLength);
@@ -1513,20 +2429,137 @@
       view.set(src, start);
       return buf;
     },
-    // The inventories answer what this runtime can actually do. There is no
-    // codec and no cipher here, so the lists are empty rather than a copy of
-    // Node's: a caller that checks for a name gets the truth and can fall back.
+    // The inventories answer what this runtime can actually do, not what Node
+    // has: a caller that probes a name before using it gets the truth.
     getHashes: function () {
-      return [];
+      return ['md5', 'sha1', 'sha256', 'sha384', 'sha512', 'sha512-256'];
     },
     getCiphers: function () {
-      return [];
+      return ['aes-128-cbc', 'aes-192-cbc', 'aes-256-cbc', 'aes-128-gcm', 'aes-256-gcm'];
     },
     getCurves: function () {
-      return [];
+      return ['prime256v1', 'secp384r1'];
     },
     webcrypto: null,
   };
+  crypto.createHmac = function (alg, key) {
+    return new Hmac(alg, key);
+  };
+  crypto.pbkdf2Sync = function (password, salt, iterations, keylen, digest) {
+    var ab = N.pbkdf2(
+      digestName(digest || 'sha256'),
+      latin1(toU8(password)),
+      latin1(toU8(salt)),
+      String(iterations),
+      String(keylen)
+    );
+    return bufOf(ab);
+  };
+  crypto.pbkdf2 = function (password, salt, iterations, keylen, digest, cb) {
+    if (typeof digest === 'function') {
+      cb = digest;
+      digest = 'sha256';
+    }
+    var err = null;
+    var out = null;
+    try {
+      out = crypto.pbkdf2Sync(password, salt, iterations, keylen, digest);
+    } catch (e) {
+      err = e;
+    }
+    queueMicrotask(function () {
+      cb(err, out);
+    });
+  };
+  crypto.scryptSync = function (password, salt, keylen, options) {
+    var o = options || {};
+    var n = o.N || o.cost || 16384;
+    var r = o.r || o.blockSize || 8;
+    var p = o.p || o.parallelization || 1;
+    var maxmem = o.maxmem || 32 * 1024 * 1024;
+    var ab = N.scryptKdf(
+      latin1(toU8(password)),
+      latin1(toU8(salt)),
+      String(n),
+      String(r),
+      String(p),
+      String(keylen),
+      String(maxmem)
+    );
+    return bufOf(ab);
+  };
+  crypto.scrypt = function (password, salt, keylen, options, cb) {
+    if (typeof options === 'function') {
+      cb = options;
+      options = undefined;
+    }
+    var err = null;
+    var out = null;
+    try {
+      out = crypto.scryptSync(password, salt, keylen, options);
+    } catch (e) {
+      err = e;
+    }
+    queueMicrotask(function () {
+      cb(err, out);
+    });
+  };
+  crypto.timingSafeEqual = function (a, b) {
+    var x = toU8(a);
+    var y = toU8(b);
+    if (x.length !== y.length) {
+      throw cryptErr('ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH', 'Input buffers must have the same byte length');
+    }
+    var d = 0;
+    for (var i = 0; i < x.length; i++) d |= x[i] ^ y[i];
+    return d === 0;
+  };
+  crypto.createCipheriv = function (alg, key, iv, options) {
+    return new Cipher(alg, key, iv, false);
+  };
+  crypto.createDecipheriv = function (alg, key, iv, options) {
+    return new Cipher(alg, key, iv, true);
+  };
+  crypto.createSign = function (alg) {
+    return new Signer(alg, false);
+  };
+  crypto.createVerify = function (alg) {
+    return new Signer(alg, true);
+  };
+  crypto.sign = function (alg, data, key) {
+    return new Signer(alg, false).update(data).sign(key);
+  };
+  crypto.verify = function (alg, data, key, signature) {
+    return new Signer(alg, true).update(data).verify(key, signature);
+  };
+  crypto.generateKeyPairSync = function (type, options) {
+    return keyPair(type, options);
+  };
+  crypto.generateKeyPair = function (type, options, cb) {
+    if (typeof options === 'function') {
+      cb = options;
+      options = undefined;
+    }
+    var err = null;
+    var pair = null;
+    try {
+      pair = keyPair(type, options);
+    } catch (e) {
+      err = e;
+    }
+    queueMicrotask(function () {
+      cb(err, pair && pair.publicKey, pair && pair.privateKey);
+    });
+  };
+  crypto.createPrivateKey = createPrivateKey;
+  crypto.createPublicKey = createPublicKey;
+  crypto.createSecretKey = function (key, enc) {
+    var u8 = toU8(key, enc);
+    if (key && key.__aetoxKey) u8 = keyBytes(key);
+    return new KeyObject({ type: 'secret', secret: new Uint8Array(u8) });
+  };
+  crypto.KeyObject = KeyObject;
+  crypto.X509Certificate = X509Certificate;
   // Every other name Node's `crypto` has. A package reads them at import time
   // (`const { createHash } = require('node:crypto')`), and the guard below
   // would otherwise answer that access with a throw before the module even
@@ -1548,6 +2581,46 @@
   G.crypto = crypto;
 
   // --------------------------------------------------------------- buffer
+  // ---- WebAssembly, kept alive while it compiles ---------------------------
+  //
+  // V8 compiles WebAssembly on a platform worker and reports the result through
+  // the platform's task runner, which this host pumps once per turn of the event
+  // loop. A job whose only outstanding work is that compilation — `await
+  // WebAssembly.instantiate(bytes)` with nothing else pending — would be
+  // declared finished before the completion arrived, because the loop's
+  // emptiness is decided by timers and sockets alone.
+  //
+  // So the async forms hold the loop open themselves, with a 5 ms timer that is
+  // cleared the moment they settle. That timer is also what makes the loop turn
+  // that runs the completion task. The sync forms need none of this: they
+  // compile on the calling thread and return the module.
+  if (typeof WebAssembly === 'object' && WebAssembly !== null) {
+    var waKeep = function (p) {
+      var iv = setInterval(function () {}, 5);
+      var done = function () {
+        clearInterval(iv);
+      };
+      return p.then(
+        function (v) {
+          done();
+          return v;
+        },
+        function (e) {
+          done();
+          throw e;
+        }
+      );
+    };
+    var waCompile = WebAssembly.compile;
+    var waInstantiate = WebAssembly.instantiate;
+    WebAssembly.compile = function (bytes) {
+      return waKeep(waCompile.call(WebAssembly, bytes));
+    };
+    WebAssembly.instantiate = function (bytes, imports) {
+      return waKeep(waInstantiate.call(WebAssembly, bytes, imports));
+    };
+  }
+
   // `isUtf8` is a real check, not a decode-and-hope: a byte sequence is valid
   // UTF-8 when every continuation byte follows a lead byte of the right
   // length and no overlong or surrogate form appears. `ws` calls it on every
@@ -1596,7 +2669,18 @@
   }
   var bufferMod = {
     Buffer: G.Buffer,
-    constants: { MAX_LENGTH: 4294967296 },
+    // Top-level in Node's buffer module (undici destructures it there), not
+    // only under `constants`.
+    kStringMaxLength: 536870888,
+    kMaxLength: 4294967296,
+    // kStringMaxLength is V8's String::kMaxLength (Node 22 reports the same
+    // number on x64); undici reads it at import time and refuses the module
+    // without it, which is how jsdom's own dependency chain stopped here.
+    constants: {
+      MAX_LENGTH: 4294967296,
+      MAX_STRING_LENGTH: 536870888,
+      kStringMaxLength: 536870888,
+    },
     isUtf8: function (buf) {
       return isUtf8Bytes(buf instanceof Uint8Array ? buf : toBytes(buf));
     },

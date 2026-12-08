@@ -1,0 +1,6 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"BUILD THREW: The requested module 'path' does not provide an export named 'win32'","v":0}
+{"ev":"out","id":1,"text":"SyntaxError: The requested module 'path' does not provide an export named 'win32'","v":0}
+{"ev":"out","id":1,"text":"    at D:\\Aetox\\aetox-runtime\\fixtures\\vite\\probe-build.mjs:4:16","v":0}
+{"ev":"job.result","id":1,"ms":92,"ok":true,"peak_heap_mb":6,"runtime":"aetox-rt 0.1.0","v":0}

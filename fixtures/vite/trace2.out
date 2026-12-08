@@ -1,0 +1,4 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"\u001b[36mvite v7.3.7 \u001b[32mbuilding client environment for production...\u001b[36m\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"transforming...","v":0}

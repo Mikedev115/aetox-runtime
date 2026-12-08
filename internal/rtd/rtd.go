@@ -19,7 +19,7 @@ import (
 )
 
 // ErrNotBuilt is returned when no aetox-rtd binary can be found.
-var ErrNotBuilt = errors.New("aetox-rtd not found: put it beside aetox-rt, as the release archive does, or set AETOX_RTD to its path")
+var ErrNotBuilt = errors.New("host not found: put aetox-rt beside aetox-rt-tools, as the release archive does, or set AETOX_RTD to its path")
 
 // Discover finds the host binary: $AETOX_RTD when set, else the one beside
 // aetox-rt — the layout a release archive unpacks to — else
@@ -45,12 +45,7 @@ func Discover() (string, error) {
 	// whose files this process must not pick up as its host.
 	exeDir := ""
 	if exe, err := os.Executable(); err == nil {
-		// A CLI reached through a symlink (~/bin/aetox-rt, /usr/local/bin) has
-		// its host beside the file it points at, not beside the link.
-		if real, rerr := filepath.EvalSymlinks(exe); rerr == nil {
-			exe = real
-		}
-		exeDir = filepath.Dir(exe)
+		exeDir = hostDirOf(exe)
 	}
 	search := make([]string, 0, 3)
 	if exeDir != "" {
@@ -63,25 +58,43 @@ func Discover() (string, error) {
 	return "", ErrNotBuilt
 }
 
+// hostDirOf is the directory the host is looked for beside: the one holding the
+// file the CLI was started from, with symlinks resolved. A CLI reached through a
+// link (~/bin/aetox-rt, /usr/local/bin, or the `aetox-rt` a macOS archive puts
+// beside `Aetox Runtime.app`) has its host beside the real binary, not the link.
+func hostDirOf(exe string) string {
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = real
+	}
+	return filepath.Dir(exe)
+}
+
 // discoverIn is Discover's search over the directories it is given: the host
 // beside each one, then target/release/<host> under it and each of its parents.
 func discoverIn(dirs []string) string {
-	for _, dir := range dirs {
-		if cand := filepath.Join(dir, hostBin); isFile(cand) {
-			return cand
-		}
-	}
-	for _, dir := range dirs {
-		for d := dir; ; {
-			cand := filepath.Join(d, "target", "release", hostBin)
-			if isFile(cand) {
+	// A release since the front door moved into the host ships one binary for
+	// both jobs, so the CLI's own name is the second candidate: aetox-rtd is
+	// kept first for an archive from before that and for $AETOX_RTD.
+	for _, name := range []string{hostBin, cliBin} {
+		for _, dir := range dirs {
+			if cand := filepath.Join(dir, name); isFile(cand) {
 				return cand
 			}
-			parent := filepath.Dir(d)
-			if parent == d {
-				break
+		}
+	}
+	for _, name := range []string{hostBin, cliBin} {
+		for _, dir := range dirs {
+			for d := dir; ; {
+				cand := filepath.Join(d, "target", "release", name)
+				if isFile(cand) {
+					return cand
+				}
+				parent := filepath.Dir(d)
+				if parent == d {
+					break
+				}
+				d = parent
 			}
-			d = parent
 		}
 	}
 	return ""
@@ -121,6 +134,9 @@ type Host struct {
 func Start(path string) (*Host, error) {
 	cmd := exec.Command(path)
 	cmd.Stderr = os.Stderr
+	// The front door and the host share one binary: the flag is what makes it
+	// read the protocol instead of printing usage. A real aetox-rtd ignores it.
+	cmd.Env = append(os.Environ(), "AETOX_RTD_MODE=host")
 	setProcAttr(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

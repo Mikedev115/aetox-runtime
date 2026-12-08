@@ -1,0 +1,19 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"","v":0}
+{"ev":"out","id":1,"text":"  \u001b[32m\u001b[1mVITE\u001b[22m v7.3.7\u001b[39m  \u001b[2mready in \u001b[0m\u001b[1m164135\u001b[22m\u001b[2m\u001b[0m ms\u001b[22m","v":0}
+{"ev":"out","id":1,"text":"  \u001b[32m➜\u001b[39m  \u001b[1mLocal\u001b[22m:   \u001b[36mhttp://localhost:\u001b[1m5198\u001b[22m/\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"\u001b[2m  \u001b[32m➜\u001b[39m  \u001b[1mNetwork\u001b[22m\u001b[2m: use \u001b[22m\u001b[1m--host\u001b[22m\u001b[2m to expose\u001b[22m","v":0}
+{"ev":"err","id":1,"text":"\u001b[31m(!) Failed to run dependency scan. Skipping dependency pre-bundling. Error: Build failed with 1 error:","v":0}
+{"ev":"err","id":1,"text":"main.ts:1:9: ERROR: No matching export in \"source.ts\" for import \"roomSource\"","v":0}
+{"ev":"err","id":1,"text":"    at failureErrorWithLog (D:/Aetox/Aetox/desktop/frontend/node_modules/esbuild/lib/main.js:1749:15)","v":0}
+{"ev":"err","id":1,"text":"    at D:/Aetox/Aetox/desktop/frontend/node_modules/esbuild/lib/main.js:1208:25","v":0}
+{"ev":"err","id":1,"text":"    at runOnEndCallbacks (D:/Aetox/Aetox/desktop/frontend/node_modules/esbuild/lib/main.js:1589:45)","v":0}
+{"ev":"err","id":1,"text":"    at buildResponseToResult (D:/Aetox/Aetox/desktop/frontend/node_modules/esbuild/lib/main.js:1206:7)","v":0}
+{"ev":"err","id":1,"text":"    at D:/Aetox/Aetox/desktop/frontend/node_modules/esbuild/lib/main.js:1218:9","v":0}
+{"ev":"err","id":1,"text":"    at new Promise (<anonymous>)","v":0}
+{"ev":"err","id":1,"text":"    at requestCallbacks.on-end (D:/Aetox/Aetox/desktop/frontend/node_modules/esbuild/lib/main.js:1217:54)","v":0}
+{"ev":"err","id":1,"text":"    at handleRequest (D:/Aetox/Aetox/desktop/frontend/node_modules/esbuild/lib/main.js:910:17)","v":0}
+{"ev":"err","id":1,"text":"    at handleIncomingPacket (D:/Aetox/Aetox/desktop/frontend/node_modules/esbuild/lib/main.js:935:7)","v":0}
+{"ev":"err","id":1,"text":"    at PassThrough.readFromStdout (D:/Aetox/Aetox/desktop/frontend/node_modules/esbuild/lib/main.js:863:7)\u001b[39m","v":0}
+{"code":"error","ev":"job.error","id":1,"loc":{"col":28,"file":"D:/Aetox/Aetox/desktop/frontend/node_modules/vite/dist/node/chunks/config.js","line":19913},"message":"TypeError: Cannot read properties of undefined (reading 'endEmitted')","ms":89961,"runtime":"aetox-rt 0.1.0","v":0}

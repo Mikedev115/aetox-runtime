@@ -1,0 +1,18 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"vite loaded 7.3.7 83 ms","v":0}
+{"ev":"out","id":1,"text":"\u001b[36mvite v7.3.7 \u001b[32mbuilding client environment for production...\u001b[36m\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"\u001b[32m✓\u001b[39m 0 modules transformed.","v":0}
+{"ev":"err","id":1,"text":"\u001b[31m✗\u001b[39m Build failed in 47ms","v":0}
+{"ev":"out","id":1,"text":"BUILD THREW: \u001b[31m[vite:build-html] failed to resolve \"extends\":\"@tsconfig/svelte/tsconfig.json\" in D:\\Aetox\\Aetox\\desktop\\frontend\\tsconfig.json\u001b[39m | file: \u001b[36mD:/Aetox/Aetox/desktop/frontend/index.html\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"\u001b[31m[vite:build-html] failed to resolve \"extends\":\"@tsconfig/svelte/tsconfig.json\" in D:\\Aetox\\Aetox\\desktop\\frontend\\tsconfig.json\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"file: \u001b[36mD:/Aetox/Aetox/desktop/frontend/index.html\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"    at resolveExtends (node_modules/vite/dist/node/chunks/config.js:5809:8)","v":0}
+{"ev":"out","id":1,"text":"    at parseExtends (node_modules/vite/dist/node/chunks/config.js:5775:71)","v":0}
+{"ev":"out","id":1,"text":"    at parse$13 (node_modules/vite/dist/node/chunks/config.js:5677:23)","v":0}
+{"ev":"out","id":1,"text":"    at async loadTsconfigJsonForFile (node_modules/vite/dist/node/chunks/config.js:6302:37)","v":0}
+{"ev":"out","id":1,"text":"    at async transformWithEsbuild (node_modules/vite/dist/node/chunks/config.js:6086:55)","v":0}
+{"ev":"out","id":1,"text":"    at async Object.transform (node_modules/vite/dist/node/chunks/config.js:6172:20)","v":0}
+{"ev":"out","id":1,"text":"    at async transform (node_modules/rollup/dist/es/shared/node-entry.js:21726:16)","v":0}
+{"ev":"out","id":1,"text":"    at async ModuleLoader.addModuleSource (node_modules/rollup/dist/es/shared/node-entry.js:21946:36)","v":0}
+{"code":"error","ev":"job.error","id":1,"loc":null,"message":"process.exit(1)","ms":702,"runtime":"aetox-rt 0.1.0","v":0}

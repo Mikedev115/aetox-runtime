@@ -92,7 +92,7 @@ fn main() {
         // only EXPORTS is exactly what the MSVC linker wants.
         std::fs::write(&def, body).expect("write napi.def");
         println!(
-            "cargo:rustc-link-arg-bin=aetox-rtd=/DEF:{}",
+            "cargo:rustc-link-arg-bin=aetox-rt=/DEF:{}",
             def.display()
         );
     } else if target_os == "macos" {
@@ -106,14 +106,14 @@ fn main() {
         }
         std::fs::write(&list, body).expect("write napi.exports");
         println!(
-            "cargo:rustc-link-arg-bin=aetox-rtd=-Wl,-exported_symbols_list,{}",
+            "cargo:rustc-link-arg-bin=aetox-rt=-Wl,-exported_symbols_list,{}",
             list.display()
         );
     } else {
         // ELF: an executable's symbols are off unless asked for one at a time.
         for name in &names {
             println!(
-                "cargo:rustc-link-arg-bin=aetox-rtd=-Wl,--export-dynamic-symbol={name}"
+                "cargo:rustc-link-arg-bin=aetox-rt=-Wl,--export-dynamic-symbol={name}"
             );
         }
     }
@@ -124,7 +124,7 @@ fn main() {
 /// Task Manager and Explorer read the label out of the PE's version resource
 /// (`FileDescription`) and the picture out of its icon group, never out of the
 /// file name: an exe carrying neither shows the bare file name over the generic
-/// application icon, which is what `aetox-rtd.exe` showed before this. The
+/// application icon, which is what the host exe showed before this. The
 /// version comes from Cargo.toml so it cannot drift from `aetox-rt version`,
 /// and the icon is the one the desktop app already ships.
 #[cfg(windows)]
@@ -167,9 +167,9 @@ BEGIN
             VALUE "CompanyName", "Aetox"
             VALUE "FileDescription", "Aetox Runtime"
             VALUE "FileVersion", "{version}"
-            VALUE "InternalName", "aetox-rtd"
+            VALUE "InternalName", "aetox-rt"
             VALUE "LegalCopyright", "Copyright (c) 2026 Chayapol Promsawana"
-            VALUE "OriginalFilename", "aetox-rtd.exe"
+            VALUE "OriginalFilename", "aetox-rt.exe"
             VALUE "ProductName", "Aetox Runtime"
             VALUE "ProductVersion", "{version}"
         END

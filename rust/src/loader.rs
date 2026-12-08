@@ -1,11 +1,19 @@
-//! Module resolution: relative/absolute paths, builtins, node_modules, the store.
+//! Module resolution: builtins, paths, and the answers this runtime gives that
+//! Node does not.
+//!
+//! The algorithm itself — `exports`/`imports` conditions, `main` fields,
+//! extension order, the `node_modules` walk, realpath — is `oxc_resolver`'s,
+//! called through `resolve.rs` (`docs/PORTING.md`). This file keeps what is
+//! ours: the builtin list, the `file:` URL shape `import()` is handed by Vite's
+//! config loader, the metadata memo and the answer cache, the ESM/CJS verdict,
+//! and the TypeScript extension rules Node has no notion of.
 
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-pub const BUILTINS: [&str; 36] = [
+pub const BUILTINS: [&str; 38] = [
     "fs",
     "fs/promises",
     "path",
@@ -28,8 +36,14 @@ pub const BUILTINS: [&str; 36] = [
     "net",
     "http",
     "https",
+    // Named so a package that requires it at module scope loads: Vite's
+    // bundled http-proxy does, on every start, whether or not a proxy is
+    // configured. The module itself answers with stubs (module.rs) that name
+    // themselves when used, the way crypto's absent half does.
+    "http2",
     "tls",
     "dns",
+    "dgram",
     "child_process",
     "zlib",
     "diagnostics_channel",
@@ -179,6 +193,9 @@ thread_local! {
 /// Drop the memoised metadata; one job must not trust the job before it.
 pub fn clear_probes() {
     STATS.with(|c| c.borrow_mut().clear());
+    // The resolver crate memoises file types of its own, and it has the same
+    // rule: what a job wrote is not evidence for the job after it.
+    crate::resolve::clear_cache();
     RESOLVE_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
     RESOLVE_MISSES.store(0, std::sync::atomic::Ordering::Relaxed);
 }
@@ -238,16 +255,24 @@ fn pkg_json(dir: &Path) -> Option<Value> {
 /// `export` with `Unexpected token 'export'`. The file's own syntax is the
 /// truth; the package.json type only decides the default entry.
 pub fn mark_esm(p: &Path) {
-    static E: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    let set = E.get_or_init(|| Mutex::new(HashSet::new()));
+    let set = esm_files().get_or_init(|| Mutex::new(HashSet::new()));
     if let Ok(mut g) = set.lock() {
         g.insert(p.to_path_buf());
     }
 }
 
-fn known_esm(p: &Path) -> bool {
+/// The one set `mark_esm` writes and `known_esm` reads. Two function-local
+/// statics of the same name are two statics, and for a while they were: the
+/// mark landed in a set nothing ever read, which is what kept fflate,
+/// html-encoding-sniffer, data-urls, whatwg-url and jsdom on the CommonJS
+/// wrapper and `Unexpected token 'export'`.
+fn esm_files() -> &'static OnceLock<Mutex<HashSet<PathBuf>>> {
     static E: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    let set = E.get_or_init(|| Mutex::new(HashSet::new()));
+    &E
+}
+
+fn known_esm(p: &Path) -> bool {
+    let set = esm_files().get_or_init(|| Mutex::new(HashSet::new()));
     set.lock().map(|g| g.contains(p)).unwrap_or(false)
 }
 
@@ -292,211 +317,6 @@ pub fn format_of(abs: &Path) -> Format {
     }
 }
 
-/// `@scope/name/sub/path` -> (`@scope/name`, `sub/path`); `name/sub` -> (`name`, `sub`).
-fn split_spec(spec: &str) -> (&str, &str) {
-    let want = if spec.starts_with('@') { 2 } else { 1 };
-    let mut seen = 0;
-    for (i, c) in spec.char_indices() {
-        if c == '/' {
-            seen += 1;
-            if seen == want {
-                return (&spec[..i], &spec[i + 1..]);
-            }
-        }
-    }
-    (spec, "")
-}
-
-// ---- exports -------------------------------------------------------------
-
-fn resolve_target(dir: &Path, rel: &str) -> Option<PathBuf> {
-    let rel = rel.trim_start_matches("./");
-    probe_file(&dir.join(rel))
-}
-
-/// Replace `*` in every string of an exports value with the matched tail.
-fn star_subst(v: &Value, tail: &str) -> Value {
-    match v {
-        Value::String(s) => Value::String(s.replace('*', tail)),
-        Value::Array(a) => Value::Array(a.iter().map(|x| star_subst(x, tail)).collect()),
-        Value::Object(m) => Value::Object(
-            m.iter()
-                .map(|(k, x)| (k.clone(), star_subst(x, tail)))
-                .collect(),
-        ),
-        other => other.clone(),
-    }
-}
-
-/// Pick a target out of a package.json `exports` value. Subpaths first, then
-/// the conditions a browserless ESM loader honours: `import`, then `default`,
-/// then `node`. `require`, `browser` and `types` are skipped. An array is a
-/// list of fallbacks, so the first entry that lands on a real ES module wins.
-fn pick_export(dir: &Path, v: &Value, sub: &str) -> Option<PathBuf> {
-    match v {
-        Value::String(s) => resolve_target(dir, s),
-        Value::Array(items) => {
-            let mut first = None;
-            for it in items {
-                if let Some(p) = pick_export(dir, it, sub) {
-                    if format_of(&p) == Format::Esm {
-                        return Some(p);
-                    }
-                    first.get_or_insert(p);
-                }
-            }
-            first
-        }
-        Value::Object(map) => {
-            let all_subpaths = !map.is_empty() && map.keys().all(|k| k.starts_with('.'));
-            if all_subpaths {
-                let want = if sub.is_empty() { "." } else { sub };
-                if let Some(t) = map.get(want) {
-                    return pick_export(dir, t, "");
-                }
-                let mut best: Option<(&str, &str)> = None;
-                for k in map.keys() {
-                    if let Some(prefix) = k.strip_suffix('*') {
-                        if let Some(tail) = want.strip_prefix(prefix) {
-                            if best.map(|(bk, _)| bk.len() < k.len()).unwrap_or(true) {
-                                best = Some((k.as_str(), tail));
-                            }
-                        }
-                    }
-                }
-                if let Some((k, tail)) = best {
-                    if let Some(t) = map.get(k) {
-                        return pick_export(dir, &star_subst(t, tail), "");
-                    }
-                }
-                return None;
-            }
-            // head's rule for a conditional object: `import` then `default`.
-            // `node` only ever fires when neither exists, never before them.
-            // `require`, `types`, `browser`, `worker`, `svelte-custom-renderer`
-            // are never read.
-            for want in ["import", "default", "node"] {
-                if let Some(t) = map.get(want) {
-                    if let Some(p) = pick_export(dir, t, "") {
-                        return Some(p);
-                    }
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-/// Nearest package.json directory above a file, stopping at node_modules.
-fn package_scope(file: &Path) -> Option<PathBuf> {
-    let mut d = file.parent();
-    while let Some(dir) = d {
-        if dir
-            .file_name()
-            .map(|n| n == "node_modules")
-            .unwrap_or(false)
-        {
-            break;
-        }
-        if is_file_c(dir.join("package.json")) {
-            return Some(dir.to_path_buf());
-        }
-        d = dir.parent();
-    }
-    None
-}
-
-/// Resolve a `#` specifier through a package.json `imports` map.
-fn pick_imports(dir: &Path, v: &Value, key: &str) -> Option<PathBuf> {
-    let map = v.as_object()?;
-    if let Some(t) = map.get(key) {
-        return pick_export(dir, t, "");
-    }
-    let mut best: Option<(&str, &str)> = None;
-    for k in map.keys() {
-        if let Some(prefix) = k.strip_suffix('*') {
-            if let Some(tail) = key.strip_prefix(prefix) {
-                if best.map(|(bk, _)| bk.len() < k.len()).unwrap_or(true) {
-                    best = Some((k.as_str(), tail));
-                }
-            }
-        }
-    }
-    let (k, tail) = best?;
-    pick_export(dir, &star_subst(map.get(k)?, tail), "")
-}
-
-/// Resolve a subpath inside one package directory.
-fn pkg_dir_entry(dir: &Path, sub: &str) -> Option<PathBuf> {
-    let pj = pkg_json(dir);
-    let mut exported = false;
-    if let Some(v) = &pj {
-        if let Some(exports) = v.get("exports") {
-            exported = true;
-            let want = if sub.is_empty() {
-                String::new()
-            } else {
-                format!("./{}", sub)
-            };
-            if let Some(f) = pick_export(dir, exports, &want) {
-                mark_esm(&f);
-                return Some(f);
-            }
-        }
-        if sub.is_empty() {
-            // `main` before `module`: Node has no `module` field at all, so a
-            // package that ships an ESM build beside a CommonJS one is loaded
-            // through `main` by Node and through `module` by bundlers. Taking
-            // `module` first made punycode, fflate, html-encoding-sniffer and
-            // @testing-library/dom fail on `Unexpected token 'export'` — files
-            // Node never reads. `module` stays as the fallback for a package
-            // with no `main`, and only then is the file marked ESM.
-            for key in ["main", "module"] {
-                if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
-                    let hit = resolve_target(dir, s).or_else(|| {
-                        let alt = dir.join(s.trim_start_matches("./")).join("index.js");
-                        if is_file_c(&alt) {
-                            Some(normalize(&alt))
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(f) = hit {
-                        if key == "module" {
-                            mark_esm(&f);
-                        }
-                        return Some(f);
-                    }
-                }
-            }
-        }
-    }
-    if exported && !sub.is_empty() {
-        // exports existed and did not map this subpath: let the caller keep
-        // walking, rather than guessing at a file layout Node would refuse.
-        return None;
-    }
-    if sub.is_empty() {
-        for i in ["index.mjs", "index.js", "index.ts"] {
-            let q = dir.join(i);
-            if is_file_c(&q) {
-                return Some(normalize(&q));
-            }
-        }
-    }
-    probe_file(&dir.join(sub))
-}
-
-fn package_in(modules_dir: &Path, spec: &str) -> Option<PathBuf> {
-    let (name, sub) = split_spec(spec);
-    let dir = modules_dir.join(name);
-    if !is_dir_c(&dir) {
-        return None;
-    }
-    pkg_dir_entry(&dir, sub)
-}
-
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ResolveKey {
     importer: Option<PathBuf>,
@@ -530,6 +350,54 @@ fn resolve_cache() -> &'static Mutex<HashMap<ResolveKey, (PathBuf, u64)>> {
 /// memo (`is_file_c`, cleared at job start), so a job that deleted a package
 /// sees a miss and walks again — the memo that must not survive a job still
 /// does not.
+/// `file:///D:/x/y.mjs` -> `D:\x\y.mjs`, percent-decoded (a URL escapes what a
+/// filename is allowed to contain literally), with the query and fragment
+/// dropped. A non-localhost authority is not a path, and answers None.
+fn file_url_path(spec: &str) -> Option<PathBuf> {
+    let rest = spec.strip_prefix("file://")?;
+    let (host, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let decoded = percent_decode(path);
+    #[cfg(windows)]
+    let decoded = {
+        let b = decoded.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            decoded[1..].replace('/', "\\")
+        } else {
+            decoded.replace('/', "\\")
+        }
+    };
+    #[cfg(not(windows))]
+    let decoded = decoded;
+    Some(PathBuf::from(decoded))
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hi = (b[i + 1] as char).to_digit(16);
+            let lo = (b[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 pub fn resolve(
     spec: &str,
     importer: Option<&Path>,
@@ -545,6 +413,18 @@ pub fn resolve(
     }
     if let Some(msg) = unimplemented(spec) {
         return Err(msg);
+    }
+    // A `file:` URL is a path in Node's ESM loader, not a bare specifier, and
+    // `import()` is given one by anything that writes a module out first and
+    // imports it by URL — Vite's config loader does exactly that
+    // (`loadConfigFromBundledFile`), so without this a project with a
+    // vite.config.ts cannot start at all.
+    if let Some(p) = file_url_path(spec) {
+        return if p.is_file() || p.exists() {
+            Ok(Resolved::File(p))
+        } else {
+            Err(format!("Cannot find module '{}'", spec))
+        };
     }
     // The importer's *directory*, not the file: node_modules is walked from
     // the directory, so two files in one folder ask the same question and were
@@ -586,66 +466,56 @@ fn resolve_uncached(
     cwd: &Path,
     store: &Path,
 ) -> Result<Resolved, String> {
-    // builtins, bare or node:-prefixed
-    // a `#` specifier belongs to the nearest package.json `imports` map
+    // `import.meta.dirname` of the importing file, or the job's cwd when there
+    // is no importer (the entry point). The resolver reads directories, not
+    // files: two importers in one folder ask one question.
+    let from = importer
+        .and_then(|p| p.parent())
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| cwd.to_path_buf());
+    // a `#` specifier belongs to the `imports` map of the package.json that
+    // owns the importing file
     if spec.starts_with('#') {
-        let scope = importer.and_then(package_scope);
-        if let Some(dir) = scope {
-            if let Some(v) = pkg_json(&dir) {
-                if let Some(imports) = v.get("imports") {
-                    if let Some(f) = pick_imports(&dir, imports, spec) {
-                        return Ok(Resolved::File(f));
-                    }
-                }
-            }
-        }
-        return Err(format!("Cannot find module '{}'", spec));
+        return match crate::resolve::imports(spec, &from) {
+            Some(f) => Ok(Resolved::File(f)),
+            None => Err(format!("Cannot find module '{}'", spec)),
+        };
     }
     let is_rel = spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == "..";
     let is_abs = spec.starts_with('/') || is_drive_abs(spec);
     // the entry (no importer) is always a path, resolved against the job's cwd
     if is_rel || is_abs || importer.is_none() {
+        if let Some(f) = crate::resolve::path(spec, &from, false) {
+            return Ok(Resolved::File(f));
+        }
+        // What neither Node nor the resolver's rules answer, kept from the
+        // hand-written probe because a job depends on it: a dot in a file name
+        // that is not an extension (`./polyfills/array.from`, `index.esm`),
+        // which Node reads as a file and then appends `.js` to. The resolver's
+        // `extension_alias` already covers `./x.js` naming a `./x.ts`.
         let base = if is_abs {
             PathBuf::from(spec)
         } else {
-            match importer.and_then(|p| p.parent()) {
-                Some(d) => d.join(spec),
-                None => cwd.join(spec),
-            }
+            from.join(spec)
         };
-        let base = normalize(&base);
-        match probe_file(&base) {
-            Some(f) => return Ok(Resolved::File(f)),
-            None => {
-                return Err(format!(
-                    "Cannot find module '{}' imported from {}",
-                    spec,
-                    importer
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| cwd.display().to_string())
-                ))
-            }
-        }
+        return match probe_file(&normalize(&base)) {
+            Some(f) => Ok(Resolved::File(f)),
+            None => Err(format!(
+                "Cannot find module '{}' imported from {}",
+                spec,
+                importer
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| cwd.display().to_string())
+            )),
+        };
     }
-    // a bare specifier: node_modules up from the importer, then the project's
-    // own node_modules, then the package store, then the Node golden tree.
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(imp) = importer {
-        let mut dir = imp.parent();
-        while let Some(d) = dir {
-            dirs.push(d.join("node_modules"));
-            dir = d.parent();
-        }
+    // a bare specifier: the importer's node_modules chain, then the project's
+    // own node_modules, then the package store, then the Node golden tree
+    // (`resolve::roots`).
+    match crate::resolve::bare(spec, &from, cwd, store, false) {
+        Some(f) => Ok(Resolved::File(f)),
+        None => Err(format!("Cannot find module '{}'", spec)),
     }
-    dirs.push(cwd.join("node_modules"));
-    dirs.push(store.join("node_modules"));
-    dirs.push(cwd.join(".aetox-rt").join("node-svelte").join("node_modules"));
-    for d in dirs {
-        if let Some(f) = package_in(&d, spec) {
-            return Ok(Resolved::File(f));
-        }
-    }
-    Err(format!("Cannot find module '{}'", spec))
 }
 
 // ---- CommonJS require ----------------------------------------------------
@@ -693,25 +563,6 @@ fn probe_cjs(p: &Path) -> Option<PathBuf> {
     None
 }
 
-fn cjs_package(modules_dir: &Path, spec: &str) -> Option<PathBuf> {
-    let (name, sub) = split_spec(spec);
-    let dir = modules_dir.join(name);
-    if !is_dir_c(&dir) {
-        return None;
-    }
-    if !sub.is_empty() {
-        return probe_cjs(&dir.join(sub));
-    }
-    if let Some(v) = pkg_json(&dir) {
-        if let Some(s) = v.get("main").and_then(|x| x.as_str()) {
-            if let Some(f) = probe_cjs(&dir.join(s.trim_start_matches("./"))) {
-                return Some(f);
-            }
-        }
-    }
-    probe_cjs(&dir)
-}
-
 /// Node's `require` resolution: relative and absolute paths first, then
 /// node_modules up from the requiring directory, the project, the store and
 /// the Node golden tree. No `module` field here, exactly as Node does it.
@@ -720,6 +571,9 @@ pub fn resolve_cjs(spec: &str, from_dir: &Path, cwd: &Path, store: &Path) -> Opt
         spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == "..";
     let is_abs = spec.starts_with('/') || is_drive_abs(spec);
     if is_rel || is_abs {
+        if let Some(f) = crate::resolve::path(spec, from_dir, true) {
+            return Some(f);
+        }
         let base = if is_abs {
             PathBuf::from(spec)
         } else {
@@ -730,21 +584,7 @@ pub fn resolve_cjs(spec: &str, from_dir: &Path, cwd: &Path, store: &Path) -> Opt
     if spec.starts_with("node:") || BUILTINS.contains(&spec) {
         return None;
     }
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut d = Some(from_dir);
-    while let Some(x) = d {
-        dirs.push(x.join("node_modules"));
-        d = x.parent();
-    }
-    dirs.push(cwd.join("node_modules"));
-    dirs.push(store.join("node_modules"));
-    dirs.push(cwd.join(".aetox-rt").join("node-svelte").join("node_modules"));
-    for m in dirs {
-        if let Some(f) = cjs_package(&m, spec) {
-            return Some(f);
-        }
-    }
-    None
+    crate::resolve::bare(spec, from_dir, cwd, store, true)
 }
 
 /// Absolute path -> the name a stack trace should show for it.

@@ -1,0 +1,9 @@
+{
+  "name": "resolve-fixture",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#util": "./src/util.js",
+    "#sub/*": "./src/*.js"
+  }
+}

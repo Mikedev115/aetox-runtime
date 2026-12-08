@@ -6,8 +6,18 @@ publish = false
 license = "MIT"
 
 [[bin]]
-name = "aetox-rtd"
+# The front door and the host in one file: `run` is an in-process job, `--host`
+# is the protocol loop the Go tools spawn. The name is the command a person
+# types, so a one-file run is one process.
+name = "aetox-rt"
 path = "src/main.rs"
+
+[features]
+# The prelude's startup blob, built by `aetox-rtd --make-snapshot` between the
+# two builds and compiled in. Off by default so the bootstrap build exists
+# before the asset does; every release build and verify/build-windows.ps1 turn
+# it on.
+embedded-snapshot = []
 
 [dependencies]
 v8 = "=158.0.0"
@@ -18,8 +28,35 @@ rustls = { version = "0.23.48", default-features = false, features = ["ring", "s
 # Named directly so `crypto.createHash` can reach the digest it already links
 # through rustls, rather than carrying a second SHA implementation.
 ring = "0.17"
+# `zlib.gzip` and the rest of the zlib family: Vite reports every chunk's
+# gzipped size, and a failed report is a failed build.
+miniz_oxide = "0.8"
+# `crypto.generateKeyPairSync('rsa')`. `ring` imports and signs with an RSA key
+# it is handed, and has no key *generation* at all, so the prime search has to
+# come from somewhere; this is the RustCrypto implementation of it.
+rsa = { version = "0.9", features = ["sha2"] }
+# The digest types `rsa` names in its PKCS#1 v1.5 signature API. Same crate
+# `rsa` uses, named here because the type parameter has to be spelled out.
+sha2 = { version = "0.10", features = ["oid"] }
+# The RNG `rsa`'s key generation takes: `rand_core`'s trait, filled from
+# `ring`'s system random, so there is one entropy source in the process.
+rand_core = "0.6"
+# AES as a block cipher, for CBC. `ring` ships AEAD constructions only
+# (GCM, ChaCha20-Poly1305) and no mode that encrypts a block on its own.
+aes = "0.8"
+# `crypto.scryptSync`. `ring` has PBKDF2 and no scrypt.
+scrypt = "0.11"
+# `crypto.X509Certificate`: the DER walk over a certificate's subject, issuer
+# and validity, which `ring` and `rustls` both keep private.
+x509-parser = "0.16"
 rustls-pemfile = "2.2.0"
 webpki-roots = "1.0.12"
+# The module resolver. `exports`/`imports` condition matching, the `main`
+# fields, the extension order, the node_modules walk and the realpath of the
+# answer are one algorithm, and this crate (MIT) is that algorithm — the rule
+# and its reasoning are in docs/PORTING.md. rust/src/resolve.rs configures it;
+# nothing of ours re-implements it.
+oxc_resolver = "11.25.0"
 
 [build-dependencies]
 # build.rs reads rust/napi/symbols.json: the export list and the list of

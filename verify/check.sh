@@ -68,10 +68,23 @@ summary() {
 BUILD_WHY=""
 if [ "$SKIP_BUILD" = 0 ]; then
   printf 'building: rust release + go cli (a cold v8 link can take minutes)\n'
+  # Two passes, as verify/build-windows.ps1 does: the host builds the prelude's
+  # startup blob with its own bridge, then compiles that blob in. One binary is
+  # both the front door and the host; the Go half is aetox-rt-tools.
   ( cd rust && timeout 1200 cargo build --release ) >"$TMP/build-rust.log" 2>&1 ||
     BUILD_WHY="cargo build --release failed"
-  timeout 1200 go build -o bin/aetox-rt ./cmd/aetox-rt >"$TMP/build-go.log" 2>&1 ||
-    BUILD_WHY="$BUILD_WHY go build -o bin/aetox-rt ./cmd/aetox-rt failed"
+  if [ -z "$BUILD_WHY" ]; then
+    mkdir -p rust/assets
+    rust/target/release/aetox-rt --make-snapshot rust/assets/prelude.snapshot \
+      >>"$TMP/build-rust.log" 2>&1 || BUILD_WHY="aetox-rt --make-snapshot failed"
+  fi
+  if [ -z "$BUILD_WHY" ]; then
+    ( cd rust && timeout 1200 cargo build --release --features embedded-snapshot ) \
+      >>"$TMP/build-rust.log" 2>&1 || BUILD_WHY="cargo build (embedded snapshot) failed"
+  fi
+  [ -z "$BUILD_WHY" ] && cp rust/target/release/aetox-rt bin/aetox-rt
+  timeout 1200 go build -o bin/aetox-rt-tools ./cmd/aetox-rt >"$TMP/build-go.log" 2>&1 ||
+    BUILD_WHY="$BUILD_WHY go build -o bin/aetox-rt-tools ./cmd/aetox-rt failed"
 fi
 if [ -z "$BUILD_WHY" ] && [ ! -x "$AETOX" ]; then
   BUILD_WHY="bin/aetox-rt is not executable (pass --skip-build only when it exists)"

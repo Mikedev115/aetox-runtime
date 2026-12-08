@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Aetox Runtime
+GenericName=JavaScript and TypeScript runtime
+Comment=Run JavaScript and TypeScript on the Aetox runtime
+Exec=aetox-rt
+Icon=aetox-runtime
+Terminal=true
+Categories=Development;
+Keywords=javascript;typescript;runtime;node;

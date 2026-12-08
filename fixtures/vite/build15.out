@@ -1,0 +1,22 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"vite loaded 7.3.7 105 ms","v":0}
+{"ev":"out","id":1,"text":"\u001b[36mvite v7.3.7 \u001b[32mbuilding client environment for production...\u001b[36m\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"transforming...","v":0}
+{"ev":"out","id":1,"text":"\u001b[32m✓\u001b[39m 108 modules transformed.","v":0}
+{"ev":"err","id":1,"text":"\u001b[31m✗\u001b[39m Build failed in 1.44s","v":0}
+{"ev":"out","id":1,"text":"BUILD THREW: \u001b[31m[vite:css] [postcss] GIT_LFS_PREFIX.compare is not a function\u001b[39m | file: \u001b[36mD:/Aetox/Aetox/desktop/frontend/node_modules/@fontsource-variable/noto-sans-sc/index.css:undefined:NaN\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"\u001b[31m[vite:css] [postcss] GIT_LFS_PREFIX.compare is not a function\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"file: \u001b[36mD:/Aetox/Aetox/desktop/frontend/node_modules/@fontsource-variable/noto-sans-sc/index.css:undefined:NaN\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"TypeError: GIT_LFS_PREFIX.compare is not a function","v":0}
+{"ev":"out","id":1,"text":"    at isGitLfsPlaceholder (node_modules/vite/dist/node/chunks/config.js:8775:24)","v":0}
+{"ev":"out","id":1,"text":"    at shouldInline (node_modules/vite/dist/node/chunks/config.js:8832:36)","v":0}
+{"ev":"out","id":1,"text":"    at fileToBuiltUrl (node_modules/vite/dist/node/chunks/config.js:8795:6)","v":0}
+{"ev":"out","id":1,"text":"    at async Object.urlResolver [as resolver] (node_modules/vite/dist/node/chunks/config.js:29831:19)","v":0}
+{"ev":"out","id":1,"text":"    at async replacerForDeclaration (node_modules/vite/dist/node/chunks/config.js:30550:36)","v":0}
+{"ev":"out","id":1,"text":"    at async doUrlReplace (node_modules/vite/dist/node/chunks/config.js:30609:15)","v":0}
+{"ev":"out","id":1,"text":"    at async node_modules/vite/dist/node/chunks/config.js:30570:10","v":0}
+{"ev":"out","id":1,"text":"    at async asyncReplace (node_modules/vite/dist/node/chunks/config.js:2002:16)","v":0}
+{"ev":"out","id":1,"text":"    at async Promise.all (index 0)","v":0}
+{"ev":"out","id":1,"text":"    at async LazyResult.runAsync (node_modules/postcss/lib/lazy-result.js:300:11)","v":0}
+{"ev":"job.killed","id":1,"ms":300135,"reason":"timeout","runtime":"aetox-rt 0.1.0","v":0}

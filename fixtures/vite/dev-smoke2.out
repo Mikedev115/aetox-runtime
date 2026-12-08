@@ -1,0 +1,6 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"","v":0}
+{"ev":"out","id":1,"text":"  \u001b[32m\u001b[1mVITE\u001b[22m v7.3.7\u001b[39m  \u001b[2mready in \u001b[0m\u001b[1m110656\u001b[22m\u001b[2m\u001b[0m ms\u001b[22m","v":0}
+{"ev":"out","id":1,"text":"  \u001b[32m➜\u001b[39m  \u001b[1mLocal\u001b[22m:   \u001b[36mhttp://localhost:\u001b[1m5198\u001b[22m/\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"\u001b[2m  \u001b[32m➜\u001b[39m  \u001b[1mNetwork\u001b[22m\u001b[2m: use \u001b[22m\u001b[1m--host\u001b[22m\u001b[2m to expose\u001b[22m","v":0}

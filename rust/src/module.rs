@@ -541,9 +541,89 @@ pub(crate) fn cb_cjs_require(
         }
         return;
     }
+    // Node 22 answers `require()` of an ES module with the module's own
+    // namespace (`require(esm)`), and packages rely on it: html-encoding-sniffer
+    // and data-urls are CommonJS and require `@exodus/bytes/encoding-lite.js`
+    // and `tr46`, which are ESM-only. Wrapping one of those in the CommonJS
+    // wrapper is `Unexpected token 'export'` — the file was never CommonJS.
+    if loader::format_of(&p) == loader::Format::Esm {
+        if let Some(v) = require_esm(scope, &p) {
+            rv.set(v);
+        }
+        return;
+    }
     if let Some(v) = load_cjs(scope, &p) {
         rv.set(v);
     }
+}
+
+/// `require()` of an ES module: load it, link it, run it, and answer its
+/// namespace. An exception anywhere in that becomes the pending exception of
+/// the calling `require`, exactly as a throwing CommonJS module would.
+fn require_esm<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Local<'s, v8::Value>> {
+    let mut failed: Option<v8::Local<'s, v8::Value>> = None;
+    let module = {
+        v8::tc_scope!(let tc, scope);
+        match load_one(tc, abs, None) {
+            None => {
+                failed = tc.exception();
+                None
+            }
+            Some(m) => match m.instantiate_module(tc, resolve_cb) {
+                Some(true) => Some(m),
+                _ => {
+                    failed = tc.exception();
+                    None
+                }
+            },
+        }
+    };
+    if let Some(e) = failed {
+        scope.throw_exception(e);
+        return None;
+    }
+    let module = module?;
+    let value = {
+        v8::tc_scope!(let tc, scope);
+        match module.evaluate(tc) {
+            Some(v) => Some(v),
+            None => {
+                failed = tc.exception();
+                None
+            }
+        }
+    };
+    if let Some(e) = failed {
+        scope.throw_exception(e);
+        return None;
+    }
+    // A module whose graph is asynchronous (`top-level await` somewhere below
+    // it) evaluates to a promise. Node's rule is the state of that promise: one
+    // that has already settled is a finished module — @exodus/bytes is the one
+    // that made this visible, and Node requires it happily — while one still
+    // pending cannot be waited for from a synchronous `require`
+    // (ERR_REQUIRE_ASYNC_MODULE there).
+    if let Some(v) = value {
+        if let Ok(p) = v8::Local::<v8::Promise>::try_from(v) {
+            match p.state() {
+                v8::PromiseState::Fulfilled => {}
+                v8::PromiseState::Rejected => {
+                    let reason = p.result(scope);
+                    scope.throw_exception(reason);
+                    return None;
+                }
+                v8::PromiseState::Pending => {
+                    let msg = format!(
+                        "require() of {} cannot complete: the module uses top-level await",
+                        loader::display_name(abs, &job().cwd, None, false)
+                    );
+                    throw_code(scope, "error", &msg);
+                    return None;
+                }
+            }
+        }
+    }
+    Some(module.get_module_namespace())
 }
 
 /// `__aetox.cjsExports(sid)` — the exports a CJS module already produced,
@@ -660,7 +740,7 @@ pub fn builtin_source(name: &str) -> &'static str {
         // must not reach the real vitest, which needs the Node process this
         // runtime exists to replace.
         "vitest" => include_str!("js/vitest.js"),
-        "crypto" => "const m = globalThis.__aetoxBuiltins.crypto;\nexport default m;\nexport const randomUUID = m.randomUUID;\nexport const getRandomValues = m.getRandomValues;\nexport const randomBytes = m.randomBytes;\nexport const randomInt = m.randomInt;\nexport const randomFillSync = m.randomFillSync;\nexport const createHash = m.createHash;\nexport const hash = m.hash;\nexport const createHmac = m.createHmac;\nexport const createSign = m.createSign;\nexport const createVerify = m.createVerify;\nexport const createPrivateKey = m.createPrivateKey;\nexport const createPublicKey = m.createPublicKey;\nexport const pbkdf2Sync = m.pbkdf2Sync;\nexport const scryptSync = m.scryptSync;\nexport const generateKeyPairSync = m.generateKeyPairSync;\nexport const timingSafeEqual = m.timingSafeEqual;\nexport const getHashes = m.getHashes;\nexport const getCiphers = m.getCiphers;\nexport const getCurves = m.getCurves;\nexport const sign = m.sign;\nexport const verify = m.verify;\nexport const X509Certificate = m.X509Certificate;\nexport const KeyObject = m.KeyObject;\n",
+        "crypto" => "const m = globalThis.__aetoxBuiltins.crypto;\nexport default m;\nexport const randomUUID = m.randomUUID;\nexport const getRandomValues = m.getRandomValues;\nexport const randomBytes = m.randomBytes;\nexport const randomInt = m.randomInt;\nexport const randomFillSync = m.randomFillSync;\nexport const createHash = m.createHash;\nexport const hash = m.hash;\nexport const createHmac = m.createHmac;\nexport const createSign = m.createSign;\nexport const createVerify = m.createVerify;\nexport const createCipheriv = m.createCipheriv;\nexport const createDecipheriv = m.createDecipheriv;\nexport const createSecretKey = m.createSecretKey;\nexport const pbkdf2 = m.pbkdf2;\nexport const scrypt = m.scrypt;\nexport const generateKeyPair = m.generateKeyPair;\nexport const createPrivateKey = m.createPrivateKey;\nexport const createPublicKey = m.createPublicKey;\nexport const pbkdf2Sync = m.pbkdf2Sync;\nexport const scryptSync = m.scryptSync;\nexport const generateKeyPairSync = m.generateKeyPairSync;\nexport const timingSafeEqual = m.timingSafeEqual;\nexport const getHashes = m.getHashes;\nexport const getCiphers = m.getCiphers;\nexport const getCurves = m.getCurves;\nexport const sign = m.sign;\nexport const verify = m.verify;\nexport const X509Certificate = m.X509Certificate;\nexport const KeyObject = m.KeyObject;\n",
         // The socket family. Each is a lazy getter on `__aetoxBuiltins`, so a
         // module graph that imports one pays for it and a job that imports none
         // pays for nothing.
@@ -679,6 +759,7 @@ pub fn builtin_source(name: &str) -> &'static str {
         "stream/promises" => "const m = globalThis.__aetoxBuiltins['stream/promises'];\nexport default m;\nexport const pipeline = m.pipeline;\nexport const finished = m.finished;\n",
         "diagnostics_channel" => "const m = globalThis.__aetoxBuiltins.diagnostics_channel;\nexport default m;\nexport const channel = m.channel;\nexport const Channel = m.Channel;\nexport const subscribe = m.subscribe;\nexport const unsubscribe = m.unsubscribe;\nexport const hasSubscribers = m.hasSubscribers;\nexport const tracingChannel = m.tracingChannel;\n",
         "dns" => "const m = globalThis.__aetoxBuiltins.dns;\nexport default m;\nexport const lookup = m.lookup;\nexport const lookupService = m.lookupService;\nexport const resolve = m.resolve;\nexport const resolve4 = m.resolve4;\nexport const resolve6 = m.resolve6;\nexport const resolveAny = m.resolveAny;\nexport const resolveCname = m.resolveCname;\nexport const resolveMx = m.resolveMx;\nexport const resolveNs = m.resolveNs;\nexport const resolveSrv = m.resolveSrv;\nexport const resolveTxt = m.resolveTxt;\nexport const reverse = m.reverse;\nexport const promises = m.promises;\nexport const getServers = m.getServers;\nexport const setServers = m.setServers;\nexport const Resolver = m.Resolver;\n",
+        "dgram" => "const m = globalThis.__aetoxBuiltins.dgram;\nexport default m;\nexport const createSocket = m.createSocket;\nexport const Socket = m.Socket;\n",
         "http2" => "const m = globalThis.__aetoxBuiltins.http2;\nexport default m;\nexport const connect = m.connect;\nexport const createServer = m.createServer;\nexport const createSecureServer = m.createSecureServer;\nexport const Http2ServerRequest = m.Http2ServerRequest;\nexport const Http2ServerResponse = m.Http2ServerResponse;\nexport const constants = m.constants;\nexport const getDefaultSettings = m.getDefaultSettings;\n",
         _ => "",
     }
@@ -1241,6 +1322,12 @@ fn pump(
     use std::sync::atomic::Ordering::SeqCst;
     let j = job();
     let id = j.id;
+    // How long the loop has gone with nothing settling, and whether that wait
+    // has been said out loud already. A job waiting on a promise nobody will
+    // settle looks exactly like a job doing work: nothing printed, loop still
+    // turning, and only the timeout at the end.
+    let mut last_progress = j.now_ms();
+    let mut waited_reported = false;
     loop {
         j.iso().perform_microtask_checkpoint();
         j.sample_heap(scope);
@@ -1293,7 +1380,47 @@ fn pump(
             settled += 1;
         }
         if settled > 0 {
+            last_progress = j.now_ms();
             continue;
+        }
+        // Ten seconds with nothing settling is not slowness, it is a wait, and
+        // which wait is the whole diagnosis: a dynamic import that never
+        // resolves, a socket nobody closes, a timer still minutes away. Said
+        // once, on stderr, while there is still time to read it.
+        if !waited_reported {
+            let waited = j.now_ms() - last_progress;
+            if waited > 10_000.0 {
+                waited_reported = true;
+                let (open_timers, next_in) = {
+                    let t = j.timers.borrow();
+                    let first = t.iter().map(|x| x.deadline).fold(f64::INFINITY, f64::min);
+                    (
+                        t.len(),
+                        if first.is_finite() { first - last_progress - waited } else { -1.0 },
+                    )
+                };
+                let mut open = String::new();
+                for (hid, label) in j.net.labels() {
+                    open.push_str(&format!(
+                        "\n      #{hid} {}",
+                        if label.is_empty() {
+                            "(no label)"
+                        } else {
+                            label.as_str()
+                        }
+                    ));
+                }
+                eprintln!(
+                    "aetox-rt: job has waited {:.1} s with nothing settling\n    timers open: {} (first due in {:.0} ms)\n    dynamic imports pending: {}\n    sockets and children open: {}{}\n    addon async work: {}",
+                    waited / 1000.0,
+                    open_timers,
+                    next_in,
+                    j.pending.borrow().len(),
+                    j.net_live(),
+                    open,
+                    crate::napi::async_work::live()
+                );
+            }
         }
         if j.cancel.timed_out.load(SeqCst) {
             j.iso().cancel_terminate_execution();
@@ -1391,10 +1518,16 @@ fn pump(
                 }
             }
         }
+        let mut repeating = false;
         {
             let mut timers = j.timers.borrow_mut();
             if let Some(t) = timers.iter_mut().find(|t| t.id == tid) {
                 if t.repeat {
+                    // A heartbeat is not progress. A repeating timer that fires
+                    // on its own must not reset the wait clock: the build that
+                    // stalled here had exactly one such timer, and counting it
+                    // as work kept the wait report silent.
+                    repeating = true;
                     t.deadline = j.now_ms() + interval;
                     t.seq = j.timer_seq.get();
                     let s = j.timer_seq.get();
@@ -1425,6 +1558,9 @@ fn pump(
                 return None;
             }
             return Some(j.error_event(c));
+        }
+        if !repeating {
+            last_progress = j.now_ms();
         }
     }
 }

@@ -88,6 +88,14 @@ The CLI finds `aetox-rtd` beside itself, which is the archive's layout; a
 overrides both. Each archive has a `.sha256` beside it on the release page. The
 npm name `aetox-runtime` is reserved and carries no binaries yet.
 
+Where each platform keeps the icon and the display name:
+
+| platform | what carries it |
+|---|---|
+| Windows | inside `aetox-rtd.exe`: Explorer, Task Manager and the file's Properties read the icon and `Aetox Runtime` out of the exe |
+| macOS | `Aetox Runtime.app` in the archive holds both binaries and `aetox.icns`; `./aetox-rt` beside it is a symlink into the bundle, and the CLI resolves it |
+| Linux | `./install.sh` puts `share/applications/aetox-runtime.desktop` and the `hicolor` icons under `$PREFIX`, which is what the app menu and the dock draw; a bare ELF carries no icon |
+
 ## Build and run
 
 WSL is the reference build. Windows builds natively with the MSVC toolchain:

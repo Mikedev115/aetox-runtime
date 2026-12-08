@@ -1,0 +1,13 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"vite loaded 7.3.7 70 ms","v":0}
+{"ev":"out","id":1,"text":"\u001b[36mvite v7.3.7 \u001b[32mbuilding client environment for production...\u001b[36m\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"\u001b[32m✓\u001b[39m 0 modules transformed.","v":0}
+{"ev":"err","id":1,"text":"\u001b[31m✗\u001b[39m Build failed in 113ms","v":0}
+{"ev":"out","id":1,"text":"BUILD THREW: \u001b[31m[vite:build-html] ENOENT: entity not found 'D:\\Aetox\\Aetox\\desktop\\frontend\\src\\tsconfig.json'\u001b[39m | file: \u001b[36mD:/Aetox/Aetox/desktop/frontend/index.html\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"\u001b[31m[vite:build-html] ENOENT: entity not found 'D:\\Aetox\\Aetox\\desktop\\frontend\\src\\tsconfig.json'\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"file: \u001b[36mD:/Aetox/Aetox/desktop/frontend/index.html\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"    at Proxy.statSync (<aetox:prelude>:1290:34)","v":0}
+{"ev":"out","id":1,"text":"    at <aetox:prelude>:4417:17","v":0}
+{"ev":"out","id":1,"text":"    at <aetox:prelude>:4337:18","v":0}
+{"code":"error","ev":"job.error","id":1,"loc":null,"message":"process.exit(1)","ms":696,"runtime":"aetox-rt 0.1.0","v":0}

@@ -1,0 +1,13 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"vite loaded 7.3.7 78 ms","v":0}
+{"ev":"err","id":1,"text":"\u001b[31mfailed to load config from D:\\Aetox\\Aetox\\desktop\\frontend\\vite.config.ts\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"BUILD THREW: Cannot find module 'file:///D:/Aetox/Aetox/desktop/frontend/node_modules/.vite-temp/vite.config.ts.timestamp-1796664112598-d5d5ee84.mjs' imported from node_modules/vite/dist/node/chunks/config.js","v":0}
+{"ev":"out","id":1,"text":"Error: Cannot find module 'file:///D:/Aetox/Aetox/desktop/frontend/node_modules/.vite-temp/vite.config.ts.timestamp-1796664112598-d5d5ee84.mjs' imported from node_modules/vite/dist/node/chunks/config.js","v":0}
+{"ev":"out","id":1,"text":"    at loadConfigFromBundledFile (node_modules/vite/dist/node/chunks/config.js:36167:52)","v":0}
+{"ev":"out","id":1,"text":"    at async bundleAndLoadConfigFile (node_modules/vite/dist/node/chunks/config.js:36055:17)","v":0}
+{"ev":"out","id":1,"text":"    at async loadConfigFromFile (node_modules/vite/dist/node/chunks/config.js:36022:42)","v":0}
+{"ev":"out","id":1,"text":"    at async resolveConfig (node_modules/vite/dist/node/chunks/config.js:35671:22)","v":0}
+{"ev":"out","id":1,"text":"    at async createBuilder (node_modules/vite/dist/node/chunks/config.js:34126:19)","v":0}
+{"ev":"out","id":1,"text":"    at async Module.build$1 (node_modules/vite/dist/node/chunks/config.js:33688:18)","v":0}
+{"ev":"out","id":1,"text":"    at async D:\\Aetox\\aetox-runtime\\fixtures\\vite\\probe-build.mjs:6:15","v":0}

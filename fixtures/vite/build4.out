@@ -1,0 +1,10 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"BUILD THREW: AetoxUnsupported: fs.Stats is not implemented","v":0}
+{"ev":"out","id":1,"text":"Error: AetoxUnsupported: fs.Stats is not implemented","v":0}
+{"ev":"out","id":1,"text":"    at Object.get (<aetox:prelude>:2008:15)","v":0}
+{"ev":"out","id":1,"text":"    at node_modules/vite/dist/node/chunks/config.js:22320:29","v":0}
+{"ev":"out","id":1,"text":"    at node_modules/vite/dist/node/chunks/chunk.js:11:48","v":0}
+{"ev":"out","id":1,"text":"    at node_modules/vite/dist/node/chunks/config.js:22382:45","v":0}
+{"ev":"out","id":1,"text":"    at D:\\Aetox\\aetox-runtime\\fixtures\\vite\\probe-build.mjs:4:16","v":0}
+{"ev":"job.result","id":1,"ms":121,"ok":true,"peak_heap_mb":9,"runtime":"aetox-rt 0.1.0","v":0}

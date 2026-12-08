@@ -15,11 +15,11 @@ BENCH=${BENCH:-$HOME/aetox-bench}
 BIN=$BENCH/bin
 mkdir -p "$BIN" "$BENCH/repo/fixtures/ts" "$BENCH/repo/fixtures/svelte"
 
-for f in bin/aetox-rt target/release/aetox-rtd; do
-  [ -x "$f" ] || { echo "bench: $f is not built (run cargo build --release and go build -o bin/aetox-rt ./cmd/aetox-rt)" >&2; exit 2; }
+for f in bin/aetox-rt bin/aetox-rt-tools; do
+  [ -x "$f" ] || { echo "bench: $f is not built (run cargo build --release and go build -o bin/aetox-rt-tools ./cmd/aetox-rt)" >&2; exit 2; }
 done
 cp bin/aetox-rt "$BIN/aetox-rt"
-cp target/release/aetox-rtd "$BIN/aetox-rtd"
+cp bin/aetox-rt-tools "$BIN/aetox-rt-tools"
 [ -x .tools/node/bin/node ] && cp .tools/node/bin/node "$BIN/node"
 [ -x /tmp/tools/bun-linux-x64/bun ] && cp /tmp/tools/bun-linux-x64/bun "$BIN/bun"
 [ -x /tmp/tools/deno/deno ] && cp /tmp/tools/deno/deno "$BIN/deno"

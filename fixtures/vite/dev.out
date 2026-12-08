@@ -1,0 +1,17 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"","v":0}
+{"ev":"out","id":1,"text":"  \u001b[32m\u001b[1mVITE\u001b[22m v7.3.7\u001b[39m  \u001b[2mready in \u001b[0m\u001b[1m567469\u001b[22m\u001b[2m\u001b[0m ms\u001b[22m","v":0}
+{"ev":"out","id":1,"text":"  \u001b[32m➜\u001b[39m  \u001b[1mLocal\u001b[22m:   \u001b[36mhttp://localhost:\u001b[1m5199\u001b[22m/\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"\u001b[2m  \u001b[32m➜\u001b[39m  \u001b[1mNetwork\u001b[22m\u001b[2m: use \u001b[22m\u001b[1m--host\u001b[22m\u001b[2m to expose\u001b[22m","v":0}
+{"ev":"err","id":1,"text":"\u001b[2m02:44:41\u001b[22m \u001b[31m\u001b[1m[vite]\u001b[22m\u001b[39m \u001b[31mInternal server error: AetoxUnsupported: fs.createReadStream is not implemented\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"      at Module.<anonymous> (<aetox:prelude>:1344:13)","v":0}
+{"ev":"err","id":1,"text":"      at send$1 (node_modules/vite/dist/node/chunks/config.js:22538:7)","v":0}
+{"ev":"err","id":1,"text":"      at node_modules/vite/dist/node/chunks/config.js:22613:3","v":0}
+{"ev":"err","id":1,"text":"      at viteServePublicMiddleware (node_modules/vite/dist/node/chunks/config.js:22661:3)","v":0}
+{"ev":"err","id":1,"text":"      at call (node_modules/vite/dist/node/chunks/config.js:10621:5)","v":0}
+{"ev":"err","id":1,"text":"      at next (node_modules/vite/dist/node/chunks/config.js:10574:4)","v":0}
+{"ev":"err","id":1,"text":"      at viteHMRPingMiddleware (node_modules/vite/dist/node/chunks/config.js:25864:8)","v":0}
+{"ev":"err","id":1,"text":"      at call (node_modules/vite/dist/node/chunks/config.js:10621:5)","v":0}
+{"ev":"err","id":1,"text":"      at next (node_modules/vite/dist/node/chunks/config.js:10574:4)","v":0}
+{"ev":"err","id":1,"text":"      at next (node_modules/vite/dist/node/chunks/config.js:10563:86)","v":0}

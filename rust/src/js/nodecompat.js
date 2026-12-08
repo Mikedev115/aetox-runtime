@@ -607,6 +607,58 @@
     return String(s).replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '');
   }
 
+  // [open, close] for each name `util.styleText` accepts. The close code is
+  // the pair's own (39 for colours, 22/23/24/29 for the attributes), so nested
+  // formats unwind to the right state.
+  var STYLE_CODES = {
+    reset: [0, 0],
+    bold: [1, 22],
+    dim: [2, 22],
+    italic: [3, 23],
+    underline: [4, 24],
+    blink: [5, 25],
+    inverse: [7, 27],
+    hidden: [8, 28],
+    strikethrough: [9, 29],
+    doubleunderline: [21, 24],
+    black: [30, 39],
+    red: [31, 39],
+    green: [32, 39],
+    yellow: [33, 39],
+    blue: [34, 39],
+    magenta: [35, 39],
+    cyan: [36, 39],
+    white: [37, 39],
+    gray: [90, 39],
+    grey: [90, 39],
+    blackBright: [90, 39],
+    redBright: [91, 39],
+    greenBright: [92, 39],
+    yellowBright: [93, 39],
+    blueBright: [94, 39],
+    magentaBright: [95, 39],
+    cyanBright: [96, 39],
+    whiteBright: [97, 39],
+    bgBlack: [40, 49],
+    bgRed: [41, 49],
+    bgGreen: [42, 49],
+    bgYellow: [43, 49],
+    bgBlue: [44, 49],
+    bgMagenta: [45, 49],
+    bgCyan: [46, 49],
+    bgWhite: [47, 49],
+    bgGray: [100, 49],
+    bgGrey: [100, 49],
+    bgBlackBright: [100, 49],
+    bgRedBright: [101, 49],
+    bgGreenBright: [102, 49],
+    bgYellowBright: [103, 49],
+    bgBlueBright: [104, 49],
+    bgMagentaBright: [105, 49],
+    bgCyanBright: [106, 49],
+    bgWhiteBright: [107, 49],
+  };
+
   var util = {
     // The prelude's formatter takes the argument list; `util.format` is
     // variadic. Handing it a rest array is what makes '%s=%d' a=3 print
@@ -643,6 +695,29 @@
       return code < 0 ? 'Unknown system error ' + code : 'UV';
     },
     stripVTControlCharacters: stripVTControlCharacters,
+    // `util.styleText(format, text)` — the ANSI wrapper Node added in 20.12.
+    // Vite's bundled config imports it by name (its logger colours the config
+    // banner), so a runtime without it cannot load a project's config at all.
+    // An unknown format throws Node's own TypeError; a format naming a colour
+    // the terminal cannot show degrades the way Node's does, to plain text.
+    styleText: function (format, text) {
+      var list = Array.isArray(format) ? format : [format];
+      var open = '';
+      var close = '';
+      for (var i = 0; i < list.length; i++) {
+        var code = STYLE_CODES[String(list[i])];
+        if (!code) {
+          var e = new TypeError(
+            "The argument 'format' is invalid. Received " + JSON.stringify(String(list[i]))
+          );
+          e.code = 'ERR_INVALID_ARG_VALUE';
+          throw e;
+        }
+        open += '\u001b[' + code[0] + 'm';
+        close = '\u001b[' + code[1] + 'm' + close;
+      }
+      return open + String(text) + close;
+    },
     toUSVString: function (s) {
       return String(s);
     },
@@ -1727,43 +1802,39 @@
     return [];
   };
   var perfTimeline = [];
-  var performance = {
-    // The job's clock, so an answer and not a load-time value: a snapshot's
-    // timeOrigin would be the clock of the job that built it.
-    get timeOrigin() {
-      return Date.now() - N.perf() * 1000;
-    },
-    now: function () {
-      return N.perf() * 1000;
-    },
-    mark: function (name) {
-      perfTimeline.push({name: name, entryType: 'mark', startTime: performance.now(), duration: 0});
-    },
-    measure: function (name, start, end) {
-      perfTimeline.push({name: name, entryType: 'measure', startTime: 0, duration: 0});
-    },
-    getEntries: function () {
-      return perfTimeline.slice();
-    },
-    getEntriesByName: function (name) {
-      return perfTimeline.filter(function (e) {
-        return e.name === name;
-      });
-    },
-    getEntriesByType: function (type) {
-      return perfTimeline.filter(function (e) {
-        return e.entryType === type;
-      });
-    },
-    clearMarks: function () {
-      perfTimeline = perfTimeline.filter(function (e) {
-        return e.entryType !== 'mark';
-      });
-    },
-    clearMeasures: function () {},
-    toJSON: function () {
-      return {timeOrigin: performance.timeOrigin};
-    },
+  // `require('node:perf_hooks').performance` IS `globalThis.performance` in
+  // Node, and it has to be here too: a second object is a second clock. This
+  // one carried its own `now()` that multiplied the job's milliseconds by 1000,
+  // so every timing Vite printed from this module was a thousand times too
+  // large and a 45 s job logged a 200 s resolve.
+  var performance = G.performance;
+  performance.mark = function (name) {
+    perfTimeline.push({name: name, entryType: 'mark', startTime: performance.now(), duration: 0});
+  };
+  performance.measure = function (name, start, end) {
+    perfTimeline.push({name: name, entryType: 'measure', startTime: 0, duration: 0});
+  };
+  performance.getEntries = function () {
+    return perfTimeline.slice();
+  };
+  performance.getEntriesByName = function (name) {
+    return perfTimeline.filter(function (e) {
+      return e.name === name;
+    });
+  };
+  performance.getEntriesByType = function (type) {
+    return perfTimeline.filter(function (e) {
+      return e.entryType === type;
+    });
+  };
+  performance.clearMarks = function () {
+    perfTimeline = perfTimeline.filter(function (e) {
+      return e.entryType !== 'mark';
+    });
+  };
+  performance.clearMeasures = function () {};
+  performance.toJSON = function () {
+    return {timeOrigin: performance.timeOrigin};
   };
   var perf_hooks = {
     performance: performance,
@@ -2210,6 +2281,159 @@
     queueMicrotask(function () {
       cb(fs.existsSync(p));
     });
+  };
+
+  // --------------------------------------------------------------- fs.watch
+  // Node's watcher over a real one: `N.watchStart` opens an OS directory-change
+  // handle (ReadDirectoryChangesW on Windows; see native.rs for the scan it
+  // falls back to elsewhere) and every change arrives on the socket queue as
+  // (id, 'watch', 'change\0src/App.svelte'). Nothing in this file polls — which
+  // matters, because Vite's chokidar opens one watcher per directory, and a
+  // stat scan per watcher per tick is how a dev server comes to hold a core at
+  // idle.
+  //
+  // A watch is registered in the host's live count like a socket, so an open
+  // watcher keeps the job alive — that is Node's `persistent: true`, and
+  // `unref()` is the switch off.
+  function FSWatcher(id, target) {
+    EventEmitter.call(this);
+    this._id = id;
+    this._target = target;
+    this._closed = false;
+    this._refd = true;
+  }
+  Object.setPrototypeOf(FSWatcher.prototype, EventEmitter.prototype);
+  FSWatcher.prototype.constructor = FSWatcher;
+
+  FSWatcher.prototype._ev = function (data) {
+    var i = data.indexOf('\u0000');
+    var kind = i < 0 ? data : data.slice(0, i);
+    var name = i < 0 ? '' : data.slice(i + 1);
+    if (kind === 'error') {
+      this.emit('error', new Error(name));
+      return;
+    }
+    if (kind === 'close') {
+      this._closed = true;
+      delete netTable().watches[this._id];
+      this.emit('close');
+      return;
+    }
+    // 'change' for a write, 'rename' for a creation, deletion or rename —
+    // Node's two event names, and chokidar branches on exactly this. The
+    // listener takes (eventType, filename), so the event name is passed twice:
+    // once as the event it listens for, once as its first argument.
+    this.emit(kind, kind, name);
+  };
+
+  FSWatcher.prototype.close = function () {
+    if (this._closed) return;
+    this._closed = true;
+    delete netTable().watches[this._id];
+    N.watchStop(this._id);
+    if (this._refd) {
+      this._refd = false;
+      N.watchRef(this._id, false);
+    }
+    this.emit('close');
+  };
+  FSWatcher.prototype.ref = function () {
+    if (!this._closed && !this._refd) {
+      this._refd = true;
+      N.watchRef(this._id, true);
+    }
+    return this;
+  };
+  FSWatcher.prototype.unref = function () {
+    if (!this._closed && this._refd) {
+      this._refd = false;
+      N.watchRef(this._id, false);
+    }
+    return this;
+  };
+
+  fs.watch = function (filename, opts, listener) {
+    if (typeof opts === 'function') {
+      listener = opts;
+      opts = {};
+    }
+    opts = opts || {};
+    var p = toPath(filename);
+    var id = N.watchStart(p, !!(opts.recursive && opts.recursive !== 'false'));
+    var w = new FSWatcher(id, p);
+    netTable().watches[id] = w;
+    if (typeof listener === 'function') {
+      w.on('change', listener);
+      w.on('rename', listener);
+    }
+    return w;
+  };
+
+  // `watchFile` is the polling form, and Node's own default interval is 5007 ms
+  // — chokidar passes its own when `usePolling` is set and never otherwise.
+  var polled = Object.create(null);
+  fs.watchFile = function (filename, opts, listener) {
+    if (typeof opts === 'function') {
+      listener = opts;
+      opts = {};
+    }
+    if (typeof listener !== 'function') {
+      throw new TypeError('The "listener" argument must be of type function');
+    }
+    opts = opts || {};
+    var p = toPath(filename);
+    var entry = polled[p];
+    if (!entry) {
+      entry = polled[p] = { listeners: [], prev: statOrNull(p), interval: 0, timer: null };
+    }
+    entry.listeners.push(listener);
+    var interval = Number(opts.interval) > 0 ? Number(opts.interval) : 5007;
+    if (entry.timer && entry.interval !== interval) {
+      clearInterval(entry.timer);
+      entry.timer = null;
+    }
+    if (!entry.timer) {
+      entry.interval = interval;
+      entry.timer = setInterval(function () {
+        var cur = statOrNull(p);
+        var prev = entry.prev;
+        var same =
+          (cur === null && prev === null) ||
+          (cur !== null &&
+            prev !== null &&
+            cur.mtimeMs === prev.mtimeMs &&
+            cur.size === prev.size);
+        if (same) return;
+        entry.prev = cur;
+        var ls = entry.listeners.slice();
+        for (var i = 0; i < ls.length; i++) ls[i](cur, prev);
+      }, interval);
+    }
+  };
+  function statOrNull(p) {
+    try {
+      return fs.statSync(p);
+    } catch (e) {
+      return null;
+    }
+  }
+  fs.unwatchFile = function (filename, listener) {
+    var p = toPath(filename);
+    var entry = polled[p];
+    if (!entry) return;
+    if (typeof listener === 'function') {
+      var keep = [];
+      for (var i = 0; i < entry.listeners.length; i++) {
+        if (entry.listeners[i] !== listener) keep.push(entry.listeners[i]);
+      }
+      entry.listeners = keep;
+    } else {
+      entry.listeners = [];
+    }
+    if (!entry.listeners.length) {
+      clearInterval(entry.timer);
+      delete polled[p];
+    }
   };
 
   // nodecompat.js is a second script with its own scope, so the prelude's
@@ -3002,6 +3226,8 @@
         servers: Object.create(null),
         lookups: Object.create(null),
         children: Object.create(null),
+        watches: Object.create(null),
+        udp: Object.create(null),
       };
     }
     return netTables;
@@ -3010,6 +3236,14 @@
   // `dns.lookup` rides the same queue and must not depend on `net` being built.
   G.__aetoxNetEvent = function (id, kind, data) {
     var t = netTable();
+    // A filesystem watch rides this queue for the same reason a socket does:
+    // it is the one thing that wakes the event loop from another thread. The
+    // event is `change\0src/App.svelte` — the name first, then the file.
+    if (kind === 'watch') {
+      var w = t.watches[id];
+      if (w) w._ev(data);
+      return;
+    }
     if (kind === 'lookup') {
       var cb = t.lookups[id];
       if (cb) {
@@ -3018,7 +3252,7 @@
       }
       return;
     }
-    var owner = t.sockets[id] || t.servers[id] || t.children[id];
+    var owner = t.sockets[id] || t.servers[id] || t.children[id] || t.udp[id];
     if (owner && owner._ne) owner._ne(kind, data);
   };
 
@@ -3130,7 +3364,20 @@
       this.server = null;
       this._serverSide = false;
       this.bufferSize = 0;
+      // The two state objects node's stream carries. `ws` reads them directly
+      // on close (`this._readableState.endEmitted`), and without them an HMR
+      // socket that closes takes the dev server down with a TypeError instead
+      // of a disconnect.
+      this._readableState = { endEmitted: false, flowing: false };
+      this._writableState = { finished: false, errorEmitted: false, ended: false, corked: 0 };
     }
+    Socket.prototype.read = function () {
+      if (this._held.length) return this._deliverable(this._held.shift());
+      return null;
+    };
+    Socket.prototype._deliverable = function (u8) {
+      return netBuf(u8);
+    };
     Object.setPrototypeOf(Socket.prototype, Stream.prototype);
     Socket.prototype.constructor = Socket;
 
@@ -3188,6 +3435,54 @@
     Socket.prototype.isPaused = function () {
       return this._paused;
     };
+    // Node's `socket.unshift`: hand bytes back to the head of the stream, to be
+    // read by whoever attaches next. `ws` does exactly this with the bytes that
+    // followed an upgrade request's header block (`head`), and then attaches
+    // its own 'data' listener on the same turn — so the bytes are delivered on
+    // the next turn, when that listener is there to take them.
+    Socket.prototype.unshift = function (chunk) {
+      var u8 = toBytesOf(chunk);
+      if (!u8.length) return true;
+      var self = this;
+      queueMicrotask(function () {
+        if (self.destroyed) return;
+        if (self._paused) self._held.unshift(u8);
+        else self._deliver(u8);
+      });
+      return true;
+    };
+
+    // Adding a 'data' listener resumes a socket that was holding bytes because
+    // nothing was listening — node's stream does this itself, and the hand-over
+    // to an upgraded protocol depends on it: `ws` attaches its listener one turn
+    // after the upgrade, and the bytes that arrived in between are still there.
+    // Writes are never batched here, so `cork`/`uncork` are the two no-ops that
+    // mean "I am about to write several things": `ws` bundles a handshake and
+    // the frames after it that way.
+    Socket.prototype.cork = function () {};
+    Socket.prototype.uncork = function () {};
+    Socket.prototype.setNoDelay = function () {
+      return this;
+    };
+    Socket.prototype.setKeepAlive = function () {
+      return this;
+    };
+    Socket.prototype._flushHeld = function () {
+      if (this._paused) return;
+      while (this._held.length) this._deliver(this._held.shift());
+    };
+    var sockOn = Socket.prototype.on;
+    Socket.prototype.on = function (ev, fn) {
+      var r = sockOn.call(this, ev, fn);
+      if (ev === 'data') {
+        var self = this;
+        queueMicrotask(function () {
+          if (!self.destroyed) self._flushHeld();
+        });
+      }
+      return r;
+    };
+
     Socket.prototype._deliver = function (u8) {
       if (this._decoder) {
         var s = this._decoder.write(netBuf(u8));
@@ -3329,13 +3624,18 @@
         var u8 = s2b(data);
         this.bytesRead += u8.length;
         this._rearm();
-        if (this._paused) this._held.push(u8);
+        // A socket with no 'data' listener holds its bytes instead of dropping
+        // them (node's socket is paused until something listens), which is what
+        // makes the hand-over to `ws` lossless: it attaches its listener on the
+        // turn after the upgrade.
+        if (this._paused || this.listenerCount('data') === 0) this._held.push(u8);
         else this._deliver(u8);
         return;
       }
       if (kind === 'end') {
         if (this.destroyed) return;
         this.readable = false;
+        this._readableState.endEmitted = true;
         while (this._held.length) this._deliver(this._held.shift());
         this.emit('end');
         return;
@@ -3541,6 +3841,223 @@
       isIPv4: isIPv4,
       isIPv6: isIPv6,
       BlockList: BlockList,
+      _tables: t,
+    };
+  }
+
+  // ------------------------------------------------------------- dgram
+  // One `UdpSocket` per socket, read by a native thread that pushes
+  // `listening` (`addr\0port`), `message` (`addr\0port\0payload`) and `close`
+  // onto the net queue. The payload is the last field, so a datagram carrying
+  // a zero byte is still whole; the two fields before it never contain one.
+  var dgramBuilt = null;
+  function dgramModule() {
+    if (dgramBuilt === null) dgramBuilt = makeDgram();
+    return dgramBuilt;
+  }
+
+  function makeDgram() {
+    var t = netTable();
+
+    function familyOf(addr) {
+      return String(addr).indexOf(':') >= 0 ? 'IPv6' : 'IPv4';
+    }
+    function dgramError(code, msg) {
+      var e = new Error(msg);
+      e.code = code;
+      return e;
+    }
+    // The callback of `send` is Node's: one Error, never thrown, because a
+    // failed send is not a failed program.
+    function callSend(cb, err) {
+      if (typeof cb === 'function') queueMicrotask(function () { cb(err || null); });
+    }
+
+    function Socket(type, listener) {
+      EventEmitter.call(this);
+      this.type = type === 'udp6' ? 'udp6' : 'udp4';
+      this._id = 0;
+      this._bound = false;
+      this._address = null;
+      this._closeEmitted = false;
+      this._recvBufferSize = 65536;
+      if (typeof listener === 'function') this.on('message', listener);
+    }
+    inherits(Socket, EventEmitter);
+
+    // No binding until asked or until the first send: Node does the same, and
+    // it is what lets one socket be created for a port that is only known later.
+    Socket.prototype.bind = function (a, b, c) {
+      var port = 0;
+      var address = this.type === 'udp6' ? '::' : '0.0.0.0';
+      var cb = null;
+      if (a && typeof a === 'object') {
+        port = a.port || 0;
+        address = a.address || address;
+        if (typeof b === 'function') cb = b;
+      } else if (typeof a === 'function') {
+        cb = a;
+      } else {
+        port = Number(a) || 0;
+        if (typeof b === 'string') address = b;
+        else if (typeof b === 'function') cb = b;
+        if (typeof c === 'function') cb = c;
+      }
+      if (this._id) return this;
+      if (cb) this.once('listening', cb);
+      this._id = N.dgramBind(String(address), port);
+      t.udp[this._id] = this;
+      return this;
+    };
+
+    Socket.prototype._ensureBound = function () {
+      if (!this._id) this.bind(0);
+    };
+
+    Socket.prototype.send = function (msg) {
+      var args = Array.prototype.slice.call(arguments);
+      var offset = 0;
+      var length = -1;
+      var i = 1;
+      // `send(msg, offset, length, port, ...)` and `send(msg, port, address)`
+      // are told apart the way Node does: only the offset form has a number in
+      // the third slot, because an address there is a string or a callback.
+      if (args.length > 3 && typeof args[1] === 'number' && typeof args[2] === 'number') {
+        offset = args[1];
+        length = args[2];
+        i = 3;
+      }
+      var port = args[i];
+      var address = args[i + 1];
+      var cb = args[i + 2];
+      if (typeof address === 'function') {
+        cb = address;
+        address = null;
+      }
+      if (typeof port === 'function') {
+        cb = port;
+        port = 0;
+      }
+      address = address || (this._address ? this._address.address : '127.0.0.1');
+      var bytes = toBytesOf(msg, 'utf8');
+      if (length >= 0) bytes = bytes.subarray(offset, offset + length);
+      else if (offset) bytes = bytes.subarray(offset);
+      this._ensureBound();
+      if (!this._id) {
+        callSend(cb, dgramError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'socket is not bound'));
+        return;
+      }
+      var err = null;
+      try {
+        var r = N.dgramSend(this._id, String(address), Number(port) || 0, b2s(bytes));
+        if (r) err = dgramError('ERR_SOCKET_DGRAM_SEND', r);
+      } catch (e) {
+        err = e;
+      }
+      callSend(cb, err);
+    };
+
+    Socket.prototype.close = function (cb) {
+      if (typeof cb === 'function') this.once('close', cb);
+      if (!this._id) {
+        throw dgramError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      }
+      if (this._closeEmitted) return;
+      N.dgramClose(this._id);
+    };
+
+    Socket.prototype.address = function () {
+      if (!this._address) {
+        throw dgramError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      }
+      return {
+        address: this._address.address,
+        family: this._address.family,
+        port: this._address.port,
+      };
+    };
+
+    // The options throw, like Node's: `setTTL` on a closed socket has no
+    // socket to answer with.
+    Socket.prototype.setBroadcast = function (on) {
+      if (!this._id) throw dgramError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      var r = N.dgramBroadcast(this._id, !!on);
+      if (r) throw dgramError('ERR_SOCKET_DGRAM_SEND', r);
+    };
+
+    Socket.prototype.setTTL = function (ttl) {
+      if (!this._id) throw dgramError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      var r = N.dgramTTL(this._id, Number(ttl) || 1);
+      if (r) throw dgramError('ERR_SOCKET_DGRAM_SEND', r);
+    };
+
+    Socket.prototype.addMembership = function (group) {
+      if (!this._id) throw dgramError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      var r = N.dgramMembership(this._id, String(group), true);
+      if (r) throw dgramError('ERR_SOCKET_DGRAM_SEND', r);
+    };
+
+    Socket.prototype.dropMembership = function (group) {
+      if (!this._id) throw dgramError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      var r = N.dgramMembership(this._id, String(group), false);
+      if (r) throw dgramError('ERR_SOCKET_DGRAM_SEND', r);
+    };
+
+    Socket.prototype._ne = function (kind, data) {
+      if (kind === 'listening') {
+        var i0 = data.indexOf('\0');
+        var port = parseInt(data.slice(i0 + 1), 10) || 0;
+        var addr = data.slice(0, i0);
+        this._bound = true;
+        this._address = {address: addr, family: familyOf(addr), port: port};
+        this.emit('listening');
+        return;
+      }
+      if (kind === 'message') {
+        var i = data.indexOf('\0');
+        var j = data.indexOf('\0', i + 1);
+        var from = data.slice(0, i);
+        var fromPort = parseInt(data.slice(i + 1, j), 10) || 0;
+        var u8 = s2b(data.slice(j + 1));
+        this.emit('message', netBuf(u8), {
+          address: from,
+          family: familyOf(from),
+          port: fromPort,
+          size: u8.length,
+        });
+        return;
+      }
+      if (kind === 'close') {
+        if (this._closeEmitted) return;
+        this._closeEmitted = true;
+        this._bound = false;
+        this._address = null;
+        if (this._id && t.udp[this._id] === this) delete t.udp[this._id];
+        this.emit('close');
+        return;
+      }
+      if (kind === 'error') {
+        var err = dgramError('ESOCKET', data);
+        if (this.listenerCount ? this.listenerCount('error') : this.listeners('error').length) {
+          this.emit('error', err);
+        } else {
+          throw err;
+        }
+        return;
+      }
+    };
+
+    function createSocket(type, listener) {
+      if (type && typeof type === 'object') {
+        listener = type.listener;
+        type = type.type || 'udp4';
+      }
+      return new Socket(type, listener);
+    }
+
+    return {
+      Socket: Socket,
+      createSocket: createSocket,
       _tables: t,
     };
   }
@@ -3918,9 +4435,10 @@
       this.left = 0;
       this._pumping = false;
       this._again = false;
-      sock.on('data', function (c) {
+      this._onData = function (c) {
         self._feed(toBytesOf(c));
-      });
+      };
+      sock.on('data', this._onData);
       sock.on('end', function () {
         self.state = 'closed';
       });
@@ -4000,6 +4518,37 @@
         return;
       }
       var h = headLines(text);
+      // An upgrade is answered by the server's own listener, not by this
+      // parser: Node hands it (req, socket, head) — head being the bytes that
+      // arrived with the request, after the header block — and stops parsing
+      // HTTP on that socket. `ws` (Vite's HMR client) is the caller that
+      // matters here, and it reads those bytes before anything else arrives.
+      var upgradeHeader = String(h.headers.upgrade || '');
+      var wantsUpgrade =
+        upgradeHeader !== '' &&
+        String(h.headers.connection || '').toLowerCase().indexOf('upgrade') >= 0 &&
+        this.server.listenerCount('upgrade') > 0;
+      if (wantsUpgrade) {
+        var upReq = new IncomingMessage(this.sock);
+        upReq.method = m[1];
+        upReq.url = m[2];
+        upReq.headers = h.headers;
+        upReq.rawHeaders = h.rawHeaders;
+        upReq.httpVersion = m[3] + '.' + m[4];
+        upReq.httpVersionMajor = parseInt(m[3], 10);
+        upReq.httpVersionMinor = parseInt(m[4], 10);
+        upReq.complete = true;
+        var head = this.buf.length ? netBuf(this.buf) : netBuf(new Uint8Array(0));
+        this.buf = new Uint8Array(0);
+        this.state = 'upgraded';
+        this.req = null;
+        // This parser lets go of the socket: from here the bytes are the
+        // upgraded protocol's, and re-emitting them from inside this same
+        // listener is how a socket that echoes ends up recursing into itself.
+        this.sock.removeListener('data', this._onData);
+        this.server.emit('upgrade', upReq, this.sock, head);
+        return;
+      }
       var req = new IncomingMessage(this.sock);
       req.method = m[1];
       req.url = m[2];
@@ -5023,10 +5572,16 @@
       if (this._id) N.killProcess(this._id);
       return true;
     };
+    // `unref()` is what lets a program that started a helper exit without
+    // waiting for it — esbuild's JS does exactly this on its service child
+    // (`child.unref(); child.stdout.unref()`), and a `vite build` that never
+    // exits has already written its bundle and is being held open by a pipe.
     ChildProcess.prototype.ref = function () {
+      if (this._id) N.childRef(this._id, true);
       return this;
     };
     ChildProcess.prototype.unref = function () {
+      if (this._id) N.childRef(this._id, false);
       return this;
     };
     ChildProcess.prototype.send = function () {
@@ -5316,13 +5871,65 @@
     function Zlib() {
       no();
     }
+    // The codec itself is `miniz_oxide` in the host (`native.rs`): deflate in
+    // Rust, one call per buffer, and the gzip framing written out beside it.
+    // Node's shape is both halves of each pair — the sync one returning a
+    // Buffer and the callback one calling back — because a build tool asks for
+    // `gzip` and reports the size it gets.
+    function bytes(v) {
+      return b2s(toBytesOf(v));
+    }
+    function levelOf(opts) {
+      var l = opts && typeof opts === 'object' ? opts.level : opts;
+      return typeof l === 'number' ? l : -1;
+    }
+    function outBuf(v) {
+      if (v instanceof ArrayBuffer) return netBuf(new Uint8Array(v));
+      return netBuf(v instanceof Uint8Array ? v : s2b(String(v)));
+    }
+    function syncPair(what, call) {
+      var v = call.apply(null, arguments.length > 2 ? Array.prototype.slice.call(arguments, 2) : []);
+      return v;
+    }
+    function deflateSync(buf, opts) {
+      return outBuf(N.zlibDeflate(bytes(buf), levelOf(opts), false));
+    }
+    function inflateSync(buf, opts) {
+      return outBuf(N.zlibInflate(bytes(buf), false));
+    }
+    function deflateRawSync(buf, opts) {
+      return outBuf(N.zlibDeflate(bytes(buf), levelOf(opts), true));
+    }
+    function inflateRawSync(buf, opts) {
+      return outBuf(N.zlibInflate(bytes(buf), true));
+    }
+    function gzipSync(buf, opts) {
+      return outBuf(N.zlibGzip(bytes(buf), levelOf(opts)));
+    }
+    function gunzipSync(buf) {
+      return outBuf(N.zlibGunzip(bytes(buf)));
+    }
+    function cbPair(syncFn) {
+      return function (buf, opts, cb) {
+        if (typeof opts === 'function') {
+          cb = opts;
+          opts = {};
+        }
+        defer(cb, function () {
+          return syncFn(buf, opts);
+        }, []);
+      };
+    }
     return {
       constants: constants,
       crc32: crc32,
-      deflate: no, deflateSync: no, inflate: no, inflateSync: no,
-      gzip: no, gzipSync: no, gunzip: no, gunzipSync: no,
-      deflateRaw: no, deflateRawSync: no, inflateRaw: no, inflateRawSync: no,
-      unzip: no, unzipSync: no,
+      deflate: cbPair(deflateSync), deflateSync: deflateSync,
+      inflate: cbPair(inflateSync), inflateSync: inflateSync,
+      gzip: cbPair(gzipSync), gzipSync: gzipSync,
+      gunzip: cbPair(gunzipSync), gunzipSync: gunzipSync,
+      deflateRaw: cbPair(deflateRawSync), deflateRawSync: deflateRawSync,
+      inflateRaw: cbPair(inflateRawSync), inflateRawSync: inflateRawSync,
+      unzip: cbPair(gunzipSync), unzipSync: gunzipSync,
       brotliCompress: no, brotliCompressSync: no,
       brotliDecompress: no, brotliDecompressSync: no,
       createDeflate: no, createInflate: no, createGzip: no, createGunzip: no,
@@ -5611,33 +6218,74 @@
     return vmBuilt;
   }
   function makeVm() {
+    var N = G.__aetox;
+    var ids = new WeakMap();
+    // jsdom 29 asks for a context it owns: Node's DONT_CONTEXTIFY makes
+    // createContext hand back the real global object instead of a sandbox.
+    var DONT_CONTEXTIFY = {};
     function no() {
       throw new Error(
-        'AetoxUnsupported: vm.createContext needs a second realm; this runtime runs one context per job'
+        'AetoxUnsupported: vm.Module needs --experimental-vm-modules in Node and a module carrier here'
       );
     }
-    function runInThisContext(code) {
-      return (0, eval)(String(code));
+    function createContext(sandbox) {
+      if (sandbox === DONT_CONTEXTIFY) {
+        var pair = N.vmContextRaw();
+        ids.set(pair[0], pair[1]);
+        return pair[0];
+      }
+      var box = sandbox === undefined || sandbox === null ? {} : sandbox;
+      if (typeof box !== 'object' && typeof box !== 'function') {
+        throw new TypeError('The "sandbox" argument must be an object');
+      }
+      ids.set(box, N.vmContextNew(box));
+      return box;
     }
-    function Script(code) {
+    function idOf(ctx) {
+      var id = ctx !== null && typeof ctx === 'object' ? ids.get(ctx) : undefined;
+      if (id === undefined) {
+        throw new TypeError('The "contextifiedObject" argument must be a vm.Context');
+      }
+      return id;
+    }
+    function fileOf(opts, fallback) {
+      return (opts && opts.filename) || fallback || 'evalmachine.<anonymous>';
+    }
+    function runInContext(code, ctx, opts) {
+      return N.vmRunInContext(idOf(ctx), String(code), fileOf(opts));
+    }
+    function runInThisContext(code, opts) {
+      return N.vmRunHere(String(code), fileOf(opts));
+    }
+    function runInNewContext(code, sandbox, opts) {
+      return runInContext(code, createContext(sandbox), opts);
+    }
+    function Script(code, opts) {
+      if (!(this instanceof Script)) {
+        return new Script(code, opts);
+      }
       this._code = String(code);
+      this._file = fileOf(opts);
     }
-    Script.prototype.runInThisContext = function () {
-      return runInThisContext(this._code);
+    Script.prototype.runInContext = function (ctx, opts) {
+      return N.vmRunInContext(idOf(ctx), this._code, fileOf(opts, this._file));
     };
-    Script.prototype.runInContext = function () {
-      return runInThisContext(this._code);
+    Script.prototype.runInNewContext = function (sandbox, opts) {
+      return N.vmRunInContext(idOf(createContext(sandbox)), this._code, fileOf(opts, this._file));
+    };
+    Script.prototype.runInThisContext = function (opts) {
+      return N.vmRunHere(this._code, fileOf(opts, this._file));
     };
     Script.prototype.createCachedData = function () {
       return G.Buffer.alloc(0);
     };
     return {
       runInThisContext: runInThisContext,
-      runInNewContext: no,
-      runInContext: no,
-      createContext: no,
-      isContext: function () {
-        return false;
+      runInNewContext: runInNewContext,
+      runInContext: runInContext,
+      createContext: createContext,
+      isContext: function (v) {
+        return v !== null && typeof v === 'object' && ids.has(v);
       },
       compileFunction: function (code) {
         return new Function(String(code));
@@ -5649,7 +6297,10 @@
       measureMemory: function () {
         return Promise.resolve({total: {}, current: {}, other: {}});
       },
-      constants: {USE_MAIN_CONTEXT_DEFAULT_LOADER: 0},
+      constants: {
+        USE_MAIN_CONTEXT_DEFAULT_LOADER: 0,
+        DONT_CONTEXTIFY: DONT_CONTEXTIFY,
+      },
     };
   }
   Object.defineProperty(G.__aetoxBuiltins, 'vm', {
@@ -5760,6 +6411,30 @@
     enumerable: true,
     get: zlibModule,
   });
+  // HTTP/2 is not implemented; the name exists so a module that requires it at
+  // load time (Vite's bundled http-proxy, on every start) is a module that
+  // loads, and every member says what it is when it is called. This is the
+  // same shape as the absent half of `crypto`.
+  var http2Built = null;
+  function http2Module() {
+    if (http2Built === null) {
+      http2Built = {
+        connect: unsupportedFn('http2.connect'),
+        createServer: unsupportedFn('http2.createServer'),
+        createSecureServer: unsupportedFn('http2.createSecureServer'),
+        Http2ServerRequest: unsupportedFn('http2.Http2ServerRequest'),
+        Http2ServerResponse: unsupportedFn('http2.Http2ServerResponse'),
+        getDefaultSettings: unsupportedFn('http2.getDefaultSettings'),
+        constants: {},
+      };
+    }
+    return http2Built;
+  }
+  Object.defineProperty(G.__aetoxBuiltins, 'http2', {
+    configurable: true,
+    enumerable: true,
+    get: http2Module,
+  });
   Object.defineProperty(G.__aetoxBuiltins, 'diagnostics_channel', {
     configurable: true,
     enumerable: true,
@@ -5790,6 +6465,11 @@
     configurable: true,
     enumerable: true,
     get: dnsModule,
+  });
+  Object.defineProperty(G.__aetoxBuiltins, 'dgram', {
+    configurable: true,
+    enumerable: true,
+    get: dgramModule,
   });
 
   G.__aetoxBuiltins.events = events;

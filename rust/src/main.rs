@@ -7,9 +7,11 @@ mod napi;
 mod native;
 mod osinfo;
 mod proto;
+mod resolve;
 mod snapshot;
 mod strip;
 mod tls;
+mod vm;
 
 use host::{Cancel, Ev};
 use proto::InMsg;
@@ -39,11 +41,66 @@ fn main() {
         return;
     }
 
+    // --resolve [--cjs] <specifier>...: what the module resolver answers, one
+    // line per specifier, without a V8 isolate — the differential test against
+    // Node (`verify/resolve-diff.ps1`) runs through it, and so does anyone
+    // asking "which file would this import load".
+    if argv.get(1).map(String::as_str) == Some("--resolve") {
+        resolve_cli(&argv[2..]);
+    }
+
+    // The front door. `run` is this process — one binary start instead of the
+    // Go CLI plus a spawned host — and every other subcommand is the Go tools
+    // binary beside it. `--host` (or the env rtd.Start sets) is the protocol
+    // loop, which is what the tools spawn for `test`, `build` and the rest.
+    let host_mode = std::env::var_os("AETOX_RTD_MODE").is_some()
+        || argv.get(1).map(String::as_str) == Some("--host");
+    if !host_mode {
+        match argv.get(1).map(String::as_str) {
+            Some("--make-snapshot") => {}
+            Some("run") => run_cli(&argv[2..]),
+            Some(other) => forward_tools(&argv[1..], other),
+            None => {
+                eprintln!(
+                    "aetox-rt: run|test|build|dev|check|fetch|version (or --host for the protocol)"
+                );
+                std::process::exit(2);
+            }
+        }
+    }
+
     let t_main = std::time::Instant::now();
     let platform = v8::new_default_platform(0, false).make_shared();
     v8::V8::initialize_platform(platform);
     v8::V8::initialize();
     host::timing("v8-init", t_main);
+
+    // --make-snapshot <path>: build the prelude's startup blob with this
+    // build's own bridge and reference table, for `embedded-snapshot` to carry.
+    // The creator must be the host: the blob's functions travel as external
+    // references, and a blob made with a different table is a V8 fatal at
+    // restore. `verify/build-windows.ps1` runs this between its two builds.
+    if argv.len() == 3 && argv[1] == "--make-snapshot" {
+        match crate::snapshot::create_with(
+            host::PRELUDE,
+            crate::native::external_references(),
+            crate::native::install_bridge,
+        ) {
+            Some(blob) => {
+                let bytes = crate::snapshot::bytes(&blob);
+                if let Err(e) = std::fs::write(&argv[2], &bytes) {
+                    eprintln!("aetox-rtd: write {}: {}", argv[2], e);
+                    std::process::exit(2);
+                }
+                eprintln!("aetox-rtd: snapshot {} bytes -> {}", bytes.len(), argv[2]);
+            }
+            None => {
+                eprintln!("aetox-rtd: V8 refused to create the snapshot");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
 
     let (ctx_tx, ctx_rx) = mpsc::channel::<Cmd>();
     let (ev_tx, ev_rx) = mpsc::channel::<Ev>();
@@ -114,10 +171,31 @@ fn main() {
             std::thread::spawn(move || host::run_job(*spec, id, cancel, tx));
         }
 
-        let cmd = match ctx_rx.recv_timeout(std::time::Duration::from_millis(10)) {
-            Ok(c) => Some(c),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Cmd::Shutdown),
+        // Wait on the channel that can move: a running job's events, or, with
+        // none, the next command. Polling the command channel every 10 ms here
+        // was the per-file floor itself: the result line waited for the next
+        // tick, and the job behind it waited for the drain that follows
+        // (docs/reports/2026-12-08-floor-accounting.md).
+        let cmd = if current.is_some() {
+            match ev_rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                Ok(Ev::Line(l)) => {
+                    let _ = writeln!(out, "{}", l);
+                    let _ = out.flush();
+                    None
+                }
+                Ok(Ev::Done) => {
+                    pending = 0;
+                    current = None;
+                    None
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => ctx_rx.try_recv().ok(),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Some(Cmd::Shutdown),
+            }
+        } else {
+            match ctx_rx.recv() {
+                Ok(c) => Some(c),
+                Err(_) => Some(Cmd::Shutdown),
+            }
         };
 
         if let Some(cmd) = cmd {
@@ -190,4 +268,306 @@ fn main() {
     }
 
     let _ = out.flush();
+    if std::env::var_os("AETOX_TIMING").is_some() {
+        let jobs = host::JOBS.load(Ordering::SeqCst);
+        eprintln!(
+            "timing host-summary jobs={} job-total={:.2} ms teardown={:.2} ms",
+            jobs,
+            host::JOBTOTAL_NS.load(Ordering::SeqCst) as f64 / 1e6,
+            host::TEARDOWN_NS.load(Ordering::SeqCst) as f64 / 1e6,
+        );
+    }
+}
+
+/// The tools binary that carries the subcommands this one does not: build,
+/// dev, check, fetch and the test runner's driver.
+fn tools_path() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("AETOX_RT_TOOLS") {
+        return p.into();
+    }
+    let name = if cfg!(windows) {
+        "aetox-rt-tools.exe"
+    } else {
+        "aetox-rt-tools"
+    };
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_default()
+        .join(name)
+}
+
+fn forward_tools(args: &[String], sub: &str) -> ! {
+    let tools = tools_path();
+    let status = std::process::Command::new(&tools)
+        .args(args)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status();
+    match status {
+        Ok(s) => std::process::exit(s.code().unwrap_or(2)),
+        Err(e) => {
+            eprintln!("aetox-rt: {} needs {}: {}", sub, tools.display(), e);
+            std::process::exit(2);
+        }
+    }
+}
+
+/// `--resolve [--cjs] <specifier>...`: one line per specifier, the answer the
+/// module resolver gives for it, tab-separated — `spec<TAB>path`, or
+/// `spec<TAB>!<why not>`. Each is resolved as if a file in the directory the
+/// command ran in imported it, which is the question `require.resolve` and
+/// `import.meta.resolve` answer from that directory. `verify/resolve-diff.ps1`
+/// compares this output with Node's, specifier by specifier.
+fn resolve_cli(args: &[String]) -> ! {
+    let mut require = false;
+    let mut specs: Vec<&str> = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--cjs" | "--require" => require = true,
+            "--esm" | "--import" => require = false,
+            other => specs.push(other),
+        }
+    }
+    if specs.is_empty() {
+        eprintln!("aetox-rt: --resolve [--cjs] <specifier>...");
+        std::process::exit(2);
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let store = cwd.join(".aetox-rt").join("store");
+    // The importer is a file that does not exist; only its directory is read,
+    // and that directory is the one the command was typed in.
+    let importer = cwd.join("@aetox-resolve-probe.mjs");
+    let one = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+    let mut code = 0;
+    for spec in specs {
+        if require {
+            match loader::resolve_cjs(spec, &cwd, &cwd, &store) {
+                Some(p) => println!("{}\t{}", spec, p.display()),
+                None => {
+                    code = 1;
+                    println!("{}\t!cannot be resolved", spec);
+                }
+            }
+            continue;
+        }
+        match loader::resolve(spec, Some(&importer), &cwd, &store) {
+            Ok(loader::Resolved::Builtin(b)) => println!("{}\tbuiltin:{}", spec, b),
+            Ok(loader::Resolved::File(p)) => println!("{}\t{}", spec, p.display()),
+            Err(e) => {
+                code = 1;
+                println!("{}\t!{}", spec, one(&e));
+            }
+        }
+    }
+    std::process::exit(code);
+}
+
+fn usage_exit(msg: &str) -> ! {
+    eprintln!("aetox-rt: run: {}", msg);
+    std::process::exit(2);
+}
+
+fn flag_value(args: &[String], i: &mut usize, inline: Option<&str>) -> Option<String> {
+    if let Some(v) = inline {
+        return Some(v.to_string());
+    }
+    *i += 1;
+    args.get(*i).cloned()
+}
+
+fn parse_duration_ms(s: &str) -> Option<u64> {
+    let t = s.trim();
+    let (num, unit) = if let Some(v) = t.strip_suffix("ms") {
+        (v, 1.0)
+    } else if let Some(v) = t.strip_suffix('s') {
+        (v, 1000.0)
+    } else if let Some(v) = t.strip_suffix('m') {
+        (v, 60_000.0)
+    } else if let Some(v) = t.strip_suffix('h') {
+        (v, 3_600_000.0)
+    } else {
+        (t, 1000.0)
+    };
+    num.trim()
+        .parse::<f64>()
+        .ok()
+        .map(|n| (n * unit).round() as u64)
+}
+
+fn parse_size_mb(s: &str) -> Option<u64> {
+    let t = s.trim().to_ascii_lowercase();
+    let (num, mult) = if let Some(v) = t.strip_suffix("gb") {
+        (v, 1024.0)
+    } else if let Some(v) = t.strip_suffix("mb") {
+        (v, 1.0)
+    } else if let Some(v) = t.strip_suffix("kb") {
+        (v, 1.0 / 1024.0)
+    } else if let Some(v) = t.strip_suffix('g') {
+        (v, 1024.0)
+    } else if let Some(v) = t.strip_suffix('m') {
+        (v, 1.0)
+    } else {
+        (t.as_str(), 1.0)
+    };
+    num.trim()
+        .parse::<f64>()
+        .ok()
+        .map(|n| (n * mult).round() as u64)
+}
+
+fn granted_env(names: &[String]) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for name in names {
+        if name == "*" {
+            for (k, v) in std::env::vars() {
+                out.insert(k, v);
+            }
+            continue;
+        }
+        if let Ok(v) = std::env::var(name) {
+            out.insert(name.clone(), v);
+        }
+    }
+    out
+}
+
+fn terminal_code(line: &str) -> Option<i32> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    match v.get("ev")?.as_str()? {
+        "job.result" => Some(if v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
+            0
+        } else {
+            1
+        }),
+        "job.error" | "job.killed" => Some(1),
+        _ => None,
+    }
+}
+
+/// `aetox-rt run` in this process: the flags `run` takes, one job, the
+/// terminal event printed and its exit code kept. The RSS cap is the one thing
+/// that stays in the tools binary — it watches from outside, and no process
+/// can watch itself after the fact.
+fn run_cli(args: &[String]) -> ! {
+    let mut allow = proto::Allow::default();
+    let mut timeout_ms = 30_000u64;
+    let mut heap_mb = 64u64;
+    let mut max_rss_mb = 0u64;
+    let mut deterministic = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if !a.starts_with("--") {
+            break;
+        }
+        let (name, inline) = match a.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (a, None),
+        };
+        match name {
+            "--deterministic" => deterministic = true,
+            "--workers" => {
+                let _ = flag_value(args, &mut i, inline);
+            }
+            "--allow-fs" | "--allow-net" | "--allow-env" | "--allow-run" | "--allow-native" => {
+                let v = flag_value(args, &mut i, inline).unwrap_or_default();
+                let list = match name {
+                    "--allow-fs" => &mut allow.fs,
+                    "--allow-net" => &mut allow.net,
+                    "--allow-env" => &mut allow.env,
+                    "--allow-run" => &mut allow.run,
+                    _ => &mut allow.native,
+                };
+                list.push(v);
+            }
+            "--timeout" => {
+                let v = flag_value(args, &mut i, inline).unwrap_or_default();
+                match parse_duration_ms(&v) {
+                    Some(ms) => timeout_ms = ms,
+                    None => usage_exit(&format!("--timeout={}", v)),
+                }
+            }
+            "--max-heap" => {
+                let v = flag_value(args, &mut i, inline).unwrap_or_default();
+                match parse_size_mb(&v) {
+                    Some(mb) => heap_mb = mb,
+                    None => usage_exit(&format!("--max-heap={}", v)),
+                }
+            }
+            "--max-rss" => {
+                let v = flag_value(args, &mut i, inline).unwrap_or_default();
+                match parse_size_mb(&v) {
+                    Some(mb) => max_rss_mb = mb,
+                    None => usage_exit(&format!("--max-rss={}", v)),
+                }
+            }
+            _ => usage_exit(&format!("flag provided but not defined: {}", name)),
+        }
+        i += 1;
+    }
+    let entry = match args.get(i) {
+        Some(e) => e.clone(),
+        None => usage_exit("want a <file.ts|.js|.mjs>"),
+    };
+    let argv_rest: Vec<String> = args[i + 1..].to_vec();
+    if max_rss_mb > 0 {
+        let mut full = vec!["run".to_string()];
+        full.extend(args.iter().cloned());
+        forward_tools(&full, "run");
+    }
+    let entry = if entry.is_empty()
+        || std::path::Path::new(&entry).is_absolute()
+        || entry.starts_with("./")
+        || entry.starts_with("../")
+    {
+        entry
+    } else {
+        format!("./{}", entry)
+    };
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let spec = proto::JobSpec {
+        entry,
+        cwd: Some(cwd),
+        argv: argv_rest,
+        env: granted_env(&allow.env),
+        allow,
+        limits: Some(proto::Limits {
+            heap_mb,
+            timeout_ms,
+        }),
+        deterministic: deterministic.then_some(proto::Deterministic {
+            clock_ms: 1_700_000_000_000.0,
+            seed: 42,
+        }),
+    };
+
+    let platform = v8::new_default_platform(0, false).make_shared();
+    v8::V8::initialize_platform(platform);
+    v8::V8::initialize();
+
+    let (tx, rx) = mpsc::channel::<Ev>();
+    let cancel = Cancel::new();
+    std::thread::spawn(move || host::run_job(spec, 1, cancel, tx));
+    let mut code = 2;
+    loop {
+        match rx.recv() {
+            Ok(Ev::Line(l)) => {
+                println!("{}", l);
+                let _ = std::io::stdout().flush();
+                if let Some(c) = terminal_code(&l) {
+                    code = c;
+                }
+            }
+            Ok(Ev::Done) | Err(_) => break,
+        }
+    }
+    std::process::exit(code);
 }

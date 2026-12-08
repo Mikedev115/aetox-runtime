@@ -2,7 +2,7 @@
 //! job's permissions; nothing reaches the OS before a grant is checked.
 
 use crate::host::{
-    job, js_str, real_path, throw_code, Job, NetState, SockCmd, SockEntry,
+    job, js_str, throw_code, Job, NetState, SockCmd, SockEntry,
 };
 use crate::tls;
 use std::io::{Read, Write};
@@ -290,6 +290,37 @@ fn fs_path(
     Some((disp, real))
 }
 
+/// The same gate, for a call that only *looks*: `stat`, `lstat`, `readdir`.
+///
+/// A path outside the grant answers the way Node answers a path that is not
+/// there — `ENOENT`, a normal miss — instead of the named refusal a read gets.
+/// The difference is not cosmetic: every package that walks *up* from a file to
+/// find a config (Vite's tsconfig lookup, and so every build of a project with
+/// a `vite.config.ts`) probes `D:\tsconfig.json` and treats ENOENT as "keep
+/// walking", while it treats any other error as fatal. The refusal still names
+/// itself where it must: `readFile`, `writeFile`, `open`, `rename`, `rm` and
+/// `mkdir` outside the grant are denials, not misses.
+fn fs_path_probe(
+    scope: &mut v8::PinScope,
+    a: &v8::FunctionCallbackArguments,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let j = job();
+    let raw = arg(scope, a, 0);
+    let disp = j.resolve_path(&raw);
+    let real = crate::host::real_path_cached(&disp);
+    match real {
+        Some(real) if j.allow_real(&real) => Some((disp, real)),
+        _ => {
+            throw_code(
+                scope,
+                "ENOENT",
+                &format!("ENOENT: no such file or directory, stat '{}'", disp.display()),
+            );
+            None
+        }
+    }
+}
+
 #[cfg(unix)]
 fn same_file(f: &std::fs::File, real: &std::path::Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -451,7 +482,7 @@ fn cb_readdir(
     a: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some((p, _)) = fs_path(scope, &a) else { return };
+    let Some((p, _)) = fs_path_probe(scope, &a) else { return };
     match std::fs::read_dir(&p) {
         Ok(rd) => {
             let mut names: Vec<String> = Vec::new();
@@ -471,7 +502,7 @@ fn cb_stat(
     a: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some((p, _)) = fs_path(scope, &a) else { return };
+    let Some((p, _)) = fs_path_probe(scope, &a) else { return };
     match std::fs::metadata(&p) {
         Ok(md) => {
             let kind = if md.is_dir() { "dir" } else { "file" };
@@ -821,6 +852,1237 @@ mod md5 {
     }
 }
 
+// ---- zlib ----------------------------------------------------------------
+//
+// `zlib.gzip` and its siblings. Vite reports every chunk's gzipped size with
+// `zlib.gzip` and treats a failure there as a failed build, so a runtime with
+// no deflate cannot finish a `vite build` even when the bundle is already on
+// disk. The codec is `miniz_oxide`; the gzip container (header, CRC-32 and
+// ISIZE) is the twenty lines below, because that is the part Node's `zlib`
+// adds around the same deflate stream.
+
+// ---- hmac, kdf, ciphers, keys, certificates ------------------------------
+//
+// The rest of `node:crypto`: what a package does with a secret. `ring` is the
+// primitive layer wherever it has the primitive (HMAC, PBKDF2, AES-GCM, ECDSA
+// key generation, every signature check); the crates Cargo.toml names supply
+// the four it does not, and the reason for each is written beside it there.
+//
+// A running HMAC or cipher crosses the bridge as one integer the JS object
+// owns, the way a hasher already does, so neither side keeps the other's state.
+
+enum Slot {
+    Hmac(ring::hmac::Context),
+    Cipher(Cipher),
+    /// A cipher that has finished keeps only the tag `getAuthTag` still has to
+    /// answer with; everything else it buffered is dropped here.
+    Spent(Vec<u8>),
+}
+
+fn slots() -> &'static std::sync::Mutex<std::collections::HashMap<u32, Slot>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, Slot>>> =
+        std::sync::OnceLock::new();
+    S.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+static SLOT_NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+fn slot_put(s: Slot) -> f64 {
+    let id = SLOT_NEXT.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut m) = slots().lock() {
+        m.insert(id, s);
+    }
+    id as f64
+}
+
+fn slot_id(scope: &v8::PinScope, a: &v8::FunctionCallbackArguments) -> u32 {
+    js_str(scope, a.get(0)).trim().parse::<u32>().unwrap_or(0)
+}
+
+fn num_arg(scope: &v8::PinScope, a: &v8::FunctionCallbackArguments, i: i32) -> u64 {
+    js_str(scope, a.get(i)).trim().parse::<u64>().unwrap_or(0)
+}
+
+fn flag_arg(scope: &v8::PinScope, a: &v8::FunctionCallbackArguments, i: i32) -> bool {
+    js_str(scope, a.get(i)) == "1"
+}
+
+fn set_ab(scope: &mut v8::PinScope, rv: &mut v8::ReturnValue<v8::Value>, bytes: Vec<u8>) {
+    rv.set(ab_of(scope, bytes).into());
+}
+
+// ---- HMAC ----------------------------------------------------------------
+
+/// PBKDF2's algorithm type is its own in `ring`; the names are the same set.
+fn pbkdf2_algo(name: &str) -> Option<ring::pbkdf2::Algorithm> {
+    let n = name.to_ascii_lowercase().replace(['-', '_'], "");
+    Some(match n.as_str() {
+        "sha1" => ring::pbkdf2::PBKDF2_HMAC_SHA1,
+        "sha256" => ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        "sha384" => ring::pbkdf2::PBKDF2_HMAC_SHA384,
+        "sha512" => ring::pbkdf2::PBKDF2_HMAC_SHA512,
+        _ => return None,
+    })
+}
+
+fn hmac_algo(name: &str) -> Option<ring::hmac::Algorithm> {
+    let n = name.to_ascii_lowercase().replace(['-', '_'], "");
+    Some(match n.as_str() {
+        "sha1" => ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+        "sha256" => ring::hmac::HMAC_SHA256,
+        "sha384" => ring::hmac::HMAC_SHA384,
+        "sha512" => ring::hmac::HMAC_SHA512,
+        _ => return None,
+    })
+}
+
+/// `hmacNew(algorithm, key)` → a handle, or 0 for a digest this runtime has not.
+fn cb_hmac_new(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let name = arg(scope, &a, 0);
+    let key = raw_bytes(scope, a.get(1));
+    let id = match hmac_algo(&name) {
+        Some(alg) => {
+            let k = ring::hmac::Key::new(alg, &key);
+            slot_put(Slot::Hmac(ring::hmac::Context::with_key(&k)))
+        }
+        None => 0.0,
+    };
+    rv.set(v8::Number::new(scope, id).into());
+}
+
+fn cb_hmac_update(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = slot_id(scope, &a);
+    let data = raw_bytes(scope, a.get(1));
+    if let Ok(mut m) = slots().lock() {
+        if let Some(Slot::Hmac(c)) = m.get_mut(&id) {
+            c.update(&data);
+        }
+    }
+}
+
+fn cb_hmac_digest(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = slot_id(scope, &a);
+    let ctx = slots().lock().ok().and_then(|mut m| m.remove(&id));
+    let out = match ctx {
+        Some(Slot::Hmac(c)) => c.sign().as_ref().to_vec(),
+        Some(other) => {
+            if let Ok(mut m) = slots().lock() {
+                m.insert(id, other);
+            }
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
+    set_ab(scope, &mut rv, out);
+}
+
+fn cb_hmac_copy(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = slot_id(scope, &a);
+    let copy = slots()
+        .lock()
+        .ok()
+        .and_then(|m| match m.get(&id) {
+            Some(Slot::Hmac(c)) => Some(c.clone()),
+            _ => None,
+        });
+    let out = match copy {
+        Some(c) => slot_put(Slot::Hmac(c)),
+        None => 0.0,
+    };
+    rv.set(v8::Number::new(scope, out).into());
+}
+
+// ---- key derivation ------------------------------------------------------
+
+fn cb_pbkdf2(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let name = arg(scope, &a, 0);
+    let pass = raw_bytes(scope, a.get(1));
+    let salt = raw_bytes(scope, a.get(2));
+    let iterations = num_arg(scope, &a, 3);
+    let len = num_arg(scope, &a, 4).min(1 << 20) as usize;
+    let Some(alg) = pbkdf2_algo(&name) else {
+        throw_code(scope, "ERR_CRYPTO_INVALID_DIGEST", &format!("Invalid digest: {name}"));
+        return;
+    };
+    let Some(rounds) = std::num::NonZeroU32::new(iterations.min(u32::MAX as u64) as u32) else {
+        throw_code(scope, "ERR_OUT_OF_RANGE", "iterations must be a positive integer");
+        return;
+    };
+    let mut out = vec![0u8; len];
+    ring::pbkdf2::derive(alg, rounds, &salt, &pass, &mut out);
+    set_ab(scope, &mut rv, out);
+}
+
+fn cb_scrypt(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let pass = raw_bytes(scope, a.get(0));
+    let salt = raw_bytes(scope, a.get(1));
+    let n = num_arg(scope, &a, 2);
+    let r = num_arg(scope, &a, 3).clamp(1, 1024) as u32;
+    let p = num_arg(scope, &a, 4).clamp(1, 1024) as u32;
+    let len = num_arg(scope, &a, 5).min(1 << 20) as usize;
+    let maxmem = num_arg(scope, &a, 6) as u128;
+    if n < 2 || !n.is_power_of_two() {
+        throw_code(scope, "ERR_CRYPTO_INVALID_SCRYPT_PARAMS", "N must be a power of two greater than 1");
+        return;
+    }
+    // Node's own limit, in the same units: OpenSSL refuses a parameter set whose
+    // working set is larger than maxmem rather than trying and failing.
+    let need = 128u128 * r as u128 * n as u128 + 128u128 * r as u128 * p as u128;
+    if maxmem != 0 && need > maxmem {
+        throw_code(scope, "ERR_CRYPTO_INVALID_SCRYPT_PARAMS", "Invalid scrypt params: memory limit exceeded");
+        return;
+    }
+    let log_n = n.trailing_zeros() as u8;
+    let params = match scrypt::Params::new(log_n, r, p, len.clamp(10, 64)) {
+        Ok(v) => v,
+        Err(e) => {
+            throw_code(scope, "ERR_CRYPTO_INVALID_SCRYPT_PARAMS", &format!("Invalid scrypt params: {e}"));
+            return;
+        }
+    };
+    let mut out = vec![0u8; len];
+    match scrypt::scrypt(&pass, &salt, &params, &mut out) {
+        Ok(()) => set_ab(scope, &mut rv, out),
+        Err(e) => throw_code(scope, "ERR_CRYPTO_INVALID_SCRYPT_PARAMS", &format!("Invalid scrypt params: {e}")),
+    }
+}
+
+// ---- ciphers -------------------------------------------------------------
+//
+// `ring` ships AEAD constructions and no mode that encrypts one block on its
+// own, so GCM goes through `ring::aead` and CBC through the `aes` block cipher
+// with the chaining and the PKCS#7 padding written here. Both buffer what
+// `update` is handed and produce the whole result at `final`: Node's streaming
+// output is an optimisation, and a caller concatenates what it gets the same
+// way either side of this.
+
+#[derive(PartialEq)]
+enum Mode {
+    Gcm,
+    Cbc,
+}
+
+struct Cipher {
+    mode: Mode,
+    key: Vec<u8>,
+    iv: Vec<u8>,
+    encrypt: bool,
+    auto_padding: bool,
+    buf: Vec<u8>,
+    aad: Vec<u8>,
+    tag: Option<Vec<u8>>,
+}
+
+/// `aes-<bits>-<mode>`, the names Node accepts for what this runtime has.
+fn cipher_spec(name: &str) -> Option<(Mode, usize)> {
+    let n = name.to_ascii_lowercase().replace(['_', '-'], "");
+    let bits = if n.starts_with("aes128") {
+        16
+    } else if n.starts_with("aes192") {
+        24
+    } else if n.starts_with("aes256") {
+        32
+    } else {
+        return None;
+    };
+    if n.ends_with("gcm") {
+        Some((Mode::Gcm, bits))
+    } else if n.ends_with("cbc") {
+        Some((Mode::Cbc, bits))
+    } else {
+        None
+    }
+}
+
+fn cb_cipher_new(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let name = arg(scope, &a, 0);
+    let key = raw_bytes(scope, a.get(1));
+    let iv = raw_bytes(scope, a.get(2));
+    let encrypt = flag_arg(scope, &a, 3);
+    let Some((mode, klen)) = cipher_spec(&name) else {
+        rv.set(v8::Number::new(scope, 0.0).into());
+        return;
+    };
+    if key.len() != klen {
+        throw_code(scope, "ERR_CRYPTO_INVALID_KEYLEN", &format!("Invalid key length for {name}: {}", key.len()));
+        return;
+    }
+    // 96-bit GCM nonces are the only length OpenSSL and `ring` both take
+    // directly: a longer one is GHASH-compressed into J0, which this bridge
+    // does not do, and guessing it would produce ciphertext Node cannot read.
+    let need_iv = if mode == Mode::Gcm { 12 } else { 16 };
+    if iv.len() != need_iv {
+        throw_code(scope, "ERR_CRYPTO_INVALID_IV", &format!("Invalid IV length for {name}: {}", iv.len()));
+        return;
+    }
+    let id = slot_put(Slot::Cipher(Cipher {
+        mode,
+        key,
+        iv,
+        encrypt,
+        auto_padding: true,
+        buf: Vec::new(),
+        aad: Vec::new(),
+        tag: None,
+    }));
+    rv.set(v8::Number::new(scope, id).into());
+}
+
+fn with_cipher<R>(id: u32, f: impl FnOnce(&mut Cipher) -> R) -> Option<R> {
+    let mut m = slots().lock().ok()?;
+    match m.get_mut(&id) {
+        Some(Slot::Cipher(c)) => Some(f(c)),
+        _ => None,
+    }
+}
+
+fn cb_cipher_update(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = slot_id(scope, &a);
+    let data = raw_bytes(scope, a.get(1));
+    let ok = with_cipher(id, |c| c.buf.extend_from_slice(&data)).is_some();
+    if !ok {
+        throw_code(scope, "ERR_CRYPTO_INVALID_STATE", "cipher is not open");
+        return;
+    }
+    set_ab(scope, &mut rv, Vec::new());
+}
+
+fn cb_cipher_aad(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = slot_id(scope, &a);
+    let data = raw_bytes(scope, a.get(1));
+    if with_cipher(id, |c| c.aad.extend_from_slice(&data)).is_none() {
+        throw_code(scope, "ERR_CRYPTO_INVALID_STATE", "cipher is not open");
+    }
+}
+
+fn cb_cipher_padding(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = slot_id(scope, &a);
+    let on = flag_arg(scope, &a, 1);
+    if with_cipher(id, |c| c.auto_padding = on).is_none() {
+        throw_code(scope, "ERR_CRYPTO_INVALID_STATE", "cipher is not open");
+    }
+}
+
+fn cb_cipher_set_tag(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = slot_id(scope, &a);
+    let tag = raw_bytes(scope, a.get(1));
+    if with_cipher(id, |c| c.tag = Some(tag)).is_none() {
+        throw_code(scope, "ERR_CRYPTO_INVALID_STATE", "cipher is not open");
+    }
+}
+
+/// `cipherTag(id)` — the GCM tag `final` produced, which the JS object reads
+/// once the ciphertext is complete.
+fn cb_cipher_tag(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = slot_id(scope, &a);
+    let tag = slots().lock().ok().and_then(|m| match m.get(&id) {
+        Some(Slot::Spent(t)) => Some(t.clone()),
+        _ => None,
+    });
+    match tag {
+        Some(t) => set_ab(scope, &mut rv, t),
+        None => throw_code(scope, "ERR_CRYPTO_INVALID_STATE", "Auth tag not available"),
+    }
+}
+
+fn gcm_alg(key: &[u8]) -> Option<&'static ring::aead::Algorithm> {
+    match key.len() {
+        16 => Some(&ring::aead::AES_128_GCM),
+        32 => Some(&ring::aead::AES_256_GCM),
+        _ => None,
+    }
+}
+
+fn gcm_seal(key: &[u8], iv: &[u8], aad: &[u8], pt: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let alg = gcm_alg(key).ok_or("unsupported key length")?;
+    let k = ring::aead::UnboundKey::new(alg, key)
+        .map(ring::aead::LessSafeKey::new)
+        .map_err(|_| "invalid key".to_string())?;
+    let nonce = ring::aead::Nonce::try_assume_unique_for_key(iv).map_err(|_| "invalid iv".to_string())?;
+    let mut out = pt.to_vec();
+    let tag = k
+        .seal_in_place_separate_tag(nonce, ring::aead::Aad::from(aad), &mut out)
+        .map_err(|_| "seal failed".to_string())?;
+    Ok((out, tag.as_ref().to_vec()))
+}
+
+fn gcm_open(key: &[u8], iv: &[u8], aad: &[u8], ct: &[u8], tag: &[u8]) -> Result<Vec<u8>, String> {
+    let alg = gcm_alg(key).ok_or("unsupported key length")?;
+    let k = ring::aead::UnboundKey::new(alg, key)
+        .map(ring::aead::LessSafeKey::new)
+        .map_err(|_| "invalid key".to_string())?;
+    let nonce = ring::aead::Nonce::try_assume_unique_for_key(iv).map_err(|_| "invalid iv".to_string())?;
+    let mut body = ct.to_vec();
+    body.extend_from_slice(tag);
+    let plain = k
+        .open_in_place(nonce, ring::aead::Aad::from(aad), &mut body)
+        .map_err(|_| "bad decrypt".to_string())?;
+    Ok(plain.to_vec())
+}
+
+fn aes_encrypt_block(key: &[u8], block: &mut [u8; 16]) -> Result<(), String> {
+    use aes::cipher::generic_array::GenericArray;
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    match key.len() {
+        16 => aes::Aes128::new_from_slice(key)
+            .map_err(|_| "invalid key".to_string())?
+            .encrypt_block(GenericArray::from_mut_slice(&mut block[..])),
+        24 => aes::Aes192::new_from_slice(key)
+            .map_err(|_| "invalid key".to_string())?
+            .encrypt_block(GenericArray::from_mut_slice(&mut block[..])),
+        32 => aes::Aes256::new_from_slice(key)
+            .map_err(|_| "invalid key".to_string())?
+            .encrypt_block(GenericArray::from_mut_slice(&mut block[..])),
+        _ => return Err("invalid key".to_string()),
+    }
+    Ok(())
+}
+
+fn aes_decrypt_block(key: &[u8], block: &mut [u8; 16]) -> Result<(), String> {
+    use aes::cipher::generic_array::GenericArray;
+    use aes::cipher::{BlockDecrypt, KeyInit};
+    match key.len() {
+        16 => aes::Aes128::new_from_slice(key)
+            .map_err(|_| "invalid key".to_string())?
+            .decrypt_block(GenericArray::from_mut_slice(&mut block[..])),
+        24 => aes::Aes192::new_from_slice(key)
+            .map_err(|_| "invalid key".to_string())?
+            .decrypt_block(GenericArray::from_mut_slice(&mut block[..])),
+        32 => aes::Aes256::new_from_slice(key)
+            .map_err(|_| "invalid key".to_string())?
+            .decrypt_block(GenericArray::from_mut_slice(&mut block[..])),
+        _ => return Err("invalid key".to_string()),
+    }
+    Ok(())
+}
+
+fn cbc_encrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() % 16 != 0 || iv.len() != 16 {
+        return Err("unaligned input".to_string());
+    }
+    let mut prev = [0u8; 16];
+    prev.copy_from_slice(iv);
+    let mut out = Vec::with_capacity(data.len());
+    for chunk in data.chunks(16) {
+        let mut b = [0u8; 16];
+        for i in 0..16 {
+            b[i] = chunk[i] ^ prev[i];
+        }
+        aes_encrypt_block(key, &mut b)?;
+        out.extend_from_slice(&b);
+        prev = b;
+    }
+    Ok(out)
+}
+
+fn cbc_decrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() % 16 != 0 || iv.len() != 16 {
+        return Err("bad decrypt".to_string());
+    }
+    let mut prev = [0u8; 16];
+    prev.copy_from_slice(iv);
+    let mut out = Vec::with_capacity(data.len());
+    for chunk in data.chunks(16) {
+        let mut b = [0u8; 16];
+        b.copy_from_slice(chunk);
+        let mut plain = b;
+        aes_decrypt_block(key, &mut plain)?;
+        for i in 0..16 {
+            plain[i] ^= prev[i];
+        }
+        out.extend_from_slice(&plain);
+        prev = b;
+    }
+    Ok(out)
+}
+
+fn pkcs7_pad(data: &mut Vec<u8>) {
+    let n = 16 - data.len() % 16;
+    data.extend(std::iter::repeat(n as u8).take(n));
+}
+
+fn pkcs7_unpad(mut data: Vec<u8>) -> Result<Vec<u8>, String> {
+    let n = *data.last().ok_or("bad decrypt")? as usize;
+    if n == 0 || n > 16 || data.len() < n || data[data.len() - n..].iter().any(|&b| b as usize != n) {
+        return Err("bad decrypt".to_string());
+    }
+    data.truncate(data.len() - n);
+    Ok(data)
+}
+
+/// `cipherFinal(id)` → the whole output of the cipher, and the handle becomes a
+/// `Spent` one that still answers `getAuthTag`.
+fn cb_cipher_final(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = slot_id(scope, &a);
+    let taken = slots().lock().ok().and_then(|mut m| m.remove(&id));
+    let Some(Slot::Cipher(mut c)) = taken else {
+        if let Some(other) = taken {
+            if let Ok(mut m) = slots().lock() {
+                m.insert(id, other);
+            }
+        }
+        throw_code(scope, "ERR_CRYPTO_INVALID_STATE", "cipher is not open");
+        return;
+    };
+    let result = if c.mode == Mode::Gcm {
+        if c.encrypt {
+            gcm_seal(&c.key, &c.iv, &c.aad, &c.buf).map(|(ct, tag)| {
+                c.tag = Some(tag);
+                ct
+            })
+        } else {
+            let tag = c.tag.clone().ok_or_else(|| "Auth tag not set".to_string());
+            tag.and_then(|t| gcm_open(&c.key, &c.iv, &c.aad, &c.buf, &t))
+        }
+    } else if c.encrypt {
+        let mut data = std::mem::take(&mut c.buf);
+        if c.auto_padding {
+            pkcs7_pad(&mut data);
+        } else if data.len() % 16 != 0 {
+            throw_code(scope, "ERR_CRYPTO_INVALID_STATE", "data is not block-aligned and auto padding is off");
+            return;
+        }
+        cbc_encrypt(&c.key, &c.iv, &data)
+    } else {
+        let data = std::mem::take(&mut c.buf);
+        cbc_decrypt(&c.key, &c.iv, &data).and_then(|pt| if c.auto_padding { pkcs7_unpad(pt) } else { Ok(pt) })
+    };
+    let tag = c.tag.clone().unwrap_or_default();
+    if let Ok(mut m) = slots().lock() {
+        m.insert(id, Slot::Spent(tag));
+    }
+    match result {
+        Ok(out) => set_ab(scope, &mut rv, out),
+        Err(e) => throw_code(scope, "ERR_OSSL_BAD_DECRYPT", &format!("error:1C800064:Provider routines::{e}")),
+    }
+}
+
+// ---- keys ----------------------------------------------------------------
+//
+// PEM is the currency of this section, because it is what Node's callers hand
+// in and ask for. A key crosses as DER underneath: `keygen` returns every form
+// a caller can ask to export, `keyInfo` says what a PEM actually is, and
+// `sign`/`verify` parse the PEM they are given rather than a handle.
+
+struct SysRng;
+
+impl rand_core::RngCore for SysRng {
+    fn next_u32(&mut self) -> u32 {
+        let mut b = [0u8; 4];
+        self.fill_bytes(&mut b);
+        u32::from_le_bytes(b)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut b = [0u8; 8];
+        self.fill_bytes(&mut b);
+        u64::from_le_bytes(b)
+    }
+    // The OS entropy source is `ring`'s: one source for the whole process. A
+    // failure here is unrecoverable rather than exceptional — Node aborts on
+    // the same failure — so the buffer is left zeroed rather than looping.
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        use ring::rand::SecureRandom;
+        let _ = ring::rand::SystemRandom::new().fill(dest);
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl rand_core::CryptoRng for SysRng {}
+
+fn pem_encode(label: &str, der: &[u8]) -> String {
+    let mut out = format!("-----BEGIN {label}-----\n");
+    let body = b64(der);
+    let bytes = body.as_bytes();
+    for chunk in bytes.chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
+fn b64_decode(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for ch in s.bytes() {
+        let v = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        } as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}
+
+/// The first PEM block's DER, whatever its label: `createPrivateKey` is handed
+/// whatever a config file contained, and the DER says what it is.
+fn pem_der(text: &str) -> Option<Vec<u8>> {
+    let begin = text.find("-----BEGIN")?;
+    let line = text[begin..].find('\n')? + begin + 1;
+    let end = text[line..].find("-----END")? + line;
+    let body: String = text[line..end].chars().filter(|c| !c.is_whitespace()).collect();
+    let der = b64_decode(&body);
+    if der.is_empty() {
+        None
+    } else {
+        Some(der)
+    }
+}
+
+/// The SPKI a P-256 or P-384 public key point belongs in. `ring` hands out the
+/// point and nothing around it, so the three TLV headers are written here.
+fn ec_spki(curve_oid: &[u8], point: &[u8]) -> Vec<u8> {
+    let mut alg = vec![0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+    alg.push(0x06);
+    alg.push(curve_oid.len() as u8);
+    alg.extend_from_slice(curve_oid);
+    let mut inner = vec![0x30, alg.len() as u8];
+    inner.extend_from_slice(&alg);
+    let mut bits = vec![0x03, (point.len() + 1) as u8, 0x00];
+    bits.extend_from_slice(point);
+    let mut out = vec![0x30];
+    out.push((inner.len() + bits.len()) as u8);
+    out.extend_from_slice(&inner);
+    out.extend_from_slice(&bits);
+    out
+}
+
+const P256_OID: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const P384_OID: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x22];
+
+fn ec_curve(named: &str) -> Option<(&'static [u8], usize, &'static str, &'static str)> {
+    match named.to_ascii_lowercase().replace(['_', '-'], "").as_str() {
+        "prime256v1" | "p256" | "secp256r1" => Some((&P256_OID, 65, "P-256", "prime256v1")),
+        "secp384r1" | "p384" => Some((&P384_OID, 97, "P-384", "secp384r1")),
+        _ => None,
+    }
+}
+
+fn ec_signer(curve: &str) -> &'static ring::signature::EcdsaSigningAlgorithm {
+    if ec_curve(curve).map(|c| c.2) == Some("P-384") {
+        &ring::signature::ECDSA_P384_SHA384_ASN1_SIGNING
+    } else {
+        &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING
+    }
+}
+
+fn ec_verifier(curve: &str) -> &'static dyn ring::signature::VerificationAlgorithm {
+    if ec_curve(curve).map(|c| c.2) == Some("P-384") {
+        &ring::signature::ECDSA_P384_SHA384_ASN1
+    } else {
+        &ring::signature::ECDSA_P256_SHA256_ASN1
+    }
+}
+
+/// The curve a PKCS#8 EC private key names, from the OID inside it.
+fn ec_curve_of_der(der: &[u8]) -> Option<&'static str> {
+    if der.windows(8).any(|w| w == P256_OID) {
+        Some("P-256")
+    } else if der.windows(5).any(|w| w == P384_OID) {
+        Some("P-384")
+    } else {
+        None
+    }
+}
+
+/// The point inside an SPKI: the BIT STRING that follows the curve OID.
+fn ec_point_of_spki(der: &[u8]) -> Option<Vec<u8>> {
+    // The point follows the curve OID, so the search starts one byte past the
+    // end of that OID — an offset inside it would find the OID's own bytes.
+    let mut at: Option<usize> = None;
+    for oid in [P256_OID.as_slice(), P384_OID.as_slice()] {
+        if let Some(p) = der.windows(oid.len()).position(|w| w == oid) {
+            let end = p + oid.len();
+            at = Some(at.map_or(end, |a| a.min(end)));
+        }
+    }
+    let mut i = at?;
+    while i < der.len() && der[i] != 0x03 {
+        i += 1;
+    }
+    if i + 1 >= der.len() {
+        return None;
+    }
+    let len = der[i + 1] as usize;
+    let start = i + 3;
+    if start + len > der.len() + 1 {
+        return None;
+    }
+    Some(der[start..(i + 2 + len).min(der.len())].to_vec())
+}
+
+fn keygen_json(kind: &str, param: &str) -> Result<serde_json::Value, String> {
+    use rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey};
+    use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
+    use rsa::traits::PublicKeyParts;
+    if kind == "rsa" {
+        let bits = param.trim().parse::<usize>().unwrap_or(2048).clamp(512, 8192);
+        let mut rng = SysRng;
+        let mut sk = rsa::RsaPrivateKey::new(&mut rng, bits).map_err(|e| e.to_string())?;
+        let _ = sk.precompute();
+        let pub_key = sk.to_public_key();
+        let pkcs8 = sk.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).map_err(|e| e.to_string())?.to_string();
+        let pkcs1 = sk.to_pkcs1_pem(rsa::pkcs8::LineEnding::LF).map_err(|e| e.to_string())?.to_string();
+        let spki = pub_key.to_public_key_pem(rsa::pkcs8::LineEnding::LF).map_err(|e| e.to_string())?;
+        let spki_pkcs1 = pub_key.to_pkcs1_pem(rsa::pkcs8::LineEnding::LF).map_err(|e| e.to_string())?;
+        return Ok(serde_json::json!({
+            "type": "rsa",
+            "asymmetricKeyType": "rsa",
+            "isPrivate": true,
+            "namedCurve": null,
+            "bits": sk.n().bits() as u64,
+            "private": pkcs8,
+            "privatePkcs1": pkcs1,
+            "public": spki,
+            "publicPkcs1": spki_pkcs1,
+        }));
+    }
+    if kind == "ec" {
+        let (oid, _, named, _) = ec_curve(param).ok_or_else(|| format!("unsupported curve: {param}"))?;
+        let alg = ec_signer(named);
+        let rng = ring::rand::SystemRandom::new();
+        let doc = ring::signature::EcdsaKeyPair::generate_pkcs8(alg, &rng).map_err(|_| "key generation failed".to_string())?;
+        let kp = ring::signature::EcdsaKeyPair::from_pkcs8(alg, doc.as_ref(), &rng)
+            .map_err(|_| "key generation failed".to_string())?;
+        use ring::signature::KeyPair;
+        let spki = ec_spki(oid, kp.public_key().as_ref());
+        return Ok(serde_json::json!({
+            "type": "ec",
+            "asymmetricKeyType": "ec",
+            "isPrivate": true,
+            "bits": 0,
+            "namedCurve": named,
+            "private": pem_encode("PRIVATE KEY", doc.as_ref()),
+            "public": pem_encode("PUBLIC KEY", &spki),
+            "privatePkcs1": "",
+            "publicPkcs1": "",
+        }));
+    }
+    Err(format!("unsupported key type: {kind}"))
+}
+
+fn key_info_json(der: &[u8]) -> Option<serde_json::Value> {
+    use rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey};
+    use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
+    use rsa::traits::PublicKeyParts;
+    if let Ok(sk) = rsa::RsaPrivateKey::from_pkcs8_der(der)
+        .or_else(|_| <rsa::RsaPrivateKey as rsa::pkcs1::DecodeRsaPrivateKey>::from_pkcs1_der(der))
+    {
+        let pub_key = sk.to_public_key();
+        return Some(serde_json::json!({
+            "type": "rsa",
+            "isPrivate": true,
+            "asymmetricKeyType": "rsa",
+            "bits": sk.n().bits() as u64,
+            "private": sk.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).ok()?.to_string(),
+            "privatePkcs1": sk.to_pkcs1_pem(rsa::pkcs8::LineEnding::LF).ok()?.to_string(),
+            "public": pub_key.to_public_key_pem(rsa::pkcs8::LineEnding::LF).ok()?,
+            "publicPkcs1": pub_key.to_pkcs1_pem(rsa::pkcs8::LineEnding::LF).ok()?,
+            "namedCurve": null,
+        }));
+    }
+    if let Ok(pk) = rsa::RsaPublicKey::from_public_key_der(der)
+        .or_else(|_| <rsa::RsaPublicKey as rsa::pkcs1::DecodeRsaPublicKey>::from_pkcs1_der(der))
+    {
+        return Some(serde_json::json!({
+            "type": "rsa",
+            "isPrivate": false,
+            "asymmetricKeyType": "rsa",
+            "bits": pk.n().bits() as u64,
+            "private": "",
+            "privatePkcs1": "",
+            "public": pk.to_public_key_pem(rsa::pkcs8::LineEnding::LF).ok()?,
+            "publicPkcs1": pk.to_pkcs1_pem(rsa::pkcs8::LineEnding::LF).ok()?,
+            "namedCurve": null,
+        }));
+    }
+    let rng = ring::rand::SystemRandom::new();
+    for named in ["P-256", "P-384"] {
+        let alg = ec_signer(named);
+        if let Ok(kp) = ring::signature::EcdsaKeyPair::from_pkcs8(alg, der, &rng) {
+            use ring::signature::KeyPair;
+            let (oid, _, canonical, _) = ec_curve(named)?;
+            let spki = ec_spki(oid, kp.public_key().as_ref());
+            return Some(serde_json::json!({
+                "type": "ec",
+                "isPrivate": true,
+                "asymmetricKeyType": "ec",
+                "namedCurve": canonical,
+                "bits": 0,
+                "private": pem_encode("PRIVATE KEY", der),
+                "privatePkcs1": "",
+                "public": pem_encode("PUBLIC KEY", &spki),
+                "publicPkcs1": "",
+            }));
+        }
+    }
+    if let (Some(point), Some(named)) = (ec_point_of_spki(der), ec_curve_of_der(der)) {
+        let (oid, _, canonical, _) = ec_curve(named)?;
+        return Some(serde_json::json!({
+            "type": "ec",
+            "isPrivate": false,
+            "asymmetricKeyType": "ec",
+            "namedCurve": canonical,
+            "bits": 0,
+            "private": "",
+            "privatePkcs1": "",
+            "public": pem_encode("PUBLIC KEY", &ec_spki(oid, &point)),
+            "publicPkcs1": "",
+        }));
+    }
+    None
+}
+
+fn cb_keygen(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let kind = arg(scope, &a, 0).to_ascii_lowercase();
+    let param = arg(scope, &a, 1);
+    match keygen_json(&kind, &param) {
+        Ok(v) => rv.set(v8::String::new(scope, &v.to_string()).unwrap().into()),
+        Err(e) => throw_code(scope, "ERR_CRYPTO_OPERATION_FAILED", &format!("generateKeyPair: {e}")),
+    }
+}
+
+fn cb_key_info(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let text = arg(scope, &a, 0);
+    let info = pem_der(&text).and_then(|d| key_info_json(&d));
+    let text = info.map(|v| v.to_string()).unwrap_or_default();
+    rv.set(v8::String::new(scope, &text).unwrap().into());
+}
+
+enum PrivKey {
+    Rsa(Box<rsa::RsaPrivateKey>),
+    Ec(String, ring::signature::EcdsaKeyPair),
+}
+
+fn parse_priv(der: &[u8]) -> Option<PrivKey> {
+    use rsa::pkcs8::DecodePrivateKey;
+    if let Ok(k) = rsa::RsaPrivateKey::from_pkcs8_der(der)
+        .or_else(|_| <rsa::RsaPrivateKey as rsa::pkcs1::DecodeRsaPrivateKey>::from_pkcs1_der(der))
+    {
+        return Some(PrivKey::Rsa(Box::new(k)));
+    }
+    let rng = ring::rand::SystemRandom::new();
+    for named in ["P-256", "P-384"] {
+        if let Ok(kp) = ring::signature::EcdsaKeyPair::from_pkcs8(ec_signer(named), der, &rng) {
+            return Some(PrivKey::Ec(named.to_string(), kp));
+        }
+    }
+    None
+}
+
+enum PubKey {
+    Rsa(Box<rsa::RsaPublicKey>),
+    Ec(String, Vec<u8>),
+}
+
+fn parse_pub(der: &[u8]) -> Option<PubKey> {
+    use rsa::pkcs8::DecodePublicKey;
+    if let Ok(k) = rsa::RsaPublicKey::from_public_key_der(der)
+        .or_else(|_| <rsa::RsaPublicKey as rsa::pkcs1::DecodeRsaPublicKey>::from_pkcs1_der(der))
+    {
+        return Some(PubKey::Rsa(Box::new(k)));
+    }
+    let named = ec_curve_of_der(der)?;
+    Some(PubKey::Ec(named.to_string(), ec_point_of_spki(der)?))
+}
+
+/// The public half of whatever PEM a verifier was handed: Node's `verify`
+/// takes a private key as readily as a public one.
+fn pub_from_der(der: &[u8]) -> Option<PubKey> {
+    if let Some(p) = parse_pub(der) {
+        return Some(p);
+    }
+    match parse_priv(der)? {
+        PrivKey::Rsa(k) => Some(PubKey::Rsa(Box::new(k.to_public_key()))),
+        PrivKey::Ec(named, kp) => {
+            use ring::signature::KeyPair;
+            Some(PubKey::Ec(named, kp.public_key().as_ref().to_vec()))
+        }
+    }
+}
+
+fn rsa_sign_json(k: &rsa::RsaPrivateKey, algo: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    use rsa::Pkcs1v15Sign;
+    use sha2::Digest;
+    match algo {
+        "sha256" => {
+            let d = sha2::Sha256::digest(data);
+            k.sign(Pkcs1v15Sign::new::<sha2::Sha256>(), &d[..]).map_err(|e| e.to_string())
+        }
+        "sha384" => {
+            let d = sha2::Sha384::digest(data);
+            k.sign(Pkcs1v15Sign::new::<sha2::Sha384>(), &d[..]).map_err(|e| e.to_string())
+        }
+        "sha512" => {
+            let d = sha2::Sha512::digest(data);
+            k.sign(Pkcs1v15Sign::new::<sha2::Sha512>(), &d[..]).map_err(|e| e.to_string())
+        }
+        other => Err(format!("digest {other} is not supported for RSA signing")),
+    }
+}
+
+fn rsa_verify_json(k: &rsa::RsaPublicKey, algo: &str, data: &[u8], sig: &[u8]) -> bool {
+    use rsa::Pkcs1v15Sign;
+    use sha2::Digest;
+    match algo {
+        "sha256" => k.verify(Pkcs1v15Sign::new::<sha2::Sha256>(), &sha2::Sha256::digest(data)[..], sig).is_ok(),
+        "sha384" => k.verify(Pkcs1v15Sign::new::<sha2::Sha384>(), &sha2::Sha384::digest(data)[..], sig).is_ok(),
+        "sha512" => k.verify(Pkcs1v15Sign::new::<sha2::Sha512>(), &sha2::Sha512::digest(data)[..], sig).is_ok(),
+        _ => false,
+    }
+}
+
+/// `signKey(algo, keyPem, dataLat1)` → the signature. The digest name is the
+/// one the caller asked for (`sha256` from `RSA-SHA256`), except on EC, where
+/// the curve fixes it: `ring`'s ECDSA key pair is bound to one digest.
+fn cb_sign(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let algo = arg(scope, &a, 0).to_ascii_lowercase();
+    let der = match pem_der(&arg(scope, &a, 1)) {
+        Some(d) => d,
+        None => {
+            throw_code(scope, "ERR_CRYPTO_INVALID_KEYTYPE", "sign: the key is not a PEM document");
+            return;
+        }
+    };
+    let data = raw_bytes(scope, a.get(2));
+    match parse_priv(&der) {
+        Some(PrivKey::Rsa(k)) => match rsa_sign_json(&k, &algo, &data) {
+            Ok(sig) => set_ab(scope, &mut rv, sig),
+            Err(e) => throw_code(scope, "ERR_CRYPTO_OPERATION_FAILED", &e),
+        },
+        Some(PrivKey::Ec(_, kp)) => {
+            let rng = ring::rand::SystemRandom::new();
+            match kp.sign(&rng, &data) {
+                Ok(sig) => set_ab(scope, &mut rv, sig.as_ref().to_vec()),
+                Err(_) => throw_code(scope, "ERR_CRYPTO_OPERATION_FAILED", "sign failed"),
+            }
+        }
+        None => throw_code(scope, "ERR_CRYPTO_INVALID_KEYTYPE", "sign: the key is not a private key"),
+    }
+}
+
+/// `verifyKey(algo, keyPem, dataLat1, signatureLat1)` → true when the signature
+/// is the one that key made over that data. A key that cannot be parsed is
+/// false, which is what Node answers for a signature it cannot check.
+fn cb_verify(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let algo = arg(scope, &a, 0).to_ascii_lowercase();
+    let key = arg(scope, &a, 1);
+    let data = raw_bytes(scope, a.get(2));
+    let sig = raw_bytes(scope, a.get(3));
+    let ok = match pem_der(&key) {
+        Some(der) => match pub_from_der(&der) {
+            Some(PubKey::Rsa(k)) => rsa_verify_json(&k, &algo, &data, &sig),
+            Some(PubKey::Ec(named, point)) => ring::signature::UnparsedPublicKey::new(ec_verifier(&named), &point)
+                .verify(&data, &sig)
+                .is_ok(),
+            None => false,
+        },
+        None => false,
+    };
+    rv.set(v8::Boolean::new(scope, ok).into());
+}
+
+// ---- X509Certificate -----------------------------------------------------
+
+fn hex_colon(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(':');
+        }
+        out.push_str(&format!("{b:02X}"));
+    }
+    out
+}
+
+fn time_text(t: &x509_parser::time::ASN1Time) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let dt = t.to_datetime();
+    let month = MONTHS[(dt.month() as u8 as usize).saturating_sub(1).min(11)];
+    // Node prints a certificate's times in the shape OpenSSL's `notBefore` has:
+    // a space-padded day, then the clock, then the zone.
+    format!("{} {:>2} {:02}:{:02}:{:02} {} GMT", month, dt.day(), dt.hour(), dt.minute(), dt.second(), dt.year())
+}
+
+fn dn_text(name: &x509_parser::x509::X509Name) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for rdn in name.iter() {
+        for attr in rdn.iter() {
+            let key = match attr.attr_type().to_string().as_str() {
+                "2.5.4.3" => "CN".to_string(),
+                "2.5.4.6" => "C".to_string(),
+                "2.5.4.7" => "L".to_string(),
+                "2.5.4.8" => "ST".to_string(),
+                "2.5.4.10" => "O".to_string(),
+                "2.5.4.11" => "OU".to_string(),
+                "2.5.4.5" => "serialNumber".to_string(),
+                "1.2.840.113549.1.9.1" => "emailAddress".to_string(),
+                other => other.to_string(),
+            };
+            let value = attr.as_str().map(|s| s.to_string()).unwrap_or_else(|_| hex_colon(attr.attr_value().data));
+            parts.push(format!("{key}={value}"));
+        }
+    }
+    parts.join("\n")
+}
+
+/// `x509Parse(pem)` → the fields of a certificate, as one JSON object. Node's
+/// `X509Certificate` reads these off the DER it was constructed from, and this
+/// is the same DER under a parser that hands out the fields.
+fn cb_x509(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    use ring::digest;
+    use x509_parser::prelude::FromDer;
+    let text = arg(scope, &a, 0);
+    let Some(der) = pem_der(&text) else {
+        throw_code(scope, "ERR_CRYPTO_X509_INVALID", "the certificate is not a PEM document");
+        return;
+    };
+    let cert = match x509_parser::certificate::X509Certificate::from_der(&der) {
+        Ok((_, c)) => c,
+        Err(e) => {
+            throw_code(scope, "ERR_CRYPTO_X509_INVALID", &format!("the certificate could not be parsed: {e}"));
+            return;
+        }
+    };
+    let sha1 = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, &der);
+    let sha256 = digest::digest(&digest::SHA256, &der);
+    let out = serde_json::json!({
+        "subject": dn_text(cert.subject()),
+        "issuer": dn_text(cert.issuer()),
+        "validFrom": time_text(&cert.validity().not_before),
+        "validTo": time_text(&cert.validity().not_after),
+        "serialNumber": cert.raw_serial_as_string().replace(':', "").to_uppercase(),
+        "fingerprint": hex_colon(sha1.as_ref()),
+        "fingerprint256": hex_colon(sha256.as_ref()),
+        "raw": b64(&der),
+        "ca": false,
+        "subjectAltName": "",
+    });
+    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+}
+
+fn crc32_bytes(data: &[u8]) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for n in 0..256u32 {
+            let mut c = n;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xedb88320 ^ (c >> 1) } else { c >> 1 };
+            }
+            t[n as usize] = c;
+        }
+        t
+    });
+    let mut c = 0xffff_ffffu32;
+    for &b in data {
+        c = table[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+    }
+    c ^ 0xffff_ffff
+}
+
+fn zlib_level(level: i32) -> u8 {
+    if (0..=9).contains(&level) {
+        level as u8
+    } else {
+        6
+    }
+}
+
+fn zlib_compress(data: &[u8], level: i32, raw: bool) -> Vec<u8> {
+    let lvl = zlib_level(level);
+    if raw {
+        miniz_oxide::deflate::compress_to_vec(data, lvl)
+    } else {
+        miniz_oxide::deflate::compress_to_vec_zlib(data, lvl)
+    }
+}
+
+fn zlib_decompress(data: &[u8], raw: bool) -> Result<Vec<u8>, String> {
+    let r = if raw {
+        miniz_oxide::inflate::decompress_to_vec(data)
+    } else {
+        miniz_oxide::inflate::decompress_to_vec_zlib(data)
+    };
+    r.map_err(|e| format!("{:?}", e))
+}
+
+fn gzip_compress(data: &[u8], level: i32) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff];
+    out.extend(zlib_compress(data, level, true));
+    out.extend(crc32_bytes(data).to_le_bytes());
+    out.extend((data.len() as u32).to_le_bytes());
+    out
+}
+
+fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 8 {
+        return Err("incorrect header check".into());
+    }
+    let flags = data[3];
+    let mut i = 10usize;
+    if flags & 0x04 != 0 {
+        if i + 2 > data.len() {
+            return Err("unexpected end of file".into());
+        }
+        let xlen = u16::from_le_bytes([data[i], data[i + 1]]) as usize;
+        i += 2 + xlen;
+    }
+    if flags & 0x08 != 0 {
+        while i < data.len() && data[i] != 0 {
+            i += 1;
+        }
+        i += 1;
+    }
+    if flags & 0x10 != 0 {
+        while i < data.len() && data[i] != 0 {
+            i += 1;
+        }
+        i += 1;
+    }
+    if flags & 0x02 != 0 {
+        i += 2;
+    }
+    let end = data.len().saturating_sub(8);
+    if i >= end {
+        return Err("unexpected end of file".into());
+    }
+    zlib_decompress(&data[i..end], true)
+}
+
+fn cb_zlib_deflate(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let data = raw_bytes(scope, a.get(0));
+    let level = js_str(scope, a.get(1)).parse::<i32>().unwrap_or(-1);
+    let raw = js_str(scope, a.get(2)) == "true";
+    rv.set(ab_of(scope, zlib_compress(&data, level, raw)).into());
+}
+
+fn cb_zlib_inflate(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let data = raw_bytes(scope, a.get(0));
+    let raw = js_str(scope, a.get(1)) == "true";
+    match zlib_decompress(&data, raw) {
+        Ok(v) => rv.set(ab_of(scope, v).into()),
+        Err(e) => throw_code(scope, "Z_DATA_ERROR", &format!("Z_DATA_ERROR: {}", e)),
+    }
+}
+
+fn cb_zlib_gzip(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let data = raw_bytes(scope, a.get(0));
+    let level = js_str(scope, a.get(1)).parse::<i32>().unwrap_or(-1);
+    rv.set(ab_of(scope, gzip_compress(&data, level)).into());
+}
+
+fn cb_zlib_gunzip(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let data = raw_bytes(scope, a.get(0));
+    match gzip_decompress(&data) {
+        Ok(v) => rv.set(ab_of(scope, v).into()),
+        Err(e) => throw_code(scope, "Z_DATA_ERROR", &format!("Z_DATA_ERROR: {}", e)),
+    }
+}
+
 // ---- fs.watch ------------------------------------------------------------
 //
 // `fs.watch` — a real one, not a polling shim, because Vite's chokidar makes
@@ -911,9 +2173,15 @@ fn cb_watch_start(
     std::thread::spawn(move || {
         watch_loop(st2.clone(), id, dir, recursive, only, stop.clone());
         st2.push(id, "watch", watch_event("close", ""));
+        let counted = st2
+            .get(id)
+            .map(|e| !e.released.swap(true, Ordering::SeqCst))
+            .unwrap_or(true);
         st2.forget(id);
         watches().lock().map(|mut m| m.remove(&id)).ok();
-        st2.closed();
+        if counted {
+            st2.closed();
+        }
     });
 }
 
@@ -928,12 +2196,13 @@ fn cb_watch_ref(
     let id = js_str(scope, a.get(0)).parse::<u32>().unwrap_or(0);
     let on = js_str(scope, a.get(1)) == "true";
     let st = job().net.clone();
-    if st.get(id).is_some() {
-        if on {
+    let Some(e) = st.get(id) else { return };
+    if on {
+        if e.released.swap(false, Ordering::SeqCst) {
             st.opened();
-        } else {
-            st.closed();
         }
+    } else if !e.released.swap(true, Ordering::SeqCst) {
+        st.closed();
     }
 }
 
@@ -1492,8 +2761,16 @@ fn spawn_reader(st: Arc<NetState>, id: u32, mut s: TcpStream) {
         }
         st.push(id, "end", Vec::new());
         st.push(id, "close", Vec::new());
+        // Whoever is second — this close, or an earlier `unref()` — does not
+        // touch the count again.
+        let counted = st
+            .get(id)
+            .map(|e| !e.released.swap(true, Ordering::SeqCst))
+            .unwrap_or(true);
         st.forget(id);
-        st.closed();
+        if counted {
+            st.closed();
+        }
     });
 }
 
@@ -2027,6 +3304,218 @@ fn cb_net_lookup_sync(
     rv.set(v8::String::new(scope, &out).unwrap().into());
 }
 
+// ---- dgram ---------------------------------------------------------------
+//
+// One `UdpSocket` per dgram handle, read by one thread with a 200 ms timeout.
+// There is no shutdown to perform on UDP, so `close` is a flag the thread
+// notices at its next turn, and no writer thread: `send_to` takes `&self`, so
+// the isolate thread writes through the same handle the reader reads from.
+// Events are `listening` (`addr\0port`), `message` (`addr\0port\0payload`),
+// `error` and `close`, on the same queue the TCP sockets use.
+
+/// The one place a dgram socket leaves the live count and emits 'close' —
+/// whichever side gets there first wins, so neither a `close()` nor a read
+/// error can release the count twice.
+fn udp_finish(st: &NetState, id: u32, e: &crate::host::UdpEntry) {
+    if e.closed.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    st.udp_forget(id);
+    st.push(id, "close", Vec::new());
+    st.closed();
+}
+
+/// `dgramBind(host, port)` — binds a local port and starts the reader. Binding
+/// reachable only from this machine needs no grant; sending needs one.
+fn cb_dgram_bind(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let st = j.net.clone();
+    let (host, port) = net_addr(scope, &a);
+    let id = st.new_id();
+    rv.set(v8::Number::new(scope, id as f64).into());
+    let sock = match std::net::UdpSocket::bind((host.as_str(), port)) {
+        Ok(s) => s,
+        Err(e) => {
+            st.push(
+                id,
+                "error",
+                format!("bind {}:{} {}: {}", host, port, e.kind(), e).into_bytes(),
+            );
+            st.push(id, "close", Vec::new());
+            return;
+        }
+    };
+    let actual = match sock.local_addr() {
+        Ok(x) => x,
+        Err(_) => std::net::SocketAddr::from(([0, 0, 0, 0], port)),
+    };
+    // A timeout, not a blocking read: it is what lets the thread see `close`
+    // without a second thread to interrupt it.
+    let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+    let entry = crate::host::UdpEntry::new(sock);
+    entry.set_label(&format!("udp socket {}", actual));
+    st.udp_register(id, entry.clone());
+    st.opened();
+    std::thread::spawn(move || {
+        st.push(
+            id,
+            "listening",
+            format!("{}\0{}", actual.ip(), actual.port()).into_bytes(),
+        );
+        let mut buf = vec![0u8; 65536];
+        loop {
+            if entry.closed.load(Ordering::SeqCst) {
+                break;
+            }
+            match entry.sock.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    let mut data = format!("{}\0{}\0", from.ip(), from.port()).into_bytes();
+                    data.extend_from_slice(&buf[..n]);
+                    st.push(id, "message", data);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    st.push(id, "error", format!("recv {}: {}", e.kind(), e).into_bytes());
+                    udp_finish(&st, id, &entry);
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// Whichever grant names a host, or the wildcard. `allow_host` itself is an
+/// exact match on the TCP side; a dgram send is a destination the caller typed,
+/// so the same refusal text is reused rather than a second one invented.
+fn net_granted(j: &Job, host: &str) -> bool {
+    j.allow_host(host) || j.allow_net.iter().any(|g| g == "*")
+}
+
+/// `dgramSend(id, host, port, latin1)` — one datagram. The empty string means
+/// it left; anything else is the message for the callback's Error.
+fn cb_dgram_send(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let id = js_str(scope, a.get(0)).parse::<u32>().unwrap_or(0);
+    let host = arg(scope, &a, 1);
+    let port = js_str(scope, a.get(2)).parse::<u16>().unwrap_or(0);
+    let hostport = format!("{}:{}", host, port);
+    if !net_granted(j, &host) {
+        let msg = j.denied("net", &hostport);
+        throw_code(scope, "ERR_ACCESS_DENIED", &msg);
+        return;
+    }
+    let payload = raw_bytes(scope, a.get(3));
+    let Some(entry) = j.net.udp_get(id) else {
+        rv.set(v8::String::new(scope, "ERR_SOCKET_DGRAM_NOT_RUNNING socket is not bound").unwrap().into());
+        return;
+    };
+    let out = match (host.as_str(), port).to_socket_addrs() {
+        Ok(mut it) => match it.next() {
+            Some(dest) => match entry.sock.send_to(&payload, dest) {
+                Ok(_) => String::new(),
+                Err(e) => format!("send {} {}: {}", e.kind(), hostport, e),
+            },
+            None => format!("send {}: no address", hostport),
+        },
+        Err(e) => format!("send {} {}: {}", e.kind(), hostport, e),
+    };
+    rv.set(v8::String::new(scope, &out).unwrap().into());
+}
+
+/// `dgramClose(id)` — sets the flag and emits 'close' now, so a program does not
+/// wait a read timeout for its own close. Idempotent.
+fn cb_dgram_close(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let id = js_str(scope, a.get(0)).parse::<u32>().unwrap_or(0);
+    if let Some(e) = j.net.udp_get(id) {
+        udp_finish(&j.net, id, &e);
+    }
+}
+
+/// `dgramBroadcast(id, on)` and `dgramTTL(id, n)` are the two socket options a
+/// UDP client sets for itself; both fail only on a socket that is gone.
+fn cb_dgram_broadcast(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = js_str(scope, a.get(0)).parse::<u32>().unwrap_or(0);
+    let on = a.get(1).boolean_value(scope);
+    let out = match job().net.udp_get(id) {
+        Some(e) => match e.sock.set_broadcast(on) {
+            Ok(_) => String::new(),
+            Err(er) => format!("{}: {}", er.kind(), er),
+        },
+        None => "ERR_SOCKET_DGRAM_NOT_RUNNING socket is not bound".to_string(),
+    };
+    rv.set(v8::String::new(scope, &out).unwrap().into());
+}
+
+fn cb_dgram_ttl(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = js_str(scope, a.get(0)).parse::<u32>().unwrap_or(0);
+    let ttl = a.get(1).uint32_value(scope).unwrap_or(1).min(255) as u32;
+    let out = match job().net.udp_get(id) {
+        Some(e) => match e.sock.set_ttl(ttl) {
+            Ok(_) => String::new(),
+            Err(er) => format!("{}: {}", er.kind(), er),
+        },
+        None => "ERR_SOCKET_DGRAM_NOT_RUNNING socket is not bound".to_string(),
+    };
+    rv.set(v8::String::new(scope, &out).unwrap().into());
+}
+
+/// `dgramMembership(id, group, join)` — IPv4 multicast only; an IPv6 group is
+/// refused by name rather than silently joined on the wrong interface.
+fn cb_dgram_membership(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = js_str(scope, a.get(0)).parse::<u32>().unwrap_or(0);
+    let group = arg(scope, &a, 1);
+    let join = a.get(2).boolean_value(scope);
+    let Some(e) = job().net.udp_get(id) else {
+        throw_code(scope, "ERR_SOCKET_DGRAM_NOT_RUNNING", "socket is not bound");
+        return;
+    };
+    let Ok(v4) = group.parse::<std::net::Ipv4Addr>() else {
+        throw_code(
+            scope,
+            "ERR_INVALID_ARG_VALUE",
+            &format!("multicast group '{}' is not an IPv4 address", group),
+        );
+        return;
+    };
+    let any = std::net::Ipv4Addr::UNSPECIFIED;
+    let out = match if join {
+        e.sock.join_multicast_v4(&v4, &any)
+    } else {
+        e.sock.leave_multicast_v4(&v4, &any)
+    } {
+        Ok(_) => String::new(),
+        Err(er) => format!("{}: {}", er.kind(), er),
+    };
+    rv.set(v8::String::new(scope, &out).unwrap().into());
+}
+
 /// "4|1.2.3.4", "6|::1" or "E|the error". `|` cannot appear in either half.
 fn lookup_text(host: &str) -> String {
     match (host, 0u16).to_socket_addrs() {
@@ -2163,6 +3652,7 @@ fn cb_spawn(
     let entry = SockEntry::new();
     let (tx, rx) = mpsc::channel::<SockCmd>();
     entry.set_tx(tx);
+    entry.set_label(&format!("child process {} {}", pid, exe));
     st.register(id, entry);
     st.opened();
     st.push(id, "spawn", pid.to_string().into_bytes());
@@ -2233,6 +3723,28 @@ fn cb_spawn(
 }
 
 /// `killProcess(id)` — SIGTERM's Windows stand-in is the same call.
+/// `childRef(id, on)` — `child.unref()` and `child.ref()`. The child keeps
+/// running; what changes is whether the event loop waits for its pipes. One
+/// swap decides who gives the count back (here or at the child's close), so the
+/// count cannot be decremented twice.
+fn cb_child_ref(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = js_str(scope, a.get(0)).parse::<u32>().unwrap_or(0);
+    let on = js_str(scope, a.get(1)) == "true";
+    let st = job().net.clone();
+    let Some(e) = st.get(id) else { return };
+    if on {
+        if e.released.swap(false, Ordering::SeqCst) {
+            st.opened();
+        }
+    } else if !e.released.swap(true, Ordering::SeqCst) {
+        st.closed();
+    }
+}
+
 fn cb_child_kill(
     scope: &mut v8::PinScope,
     a: v8::FunctionCallbackArguments,
@@ -2293,6 +3805,60 @@ macro_rules! put {
     }};
 }
 
+fn cb_vm_context_new(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    match crate::vm::create(scope, a.get(0)) {
+        Some(id) => rv.set(v8::Number::new(scope, id as f64).into()),
+        None => throw_code(scope, "ERR_VM_CONTEXT", "vm: could not create a context"),
+    }
+}
+
+fn cb_vm_context_raw(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    match crate::vm::create_raw(scope) {
+        Some((global, id)) => {
+            let arr = v8::Array::new(scope, 2);
+            let _ = arr.set_index(scope, 0, global.into());
+            let _ = arr.set_index(scope, 1, v8::Number::new(scope, id as f64).into());
+            rv.set(arr.into());
+        }
+        None => throw_code(scope, "ERR_VM_CONTEXT", "vm: could not create a context"),
+    }
+}
+
+fn cb_vm_run_in_context(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = a.get(0).uint32_value(scope).unwrap_or(0) as u64;
+    let code = a.get(1).to_rust_string_lossy(scope);
+    let file = a.get(2).to_rust_string_lossy(scope);
+    match crate::vm::run(scope, id, &code, &file) {
+        Ok(v) => rv.set(v),
+        Err(e) => throw_code(scope, "ERR_VM_EXECUTION", &e),
+    }
+}
+
+fn cb_vm_run_here(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let code = a.get(0).to_rust_string_lossy(scope);
+    let file = a.get(1).to_rust_string_lossy(scope);
+    match crate::vm::run_here(scope, &code, &file) {
+        Ok(v) => rv.set(v),
+        Err(e) => throw_code(scope, "ERR_VM_EXECUTION", &e),
+    }
+}
+
 pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     let global = ctx.global(scope);
     let obj = v8::Object::new(scope);
@@ -2323,9 +3889,31 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "hashUpdate", cb_hash_update);
     put!(scope, obj, "hashDigest", cb_hash_digest);
     put!(scope, obj, "hashCopy", cb_hash_copy);
+    put!(scope, obj, "hmacNew", cb_hmac_new);
+    put!(scope, obj, "hmacUpdate", cb_hmac_update);
+    put!(scope, obj, "hmacDigest", cb_hmac_digest);
+    put!(scope, obj, "hmacCopy", cb_hmac_copy);
+    put!(scope, obj, "pbkdf2", cb_pbkdf2);
+    put!(scope, obj, "scryptKdf", cb_scrypt);
+    put!(scope, obj, "cipherNew", cb_cipher_new);
+    put!(scope, obj, "cipherUpdate", cb_cipher_update);
+    put!(scope, obj, "cipherFinal", cb_cipher_final);
+    put!(scope, obj, "cipherTag", cb_cipher_tag);
+    put!(scope, obj, "cipherSetTag", cb_cipher_set_tag);
+    put!(scope, obj, "cipherAad", cb_cipher_aad);
+    put!(scope, obj, "cipherPadding", cb_cipher_padding);
+    put!(scope, obj, "keygen", cb_keygen);
+    put!(scope, obj, "keyInfo", cb_key_info);
+    put!(scope, obj, "signKey", cb_sign);
+    put!(scope, obj, "verifyKey", cb_verify);
+    put!(scope, obj, "x509Parse", cb_x509);
     put!(scope, obj, "watchStart", cb_watch_start);
     put!(scope, obj, "watchStop", cb_watch_stop);
     put!(scope, obj, "watchRef", cb_watch_ref);
+    put!(scope, obj, "zlibDeflate", cb_zlib_deflate);
+    put!(scope, obj, "zlibInflate", cb_zlib_inflate);
+    put!(scope, obj, "zlibGzip", cb_zlib_gzip);
+    put!(scope, obj, "zlibGunzip", cb_zlib_gunzip);
     put!(scope, obj, "timerAdd", cb_timer_add);
     put!(scope, obj, "timerClear", cb_timer_clear);
     put!(scope, obj, "fetch", cb_fetch);
@@ -2336,6 +3924,7 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "spawnProcess", cb_spawn);
     put!(scope, obj, "spawnProcessSync", cb_spawn_sync);
     put!(scope, obj, "killProcess", cb_child_kill);
+    put!(scope, obj, "childRef", cb_child_ref);
     put!(scope, obj, "netWrite", cb_net_write);
     put!(scope, obj, "netEnd", cb_net_end);
     put!(scope, obj, "netDestroy", cb_net_destroy);
@@ -2345,6 +3934,16 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "netLookupSync", cb_net_lookup_sync);
     put!(scope, obj, "makeRequire", cb_make_require);
     put!(scope, obj, "cjsExports", crate::module::cb_cjs_exports);
+    put!(scope, obj, "vmContextNew", cb_vm_context_new);
+    put!(scope, obj, "vmContextRaw", cb_vm_context_raw);
+    put!(scope, obj, "vmRunInContext", cb_vm_run_in_context);
+    put!(scope, obj, "vmRunHere", cb_vm_run_here);
+    put!(scope, obj, "dgramBind", cb_dgram_bind);
+    put!(scope, obj, "dgramSend", cb_dgram_send);
+    put!(scope, obj, "dgramClose", cb_dgram_close);
+    put!(scope, obj, "dgramBroadcast", cb_dgram_broadcast);
+    put!(scope, obj, "dgramTTL", cb_dgram_ttl);
+    put!(scope, obj, "dgramMembership", cb_dgram_membership);
     let _ = global.set(scope, v8::String::new(scope, "__aetox").unwrap().into(), obj.into());
 }
 
@@ -2385,9 +3984,31 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_hash_update.map_fn_to() },
         v8::ExternalReference { function: cb_hash_digest.map_fn_to() },
         v8::ExternalReference { function: cb_hash_copy.map_fn_to() },
+        v8::ExternalReference { function: cb_hmac_new.map_fn_to() },
+        v8::ExternalReference { function: cb_hmac_update.map_fn_to() },
+        v8::ExternalReference { function: cb_hmac_digest.map_fn_to() },
+        v8::ExternalReference { function: cb_hmac_copy.map_fn_to() },
+        v8::ExternalReference { function: cb_pbkdf2.map_fn_to() },
+        v8::ExternalReference { function: cb_scrypt.map_fn_to() },
+        v8::ExternalReference { function: cb_cipher_new.map_fn_to() },
+        v8::ExternalReference { function: cb_cipher_update.map_fn_to() },
+        v8::ExternalReference { function: cb_cipher_final.map_fn_to() },
+        v8::ExternalReference { function: cb_cipher_tag.map_fn_to() },
+        v8::ExternalReference { function: cb_cipher_set_tag.map_fn_to() },
+        v8::ExternalReference { function: cb_cipher_aad.map_fn_to() },
+        v8::ExternalReference { function: cb_cipher_padding.map_fn_to() },
+        v8::ExternalReference { function: cb_keygen.map_fn_to() },
+        v8::ExternalReference { function: cb_key_info.map_fn_to() },
+        v8::ExternalReference { function: cb_sign.map_fn_to() },
+        v8::ExternalReference { function: cb_verify.map_fn_to() },
+        v8::ExternalReference { function: cb_x509.map_fn_to() },
         v8::ExternalReference { function: cb_watch_start.map_fn_to() },
         v8::ExternalReference { function: cb_watch_stop.map_fn_to() },
         v8::ExternalReference { function: cb_watch_ref.map_fn_to() },
+        v8::ExternalReference { function: cb_zlib_deflate.map_fn_to() },
+        v8::ExternalReference { function: cb_zlib_inflate.map_fn_to() },
+        v8::ExternalReference { function: cb_zlib_gzip.map_fn_to() },
+        v8::ExternalReference { function: cb_zlib_gunzip.map_fn_to() },
         v8::ExternalReference { function: cb_timer_add.map_fn_to() },
         v8::ExternalReference { function: cb_timer_clear.map_fn_to() },
         v8::ExternalReference { function: cb_fetch.map_fn_to() },
@@ -2398,6 +4019,7 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_spawn.map_fn_to() },
         v8::ExternalReference { function: cb_spawn_sync.map_fn_to() },
         v8::ExternalReference { function: cb_child_kill.map_fn_to() },
+        v8::ExternalReference { function: cb_child_ref.map_fn_to() },
         v8::ExternalReference { function: cb_net_write.map_fn_to() },
         v8::ExternalReference { function: cb_net_end.map_fn_to() },
         v8::ExternalReference { function: cb_net_destroy.map_fn_to() },
@@ -2407,6 +4029,16 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_net_lookup_sync.map_fn_to() },
         v8::ExternalReference { function: cb_make_require.map_fn_to() },
         v8::ExternalReference { function: crate::module::cb_cjs_exports.map_fn_to() },
+        v8::ExternalReference { function: cb_vm_context_new.map_fn_to() },
+        v8::ExternalReference { function: cb_vm_context_raw.map_fn_to() },
+        v8::ExternalReference { function: cb_vm_run_in_context.map_fn_to() },
+        v8::ExternalReference { function: cb_vm_run_here.map_fn_to() },
+        v8::ExternalReference { function: cb_dgram_bind.map_fn_to() },
+        v8::ExternalReference { function: cb_dgram_send.map_fn_to() },
+        v8::ExternalReference { function: cb_dgram_close.map_fn_to() },
+        v8::ExternalReference { function: cb_dgram_broadcast.map_fn_to() },
+        v8::ExternalReference { function: cb_dgram_ttl.map_fn_to() },
+        v8::ExternalReference { function: cb_dgram_membership.map_fn_to() },
     ]
 }
 

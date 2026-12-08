@@ -17,12 +17,26 @@ pub const PRELUDE: &str = concat!(
 
 /// Jobs this process has run. The second one is where the prelude's context is
 /// snapshotted, so a one-file run never pays for a blob it cannot amortise.
-static JOBS: AtomicU32 = AtomicU32::new(0);
+pub static JOBS: AtomicU32 = AtomicU32::new(0);
+
+/// What the run cost, for the accounting the floor's budget line rests on:
+/// `job-total` is entry to terminal event sent, `teardown` is the isolate drop
+/// that follows it. Both print once at exit under AETOX_TIMING.
+pub static JOBTOTAL_NS: AtomicU64 = AtomicU64::new(0);
+pub static TEARDOWN_NS: AtomicU64 = AtomicU64::new(0);
 
 /// The prelude's context as a startup blob, built once and shared by every job.
 /// `None` is a real answer — V8 can refuse — and a job then runs on the compile
-/// path instead of failing.
+/// path instead of failing. An `embedded-snapshot` build carries the blob the
+/// build script made instead, so this one is only for the source path.
+#[cfg(not(feature = "embedded-snapshot"))]
 static SNAPSHOT: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+
+/// The blob `--make-snapshot` wrote at build time. A one-file run has no
+/// second job to amortise a blob built in the process, so without this the
+/// first job always pays the prelude's compile and run.
+#[cfg(feature = "embedded-snapshot")]
+static EMBEDDED: &[u8] = include_bytes!("../assets/prelude.snapshot");
 
 fn snapshot_bytes() -> Option<&'static [u8]> {
     // The A/B the snapshot's budget line is measured with: set AETOX_NO_SNAPSHOT
@@ -30,6 +44,12 @@ fn snapshot_bytes() -> Option<&'static [u8]> {
     if std::env::var_os("AETOX_NO_SNAPSHOT").is_some() {
         return None;
     }
+    #[cfg(feature = "embedded-snapshot")]
+    {
+        return Some(EMBEDDED);
+    }
+    #[cfg(not(feature = "embedded-snapshot"))]
+    {
     SNAPSHOT
         .get_or_init(|| {
             let blob = crate::snapshot::create_with(
@@ -40,6 +60,7 @@ fn snapshot_bytes() -> Option<&'static [u8]> {
             Some(crate::snapshot::bytes(&blob))
         })
         .as_deref()
+    }
 }
 
 pub enum Ev {
@@ -114,6 +135,15 @@ pub struct SockEntry {
     pub tx: Mutex<Option<mpsc::Sender<SockCmd>>>,
     /// A listener stops accepting when this is set; `netClose` sets it.
     pub stop: AtomicBool,
+    /// Whether this entry's one place in the live count has been given back —
+    /// by `unref()` or by its own close, whichever came first. One atomic swap
+    /// decides it, so neither an `unref` and a close, nor two `unref`s, can
+    /// drift the count.
+    pub released: AtomicBool,
+    /// What this handle is, in one phrase — `child process 12345`, a peer, a
+    /// path. A job kept alive by a handle nobody can name is an evening spent
+    /// guessing, which is what `sockets open: 1` on its own was.
+    pub label: Mutex<String>,
 }
 
 impl SockEntry {
@@ -121,7 +151,17 @@ impl SockEntry {
         Arc::new(SockEntry {
             tx: Mutex::new(None),
             stop: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+            label: Mutex::new(String::new()),
         })
+    }
+    pub fn set_label(&self, label: &str) {
+        if let Ok(mut l) = self.label.lock() {
+            *l = label.to_string();
+        }
+    }
+    pub fn label(&self) -> String {
+        self.label.lock().map(|l| l.clone()).unwrap_or_default()
     }
     pub fn set_tx(&self, tx: mpsc::Sender<SockCmd>) {
         if let Ok(mut slot) = self.tx.lock() {
@@ -141,6 +181,34 @@ impl SockEntry {
     }
 }
 
+/// One bound UDP socket. Unlike a TCP socket there is no writer thread and no
+/// command channel: `send_to` takes `&self`, so the isolate thread writes
+/// straight through the same handle the reader thread reads from, and `close`
+/// is the flag alone — UDP has no shutdown to perform.
+pub struct UdpEntry {
+    pub sock: Arc<std::net::UdpSocket>,
+    pub closed: AtomicBool,
+    pub label: Mutex<String>,
+}
+
+impl UdpEntry {
+    pub fn new(sock: std::net::UdpSocket) -> Arc<UdpEntry> {
+        Arc::new(UdpEntry {
+            sock: Arc::new(sock),
+            closed: AtomicBool::new(false),
+            label: Mutex::new(String::new()),
+        })
+    }
+    pub fn set_label(&self, label: &str) {
+        if let Ok(mut l) = self.label.lock() {
+            *l = label.to_string();
+        }
+    }
+    pub fn label(&self) -> String {
+        self.label.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+}
+
 pub struct NetState {
     pub queue: Mutex<VecDeque<NetEvent>>,
     /// Wakes the event loop the moment an event is queued, so the 2 ms poll is
@@ -150,6 +218,7 @@ pub struct NetState {
     /// this is above zero even with no timers left.
     pub live: AtomicU64,
     pub socks: Mutex<HashMap<u32, Arc<SockEntry>>>,
+    pub udp: Mutex<HashMap<u32, Arc<UdpEntry>>>,
     next: AtomicU32,
 }
 
@@ -160,6 +229,7 @@ impl NetState {
             cv: Condvar::new(),
             live: AtomicU64::new(0),
             socks: Mutex::new(HashMap::new()),
+            udp: Mutex::new(HashMap::new()),
             next: AtomicU32::new(0),
         })
     }
@@ -200,6 +270,32 @@ impl NetState {
         if let Ok(mut m) = self.socks.lock() {
             m.remove(&id);
         }
+    }
+    pub fn udp_register(&self, id: u32, e: Arc<UdpEntry>) {
+        if let Ok(mut m) = self.udp.lock() {
+            m.insert(id, e);
+        }
+    }
+    pub fn udp_get(&self, id: u32) -> Option<Arc<UdpEntry>> {
+        self.udp.lock().ok().and_then(|m| m.get(&id).cloned())
+    }
+    pub fn udp_forget(&self, id: u32) {
+        if let Ok(mut m) = self.udp.lock() {
+            m.remove(&id);
+        }
+    }
+    /// Every live handle with its label, for the wait report. A bound UDP
+    /// socket is a live handle like any other, so a job kept alive by one names
+    /// it here instead of hanging with no explanation.
+    pub fn labels(&self) -> Vec<(u32, String)> {
+        let mut out: Vec<(u32, String)> = match self.socks.lock() {
+            Ok(m) => m.iter().map(|(id, e)| (*id, e.label())).collect(),
+            Err(_) => Vec::new(),
+        };
+        if let Ok(m) = self.udp.lock() {
+            out.extend(m.iter().map(|(id, e)| (*id, e.label())));
+        }
+        out
     }
     /// Block on the queue for at most `ms`, returning early when an event is
     /// pushed. This is the "waker": the event loop sleeps, the socket thread
@@ -288,6 +384,18 @@ pub fn job() -> &'static Job {
     assert!(!p.is_null(), "no job installed");
     unsafe { &*p }
 }
+
+/// The isolate the running job owns, or null when none is installed. The heap
+/// guard's interrupt runs on the isolate's own thread and gets a raw pointer,
+/// not a scope; this is the way back to the isolate it belongs to.
+pub fn current_isolate() -> *mut v8::Isolate {
+    let p = JOB.load(Ordering::SeqCst);
+    if p.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe { (*p).isolate.get() }
+}
+
 
 impl Job {
     fn new(spec: &JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>) -> Box<Job> {
@@ -833,10 +941,71 @@ pub fn throw_full(
 struct HeapGuard {
     handle: v8::IsolateHandle,
     cancel: Arc<Cancel>,
+    /// The context the job runs in. The interrupt gets an isolate pointer and
+    /// no scope, so the one thing it cannot look up is kept here.
+    ctx: Option<v8::Global<v8::Context>>,
 }
 
 thread_local! {
     static GUARD: RefCell<Option<HeapGuard>> = const { RefCell::new(None) };
+}
+
+/// What an interrupt runs on the isolate's own thread, where the stack is:
+/// report it, then let the termination through so the job still ends.
+unsafe extern "C" fn stack_then_stop(_raw: v8::UnsafeRawIsolatePtr, _data: *mut std::ffi::c_void) {
+    let p = current_isolate();
+    if p.is_null() {
+        return;
+    }
+    let iso = unsafe { &mut *p };
+    dump_stack(iso);
+    iso.terminate_execution();
+}
+
+/// The JS stack at the moment the job was stopped, one frame per line.
+///
+/// Written to stderr on purpose: stdout carries the JSON event stream a caller
+/// parses, and a human-readable line in the middle of it is a line that caller
+/// cannot read. The job still ends with its usual `job.killed` event.
+fn dump_stack(iso: &mut v8::Isolate) {
+    let pinned = std::pin::pin!(v8::HandleScope::new(iso));
+    let scope = &mut pinned.init();
+    let ctx = GUARD.with(|g| {
+        g.borrow()
+            .as_ref()
+            .and_then(|gg| gg.ctx.as_ref().map(|c| v8::Local::new(&*scope, c)))
+    });
+    let Some(ctx) = ctx else {
+        eprintln!("aetox-rt: job stopped with no context");
+        return;
+    };
+    let scope = &mut v8::ContextScope::new(scope, ctx);
+    let Some(stack) = v8::StackTrace::current_stack_trace(scope, 40) else {
+        eprintln!("aetox-rt: job stopped with no JS frame on the stack");
+        return;
+    };
+    eprintln!(
+        "aetox-rt: job stopped here ({} frames):",
+        stack.get_frame_count()
+    );
+    for i in 0..stack.get_frame_count() {
+        let Some(frame) = stack.get_frame(scope, i as usize) else {
+            continue;
+        };
+        let script = frame
+            .get_script_name(scope)
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| "<no script>".to_string());
+        let func = frame
+            .get_function_name(scope)
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| "<anonymous>".to_string());
+        eprintln!(
+            "    at {func} ({script}:{}:{})",
+            frame.get_line_number(),
+            frame.get_column()
+        );
+    }
 }
 
 unsafe extern "C" fn near_limit(_data: *mut std::ffi::c_void, cur: usize, _init: usize) -> usize {
@@ -883,6 +1052,7 @@ pub fn timing(label: &str, t0: std::time::Instant) {
 pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>) {
     let t_job = std::time::Instant::now();
     crate::loader::clear_probes();
+    crate::vm::clear();
     let boxed = Job::new(&spec, id, cancel.clone(), tx.clone());
     timing("job-new", t_job);
     if spec.deterministic.is_none() {
@@ -912,10 +1082,17 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
     // stays on the old path on purpose — a one-file run must not pay the ~26 ms
     // the blob costs to build.
     let jobs = JOBS.fetch_add(1, Ordering::SeqCst) + 1;
-    let blob = if jobs >= 2 { snapshot_bytes() } else { None };
+    let blob = if jobs >= 2 || cfg!(feature = "embedded-snapshot") {
+        snapshot_bytes()
+    } else {
+        None
+    };
     let from_snapshot = blob.is_some();
-    let isolate = match blob {
-        Some(bytes) => &mut crate::snapshot::isolate_bytes(
+    // Owned so the drop can be timed: `teardown` is the number the per-file
+    // floor is made of, and a borrow would put it past the end of the function
+    // where nothing can measure it.
+    let mut owned = match blob {
+        Some(bytes) => crate::snapshot::isolate_bytes(
             bytes,
             crate::native::external_references(),
             heap_init,
@@ -923,9 +1100,10 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
         ),
         None => {
             let params = v8::CreateParams::default().heap_limits(heap_init, heap_max);
-            &mut v8::Isolate::new(params)
+            v8::Isolate::new(params)
         }
     };
+    let isolate = &mut owned;
     timing("isolate", t_job);
     let iso_ptr: *mut v8::Isolate = &mut **isolate;
     unsafe { &*jp }.isolate.set(iso_ptr);
@@ -938,6 +1116,7 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
         *g.borrow_mut() = Some(HeapGuard {
             handle: handle.clone(),
             cancel: cancel.clone(),
+            ctx: None,
         })
     });
     isolate.add_near_heap_limit_callback(near_limit, std::ptr::null_mut());
@@ -957,7 +1136,12 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
             drx.recv_timeout(Duration::from_millis(timeout_ms))
         {
             c2.timed_out.store(true, Ordering::SeqCst);
-            let _ = h2.terminate_execution();
+            // The stack has to be taken before the termination lands, and an
+            // interrupt callback is the only code that runs on the isolate's
+            // own thread while that thread is busy: a limit that stops a job
+            // and says nothing leaves the next person with a log that ends
+            // mid-line, which is what a 45 s Vite build left us.
+            let _ = h2.request_interrupt(stack_then_stop, std::ptr::null_mut());
         }
     });
 
@@ -966,6 +1150,11 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
         let scope = std::pin::pin!(v8::HandleScope::new(isolate));
         let scope = &mut scope.init();
         let context = v8::Context::new(scope, Default::default());
+        GUARD.with(|g| {
+            if let Some(gg) = g.borrow_mut().as_mut() {
+                gg.ctx = Some(v8::Global::new(scope, context));
+            }
+        });
         timing("context", t_job);
         let scope = &mut v8::ContextScope::new(scope, context);
         outcome = run(scope, &spec, id, from_snapshot);
@@ -1006,6 +1195,10 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
         tx.send(Ev::Line(with_runtime(ev).to_string())).ok();
     }
     tx.send(Ev::Done).ok();
+    JOBTOTAL_NS.fetch_add(t_job.elapsed().as_nanos() as u64, Ordering::SeqCst);
+    let t_teardown = std::time::Instant::now();
+    drop(owned);
+    TEARDOWN_NS.fetch_add(t_teardown.elapsed().as_nanos() as u64, Ordering::SeqCst);
 }
 
 pub fn run(

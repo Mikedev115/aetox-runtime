@@ -1,0 +1,11 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"BUILD THREW: aetox-rt does not implement 'node:http2' — run with node: node <entry>","v":0}
+{"ev":"out","id":1,"text":"Error: aetox-rt does not implement 'node:http2' — run with node: node <entry>","v":0}
+{"ev":"out","id":1,"text":"    at node_modules/vite/dist/node/chunks/config.js:21937:29","v":0}
+{"ev":"out","id":1,"text":"    at node_modules/vite/dist/node/chunks/chunk.js:11:48","v":0}
+{"ev":"out","id":1,"text":"    at node_modules/vite/dist/node/chunks/config.js:22104:18","v":0}
+{"ev":"out","id":1,"text":"    at node_modules/vite/dist/node/chunks/chunk.js:11:48","v":0}
+{"ev":"out","id":1,"text":"    at node_modules/vite/dist/node/chunks/config.js:22139:44","v":0}
+{"ev":"out","id":1,"text":"    at D:\\Aetox\\aetox-runtime\\fixtures\\vite\\probe-build.mjs:4:16","v":0}
+{"ev":"job.result","id":1,"ms":109,"ok":true,"peak_heap_mb":9,"runtime":"aetox-rt 0.1.0","v":0}

@@ -73,6 +73,13 @@ type Runner struct {
 	kills  int
 	nextID int
 	peak   int64 // bytes, across every host this run started
+
+	// AETOX_TIMING=1 prints these: the CLI's own view of send → terminal,
+	// which is what the host's job time has to be subtracted from before a
+	// number can be called the loop's cost.
+	jobs    int
+	jobWall time.Duration
+	started time.Time
 }
 
 // New builds a runner.
@@ -95,7 +102,7 @@ func New(opts Options) *Runner {
 	if opts.Stderr == nil {
 		opts.Stderr = os.Stderr
 	}
-	return &Runner{opts: opts}
+	return &Runner{opts: opts, started: time.Now()}
 }
 
 // Hosts is how many aetox-rtd processes this run started.
@@ -169,6 +176,11 @@ func (r *Runner) Close() {
 	r.samp.Stop()
 	r.host.Close(3 * time.Second)
 	r.host, r.samp = nil, nil
+	if os.Getenv("AETOX_TIMING") != "" {
+		fmt.Fprintf(r.opts.Stderr,
+			"timing cli-summary jobs=%d job-wall=%.2f ms run-wall=%.2f ms\n",
+			r.jobs, float64(r.jobWall)/1e6, float64(time.Since(r.started))/1e6)
+	}
 }
 
 func (r *Runner) foldPeak() {
@@ -281,11 +293,16 @@ func (r *Runner) Job(entry string, argv []string) Terminal {
 	h, samp := r.host, r.samp
 
 	op := protocol.StartOp{V: protocol.V, Op: "job.start", ID: id, Job: r.spec(id, entry, argv)}
+	sent := time.Now()
 	if err := h.Send(op); err != nil {
 		return r.hostGone(id, time.Now(), err)
 	}
 	samp.Arm()
 	defer samp.Disarm()
+	defer func() {
+		r.jobs++
+		r.jobWall += time.Since(sent)
+	}()
 	start := time.Now()
 
 	wall := time.NewTimer(r.opts.Timeout + wallGrace)

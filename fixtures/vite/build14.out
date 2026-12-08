@@ -1,0 +1,22 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"vite loaded 7.3.7 89 ms","v":0}
+{"ev":"out","id":1,"text":"\u001b[36mvite v7.3.7 \u001b[32mbuilding client environment for production...\u001b[36m\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"transforming...","v":0}
+{"ev":"out","id":1,"text":"\u001b[32m✓\u001b[39m 7 modules transformed.","v":0}
+{"ev":"err","id":1,"text":"\u001b[31m✗\u001b[39m Build failed in 337ms","v":0}
+{"ev":"out","id":1,"text":"BUILD THREW: \u001b[31m[vite-plugin-svelte:preprocess] [plugin vite-plugin-svelte:preprocess] Error while preprocessing D:/Aetox/Aetox/desktop/frontend/src/App.svelte - Cannot find module './transformers/typescript.js' imported from undefined\u001b[39m | file: \u001b[36mD:/Aetox/Aetox/desktop/frontend/src/App.svelte\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"\u001b[31m[vite-plugin-svelte:preprocess] [plugin vite-plugin-svelte:preprocess] Error while preprocessing D:/Aetox/Aetox/desktop/frontend/src/App.svelte - Cannot find module './transformers/typescript.js' imported from undefined\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"file: \u001b[36mD:/Aetox/Aetox/desktop/frontend/src/App.svelte\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"Error: Cannot find module './transformers/typescript.js' imported from undefined","v":0}
+{"ev":"out","id":1,"text":"    at transform (<anonymous>:25:42)","v":0}
+{"ev":"out","id":1,"text":"    at <anonymous>:94:57","v":0}
+{"ev":"out","id":1,"text":"    at async script (<anonymous>:124:33)","v":0}
+{"ev":"out","id":1,"text":"    at async process_single_tag (node_modules/svelte/src/compiler/preprocess/index.js:283:21)","v":0}
+{"ev":"out","id":1,"text":"    at async Promise.all (index 0)","v":0}
+{"ev":"out","id":1,"text":"    at async replace_in_code (node_modules/svelte/src/compiler/preprocess/replace_in_code.js:70:23)","v":0}
+{"ev":"out","id":1,"text":"    at async process_tag (node_modules/svelte/src/compiler/preprocess/index.js:300:26)","v":0}
+{"ev":"out","id":1,"text":"    at async Module.preprocess (node_modules/svelte/src/compiler/preprocess/index.js:359:25)","v":0}
+{"ev":"out","id":1,"text":"    at async preprocessSvelte (node_modules/@sveltejs/vite-plugin-svelte/src/plugins/preprocess.js:112:20)","v":0}
+{"ev":"out","id":1,"text":"    at async Object.handler (node_modules/@sveltejs/vite-plugin-svelte/src/plugins/preprocess.js:65:27)","v":0}
+{"code":"error","ev":"job.error","id":1,"loc":null,"message":"process.exit(1)","ms":3632,"runtime":"aetox-rt 0.1.0","v":0}

@@ -84,3 +84,25 @@ func TestDiscoverEnvWins(t *testing.T) {
 		t.Fatalf("Discover = %q, want %q", got, host)
 	}
 }
+
+// TestHostDirOfFollowsSymlink pins the macOS archive's layout: what a person
+// runs is a symlink at the archive root, and the host sits beside the real
+// binary inside Aetox Runtime.app/Contents/MacOS. Looking beside the link
+// would find nothing, so the bundle would unpack with a CLI that cannot start.
+func TestHostDirOfFollowsSymlink(t *testing.T) {
+	root := t.TempDir()
+	mac := filepath.Join(root, "Aetox Runtime.app", "Contents", "MacOS")
+	if err := os.MkdirAll(mac, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mac, "aetox-rt"), []byte("cli"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "aetox-rt")
+	if err := os.Symlink(filepath.Join("Aetox Runtime.app", "Contents", "MacOS", "aetox-rt"), link); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+	if got := hostDirOf(link); got != mac {
+		t.Fatalf("hostDirOf = %q, want %q", got, mac)
+	}
+}

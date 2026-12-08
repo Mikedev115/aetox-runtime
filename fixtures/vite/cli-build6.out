@@ -1,0 +1,268 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"\u001b[36mvite v7.3.7 \u001b[32mbuilding client environment for production...\u001b[36m\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"transforming...","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:06 [vite-plugin-svelte] src/lib/Settings.svelte:2973:32 This reference only captures the initial value of `subagents`. Did you mean to reference it inside a derived instead?","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/state_referenced_locally\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"2971: // neither the staff pile nor the helper pile and fell off the page whole","v":0}
+{"ev":"err","id":1,"text":"2972: // (owner, 10 พ.ย. 2026: \"เพิ่มเอเจนฐานโค้ดแล้วมันไม่ขึ้น\").","v":0}
+{"ev":"err","id":1,"text":"2973: let chairNames = $state(new Set(subagents.filter((a) => !!a.desk).map((a) => a.name)));","v":0}
+{"ev":"err","id":1,"text":"                                               ^","v":0}
+{"ev":"err","id":1,"text":"2974: // ...and which lead teams (ListHeads). A head is not a chair since d1303541","v":0}
+{"ev":"err","id":1,"text":"2975: // (21 ก.ย. 2026: Chairs() drops `role: head`), and the helper list was","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:07 [vite-plugin-svelte] src/lib/mascot/Companion.svelte:764:23 This reference only captures the initial value of `pos`. Did you mean to reference it inside a derived instead?","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/state_referenced_locally\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"762: // the same orders go out on the feed and `arrived` comes back.","v":0}
+{"ev":"err","id":1,"text":"763: /** The spot every stroll returns to: where the user put it. */","v":0}
+{"ev":"err","id":1,"text":"764: let home = $state({ ...pos });","v":0}
+{"ev":"err","id":1,"text":"                               ^","v":0}
+{"ev":"err","id":1,"text":"765: let lifeTimer;","v":0}
+{"ev":"err","id":1,"text":"766: let actTimer;","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:5661:2 Unused CSS selector \".cap-tile-word .spin\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"5659:   .cap-tile-word.connected, .cap-tile-word.ok { color: var(--status-success); }","v":0}
+{"ev":"err","id":1,"text":"5660:   .cap-tile-word.failed, .cap-tile-word.warn { color: var(--status-warn); }","v":0}
+{"ev":"err","id":1,"text":"5661:   .cap-tile-word .spin { display: inline-flex; }","v":0}
+{"ev":"err","id":1,"text":"                            ^","v":0}
+{"ev":"err","id":1,"text":"5662:   .cap-tile-word .spin :global(svg) { animation: cap-spin .9s linear infinite; }","v":0}
+{"ev":"err","id":1,"text":"5663:   /* A skill's name is a slug and often long; two lines beat an ellipsis","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:5662:2 Unused CSS selector \".cap-tile-word .spin :global(svg)\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"5660:   .cap-tile-word.failed, .cap-tile-word.warn { color: var(--status-warn); }","v":0}
+{"ev":"err","id":1,"text":"5661:   .cap-tile-word .spin { display: inline-flex; }","v":0}
+{"ev":"err","id":1,"text":"5662:   .cap-tile-word .spin :global(svg) { animation: cap-spin .9s linear infinite; }","v":0}
+{"ev":"err","id":1,"text":"                                         ^","v":0}
+{"ev":"err","id":1,"text":"5663:   /* A skill's name is a slug and often long; two lines beat an ellipsis","v":0}
+{"ev":"err","id":1,"text":"5664:      that hides the half that tells skills apart (aetox-code-rev…). */","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:5721:2 Unused CSS selector \".cap-row-wait .linklike\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"5719:   .cap-row { flex-wrap: wrap; }","v":0}
+{"ev":"err","id":1,"text":"5720:   .cap-row-wait { display: flex; align-items: center; gap: 10px; flex: 1 0 100%; padding-left: 62px; min-height: 28px; }","v":0}
+{"ev":"err","id":1,"text":"5721:   .cap-row-wait .linklike { font-size: var(--fs-xs); }","v":0}
+{"ev":"err","id":1,"text":"                               ^","v":0}
+{"ev":"err","id":1,"text":"5722:   .cap-row-wait .ctrl.tiny { min-height: 26px; padding: 2px 10px; font-size: var(--fs-xs); }","v":0}
+{"ev":"err","id":1,"text":"5723:   .cap-row-wait .spin { display: inline-flex; color: var(--text-muted); }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:5722:2 Unused CSS selector \".cap-row-wait .ctrl.tiny\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"5720:   .cap-row-wait { display: flex; align-items: center; gap: 10px; flex: 1 0 100%; padding-left: 62px; min-height: 28px; }","v":0}
+{"ev":"err","id":1,"text":"5721:   .cap-row-wait .linklike { font-size: var(--fs-xs); }","v":0}
+{"ev":"err","id":1,"text":"5722:   .cap-row-wait .ctrl.tiny { min-height: 26px; padding: 2px 10px; font-size: var(--fs-xs); }","v":0}
+{"ev":"err","id":1,"text":"                                ^","v":0}
+{"ev":"err","id":1,"text":"5723:   .cap-row-wait .spin { display: inline-flex; color: var(--text-muted); }","v":0}
+{"ev":"err","id":1,"text":"5724:   .cap-row-wait .spin :global(svg) { animation: cap-spin .9s linear infinite; }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:5723:2 Unused CSS selector \".cap-row-wait .spin\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"5721:   .cap-row-wait .linklike { font-size: var(--fs-xs); }","v":0}
+{"ev":"err","id":1,"text":"5722:   .cap-row-wait .ctrl.tiny { min-height: 26px; padding: 2px 10px; font-size: var(--fs-xs); }","v":0}
+{"ev":"err","id":1,"text":"5723:   .cap-row-wait .spin { display: inline-flex; color: var(--text-muted); }","v":0}
+{"ev":"err","id":1,"text":"                           ^","v":0}
+{"ev":"err","id":1,"text":"5724:   .cap-row-wait .spin :global(svg) { animation: cap-spin .9s linear infinite; }","v":0}
+{"ev":"err","id":1,"text":"5725:   .cap-row-fail .cap-signin-fail { font-size: var(--fs-xs); color: var(--status-danger); min-width: 0; }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:5724:2 Unused CSS selector \".cap-row-wait .spin :global(svg)\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"5722:   .cap-row-wait .ctrl.tiny { min-height: 26px; padding: 2px 10px; font-size: var(--fs-xs); }","v":0}
+{"ev":"err","id":1,"text":"5723:   .cap-row-wait .spin { display: inline-flex; color: var(--text-muted); }","v":0}
+{"ev":"err","id":1,"text":"5724:   .cap-row-wait .spin :global(svg) { animation: cap-spin .9s linear infinite; }","v":0}
+{"ev":"err","id":1,"text":"                                        ^","v":0}
+{"ev":"err","id":1,"text":"5725:   .cap-row-fail .cap-signin-fail { font-size: var(--fs-xs); color: var(--status-danger); min-width: 0; }","v":0}
+{"ev":"err","id":1,"text":"5726:   .cap-row-done { flex: none; }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:5725:2 Unused CSS selector \".cap-row-fail .cap-signin-fail\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"5723:   .cap-row-wait .spin { display: inline-flex; color: var(--text-muted); }","v":0}
+{"ev":"err","id":1,"text":"5724:   .cap-row-wait .spin :global(svg) { animation: cap-spin .9s linear infinite; }","v":0}
+{"ev":"err","id":1,"text":"5725:   .cap-row-fail .cap-signin-fail { font-size: var(--fs-xs); color: var(--status-danger); min-width: 0; }","v":0}
+{"ev":"err","id":1,"text":"                                      ^","v":0}
+{"ev":"err","id":1,"text":"5726:   .cap-row-done { flex: none; }","v":0}
+{"ev":"err","id":1,"text":"5727:   /* ===== The page's two zones (owner, 27 ต.ค. 2026) =====","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:5789:2 Unused CSS selector \".cap-srow-wait .spin svg\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"5787:   .cap-srow-wait.bad { color: var(--status-danger); }","v":0}
+{"ev":"err","id":1,"text":"5788:   .cap-srow-wait .spin { display: inline-flex; }","v":0}
+{"ev":"err","id":1,"text":"5789:   .cap-srow-wait .spin svg { animation: cap-spin .9s linear infinite; }","v":0}
+{"ev":"err","id":1,"text":"                                ^","v":0}
+{"ev":"err","id":1,"text":"5790:   /* The state as a pill: colour AND a word (DESIGN.md §4), at a size that can","v":0}
+{"ev":"err","id":1,"text":"5791:      be read from the other end of the row. */","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:5832:2 Unused CSS selector \".cap-find-chips.quiet .cap-chip\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"5830:   .cap-find .cap-search { margin: 0; }","v":0}
+{"ev":"err","id":1,"text":"5831:   .cap-find-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }","v":0}
+{"ev":"err","id":1,"text":"5832:   .cap-find-chips.quiet .cap-chip { font-size: var(--fs-2xs); padding: 3px 9px; min-height: 24px; }","v":0}
+{"ev":"err","id":1,"text":"                                       ^","v":0}
+{"ev":"err","id":1,"text":"5833:   .cap-chip { appearance: none; font: inherit; font-size: var(--fs-xs); cursor: pointer; padding: 4px 11px; min-height: 26px; border-radius: 999px; border: 1px solid var(--border-default); background: transparent; color: var(--text-secondary); }","v":0}
+{"ev":"err","id":1,"text":"5834:   .cap-chip:hover { border-color: var(--border-strong); color: var(--text-primary); }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:5944:2 Unused CSS selector \".cap-facts dt\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"5942:   .cap-skill-desc { margin: 0; font-size: var(--fs-sm); color: var(--text-secondary); line-height: 1.55; }","v":0}
+{"ev":"err","id":1,"text":"5943:   .cap-facts { display: grid; grid-template-columns: max-content 1fr; gap: 10px 16px; margin: 6px 0 0; align-items: start; }","v":0}
+{"ev":"err","id":1,"text":"5944:   .cap-facts dt { font-size: var(--fs-2xs); letter-spacing: .08em; text-transform: uppercase; color: var(--text-muted); font-weight: 600; padding-top: 3px; }","v":0}
+{"ev":"err","id":1,"text":"                     ^","v":0}
+{"ev":"err","id":1,"text":"5945:   .cap-facts dd { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; font-size: var(--fs-xs); }","v":0}
+{"ev":"err","id":1,"text":"5946:   .cap-facts .d { width: 100%; }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:5945:2 Unused CSS selector \".cap-facts dd\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"5943:   .cap-facts { display: grid; grid-template-columns: max-content 1fr; gap: 10px 16px; margin: 6px 0 0; align-items: start; }","v":0}
+{"ev":"err","id":1,"text":"5944:   .cap-facts dt { font-size: var(--fs-2xs); letter-spacing: .08em; text-transform: uppercase; color: var(--text-muted); font-weight: 600; padding-top: 3px; }","v":0}
+{"ev":"err","id":1,"text":"5945:   .cap-facts dd { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; font-size: var(--fs-xs); }","v":0}
+{"ev":"err","id":1,"text":"                     ^","v":0}
+{"ev":"err","id":1,"text":"5946:   .cap-facts .d { width: 100%; }","v":0}
+{"ev":"err","id":1,"text":"5947:   .cap-skill-dir { word-break: break-all; }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:5946:2 Unused CSS selector \".cap-facts .d\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"5944:   .cap-facts dt { font-size: var(--fs-2xs); letter-spacing: .08em; text-transform: uppercase; color: var(--text-muted); font-weight: 600; padding-top: 3px; }","v":0}
+{"ev":"err","id":1,"text":"5945:   .cap-facts dd { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; font-size: var(--fs-xs); }","v":0}
+{"ev":"err","id":1,"text":"5946:   .cap-facts .d { width: 100%; }","v":0}
+{"ev":"err","id":1,"text":"                     ^","v":0}
+{"ev":"err","id":1,"text":"5947:   .cap-skill-dir { word-break: break-all; }","v":0}
+{"ev":"err","id":1,"text":"5948:   .cap-sheet-foot .grow { flex: 1; }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6020:2 Unused CSS selector \".cap-toolentry .tool-row\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6018:      and, opened, the row takes both columns. */","v":0}
+{"ev":"err","id":1,"text":"6019:   .cap-toolentry { align-items: flex-start; }","v":0}
+{"ev":"err","id":1,"text":"6020:   .cap-toolentry .tool-row { flex: 1; min-width: 0; padding: 0; }","v":0}
+{"ev":"err","id":1,"text":"                                ^","v":0}
+{"ev":"err","id":1,"text":"6021:   .cap-toolentry .set-txt .t { font-family: var(--mono); font-size: var(--fs-sm); }","v":0}
+{"ev":"err","id":1,"text":"6022:   .cap-toolentry.open { grid-column: 1 / -1; background: var(--surface-raised); }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6021:2 Unused CSS selector \".cap-toolentry .set-txt .t\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6019:   .cap-toolentry { align-items: flex-start; }","v":0}
+{"ev":"err","id":1,"text":"6020:   .cap-toolentry .tool-row { flex: 1; min-width: 0; padding: 0; }","v":0}
+{"ev":"err","id":1,"text":"6021:   .cap-toolentry .set-txt .t { font-family: var(--mono); font-size: var(--fs-sm); }","v":0}
+{"ev":"err","id":1,"text":"                                  ^","v":0}
+{"ev":"err","id":1,"text":"6022:   .cap-toolentry.open { grid-column: 1 / -1; background: var(--surface-raised); }","v":0}
+{"ev":"err","id":1,"text":"6023:   .cap-toolentry .ctrl.tiny { flex: none; align-self: center; }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6023:2 Unused CSS selector \".cap-toolentry .ctrl.tiny\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6021:   .cap-toolentry .set-txt .t { font-family: var(--mono); font-size: var(--fs-sm); }","v":0}
+{"ev":"err","id":1,"text":"6022:   .cap-toolentry.open { grid-column: 1 / -1; background: var(--surface-raised); }","v":0}
+{"ev":"err","id":1,"text":"6023:   .cap-toolentry .ctrl.tiny { flex: none; align-self: center; }","v":0}
+{"ev":"err","id":1,"text":"                                 ^","v":0}
+{"ev":"err","id":1,"text":"6024:   /* The programs: a tile is the taskbar's picture, the name and whether it","v":0}
+{"ev":"err","id":1,"text":"6025:      is open; the revoke is the one thing to do to a grant. */","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6125:2 Unused CSS selector \".cap-act.testing svg\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6123:   .cap-act { flex: 1; min-width: 0; display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 32px; }","v":0}
+{"ev":"err","id":1,"text":"6124:   .cap-act .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }","v":0}
+{"ev":"err","id":1,"text":"6125:   .cap-act.testing svg { animation: cap-spin .9s linear infinite; }","v":0}
+{"ev":"err","id":1,"text":"                            ^","v":0}
+{"ev":"err","id":1,"text":"6126:   .cap-line .spin { display: inline-flex; vertical-align: -2px; }","v":0}
+{"ev":"err","id":1,"text":"6127:   .cap-line .spin svg { animation: cap-spin .9s linear infinite; }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6127:2 Unused CSS selector \".cap-line .spin svg\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6125:   .cap-act.testing svg { animation: cap-spin .9s linear infinite; }","v":0}
+{"ev":"err","id":1,"text":"6126:   .cap-line .spin { display: inline-flex; vertical-align: -2px; }","v":0}
+{"ev":"err","id":1,"text":"6127:   .cap-line .spin svg { animation: cap-spin .9s linear infinite; }","v":0}
+{"ev":"err","id":1,"text":"                           ^","v":0}
+{"ev":"err","id":1,"text":"6128:   /* The gear: a framed square as tall as the action beside it. */","v":0}
+{"ev":"err","id":1,"text":"6129:   @media (prefers-reduced-motion: reduce) { .cap-act.testing svg, .cap-line .spin svg { animation: none; } }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6129:44 Unused CSS selector \".cap-act.testing svg\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6127:   .cap-line .spin svg { animation: cap-spin .9s linear infinite; }","v":0}
+{"ev":"err","id":1,"text":"6128:   /* The gear: a framed square as tall as the action beside it. */","v":0}
+{"ev":"err","id":1,"text":"6129:   @media (prefers-reduced-motion: reduce) { .cap-act.testing svg, .cap-line .spin svg { animation: none; } }","v":0}
+{"ev":"err","id":1,"text":"                                                                      ^","v":0}
+{"ev":"err","id":1,"text":"6130: ","v":0}
+{"ev":"err","id":1,"text":"6131:   /* ---- ของคุณ ---- */","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6129:66 Unused CSS selector \".cap-line .spin svg\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6127:   .cap-line .spin svg { animation: cap-spin .9s linear infinite; }","v":0}
+{"ev":"err","id":1,"text":"6128:   /* The gear: a framed square as tall as the action beside it. */","v":0}
+{"ev":"err","id":1,"text":"6129:   @media (prefers-reduced-motion: reduce) { .cap-act.testing svg, .cap-line .spin svg { animation: none; } }","v":0}
+{"ev":"err","id":1,"text":"                                                                                           ^","v":0}
+{"ev":"err","id":1,"text":"6130: ","v":0}
+{"ev":"err","id":1,"text":"6131:   /* ---- ของคุณ ---- */","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6135:2 Unused CSS selector \".cap-line b\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6133:      use for the same word, so the line and the grid agree. */","v":0}
+{"ev":"err","id":1,"text":"6134:   .cap-line { margin: 0; line-height: 1.6; }","v":0}
+{"ev":"err","id":1,"text":"6135:   .cap-line b { color: var(--text-primary); font-weight: 600; }","v":0}
+{"ev":"err","id":1,"text":"                   ^","v":0}
+{"ev":"err","id":1,"text":"6136:   .cap-line .sep { margin: 0 8px; color: var(--text-dim); }","v":0}
+{"ev":"err","id":1,"text":"6137:   .cap-line .w.idle { color: var(--text-secondary); }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6294:2 Unused CSS selector \".cap-pick-sum b\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6292:   .cap-pickrow .cost b { font-size: var(--fs-md); font-weight: 600; color: var(--text-primary); font-family: var(--mono); }","v":0}
+{"ev":"err","id":1,"text":"6293:   .cap-pickrow .cost small { font-size: var(--fs-2xs); color: var(--text-dim); }","v":0}
+{"ev":"err","id":1,"text":"6294:   .cap-pick-sum b { color: var(--text-secondary); }","v":0}
+{"ev":"err","id":1,"text":"                       ^","v":0}
+{"ev":"err","id":1,"text":"6295:   .cap-hold .tk { font-family: var(--mono); font-size: var(--fs-2xs); color: var(--text-dim); margin-left: 2px; }","v":0}
+{"ev":"err","id":1,"text":"6296:   .cap-hold-total { font-family: var(--mono); font-size: var(--fs-2xs); color: var(--text-muted); font-variant-numeric: tabular-nums; margin-top: 2px; }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6303:2 Unused CSS selector \".cap-tools-empty .spin svg\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6301:   .cap-more { display: flex; justify-content: center; padding: 4px 0 8px; margin-top: -4px; }","v":0}
+{"ev":"err","id":1,"text":"6302:   .cap-tools-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 14px; border: 1px dashed var(--border-default); border-radius: var(--r-lg); color: var(--text-muted); font-size: var(--fs-xs); line-height: 1.5; }","v":0}
+{"ev":"err","id":1,"text":"6303:   .cap-tools-empty .spin svg { animation: cap-spin .8s linear infinite; }","v":0}
+{"ev":"err","id":1,"text":"                                  ^","v":0}
+{"ev":"err","id":1,"text":"6304:   @keyframes cap-spin { to { transform: rotate(360deg); } }","v":0}
+{"ev":"err","id":1,"text":"6305:   @media (prefers-reduced-motion: reduce) { .cap-tools-empty .spin svg { animation: none; } }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6305:44 Unused CSS selector \".cap-tools-empty .spin svg\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6303:   .cap-tools-empty .spin svg { animation: cap-spin .8s linear infinite; }","v":0}
+{"ev":"err","id":1,"text":"6304:   @keyframes cap-spin { to { transform: rotate(360deg); } }","v":0}
+{"ev":"err","id":1,"text":"6305:   @media (prefers-reduced-motion: reduce) { .cap-tools-empty .spin svg { animation: none; } }","v":0}
+{"ev":"err","id":1,"text":"                                                                            ^","v":0}
+{"ev":"err","id":1,"text":"6306:   .cap-pick-desc { margin-top: 0; }","v":0}
+{"ev":"err","id":1,"text":"6307:   .cap-pick.tier { font-size: var(--fs-md); padding: 6px 14px 6px 7px; border-color: var(--border-default); }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6331:2 Unused CSS selector \".cap-sheet-status .grow\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6329:   .cap-sheet-head { display: flex; align-items: center; gap: 10px; }","v":0}
+{"ev":"err","id":1,"text":"6330:   .cap-sheet-status { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: var(--fs-2xs); }","v":0}
+{"ev":"err","id":1,"text":"6331:   .cap-sheet-status .grow { flex: 1; }","v":0}
+{"ev":"err","id":1,"text":"                               ^","v":0}
+{"ev":"err","id":1,"text":"6332:   .cap-two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }","v":0}
+{"ev":"err","id":1,"text":"6333:   .cap-toolhead { display: flex; align-items: center; gap: 10px; font-size: var(--fs-2xs); color: var(--text-muted); }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6352:2 Unused CSS selector \".cap-toolrow input\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6350:   .cap-toolrow[aria-checked=\"true\"] .cap-tickbox { background: var(--accent); border-color: var(--accent); }","v":0}
+{"ev":"err","id":1,"text":"6351:   .cap-toolnone { padding: 10px; margin: 0; }","v":0}
+{"ev":"err","id":1,"text":"6352:   .cap-toolrow input { margin: 0; accent-color: var(--interactive); }","v":0}
+{"ev":"err","id":1,"text":"                          ^","v":0}
+{"ev":"err","id":1,"text":"6353:   .cap-toolrow .nm { font-family: var(--mono); font-size: var(--fs-xs); color: var(--text-primary); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }","v":0}
+{"ev":"err","id":1,"text":"6354:   .cap-toolrow:not(.on) .nm { color: var(--text-muted); }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6355:2 Unused CSS selector \".cap-toolrow .tk\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6353:   .cap-toolrow .nm { font-family: var(--mono); font-size: var(--fs-xs); color: var(--text-primary); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }","v":0}
+{"ev":"err","id":1,"text":"6354:   .cap-toolrow:not(.on) .nm { color: var(--text-muted); }","v":0}
+{"ev":"err","id":1,"text":"6355:   .cap-toolrow .tk { font-family: var(--mono); font-size: var(--fs-2xs); color: var(--text-dim); }","v":0}
+{"ev":"err","id":1,"text":"                        ^","v":0}
+{"ev":"err","id":1,"text":"6356:   .cap-sheet-head h3 { margin: 0; flex: 1; min-width: 0; font-size: var(--fs-lg); font-weight: 600; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }","v":0}
+{"ev":"err","id":1,"text":"6357:   .cap-sheet-body { display: flex; flex-direction: column; gap: 10px; }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6492:4 Unused CSS selector \".cap-sec-head .cap-filter\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6490:     .cap-list { grid-template-columns: minmax(0, 1fr); }","v":0}
+{"ev":"err","id":1,"text":"6491:     .cap-sec-head .cap-sec-say { order: 9; flex: 1 1 100%; margin-left: 0; }","v":0}
+{"ev":"err","id":1,"text":"6492:     .cap-sec-head .cap-filter { order: 10; flex: 1 1 100%; margin-left: 0; }","v":0}
+{"ev":"err","id":1,"text":"                                   ^","v":0}
+{"ev":"err","id":1,"text":"6493:     .cap-sec-head .cap-sec-act, .cap-sec-head .cap-sec-acts { margin-left: auto; }","v":0}
+{"ev":"err","id":1,"text":"6494:   }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6509:2 Unused CSS selector \".inst-row .d.warn\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6507:   .inst-row > .ctrl { min-height: 30px; padding: 4px 14px; font-size: var(--fs-sm); border-radius: 8px; }","v":0}
+{"ev":"err","id":1,"text":"6508:   .inst-row .d { font-size: var(--fs-2xs); color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }","v":0}
+{"ev":"err","id":1,"text":"6509:   .inst-row .d.warn { color: var(--status-warn); }","v":0}
+{"ev":"err","id":1,"text":"                         ^","v":0}
+{"ev":"err","id":1,"text":"6510:   .inst-row .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 3px; min-width: 0; }","v":0}
+{"ev":"err","id":1,"text":"6511:   .inst-chip { font-size: 11px; color: var(--text-secondary); border: 1px solid var(--border-default); border-radius: 999px; padding: 0 8px; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6510:2 Unused CSS selector \".inst-row .chips\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6508:   .inst-row .d { font-size: var(--fs-2xs); color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }","v":0}
+{"ev":"err","id":1,"text":"6509:   .inst-row .d.warn { color: var(--status-warn); }","v":0}
+{"ev":"err","id":1,"text":"6510:   .inst-row .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 3px; min-width: 0; }","v":0}
+{"ev":"err","id":1,"text":"                        ^","v":0}
+{"ev":"err","id":1,"text":"6511:   .inst-chip { font-size: 11px; color: var(--text-secondary); border: 1px solid var(--border-default); border-radius: 999px; padding: 0 8px; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }","v":0}
+{"ev":"err","id":1,"text":"6512:   .inst-chip.ok { border-color: color-mix(in srgb, var(--status-success) 55%, transparent); }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6517:2 Unused CSS selector \".inst-diff .muted\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6515:   .inst-more { margin: 8px 4px; font-size: var(--fs-2xs); background: none; border: 0; padding: 0; }","v":0}
+{"ev":"err","id":1,"text":"6516:   .inst-diff { margin: 0 0 6px 42px; padding: 10px 12px; border-radius: var(--r-md); background: var(--surface-sunken); font-size: var(--fs-2xs); display: flex; flex-direction: column; gap: 4px; }","v":0}
+{"ev":"err","id":1,"text":"6517:   .inst-diff .muted { color: var(--text-muted); }","v":0}
+{"ev":"err","id":1,"text":"                         ^","v":0}
+{"ev":"err","id":1,"text":"6518:   .inst-diff .bad, .inst-change.bad { color: var(--status-danger); }","v":0}
+{"ev":"err","id":1,"text":"6519:   .inst-change.added { color: var(--status-success); }","v":0}
+{"ev":"err","id":1,"text":"\u001b[33m02:34:11 [vite-plugin-svelte] src/lib/Capability.svelte:6518:2 Unused CSS selector \".inst-diff .bad\"","v":0}
+{"ev":"err","id":1,"text":"https://svelte.dev/e/css_unused_selector\u001b[39m","v":0}
+{"ev":"err","id":1,"text":"6516:   .inst-diff { margin: 0 0 6px 42px; padding: 10px 12px; border-radius: var(--r-md); background: var(--surface-sunken); font-size: var(--fs-2xs); display: flex; flex-direction: column; gap: 4px; }","v":0}
+{"ev":"err","id":1,"text":"6517:   .inst-diff .muted { color: var(--text-muted); }","v":0}
+{"ev":"err","id":1,"text":"6518:   .inst-diff .bad, .inst-change.bad { color: var(--status-danger); }","v":0}
+{"ev":"err","id":1,"text":"                       ^","v":0}
+{"ev":"err","id":1,"text":"6519:   .inst-change.added { color: var(--status-success); }","v":0}
+{"ev":"err","id":1,"text":"6520:   .inst-change.described { color: var(--status-warn); }","v":0}

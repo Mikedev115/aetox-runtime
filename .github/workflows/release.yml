@@ -98,6 +98,29 @@ jobs:
           name="aetox-rt-$ver-${{ matrix.name }}"
           mkdir -p "$name"
           cp "build/aetox-rt$ext" "$host" LICENSE NOTICE README.md "$name/"
+          case "${{ matrix.name }}" in
+            macos-*)
+              # A bare Mach-O has nowhere to keep an icon: Finder, the Dock and
+              # Activity Monitor read it out of an .app bundle. The two symlinks
+              # at the archive root keep `./aetox-rt` working — rtd.go resolves
+              # them, so the host is found beside the real file inside the app.
+              app="$name/Aetox Runtime.app"
+              mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+              mv "$name/aetox-rt" "$name/aetox-rtd" "$app/Contents/MacOS/"
+              cp rust/assets/aetox.icns "$app/Contents/Resources/aetox.icns"
+              sed "s/@@VERSION@@/$ver/g" packaging/macos/Info.plist >"$app/Contents/Info.plist"
+              chmod 755 "$app/Contents/MacOS/aetox-rt" "$app/Contents/MacOS/aetox-rtd"
+              ln -s "Aetox Runtime.app/Contents/MacOS/aetox-rt" "$name/aetox-rt"
+              ln -s "Aetox Runtime.app/Contents/MacOS/aetox-rtd" "$name/aetox-rtd"
+              ;;
+            linux-*)
+              # An ELF carries no icon either: the entry and the themed icons are
+              # what the app menu and the dock draw, and only after install.sh has
+              # put them under $PREFIX. Without it the archive is just binaries.
+              cp -R packaging/linux/share "$name/"
+              install -m 0755 packaging/linux/install.sh "$name/install.sh"
+              ;;
+          esac
           if [ "$ext" = ".exe" ]; then
             powershell -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath 'dist/$name.zip'"
             file="dist/$name.zip"

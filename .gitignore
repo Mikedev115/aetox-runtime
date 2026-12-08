@@ -1,5 +1,7 @@
 # Rust
 /target/
+# Built by `aetox-rtd --make-snapshot` between the two builds; never committed.
+/rust/assets/prelude.snapshot
 # Cargo.lock is tracked on purpose: a released binary is built with --locked
 # from this file, so two builds of one tag link the same crate versions.
 

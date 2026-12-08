@@ -8,7 +8,7 @@
 #
 #   pwsh -File verify/napi-exports.ps1 [-Exe <path to aetox-rtd.exe>]
 param(
-  [string]$Exe = "$env:USERPROFILE\.cargo\target-aetox\release\aetox-rtd.exe"
+  [string]$Exe = "$env:USERPROFILE\.cargo\target-aetox\release\aetox-rt.exe"
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSCommandPath)

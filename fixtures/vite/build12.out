@@ -1,0 +1,21 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"vite loaded 7.3.7 87 ms","v":0}
+{"ev":"out","id":1,"text":"\u001b[36mvite v7.3.7 \u001b[32mbuilding client environment for production...\u001b[36m\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"transforming...","v":0}
+{"ev":"out","id":1,"text":"\u001b[32m✓\u001b[39m 5 modules transformed.","v":0}
+{"ev":"err","id":1,"text":"\u001b[31m✗\u001b[39m Build failed in 260ms","v":0}
+{"ev":"out","id":1,"text":"BUILD THREW: \u001b[31m[vite-plugin-svelte:load-custom] Could not load D:/Aetox/Aetox/desktop/frontend/src/App.svelte (imported by src/main.ts): object is not iterable (cannot read property Symbol(Symbol.iterator))\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"\u001b[31m[vite-plugin-svelte:load-custom] Could not load D:/Aetox/Aetox/desktop/frontend/src/App.svelte (imported by src/main.ts): object is not iterable (cannot read property Symbol(Symbol.iterator))\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))","v":0}
+{"ev":"out","id":1,"text":"    at Object.fromEntries (<anonymous>)","v":0}
+{"ev":"out","id":1,"text":"    at parseRequestQuery (node_modules/@sveltejs/vite-plugin-svelte/src/utils/id.js:89:23)","v":0}
+{"ev":"out","id":1,"text":"    at parseToSvelteRequest (node_modules/@sveltejs/vite-plugin-svelte/src/utils/id.js:40:16)","v":0}
+{"ev":"out","id":1,"text":"    at Object.idParser (node_modules/@sveltejs/vite-plugin-svelte/src/utils/id.js:203:10)","v":0}
+{"ev":"out","id":1,"text":"    at Object.handler (node_modules/@sveltejs/vite-plugin-svelte/src/plugins/load-custom.js:26:31)","v":0}
+{"ev":"out","id":1,"text":"    at Object.handler (node_modules/vite/dist/node/chunks/config.js:33969:13)","v":0}
+{"ev":"out","id":1,"text":"    at node_modules/rollup/dist/es/shared/node-entry.js:23026:40","v":0}
+{"ev":"out","id":1,"text":"    at async PluginDriver.hookFirstAndGetPlugin (node_modules/rollup/dist/es/shared/node-entry.js:22908:28)","v":0}
+{"ev":"out","id":1,"text":"    at async node_modules/rollup/dist/es/shared/node-entry.js:21894:33","v":0}
+{"ev":"out","id":1,"text":"    at async Queue.work (node_modules/rollup/dist/es/shared/node-entry.js:23136:32)","v":0}
+{"code":"error","ev":"job.error","id":1,"loc":null,"message":"process.exit(1)","ms":3832,"runtime":"aetox-rt 0.1.0","v":0}

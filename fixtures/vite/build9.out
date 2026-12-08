@@ -1,0 +1,19 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"vite loaded 7.3.7 87 ms","v":0}
+{"ev":"out","id":1,"text":"\u001b[36mvite v7.3.7 \u001b[32mbuilding client environment for production...\u001b[36m\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"\u001b[32m✓\u001b[39m 0 modules transformed.","v":0}
+{"ev":"err","id":1,"text":"\u001b[31m✗\u001b[39m Build failed in 10ms","v":0}
+{"ev":"out","id":1,"text":"BUILD THREW: \u001b[31m[commonjs--resolver] safeRealpathSync is not a function\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"\u001b[31m[commonjs--resolver] safeRealpathSync is not a function\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"    at getRealPath (node_modules/vite/dist/node/chunks/config.js:33184:36)","v":0}
+{"ev":"out","id":1,"text":"    at tryResolveRealFileOrType (node_modules/vite/dist/node/chunks/config.js:33178:9)","v":0}
+{"ev":"out","id":1,"text":"    at tryCleanFsResolve (node_modules/vite/dist/node/chunks/config.js:32902:21)","v":0}
+{"ev":"out","id":1,"text":"    at tryFsResolve (node_modules/vite/dist/node/chunks/config.js:32895:14)","v":0}
+{"ev":"out","id":1,"text":"    at Object.handler (node_modules/vite/dist/node/chunks/config.js:32769:16)","v":0}
+{"ev":"out","id":1,"text":"    at Object.handler (node_modules/vite/dist/node/chunks/config.js:33957:13)","v":0}
+{"ev":"out","id":1,"text":"    at node_modules/rollup/dist/es/shared/node-entry.js:23026:40","v":0}
+{"ev":"out","id":1,"text":"    at async PluginDriver.hookFirstAndGetPlugin (node_modules/rollup/dist/es/shared/node-entry.js:22908:28)","v":0}
+{"ev":"out","id":1,"text":"    at async resolveId (node_modules/rollup/dist/es/shared/node-entry.js:21369:26)","v":0}
+{"ev":"out","id":1,"text":"    at async ModuleLoader.resolveId (node_modules/rollup/dist/es/shared/node-entry.js:21814:15)","v":0}
+{"code":"error","ev":"job.error","id":1,"loc":null,"message":"process.exit(1)","ms":1114,"runtime":"aetox-rt 0.1.0","v":0}

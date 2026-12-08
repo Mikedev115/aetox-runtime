@@ -1,0 +1,157 @@
+{
+  "elapsed_ms": 163150.5,
+  "heap_used_mb": 2001.4,
+  "heap_total_mb": 2119.9,
+  "hooks": [
+    {
+      "name": "viteLoaded",
+      "count": 1,
+      "first_ms": 135.3,
+      "last_ms": 135.3,
+      "longest_gap_ms": 0
+    },
+    {
+      "name": "options",
+      "count": 1,
+      "first_ms": 932,
+      "last_ms": 932,
+      "longest_gap_ms": 0
+    },
+    {
+      "name": "buildStart",
+      "count": 1,
+      "first_ms": 934.3,
+      "last_ms": 934.3,
+      "longest_gap_ms": 0
+    }
+  ],
+  "files_measured": 3700,
+  "slowest_files": [
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/workbench/Workbench.svelte",
+      "calls": 1,
+      "ms": 6844.6
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/SessionBatchActions.svelte",
+      "calls": 1,
+      "ms": 6318.6
+    },
+    {
+      "id": "load:D:/Aetox/Aetox/desktop/frontend/src/lib/providerHues.ts",
+      "calls": 1,
+      "ms": 4712.2
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/TalkCircles.svelte?svelte&type=style&lang.css",
+      "calls": 1,
+      "ms": 2701.3
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/Icon.svelte",
+      "calls": 1,
+      "ms": 2619.6
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/ThemeMenu.svelte",
+      "calls": 1,
+      "ms": 1157
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/workbench/cut/RoomPlayer.svelte",
+      "calls": 1,
+      "ms": 660
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/ExternalAdapters.svelte",
+      "calls": 1,
+      "ms": 659.7
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/office/OfficePhone.svelte",
+      "calls": 1,
+      "ms": 649.5
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/TooltipLayer.svelte",
+      "calls": 1,
+      "ms": 492.9
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/LogoDraw.svelte",
+      "calls": 1,
+      "ms": 433
+    },
+    {
+      "id": "\u0000vite/modulepreload-polyfill.js",
+      "calls": 1,
+      "ms": 393.5
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/workbench/BrowserPane.svelte",
+      "calls": 1,
+      "ms": 382.9
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/style.css",
+      "calls": 1,
+      "ms": 345.6
+    },
+    {
+      "id": "load:D:/Aetox/Aetox/desktop/frontend/src/lib/locales/zh.ts",
+      "calls": 1,
+      "ms": 323.9
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/mascot/Companion.svelte",
+      "calls": 1,
+      "ms": 306.7
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/Settings.svelte",
+      "calls": 1,
+      "ms": 304.6
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/stores/cockpit.svelte.ts",
+      "calls": 1,
+      "ms": 285.1
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/node_modules/svelte/src/version.js",
+      "calls": 1,
+      "ms": 276.3
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/workbench/PRPane.svelte",
+      "calls": 1,
+      "ms": 263.2
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/DropInvite.svelte",
+      "calls": 1,
+      "ms": 260.6
+    },
+    {
+      "id": "load:D:/Aetox/Aetox/desktop/frontend/src/lib/codeEngineBrand.ts",
+      "calls": 1,
+      "ms": 258.6
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/node_modules/clsx/dist/clsx.mjs",
+      "calls": 1,
+      "ms": 253.9
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/QualityChip.svelte",
+      "calls": 1,
+      "ms": 249.1
+    },
+    {
+      "id": "D:/Aetox/Aetox/desktop/frontend/src/lib/RemoteDirPicker.svelte",
+      "calls": 1,
+      "ms": 232
+    }
+  ],
+  "total_between_transforms_ms": 52122
+}

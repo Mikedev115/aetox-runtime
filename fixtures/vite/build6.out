@@ -1,0 +1,17 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"vite loaded 7.3.7 118 ms","v":0}
+{"ev":"err","id":1,"text":"\u001b[31mfailed to load config from D:\\Aetox\\Aetox\\desktop\\frontend\\vite.config.ts\u001b[39m","v":0}
+{"ev":"out","id":1,"text":"BUILD THREW: require.resolve is not a function","v":0}
+{"ev":"out","id":1,"text":"TypeError: require.resolve is not a function","v":0}
+{"ev":"out","id":1,"text":"    at downloadedBinPath (<anonymous>:1968:46)","v":0}
+{"ev":"out","id":1,"text":"    at generateBinPath (<anonymous>:1984:15)","v":0}
+{"ev":"out","id":1,"text":"    at esbuildCommandAndArgs (<anonymous>:2111:33)","v":0}
+{"ev":"out","id":1,"text":"    at ensureServiceIsRunning (<anonymous>:2268:25)","v":0}
+{"ev":"out","id":1,"text":"    at build (<anonymous>:2167:26)","v":0}
+{"ev":"out","id":1,"text":"    at bundleConfigFile (node_modules/vite/dist/node/chunks/config.js:36066:23)","v":0}
+{"ev":"out","id":1,"text":"    at bundleAndLoadConfigFile (node_modules/vite/dist/node/chunks/config.js:36053:24)","v":0}
+{"ev":"out","id":1,"text":"    at loadConfigFromFile (node_modules/vite/dist/node/chunks/config.js:36022:179)","v":0}
+{"ev":"out","id":1,"text":"    at resolveConfig (node_modules/vite/dist/node/chunks/config.js:35671:28)","v":0}
+{"ev":"out","id":1,"text":"    at resolveConfigToBuild (node_modules/vite/dist/node/chunks/config.js:33694:9)","v":0}
+{"ev":"job.result","id":1,"ms":149,"ok":true,"peak_heap_mb":10,"runtime":"aetox-rt 0.1.0","v":0}

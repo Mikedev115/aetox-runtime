@@ -1,0 +1,12 @@
+import fs from "node:fs";
+const dir = "D:/Aetox/aetox-runtime/fixtures/vite/.wtest";
+fs.rmSync(dir, {recursive: true, force: true});
+fs.mkdirSync(dir, {recursive: true});
+const seen = [];
+const w = fs.watch(dir, (ev, name) => { seen.push(ev + ":" + name); console.log("event", ev, name); });
+setTimeout(() => fs.writeFileSync(dir + "/a.txt", "1"), 60);
+setTimeout(() => fs.writeFileSync(dir + "/a.txt", "22"), 260);
+setTimeout(() => fs.mkdirSync(dir + "/sub"), 460);
+setTimeout(() => fs.writeFileSync(dir + "/sub/b.txt", "x"), 660);
+setTimeout(() => fs.unlinkSync(dir + "/a.txt"), 860);
+setTimeout(() => { w.close(); console.log("closed"); }, 1100);

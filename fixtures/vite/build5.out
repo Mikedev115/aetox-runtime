@@ -1,0 +1,14 @@
+{"ev":"ready","v":0}
+{"ev":"job.start","id":1,"v":0}
+{"ev":"out","id":1,"text":"BUILD THREW: AetoxUnsupported: url.Url is not implemented","v":0}
+{"ev":"out","id":1,"text":"Error: AetoxUnsupported: url.Url is not implemented","v":0}
+{"ev":"out","id":1,"text":"    at Object.get (<aetox:prelude>:2038:15)","v":0}
+{"ev":"out","id":1,"text":"    at node_modules/vite/dist/node/chunks/config.js:9905:18","v":0}
+{"ev":"out","id":1,"text":"    at node_modules/vite/dist/node/chunks/chunk.js:11:48","v":0}
+{"ev":"out","id":1,"text":"    at node_modules/vite/dist/node/chunks/config.js:10214:19","v":0}
+{"ev":"out","id":1,"text":"    at node_modules/vite/dist/node/chunks/chunk.js:11:48","v":0}
+{"ev":"out","id":1,"text":"    at node_modules/vite/dist/node/chunks/config.js:10456:21","v":0}
+{"ev":"out","id":1,"text":"    at node_modules/vite/dist/node/chunks/chunk.js:11:48","v":0}
+{"ev":"out","id":1,"text":"    at node_modules/vite/dist/node/chunks/config.js:25602:48","v":0}
+{"ev":"out","id":1,"text":"    at D:\\Aetox\\aetox-runtime\\fixtures\\vite\\probe-build.mjs:4:16","v":0}
+{"ev":"job.result","id":1,"ms":111,"ok":true,"peak_heap_mb":9,"runtime":"aetox-rt 0.1.0","v":0}

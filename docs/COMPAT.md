@@ -44,8 +44,15 @@ the `net` grant, EventTarget/Event/CustomEvent/AbortController.
 |---|---|---|
 | `http2`, `dgram`, SNI routing over several certificates | absent; `tls.Server.addContext` refuses by name |
 | a second isolate | `worker_threads`, `cluster` | absent; `child_process` shipped 7 Dec behind the `run` grant, and `--workers` gives parallelism between CLI host processes, not inside a job |
-| the Node-API host | native addons (`better-sqlite3`, `sharp`) | absent; `native.rs` is this runtime's own bridge |
-| Node's own C++/internals | `vm`, `inspector`, `v8`, `perf_hooks`, `trace_events`, `diagnostics_channel`, `wasi` | absent |
+| the Node-API host | native addons (`better-sqlite3`, `sharp`) | shipped 8 Dec (`rust/src/napi`, 158 symbols); rollup's own `.node` addon loads and bundles in `fixtures/napi/rollup.mjs` |
+| a second realm | `vm` | shipped 8 Dec: a real V8 context per `createContext`, `DONT_CONTEXTIFY`, `runInContext`/`runInNewContext`/`runInThisContext`, `Script`. jsdom 29 builds a window and runs `eval` on it (`fixtures/vm/jsdom.mjs`). Two edges named below |
+| Node's own C++/internals | `inspector`, `v8`, `perf_hooks`, `trace_events`, `diagnostics_channel`, `wasi` | absent |
+
+`vm`'s edges: a property added to the sandbox *after* `createContext` is not a
+live global of the realm until the next run copies it in (Node contextifies the
+sandbox itself as a proxy), and `timeout` is the job's wall limit, not a
+per-script preemption — `run_job` can kill a job, but a 5 ms cap on a 3 s job is
+not something a single isolate can promise.
 | small JS-only modules | `punycode`, `zlib`, `timers/promises`, `util/types`, `stream/promises`, `stream/web` | absent; `assert`, `querystring`, `string_decoder`, `tty`, `readline`, `fs/promises` were added on 7 Dec |
 
 ## The smoke, measured
