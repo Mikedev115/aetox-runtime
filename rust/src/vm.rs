@@ -108,7 +108,7 @@ pub fn create_raw<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<(v8::Local<'s,
         c.set(v + 1);
         v
     });
-    let mut cs = v8::ContextScope::new(scope, ctx);
+    let cs = v8::ContextScope::new(scope, ctx);
     let global = ctx.global(&cs);
     CONTEXTS.with(|m| {
         m.borrow_mut().insert(

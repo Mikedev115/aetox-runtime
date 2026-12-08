@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RUN-01 — every finish line, one command.
 #
-#   bash verify/check.sh              build first, then F1–F18
+#   bash verify/check.sh              build first, then F1–F23
 #   bash verify/check.sh --skip-build use the binaries already on disk
 #
 # One line per F-line: `PASS F4 <what it saw>` or `FAIL F4 <what it saw>`.
@@ -90,7 +90,7 @@ if [ -z "$BUILD_WHY" ] && [ ! -x "$AETOX" ]; then
   BUILD_WHY="bin/aetox-rt is not executable (pass --skip-build only when it exists)"
 fi
 if [ -n "$BUILD_WHY" ]; then
-  for n in F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13 F14 F15 F16 F17 F18; do
+  for n in F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13 F14 F15 F16 F17 F18 F19 F20 F21 F22 F23; do
     record "$n" FAIL "not runnable: $BUILD_WHY"
   done
   summary
@@ -401,9 +401,34 @@ f15_one() { # $1=file $2=the API its message must name $3=the code a UI branches
     f15_seen="$f15_seen $1($2 $3, node ok)"
   fi
 }
-f15_one worker.mjs "node:worker_threads" "unimplemented:node:worker_threads"
-f15_one require-worker.cjs "node:worker_threads" "unimplemented:node:worker_threads"
+# Two files here used to assert the opposite of what is now true: they required
+# `node:worker_threads` to refuse by name because a second isolate did not
+# exist. The worker lane gave it one, so these files now have to do what their
+# node run does -- print `worker_threads: online` and exit 0 -- or the "run with
+# node" alternative they exist to prove is a slogan. The assertion moved from
+# "names what is missing" to "works as node does"; it was not deleted.
+f15_works() { # $1=file $2=the line both runtimes must print
+  local out rc nrc
+  out=$TMP/f15-"$1".out
+  timeout 120 "$AETOX" run "fixtures/namedapi/$1" >"$out" 2>&1
+  rc=$?
+  timeout 60 "$NODE" "fixtures/namedapi/$1" >"$TMP/f15-$1.node.out" 2>&1
+  nrc=$?
+  if [ "$rc" -ne 0 ]; then
+    f15_bad="$f15_bad $1(aetox exit $rc)"
+  elif [ "$nrc" -ne 0 ]; then
+    f15_bad="$f15_bad $1(node exit $nrc)"
+  elif ! python3 "$ROOT/verify/extract_text.py" "$out" | grep -qxF "$2"; then
+    f15_bad="$f15_bad $1(aetox does not print '$2')"
+  elif ! grep -qxF "$2" "$TMP/f15-$1.node.out"; then
+    f15_bad="$f15_bad $1(node does not print '$2')"
+  else
+    f15_seen="$f15_seen $1($2, node ok)"
+  fi
+}
 f15_one missing-export.mjs "openAsBlob" "unimplemented:export:node:fs#openAsBlob"
+f15_works worker.mjs "worker_threads: online"
+f15_works require-worker.cjs "worker_threads: online"
 if [ -z "$f15_bad" ]; then
   record F15 PASS "named API + Node alternative:$f15_seen"
 else
@@ -578,6 +603,158 @@ if [ -z "$f22_bad" ]; then
   record F22 PASS "$f22_seen lines identical to node across events/stream/util/os/async_hooks/module (ESM and CJS)"
 else
   record F22 FAIL "$f22_bad"
+fi
+
+# ---- F23: the four subsystems, each measured against node ------------------
+# worker_threads, http2, the inspector and the crypto surface arrived on four
+# branches, and each was proved on its own. This line is the merged tree: every
+# fixture below runs on node and on the runtime, and the lines they print must
+# match -- so a subsystem that survived on its branch and lost something in the
+# merge is the file that stops matching. extract_text.py is the only reader of
+# the host's JSON, as in F22.
+#
+# The worker comparison is the one fixtures/worker_threads/compare.ps1 makes on
+# Windows; this line makes the same comparison in the shell the gate runs in, so
+# the gate needs no PowerShell. `cluster` is deliberately not in the set: its
+# compared line ("at least two") counts how many of four workers answered 20
+# requests, and node's own accept distribution gave 1 of 4 on two runs of five
+# on this machine -- a red line there would report node's scheduler, not a
+# regression. Its stable lines (online 4, listening 4, answered 20, exited 4)
+# are checked by hand with --allow-net=127.0.0.1.
+f23_bad=""
+f23_seen=""
+f23_lines=0
+
+f23_pair() { # $1=fixture $2=tag $3...=runtime grants before the fixture
+  local fixture=$1 tag=$2
+  shift 2
+  timeout 180 "$NODE" "$fixture" >"$TMP/f23-node-$tag.txt" 2>&1 ||
+    f23_bad="$f23_bad node:$tag"
+  timeout 180 "$AETOX" run "$@" "$fixture" >"$TMP/f23-rt-$tag.jsonl" 2>&1 ||
+    f23_bad="$f23_bad aetox:$tag"
+  python3 "$ROOT/verify/extract_text.py" "$TMP/f23-rt-$tag.jsonl" >"$TMP/f23-rt-$tag.txt"
+  if cmp -s "$TMP/f23-node-$tag.txt" "$TMP/f23-rt-$tag.txt"; then
+    f23_lines=$((f23_lines + $(wc -l <"$TMP/f23-rt-$tag.txt")))
+  else
+    f23_bad="$f23_bad differs:$tag"
+  fi
+}
+
+for f23_w in basic eight terminate error; do
+  f23_pair "fixtures/worker_threads/$f23_w.mjs" "worker-$f23_w"
+done
+for f23_c in basic asym exports keyobject keypair-async surface webcrypto x509; do
+  f23_pair "fixtures/crypto/$f23_c.mjs" "crypto-$f23_c"
+done
+
+# http2, both directions: a node client against the runtime's server, then the
+# runtime's client against node's server. The three requests are the same in
+# both, so each side's own answers are what get compared. The server's
+# `LISTENING <port>` banner is not an answer and is dropped.
+f23_h2() { # $1=aetox|node $2=server file $3=client file $4=tag
+  local who=$1 srv=$2 cli=$3 tag=$4 pid port=""
+  if [ "$who" = aetox ]; then
+    "$AETOX" run --allow-net=127.0.0.1 --allow-fs=. "$srv" >"$TMP/f23-h2srv-$tag.jsonl" 2>&1 &
+  else
+    "$NODE" "$srv" >"$TMP/f23-h2srv-$tag.txt" 2>&1 &
+  fi
+  pid=$!
+  for _ in $(seq 1 150); do
+    if [ "$who" = aetox ]; then
+      python3 "$ROOT/verify/extract_text.py" "$TMP/f23-h2srv-$tag.jsonl" >"$TMP/f23-h2srv-$tag.txt" 2>/dev/null
+    fi
+    port=$(grep -oE '^LISTENING [0-9]+' "$TMP/f23-h2srv-$tag.txt" 2>/dev/null | head -1 | cut -d' ' -f2)
+    [ -n "$port" ] && break
+    sleep 0.2
+  done
+  if [ -z "$port" ]; then
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    f23_bad="$f23_bad http2:$tag(no LISTENING)"
+    return
+  fi
+  if [ "$who" = aetox ]; then
+    timeout 120 "$NODE" "$cli" "$port" >"$TMP/f23-h2cli-$tag.txt" 2>&1 ||
+      f23_bad="$f23_bad http2:$tag(client)"
+  else
+    timeout 120 "$AETOX" run --allow-net=127.0.0.1 "$cli" "$port" >"$TMP/f23-h2cli-$tag.jsonl" 2>&1 ||
+      f23_bad="$f23_bad http2:$tag(client)"
+    python3 "$ROOT/verify/extract_text.py" "$TMP/f23-h2cli-$tag.jsonl" >"$TMP/f23-h2cli-$tag.txt"
+  fi
+  kill "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  grep -v '^LISTENING ' "$TMP/f23-h2srv-$tag.txt" >"$TMP/f23-h2srv-$tag.ans" 2>/dev/null
+  grep -v '^LISTENING ' "$TMP/f23-h2cli-$tag.txt" >"$TMP/f23-h2cli-$tag.ans" 2>/dev/null
+  if [ -s "$TMP/f23-h2cli-$tag.ans" ] && cmp -s "$TMP/f23-h2srv-$tag.ans" "$TMP/f23-h2cli-$tag.ans"; then
+    f23_lines=$((f23_lines + $(wc -l <"$TMP/f23-h2cli-$tag.ans")))
+  else
+    f23_bad="$f23_bad http2:$tag(differs)"
+  fi
+}
+f23_h2 aetox fixtures/http2/server.mjs fixtures/http2/client.mjs aetox-server
+f23_h2 node fixtures/http2/node-server.mjs fixtures/http2/aetox-client.mjs node-server
+
+# ALPN: the handshake itself, four offers and the answer to each. A server that
+# answers h2 to a client offering http/1.1 first passes a request test and still
+# negotiates wrong, so the negotiation is asked directly.
+"$AETOX" run --allow-net=127.0.0.1 --allow-fs=. fixtures/http2/server.mjs >"$TMP/f23-alpn-srv.jsonl" 2>&1 &
+f23_alpn_pid=$!
+f23_port=""
+for _ in $(seq 1 150); do
+  python3 "$ROOT/verify/extract_text.py" "$TMP/f23-alpn-srv.jsonl" >"$TMP/f23-alpn-srv.txt" 2>/dev/null
+  f23_port=$(grep -oE '^LISTENING [0-9]+' "$TMP/f23-alpn-srv.txt" 2>/dev/null | head -1 | cut -d' ' -f2)
+  [ -n "$f23_port" ] && break
+  sleep 0.2
+done
+if [ -z "$f23_port" ]; then
+  f23_bad="$f23_bad alpn(no LISTENING)"
+else
+  timeout 120 "$NODE" fixtures/http2/alpn-probe.mjs "$f23_port" >"$TMP/f23-alpn.txt" 2>&1 ||
+    f23_bad="$f23_bad alpn(probe)"
+  f23_alpn_ok=0
+  for f23_offer in "offered h2 -> h2" "offered h2,http/1.1 -> h2" \
+    "offered http/1.1,h2 -> h2" "offered http/1.1 -> http/1.1"; do
+    grep -qxF "$f23_offer" "$TMP/f23-alpn.txt" && f23_alpn_ok=$((f23_alpn_ok + 1))
+  done
+  if [ "$f23_alpn_ok" -eq 4 ]; then
+    f23_seen="$f23_seen http2:alpn"
+  else
+    f23_bad="$f23_bad alpn($f23_alpn_ok/4)"
+  fi
+fi
+kill "$f23_alpn_pid" 2>/dev/null
+wait "$f23_alpn_pid" 2>/dev/null
+
+# The roundtrip fixture is the runtime against itself -- server and client in one
+# file -- so it is a self-check rather than a comparison: twelve named checks.
+timeout 180 "$AETOX" run --allow-net=127.0.0.1 --allow-fs=. fixtures/http2/roundtrip.mjs \
+  >"$TMP/f23-h2rt.jsonl" 2>&1 || f23_bad="$f23_bad http2:roundtrip(exit)"
+python3 "$ROOT/verify/extract_text.py" "$TMP/f23-h2rt.jsonl" >"$TMP/f23-h2rt.txt"
+f23_rt_ok=$(grep -c '^ok ' "$TMP/f23-h2rt.txt")
+if [ "$f23_rt_ok" -eq 12 ]; then
+  f23_seen="$f23_seen http2:roundtrip"
+else
+  f23_bad="$f23_bad http2:roundtrip($f23_rt_ok/12)"
+fi
+
+# The inspector: node drives a real CDP client over the WebSocket server and
+# counts what it proved; eight of eight is the line. The client spawns
+# bin/aetox-rt.exe -- the path that fixture names -- so this line needs that
+# build on disk (verify/build-windows.ps1), which is also what a person runs.
+timeout 300 "$NODE" fixtures/inspector/cdp.mjs >"$TMP/f23-cdp.txt" 2>&1
+f23_cdp_rc=$?
+f23_cdp_pass=$(grep -c '^PASS ' "$TMP/f23-cdp.txt")
+f23_cdp_fail=$(grep -c '^FAIL ' "$TMP/f23-cdp.txt")
+if [ "$f23_cdp_rc" -eq 0 ] && [ "$f23_cdp_pass" -eq 8 ] && [ "$f23_cdp_fail" -eq 0 ]; then
+  f23_seen="$f23_seen inspector:cdp-8/8"
+else
+  f23_bad="$f23_bad inspector(cdp exit $f23_cdp_rc, $f23_cdp_pass pass $f23_cdp_fail fail)"
+fi
+
+if [ -z "$f23_bad" ]; then
+  record F23 PASS "worker_threads 4, crypto 8, http2 both ways + ALPN + roundtrip, inspector 8/8:$f23_seen -- $f23_lines lines identical to node"
+else
+  record F23 FAIL "$f23_bad (logs $TMP/f23-*)"
 fi
 
 summary
