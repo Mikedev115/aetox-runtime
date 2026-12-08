@@ -2031,6 +2031,15 @@
   function randBytes(n) {
     return globalThis.__aetoxSetBuf(new Uint8Array(N.randBytes(n)));
   }
+  // Fill an existing view in place. Both `crypto.getRandomValues` and
+  // `webcrypto.getRandomValues` land here, so the two cannot drift.
+  function fillRandom(arr) {
+    var n = arr.byteLength;
+    var src = new Uint8Array(N.randBytes(n));
+    var dst = new Uint8Array(arr.buffer, arr.byteOffset, n);
+    dst.set(src);
+    return arr;
+  }
   // The object `crypto.createHash` returns. Node's contract, in full: `update`
   // chains and takes an encoding, `digest` may be called exactly once, and
   // `copy` continues from the same state without spending the original.
@@ -2129,8 +2138,14 @@
       return '-----BEGIN KEY-----\n' + k.replace(/\s+/g, '') + '\n-----END KEY-----\n';
     }
     u8 = toU8(k);
-    text = utf8Of(u8);
-    if (text.indexOf('-----BEGIN') >= 0) return text;
+    // A DER buffer is not text: decoding it as UTF-8 would either throw or
+    // produce nonsense, so a failed decode simply means "this is DER".
+    try {
+      text = utf8Of(u8);
+    } catch (e) {
+      text = null;
+    }
+    if (text && text.indexOf('-----BEGIN') >= 0) return text;
     // A DER buffer: the host reads the label only to find the base64 body, and
     // the DER itself is what says which kind of key it is.
     var b = globalThis.__aetoxB64.encode(u8);
@@ -2216,6 +2231,24 @@
   // A key, as `createPublicKey`, `createPrivateKey` and the key-pair
   // generators hand it out. Everything the export forms need is read once,
   // when the object is made, so `export` is a string lookup.
+  // The two error shapes Node's argument checking raises. A package branches
+  // on `err.code`, and `ERR_INVALID_ARG_TYPE` is a `TypeError` there, not an
+  // `Error`, so `instanceof TypeError` has to answer the same way.
+  function argTypeErr(msg) {
+    var e = new TypeError(msg);
+    e.code = 'ERR_INVALID_ARG_TYPE';
+    return e;
+  }
+  function argValueErr(msg) {
+    var e = new TypeError(msg);
+    e.code = 'ERR_INVALID_ARG_VALUE';
+    return e;
+  }
+  // What Node calls the class of a key in an error message.
+  function keyClassName(k) {
+    return (k.type === 'secret' ? 'Secret' : k.type === 'private' ? 'Private' : 'Public') + 'KeyObject';
+  }
+
   function KeyObject(o) {
     this.type = o.type;
     this._info = o.info || null;
@@ -2227,69 +2260,144 @@
     } else {
       this.symmetricKeySize = undefined;
       this.asymmetricKeyType = o.info.asymmetricKeyType;
+      // Node carries the exponent as a BigInt: a package that compares it
+      // against `65537n` gets false from a Number, so this is `BigInt`.
       this.asymmetricKeyDetails =
         o.info.asymmetricKeyType === 'rsa'
-          ? { modulusLength: o.info.bits, publicExponent: 65537 }
+          ? { modulusLength: o.info.bits, publicExponent: BigInt(65537) }
           : { namedCurve: o.info.namedCurve };
     }
   }
   Object.defineProperty(KeyObject.prototype, '__aetoxKey', { value: true });
+  // `Object.prototype.toString` is what Node answers with, so `Symbol.toStringTag`
+  // is what makes `String(key)` and `key.toString()` both `[object KeyObject]`.
+  Object.defineProperty(KeyObject.prototype, Symbol.toStringTag, { value: 'KeyObject' });
+
+  /// The DER of the half of the key this object stands for.
+  function keyDer(k) {
+    if (k.type === 'secret') return k._secret;
+    return toU8(pemDer(k.type === 'private' ? k._info.private : k._info.public));
+  }
+
   KeyObject.prototype.export = function (opts) {
-    var o = typeof opts === 'string' ? { format: opts } : opts || {};
-    var format = String(o.format || 'pem').toLowerCase();
+    // A secret key exports with no options at all; an asymmetric one needs to
+    // be told which form, and Node's answer to being told nothing is a throw.
+    if (opts === undefined) {
+      if (this.type !== 'secret') {
+        throw argTypeErr('The "options" argument must be of type object. Received undefined');
+      }
+      opts = {};
+    }
+    if (opts === null || typeof opts !== 'object') {
+      throw argTypeErr('The "options" argument must be of type object. Received ' + (opts === null ? 'null' : typeof opts));
+    }
     if (this.type === 'secret') {
-      if (format === 'der' || format === 'buffer') return mkBuf(this._secret.slice());
-      throw cryptErr('ERR_CRYPTO_INVALID_KEYTYPE', 'a secret key has no ' + format + ' form');
+      var sf = String(opts.format || 'buffer').toLowerCase();
+      if (sf === 'buffer' || sf === 'der') return mkBuf(this._secret.slice());
+      if (sf === 'jwk') return { kty: 'oct', k: mkBuf(this._secret.slice()).toString('base64url') };
+      throw argValueErr("The property 'options.format' must be one of: undefined, 'buffer', 'jwk'. Received '" + sf + "'");
     }
     var info = this._info;
-    var type = o.type || (this.type === 'private' ? 'pkcs8' : 'spki');
-    var pem;
-    if (this.type === 'private') {
-      if (type === 'pkcs8') pem = info.private;
-      else if (type === 'pkcs1') pem = info.privatePkcs1;
-      else throw cryptErr('ERR_CRYPTO_INVALID_KEYTYPE', type + ' is not an export form this runtime has for a private key');
-    } else if (type === 'spki') pem = info.public;
-    else if (type === 'pkcs1') pem = info.publicPkcs1;
-    else throw cryptErr('ERR_CRYPTO_INVALID_KEYTYPE', type + ' is not an export form this runtime has for a public key');
+    var isPrivate = this.type === 'private';
+    var format = String(opts.format || 'pem').toLowerCase();
+    var type = String(opts.type || (isPrivate ? 'pkcs8' : 'spki')).toLowerCase();
+    if ((isPrivate ? ['pkcs8', 'pkcs1'] : ['spki', 'pkcs1']).indexOf(type) < 0) {
+      throw argValueErr("The property 'options.type' is invalid. Received '" + type + "'");
+    }
+    if (type === 'pkcs1' && info.asymmetricKeyType !== 'rsa') {
+      throw cryptErr('ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS', 'The selected key encoding pkcs1 can only be used for RSA keys.');
+    }
+    var pem = isPrivate
+      ? type === 'pkcs8'
+        ? info.private
+        : info.privatePkcs1
+      : type === 'spki'
+        ? info.public
+        : info.publicPkcs1;
     if (!pem) throw cryptErr('ERR_CRYPTO_INVALID_KEYTYPE', 'this key has no ' + type + ' form');
     if (format === 'pem') return pem;
-    if (format === 'der' || format === 'buffer') return mkBuf(pemDer(pem));
-    throw cryptErr('ERR_INVALID_ARG_VALUE', 'Unknown format: ' + format);
+    if (format === 'der') return mkBuf(pemDer(pem));
+    if (format === 'jwk') {
+      throw new Error('AetoxUnsupported: crypto.KeyObject.export({ format: "jwk" }) is not implemented');
+    }
+    throw argValueErr("The property 'options.format' must be one of: 'pem', 'der'. Received '" + format + "'");
   };
   KeyObject.prototype.equals = function (other) {
-    if (!other || !other.__aetoxKey || other.type !== this.type) return false;
-    if (this.type === 'secret') return equalBytes(this._secret, other._secret);
-    var a = toU8(this.export({ format: 'der' }));
-    var b = toU8(other.export({ format: 'der' }));
-    return equalBytes(a, b);
-  };
-  KeyObject.prototype.toString = function () {
-    return '[KeyObject ' + this.type + ']';
+    if (!other || other.__aetoxKey !== true || other.type !== this.type) return false;
+    return equalBytes(keyDer(this), keyDer(other));
   };
 
-  function createPrivateKey(k) {
+  /// The PEM or DER a `create*Key` was handed, out of either the key itself or
+  /// Node's `{ key, format, type }` options object.
+  function keyArg(k) {
+    if (k !== null && typeof k === 'object' && k.__aetoxKey !== true && k.key !== undefined) return k.key;
+    return k;
+  }
+  function requireKeyMaterial(k) {
+    if (k === undefined) {
+      throw argTypeErr(
+        'The "key" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, or CryptoKey. Received undefined'
+      );
+    }
+    if (typeof k !== 'string' && typeof k !== 'object') {
+      throw argTypeErr(
+        'The "key" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, or CryptoKey. Received type ' +
+          typeof k +
+          ' (' +
+          String(k) +
+          ')'
+      );
+    }
+    if (k.__aetoxKey === true) {
+      throw argTypeErr(
+        'The "key" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received an instance of ' +
+          keyClassName(k)
+      );
+    }
+  }
+
+  function createPrivateKey(arg) {
+    var k = keyArg(arg);
+    requireKeyMaterial(k);
     var info = infoOf(pemOf(k));
-    if (!info) throw cryptErr('ERR_CRYPTO_INVALID_KEYTYPE', 'error:1E08010C:DECODER routines::unsupported');
-    if (!info.isPrivate) throw cryptErr('ERR_CRYPTO_INVALID_KEYTYPE', 'the key given is not a private key');
+    if (!info) throw cryptErr('ERR_OSSL_UNSUPPORTED', 'error:1E08010C:DECODER routines::unsupported');
+    // A public key is a key this decoder read and then refused, which Node
+    // reports with the OpenSSL code rather than its own argument one.
+    if (!info.isPrivate) throw cryptErr('ERR_OSSL_UNSUPPORTED', 'error:1E08010C:DECODER routines::unsupported');
     return new KeyObject({ type: 'private', info: info });
   }
-  function createPublicKey(k) {
+  function createPublicKey(arg) {
+    var k = keyArg(arg);
+    // A private key is a public key plus a secret, so Node derives the public
+    // half rather than refusing; a secret key is neither half and is refused
+    // with the code that says so rather than the argument-type one.
+    if (k && k.__aetoxKey === true) {
+      if (k.type === 'secret') {
+        var bad = new TypeError('Invalid key object type secret, expected private.');
+        bad.code = 'ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE';
+        throw bad;
+      }
+      return new KeyObject({ type: 'public', info: publicInfoOf(k._info) });
+    }
+    requireKeyMaterial(k);
     var info = infoOf(pemOf(k));
-    if (!info) throw cryptErr('ERR_CRYPTO_INVALID_KEYTYPE', 'error:1E08010C:DECODER routines::unsupported');
-    return new KeyObject({
-      type: 'public',
-      info: {
-        type: info.type,
-        isPrivate: false,
-        asymmetricKeyType: info.asymmetricKeyType,
-        namedCurve: info.namedCurve,
-        bits: info.bits,
-        private: '',
-        privatePkcs1: '',
-        public: info.public,
-        publicPkcs1: info.publicPkcs1,
-      },
-    });
+    if (!info) throw cryptErr('ERR_OSSL_UNSUPPORTED', 'error:1E08010C:DECODER routines::unsupported');
+    return new KeyObject({ type: 'public', info: publicInfoOf(info) });
+  }
+  /// The public half of a key's field set: the same numbers, the secret parts
+  /// blank, so `export` on it can only reach a public form.
+  function publicInfoOf(info) {
+    return {
+      type: info.type,
+      isPrivate: false,
+      asymmetricKeyType: info.asymmetricKeyType,
+      namedCurve: info.namedCurve,
+      bits: info.bits,
+      private: '',
+      privatePkcs1: '',
+      public: info.public,
+      publicPkcs1: info.publicPkcs1,
+    };
   }
 
   // The object `createSign`/`createVerify` return. Both take everything Node
@@ -2304,15 +2412,22 @@
     return this;
   };
   Signer.prototype.end = function () {};
+  // Node takes the key either bare or inside `{ key, dsaEncoding, padding }`;
+  // the last two pick a signature encoding this runtime has one of each for,
+  // so only the key itself is read here.
+  function signKeyArg(key) {
+    if (key !== null && typeof key === 'object' && key.__aetoxKey !== true) return key.key;
+    return key;
+  }
   Signer.prototype.sign = function (key, enc) {
     var data = concatU8(this._chunks);
-    var buf = bufOf(N.signKey(this._alg, pemOf(key), latin1(data)));
-    return enc ? buf.toString(enc) : buf;
+    var buf = bufOf(N.signKey(this._alg, pemOf(signKeyArg(key)), latin1(data)));
+    return enc && enc !== 'buffer' ? buf.toString(enc) : buf;
   };
   Signer.prototype.verify = function (key, sig, enc) {
     var data = concatU8(this._chunks);
     var s = typeof sig === 'string' ? toU8(sig, enc) : toU8(sig);
-    return !!N.verifyKey(this._alg, pemOf(key), latin1(data), latin1(s));
+    return !!N.verifyKey(this._alg, pemOf(signKeyArg(key)), latin1(data), latin1(s));
   };
 
   function encodeKey(info, priv, enc) {
@@ -2342,9 +2457,21 @@
     var o = options || {};
     var t = String(type).toLowerCase();
     if (t !== 'rsa' && t !== 'ec') {
-      throw cryptErr('ERR_CRYPTO_UNSUPPORTED_OPERATION', 'generateKeyPair: ' + type + ' is not supported');
+      throw argValueErr("The argument 'type' must be a supported key type. Received '" + type + "'");
     }
-    var param = t === 'rsa' ? String(o.modulusLength || 2048) : String(o.namedCurve || 'prime256v1');
+    var param;
+    if (t === 'rsa') {
+      param = String(o.modulusLength || 2048);
+    } else {
+      param = String(o.namedCurve || 'prime256v1');
+      // The curves this build has, named the way OpenSSL names them.
+      var norm = param.toLowerCase().replace(/[-_]/g, '');
+      if (['prime256v1', 'p256', 'secp256r1', 'secp384r1', 'p384'].indexOf(norm) < 0) {
+        var curveErr = new TypeError('Invalid EC curve name');
+        curveErr.code = 'ERR_CRYPTO_INVALID_CURVE';
+        throw curveErr;
+      }
+    }
     var info = JSON.parse(N.keygen(t, param));
     return {
       publicKey: encodeKey(info, false, o.publicKeyEncoding),
@@ -2357,6 +2484,7 @@
   function X509Certificate(pem) {
     var text = typeof pem === 'string' ? pem : utf8Of(toU8(pem));
     var o = JSON.parse(N.x509Parse(text));
+    this._text = text;
     this.subject = o.subject;
     this.issuer = o.issuer;
     this.validFrom = o.validFrom;
@@ -2366,10 +2494,106 @@
     this.fingerprint256 = o.fingerprint256;
     this.fingerprint512 = '';
     this.ca = o.ca;
-    this.keyUsage = undefined;
-    this.subjectAltName = undefined;
     this.raw = mkBuf(globalThis.__aetoxB64.decode(o.raw));
+    // The subject's key and the two extensions Node exposes are one more DER
+    // walk over the same bytes; they arrive as PEM, a list of OIDs and a line
+    // of text.
+    var extra = JSON.parse(N.x509PublicKey(text));
+    this.keyUsage = extra.keyUsage;
+    this.subjectAltName = extra.subjectAltName;
+    this._publicPem = extra.public;
+    var from = Date.parse(o.validFrom);
+    var to = Date.parse(o.validTo);
+    this.validFromDate = from === from ? new Date(from) : undefined;
+    this.validToDate = to === to ? new Date(to) : undefined;
   }
+  // `publicKey` is a getter in Node: the key object is made the first time it
+  // is read, not with the certificate.
+  Object.defineProperty(X509Certificate.prototype, 'publicKey', {
+    get: function () {
+      if (!this._publicKey) this._publicKey = createPublicKey(this._publicPem);
+      return this._publicKey;
+    },
+  });
+  X509Certificate.prototype.checkPrivateKey = function (key) {
+    return !!N.x509CheckPrivateKey(this._text, pemOf(key));
+  };
+  X509Certificate.prototype.verify = function (key) {
+    // Node checks a certificate against a *public* key and refuses a private
+    // one, so the same argument is refused here.
+    if (key && key.__aetoxKey === true && key.type === 'private') {
+      throw argValueErr("The argument 'pkey' is invalid. Received PrivateKeyObject");
+    }
+    return !!N.x509Verify(this._text, pemOf(key));
+  };
+  X509Certificate.prototype.toString = function () {
+    return this._text;
+  };
+  // Node's `toJSON` answers with the PEM itself, which is also what
+  // `JSON.stringify` of a certificate produces.
+  X509Certificate.prototype.toJSON = function () {
+    return this._text;
+  };
+
+  // `Certificate`, the pre-`X509Certificate` half of the module. Its two
+  // methods take an SPKAC — the `SEQUENCE { publicKeyAndChallenge, algorithm,
+  // signature }` a browser's `<keygen>` produced — and answer the SPKI and the
+  // challenge inside it. Both come out of one DER walk, written here because
+  // no crate in this build reads an SPKAC.
+  function derLen(u8, at) {
+    var b = u8[at];
+    if (b < 0x80) return { len: b, hdr: 1 };
+    var n = b & 0x7f;
+    var v = 0;
+    for (var i = 0; i < n; i++) v = v * 256 + u8[at + 1 + i];
+    return { len: v, hdr: 1 + n };
+  }
+  // The children of a constructed value: [{ tag, start, end }] over the body.
+  function derChildren(u8, start, end) {
+    var out = [];
+    var at = start;
+    while (at < end) {
+      var d = derLen(u8, at + 1);
+      var body = at + 1 + d.hdr;
+      var stop = body + d.len;
+      if (stop > end) break;
+      out.push({ tag: u8[at], start: at, body: body, end: stop });
+      at = stop;
+    }
+    return out;
+  }
+  function spkacBytes(spkac) {
+    if (typeof spkac === 'string') return toU8(spkac, 'base64');
+    return toU8(spkac);
+  }
+  function Certificate() {}
+  /// The two halves of an SPKAC's `publicKeyAndChallenge`, or null when the
+  /// bytes are not one — Node answers such input with an empty string rather
+  /// than an exception.
+  function spkacParts(spkac) {
+    var u8 = spkacBytes(spkac);
+    if (u8.length < 2 || u8[0] !== 0x30) return null;
+    var outer = derLen(u8, 1);
+    var top = derChildren(u8, 2, 2 + outer.len);
+    if (!top.length) return null;
+    var inner = derChildren(u8, top[0].body, top[0].end);
+    if (inner.length < 2) return null;
+    return { spki: u8.subarray(inner[0].start, inner[0].end), challenge: u8.subarray(inner[1].body, inner[1].end) };
+  }
+  Certificate.prototype.exportPublicKey = function (spkac) {
+    var parts = spkacParts(spkac);
+    if (!parts) return '';
+    return (
+      '-----BEGIN PUBLIC KEY-----\n' +
+      mkBuf(parts.spki).toString('base64').replace(/(.{64})/g, '$1\n').replace(/\n$/, '') +
+      '\n-----END PUBLIC KEY-----\n'
+    );
+  };
+  Certificate.prototype.exportChallenge = function (spkac) {
+    var parts = spkacParts(spkac);
+    if (!parts) return '';
+    return mkBuf(parts.challenge);
+  };
 
   var crypto = {
     randomUUID: function () {
@@ -2380,11 +2604,7 @@
       return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
     },
     getRandomValues: function (arr) {
-      var n = arr.byteLength;
-      var src = new Uint8Array(N.randBytes(n));
-      var dst = new Uint8Array(arr.buffer, arr.byteOffset, n);
-      dst.set(src);
-      return arr;
+      return fillRandom(arr);
     },
     randomBytes: function (n, cb) {
       var b = randBytes(n);
@@ -2431,6 +2651,28 @@
     },
     // The inventories answer what this runtime can actually do, not what Node
     // has: a caller that probes a name before using it gets the truth.
+    randomFill: function (buf, offset, size, cb) {
+      if (typeof offset === 'function') {
+        cb = offset;
+        offset = 0;
+        size = undefined;
+      } else if (typeof size === 'function') {
+        cb = size;
+        size = undefined;
+      }
+      var err = null;
+      var out = null;
+      try {
+        out = crypto.randomFillSync(buf, offset, size);
+      } catch (e) {
+        err = e;
+      }
+      queueMicrotask(function () {
+        cb(err, out);
+      });
+    },
+    // The inventories answer what this runtime can actually do, not what Node
+    // has: a caller that probes a name before using it gets the truth.
     getHashes: function () {
       return ['md5', 'sha1', 'sha256', 'sha384', 'sha512', 'sha512-256'];
     },
@@ -2440,8 +2682,116 @@
     getCurves: function () {
       return ['prime256v1', 'secp384r1'];
     },
+    // `getCipherInfo` answers with the numbers OpenSSL has for the cipher, so
+    // the `nid` a caller may then feed back in is the same one.
+    getCipherInfo: function (nameOrNid) {
+      var key = typeof nameOrNid === 'number' ? null : String(nameOrNid).toLowerCase();
+      for (var i = 0; i < CIPHER_INFO.length; i++) {
+        var c = CIPHER_INFO[i];
+        if (key !== null ? c.alias.indexOf(key) >= 0 : c.nid === nameOrNid) {
+          return {
+            mode: c.mode,
+            name: c.name,
+            nid: c.nid,
+            blockSize: c.blockSize,
+            ivLength: c.ivLength,
+            keyLength: c.keyLength,
+          };
+        }
+      }
+      return undefined;
+    },
+    // This build has no FIPS module and no engines, which is the state Node
+    // reports on an ordinary build too: `getFips` is 0, `setFips` is a no-op,
+    // and `setEngine` answers every name as one it does not have.
+    getFips: function () {
+      return 0;
+    },
+    setFips: function () {},
+    setEngine: function (id) {
+      throw cryptErr('ERR_CRYPTO_ENGINE_UNKNOWN', 'Engine "' + id + '" was not found');
+    },
+    secureHeapUsed: function () {
+      return { total: 0, used: 0, utilization: 0, min: 0 };
+    },
+    // The `constants` a package reads to name a padding or a TLS version. The
+    // numbers are OpenSSL's and the strings are this build's own cipher list,
+    // so a caller that hands one back gets the same cipher it named.
+    constants: null,
     webcrypto: null,
   };
+  // `name` is what Node reports, which for GCM is OpenSSL's `id-` spelling;
+  // `alias` is the name `createCipheriv` takes, so both are looked up.
+  // The cipher list Node's default names, written from the ciphers this build
+  // actually has rather than copied from a build that has more.
+  var DEFAULT_CIPHER_LIST =
+    'TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384';
+  var CIPHER_INFO = [
+    { name: 'aes-128-cbc', alias: ['aes-128-cbc'], mode: 'cbc', nid: 419, blockSize: 16, ivLength: 16, keyLength: 16 },
+    { name: 'aes-192-cbc', alias: ['aes-192-cbc'], mode: 'cbc', nid: 423, blockSize: 16, ivLength: 16, keyLength: 24 },
+    { name: 'aes-256-cbc', alias: ['aes-256-cbc'], mode: 'cbc', nid: 427, blockSize: 16, ivLength: 16, keyLength: 32 },
+    { name: 'id-aes128-gcm', alias: ['aes-128-gcm', 'id-aes128-gcm'], mode: 'gcm', nid: 895, blockSize: 1, ivLength: 12, keyLength: 16 },
+    { name: 'id-aes256-gcm', alias: ['aes-256-gcm', 'id-aes256-gcm'], mode: 'gcm', nid: 901, blockSize: 1, ivLength: 12, keyLength: 32 },
+  ];
+  crypto.constants = {
+    OPENSSL_VERSION_NUMBER: 810549360,
+    SSL_OP_ALL: 2147485776,
+    SSL_OP_ALLOW_NO_DHE_KEX: 1024,
+    SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION: 262144,
+    SSL_OP_CIPHER_SERVER_PREFERENCE: 4194304,
+    SSL_OP_CISCO_ANYCONNECT: 32768,
+    SSL_OP_COOKIE_EXCHANGE: 8192,
+    SSL_OP_CRYPTOPRO_TLSEXT_BUG: 2147483648,
+    SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS: 2048,
+    SSL_OP_LEGACY_SERVER_CONNECT: 4,
+    SSL_OP_NO_COMPRESSION: 131072,
+    SSL_OP_NO_ENCRYPT_THEN_MAC: 524288,
+    SSL_OP_NO_QUERY_MTU: 4096,
+    SSL_OP_NO_RENEGOTIATION: 1073741824,
+    SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION: 65536,
+    SSL_OP_NO_SSLv2: 0,
+    SSL_OP_NO_SSLv3: 33554432,
+    SSL_OP_NO_TICKET: 16384,
+    SSL_OP_NO_TLSv1: 67108864,
+    SSL_OP_NO_TLSv1_1: 268435456,
+    SSL_OP_NO_TLSv1_2: 134217728,
+    SSL_OP_NO_TLSv1_3: 536870912,
+    SSL_OP_PRIORITIZE_CHACHA: 2097152,
+    SSL_OP_TLS_ROLLBACK_BUG: 8388608,
+    ENGINE_METHOD_RSA: 1,
+    ENGINE_METHOD_DSA: 2,
+    ENGINE_METHOD_DH: 4,
+    ENGINE_METHOD_RAND: 8,
+    ENGINE_METHOD_EC: 2048,
+    ENGINE_METHOD_CIPHERS: 64,
+    ENGINE_METHOD_DIGESTS: 128,
+    ENGINE_METHOD_PKEY_METHS: 512,
+    ENGINE_METHOD_PKEY_ASN1_METHS: 1024,
+    ENGINE_METHOD_ALL: 65535,
+    ENGINE_METHOD_NONE: 0,
+    DH_CHECK_P_NOT_SAFE_PRIME: 2,
+    DH_CHECK_P_NOT_PRIME: 1,
+    DH_UNABLE_TO_CHECK_GENERATOR: 4,
+    DH_NOT_SUITABLE_GENERATOR: 8,
+    RSA_PKCS1_PADDING: 1,
+    RSA_NO_PADDING: 3,
+    RSA_PKCS1_OAEP_PADDING: 4,
+    RSA_X931_PADDING: 5,
+    RSA_PKCS1_PSS_PADDING: 6,
+    RSA_PSS_SALTLEN_DIGEST: -1,
+    RSA_PSS_SALTLEN_MAX_SIGN: -2,
+    RSA_PSS_SALTLEN_AUTO: -2,
+    defaultCoreCipherList: DEFAULT_CIPHER_LIST,
+    TLS1_VERSION: 769,
+    TLS1_1_VERSION: 770,
+    TLS1_2_VERSION: 771,
+    TLS1_3_VERSION: 772,
+    POINT_CONVERSION_COMPRESSED: 2,
+    POINT_CONVERSION_UNCOMPRESSED: 4,
+    POINT_CONVERSION_HYBRID: 6,
+    defaultCipherList: DEFAULT_CIPHER_LIST,
+  };
+
   crypto.createHmac = function (alg, key) {
     return new Hmac(alg, key);
   };
@@ -2535,10 +2885,16 @@
   crypto.generateKeyPairSync = function (type, options) {
     return keyPair(type, options);
   };
+  // Node's `generateKeyPair` is callback-only: the promise form a package
+  // uses is `util.promisify(generateKeyPair)`, which works because the
+  // callback is required here too.
   crypto.generateKeyPair = function (type, options, cb) {
     if (typeof options === 'function') {
       cb = options;
       options = undefined;
+    }
+    if (typeof cb !== 'function') {
+      throw argTypeErr('The "callback" argument must be of type function. Received ' + (cb === null ? 'null' : typeof cb));
     }
     var err = null;
     var pair = null;
@@ -2551,6 +2907,16 @@
       cb(err, pair && pair.publicKey, pair && pair.privateKey);
     });
   };
+  // `promisify(generateKeyPair)` answers with both keys in Node, not with the
+  // first callback value, so the promise a package awaits is that shape.
+  crypto.generateKeyPair[Symbol.for('nodejs.util.promisify.custom')] = function (type, options) {
+    return new Promise(function (resolve, reject) {
+      crypto.generateKeyPair(type, options, function (err, publicKey, privateKey) {
+        if (err) reject(err);
+        else resolve({ publicKey: publicKey, privateKey: privateKey });
+      });
+    });
+  };
   crypto.createPrivateKey = createPrivateKey;
   crypto.createPublicKey = createPublicKey;
   crypto.createSecretKey = function (key, enc) {
@@ -2560,24 +2926,498 @@
   };
   crypto.KeyObject = KeyObject;
   crypto.X509Certificate = X509Certificate;
-  // Every other name Node's `crypto` has. A package reads them at import time
+  crypto.Certificate = Certificate;
+  // The class behind each factory, so `instanceof crypto.Sign` and
+  // `new crypto.Hash('sha256')` both answer the way they do in Node.
+  crypto.Hash = Hash;
+  crypto.Hmac = Hmac;
+  crypto.Sign = Signer;
+  crypto.Verify = Signer;
+  // Node keeps `Cipher` and `Decipher` as keys with no value: only the
+  // iv-taking pair is a class, and a caller reading the other two gets
+  // `undefined` there too.
+  crypto.Cipher = undefined;
+  crypto.Cipheriv = Cipher;
+  crypto.Decipher = undefined;
+  crypto.Decipheriv = Cipher;
+
+  // ---- HKDF ---------------------------------------------------------------
+  // `hkdfSync` answers with an ArrayBuffer, not a Buffer: that is what Node 22
+  // returns, and `Buffer.from()` is how a caller turns it back.
+  crypto.hkdfSync = function (digest, ikm, salt, info, keylen) {
+    return N.hkdf(
+      digestName(digest),
+      latin1(toU8(ikm)),
+      salt === undefined || salt === null ? '' : latin1(toU8(salt)),
+      info === undefined || info === null ? '' : latin1(toU8(info)),
+      String(keylen)
+    );
+  };
+  crypto.hkdf = function (digest, ikm, salt, info, keylen, cb) {
+    var err = null;
+    var out = null;
+    try {
+      out = crypto.hkdfSync(digest, ikm, salt, info, keylen);
+    } catch (e) {
+      err = e;
+    }
+    queueMicrotask(function () {
+      cb(err, out);
+    });
+  };
+
+  // ---- asymmetric encryption ----------------------------------------------
+  // One host call answers all four directions; `padding` is
+  // `constants.RSA_PKCS1_PADDING` (1, the default for the two "encrypt with
+  // the private key" forms) or `RSA_PKCS1_OAEP_PADDING` (4, the default for
+  // the two that encrypt with the public key).
+  function rsaOptions(padding, defaultPadding) {
+    if (padding === null || padding === undefined) return defaultPadding;
+    if (typeof padding === 'object') return defaultPadding;
+    return Number(padding);
+  }
+  function rsaCall(op, key, data, padding, defaultPadding) {
+    var k = signKeyArg(key);
+    var opts = key !== null && typeof key === 'object' && key.__aetoxKey !== true ? key : {};
+    return bufOf(
+      N.rsaCrypt(
+        op,
+        pemOf(k),
+        latin1(toU8(data)),
+        String(rsaOptions(opts.padding === undefined ? padding : opts.padding, defaultPadding)),
+        String(opts.oaepHash || '')
+      )
+    );
+  }
+  crypto.publicEncrypt = function (key, data) {
+    return rsaCall('publicEncrypt', key, data, undefined, 4);
+  };
+  crypto.privateDecrypt = function (key, data) {
+    return rsaCall('privateDecrypt', key, data, undefined, 4);
+  };
+  crypto.privateEncrypt = function (key, data) {
+    return rsaCall('privateEncrypt', key, data, undefined, 1);
+  };
+  crypto.publicDecrypt = function (key, data) {
+    return rsaCall('publicDecrypt', key, data, undefined, 1);
+  };
+
+  // ---- symmetric key generation -------------------------------------------
+  // `generateKeySync('hmac'|'aes', { length })` is random bytes of that many
+  // bits in a secret KeyObject; nothing else about the key is derived.
+  function keyBits(type, options) {
+    if (options === null || options === undefined || typeof options !== 'object') {
+      throw argTypeErr('The "options" argument must be of type object. Received ' + (options === undefined ? 'undefined' : typeof options));
+    }
+    var t = String(type).toLowerCase();
+    if (t !== 'hmac' && t !== 'aes') {
+      throw argValueErr("The argument 'type' must be a supported key type. Received '" + type + "'");
+    }
+    var bits = options.length === undefined ? (t === 'aes' ? 256 : 256) : Number(options.length);
+    if (bits <= 0 || bits % 8 !== 0) {
+      throw argValueErr("The property 'options.length' is invalid. Received " + options.length);
+    }
+    return bits / 8;
+  }
+  crypto.generateKeySync = function (type, options) {
+    return new KeyObject({ type: 'secret', secret: new Uint8Array(N.randBytes(keyBits(type, options))) });
+  };
+  crypto.generateKey = function (type, options, cb) {
+    if (typeof options === 'function') {
+      cb = options;
+      options = undefined;
+    }
+    if (typeof cb !== 'function') {
+      throw argTypeErr('The "callback" argument must be of type function. Received ' + (cb === null ? 'null' : typeof cb));
+    }
+    var err = null;
+    var key = null;
+    try {
+      key = crypto.generateKeySync(type, options);
+    } catch (e) {
+      err = e;
+    }
+    queueMicrotask(function () {
+      cb(err, key);
+    });
+  };
+  // ---- webcrypto ----------------------------------------------------------
+  //
+  // The Web Crypto surface, over the same natives the Node surface uses. What
+  // is here is the argument shapes and the key objects; no algorithm is
+  // written twice. `subtle` covers the algorithms a package reaches for —
+  // digest, HMAC, AES-GCM/CBC, RSASSA-PKCS1-v1_5, ECDSA, HKDF and PBKDF2 —
+  // and a name outside that set rejects with a `NotSupportedError`, which is
+  // what the spec says for an algorithm an implementation does not have.
+  function abOf(u8) {
+    var v = toU8(u8);
+    return v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength);
+  }
+  function u8of(v) {
+    return toU8(v);
+  }
+  function notSupported(what) {
+    var e = new Error(what);
+    e.name = 'NotSupportedError';
+    e.code = 9;
+    return e;
+  }
+  function hashLabel(h) {
+    var n = digestName(typeof h === 'string' ? h : (h && h.name) || 'sha256');
+    var m = { sha1: 'SHA-1', sha256: 'SHA-256', sha384: 'SHA-384', sha512: 'SHA-512' };
+    return { name: m[n] || String(typeof h === 'string' ? h : h && h.name) };
+  }
+  function algOf(a) {
+    return typeof a === 'string' ? { name: a } : a || {};
+  }
+  function algName(a) {
+    return String(algOf(a).name || '').toUpperCase();
+  }
+  function aesBits(key) {
+    return key._raw.length * 8;
+  }
+  function CryptoKey(o) {
+    this.type = o.type;
+    this.extractable = !!o.extractable;
+    this.usages = o.usages ? o.usages.slice() : [];
+    this.algorithm = o.algorithm;
+    this._raw = o.raw || null;
+    this._key = o.key || null;
+  }
+  Object.defineProperty(CryptoKey.prototype, Symbol.toStringTag, { value: 'CryptoKey' });
+
+  /// A DER ECDSA signature as Web Crypto spells it: `r || s`, each padded to
+  /// the curve's coordinate length.
+  function ecdsaDerToRaw(der, size) {
+    var u8 = toU8(der);
+    if (u8[0] !== 0x30) throw new Error('bad ECDSA signature');
+    var seq = derLen(u8, 1);
+    var parts = derChildren(u8, 2, 2 + seq.len);
+    if (parts.length < 2) throw new Error('bad ECDSA signature');
+    var out = new Uint8Array(size * 2);
+    for (var i = 0; i < 2; i++) {
+      var v = u8.subarray(parts[i].body, parts[i].end);
+      while (v.length > size && v[0] === 0) v = v.subarray(1);
+      out.set(v, i * size + (size - v.length));
+    }
+    return out;
+  }
+  function ecdsaRawToDer(raw) {
+    var u8 = toU8(raw);
+    var half = u8.length / 2;
+    function intOf(v) {
+      var i = 0;
+      while (i < v.length - 1 && v[i] === 0) i++;
+      var body = v.subarray(i);
+      var pad = body[0] & 0x80 ? 1 : 0;
+      var out = new Uint8Array(2 + pad + body.length);
+      out[0] = 0x02;
+      out[1] = pad + body.length;
+      out.set(body, 2 + pad);
+      return out;
+    }
+    var r = intOf(u8.subarray(0, half));
+    var s = intOf(u8.subarray(half));
+    var out = new Uint8Array(2 + r.length + s.length);
+    out[0] = 0x30;
+    out[1] = r.length + s.length;
+    out.set(r, 2);
+    out.set(s, 2 + r.length);
+    return out;
+  }
+  function curveSize(curve) {
+    return String(curve).toUpperCase().indexOf('384') >= 0 ? 48 : 32;
+  }
+  /// The digest a signature runs under: the one the call names, else the one
+  /// the key was generated with.
+  function digestOf(alg, key) {
+    return digestName(hashLabel(alg.hash || key.algorithm.hash).name);
+  }
+
+  var subtle = {
+    digest: async function (algorithm, data) {
+      var h = new Hash(digestName(hashLabel(algorithm).name));
+      h.update(u8of(data));
+      return abOf(h.digest());
+    },
+    importKey: async function (format, keyData, algorithm, extractable, usages) {
+      var alg = algOf(algorithm);
+      var name = String(alg.name || '').toUpperCase();
+      var f = String(format).toLowerCase();
+      if (f === 'raw') {
+        var raw = new Uint8Array(u8of(keyData));
+        if (name === 'HMAC') {
+          return new CryptoKey({
+            type: 'secret',
+            extractable: extractable,
+            usages: usages,
+            raw: raw,
+            algorithm: { name: 'HMAC', length: raw.length * 8, hash: hashLabel(alg.hash) },
+          });
+        }
+        if (name === 'AES-GCM' || name === 'AES-CBC') {
+          return new CryptoKey({
+            type: 'secret',
+            extractable: extractable,
+            usages: usages,
+            raw: raw,
+            algorithm: { name: name, length: raw.length * 8 },
+          });
+        }
+        // A KDF's input key is raw bytes too; the algorithm keeps the
+        // parameters the derive call will be given later.
+        if (name === 'HKDF' || name === 'PBKDF2') {
+          return new CryptoKey({
+            type: 'secret',
+            extractable: extractable,
+            usages: usages,
+            raw: raw,
+            algorithm: { name: name },
+          });
+        }
+        throw notSupported('Unrecognized algorithm name');
+      }
+      if (f === 'spki' || f === 'pkcs8') {
+        var keyObj = f === 'spki' ? createPublicKey(mkBuf(u8of(keyData))) : createPrivateKey(mkBuf(u8of(keyData)));
+        return new CryptoKey({
+          type: f === 'spki' ? 'public' : 'private',
+          extractable: extractable,
+          usages: usages,
+          key: keyObj,
+          algorithm: { name: name, hash: hashLabel(alg.hash) },
+        });
+      }
+      if (f === 'jwk') {
+        throw new Error('AetoxUnsupported: crypto.subtle.importKey({ format: "jwk" }) is not implemented');
+      }
+      throw notSupported('Unrecognized key format');
+    },
+    exportKey: async function (format, key) {
+      var f = String(format).toLowerCase();
+      if (f === 'raw') {
+        if (!key._raw) throw new Error('key is not extractable as raw');
+        return abOf(key._raw);
+      }
+      if (f === 'spki') return abOf(key._key.export({ type: 'spki', format: 'der' }));
+      if (f === 'pkcs8') return abOf(key._key.export({ type: 'pkcs8', format: 'der' }));
+      throw new Error('AetoxUnsupported: crypto.subtle.exportKey({ format: "jwk" }) is not implemented');
+    },
+    generateKey: async function (algorithm, extractable, usages) {
+      var alg = algOf(algorithm);
+      var name = String(alg.name || '').toUpperCase();
+      if (name === 'HMAC') {
+        var hb = hashLabel(alg.hash);
+        var bits = alg.length === undefined ? 512 : Number(alg.length);
+        return new CryptoKey({
+          type: 'secret',
+          extractable: extractable,
+          usages: usages,
+          raw: new Uint8Array(N.randBytes(bits / 8)),
+          algorithm: { name: 'HMAC', length: bits, hash: hb },
+        });
+      }
+      if (name === 'AES-GCM' || name === 'AES-CBC') {
+        var abits = Number(alg.length || 256);
+        return new CryptoKey({
+          type: 'secret',
+          extractable: extractable,
+          usages: usages,
+          raw: new Uint8Array(N.randBytes(abits / 8)),
+          algorithm: { name: name, length: abits },
+        });
+      }
+      if (name === 'RSASSA-PKCS1-V1_5' || name === 'RSA-OAEP' || name === 'RSA-PSS') {
+        var pair = keyPair('rsa', { modulusLength: Number(alg.modulusLength || 2048) });
+        var label = name === 'RSASSA-PKCS1-V1_5' ? 'RSASSA-PKCS1-v1_5' : name;
+        return {
+          publicKey: new CryptoKey({
+            type: 'public',
+            extractable: extractable,
+            usages: usages.filter(function (u) {
+              return u === 'verify' || u === 'encrypt' || u === 'wrapKey';
+            }),
+            key: pair.publicKey,
+            algorithm: { name: label, modulusLength: Number(alg.modulusLength || 2048), publicExponent: new Uint8Array([1, 0, 1]), hash: hashLabel(alg.hash) },
+          }),
+          privateKey: new CryptoKey({
+            type: 'private',
+            extractable: extractable,
+            usages: usages.filter(function (u) {
+              return u === 'sign' || u === 'decrypt' || u === 'unwrapKey';
+            }),
+            key: pair.privateKey,
+            algorithm: { name: label, modulusLength: Number(alg.modulusLength || 2048), publicExponent: new Uint8Array([1, 0, 1]), hash: hashLabel(alg.hash) },
+          }),
+        };
+      }
+      if (name === 'ECDSA' || name === 'ECDH') {
+        var ecPair = keyPair('ec', { namedCurve: alg.namedCurve || 'P-256' });
+        return {
+          publicKey: new CryptoKey({
+            type: 'public',
+            extractable: extractable,
+            usages: usages.filter(function (u) {
+              return u !== 'sign' && u !== 'decrypt';
+            }),
+            key: ecPair.publicKey,
+            algorithm: { name: name, namedCurve: alg.namedCurve || 'P-256' },
+          }),
+          privateKey: new CryptoKey({
+            type: 'private',
+            extractable: extractable,
+            usages: usages.filter(function (u) {
+              return u === 'sign' || u === 'deriveBits' || u === 'deriveKey';
+            }),
+            key: ecPair.privateKey,
+            algorithm: { name: name, namedCurve: alg.namedCurve || 'P-256' },
+          }),
+        };
+      }
+      throw notSupported('Unrecognized algorithm name');
+    },
+    sign: async function (algorithm, key, data) {
+      var alg = algOf(algorithm);
+      var name = String(alg.name || key.algorithm.name || '').toUpperCase();
+      if (name === 'HMAC') {
+        var h = new Hmac(key.algorithm.hash.name, key._raw);
+        h.update(u8of(data));
+        return abOf(h.digest());
+      }
+      if (name === 'RSASSA-PKCS1-V1_5' || name === 'RSA-PSS') {
+        return abOf(N.signKey(digestOf(alg, key), pemOf(key._key), latin1(u8of(data))));
+      }
+      if (name === 'ECDSA') {
+        var der = bufOf(N.signKey(digestOf(alg, key), pemOf(key._key), latin1(u8of(data))));
+        return abOf(ecdsaDerToRaw(der, curveSize(key.algorithm.namedCurve)));
+      }
+      throw notSupported('Unrecognized algorithm name');
+    },
+    verify: async function (algorithm, key, signature, data) {
+      var alg = algOf(algorithm);
+      var name = String(alg.name || key.algorithm.name || '').toUpperCase();
+      if (name === 'HMAC') {
+        var h = new Hmac(key.algorithm.hash.name, key._raw);
+        h.update(u8of(data));
+        return equalBytes(toU8(h.digest()), u8of(signature));
+      }
+      if (name === 'RSASSA-PKCS1-V1_5' || name === 'RSA-PSS') {
+        return !!N.verifyKey(digestOf(alg, key), pemOf(key._key), latin1(u8of(data)), latin1(u8of(signature)));
+      }
+      if (name === 'ECDSA') {
+        var der = ecdsaRawToDer(u8of(signature));
+        return !!N.verifyKey(digestOf(alg, key), pemOf(key._key), latin1(u8of(data)), latin1(der));
+      }
+      throw notSupported('Unrecognized algorithm name');
+    },
+    encrypt: async function (algorithm, key, data) {
+      var alg = algOf(algorithm);
+      var name = String(alg.name || key.algorithm.name || '').toUpperCase();
+      if (name === 'AES-GCM') {
+        var c = new Cipher('aes-' + aesBits(key) + '-gcm', key._raw, u8of(alg.iv), false);
+        if (alg.additionalData) c.setAAD(u8of(alg.additionalData));
+        var ct = concatU8([u8of(c.update(u8of(data))), u8of(c['final']())]);
+        return abOf(concatU8([ct, u8of(c.getAuthTag())]));
+      }
+      if (name === 'AES-CBC') {
+        var cb = new Cipher('aes-' + aesBits(key) + '-cbc', key._raw, u8of(alg.iv), false);
+        return abOf(concatU8([u8of(cb.update(u8of(data))), u8of(cb['final']())]));
+      }
+      throw notSupported('Unrecognized algorithm name');
+    },
+    decrypt: async function (algorithm, key, data) {
+      var alg = algOf(algorithm);
+      var name = String(alg.name || key.algorithm.name || '').toUpperCase();
+      if (name === 'AES-GCM') {
+        var all = u8of(data);
+        var tagLen = (alg.tagLength === undefined ? 128 : Number(alg.tagLength)) / 8;
+        var d = new Cipher('aes-' + aesBits(key) + '-gcm', key._raw, u8of(alg.iv), true);
+        d.setAuthTag(all.subarray(all.length - tagLen));
+        if (alg.additionalData) d.setAAD(u8of(alg.additionalData));
+        return abOf(concatU8([u8of(d.update(all.subarray(0, all.length - tagLen))), u8of(d['final']())]));
+      }
+      if (name === 'AES-CBC') {
+        var db = new Cipher('aes-' + aesBits(key) + '-cbc', key._raw, u8of(alg.iv), true);
+        return abOf(concatU8([u8of(db.update(u8of(data))), u8of(db['final']())]));
+      }
+      throw notSupported('Unrecognized algorithm name');
+    },
+    deriveBits: async function (algorithm, baseKey, length) {
+      var alg = algOf(algorithm);
+      var name = String(alg.name || '').toUpperCase();
+      if (name === 'HKDF') {
+        return abOf(
+          N.hkdf(
+            digestName(hashLabel(alg.hash).name),
+            latin1(baseKey._raw),
+            alg.salt ? latin1(u8of(alg.salt)) : '',
+            alg.info ? latin1(u8of(alg.info)) : '',
+            String(Number(length) / 8)
+          )
+        );
+      }
+      if (name === 'PBKDF2') {
+        return abOf(
+          N.pbkdf2(
+            digestName(hashLabel(alg.hash).name),
+            latin1(baseKey._raw),
+            latin1(u8of(alg.salt)),
+            String(Number(alg.iterations)),
+            String(Number(length) / 8)
+          )
+        );
+      }
+      throw notSupported('Unrecognized algorithm name');
+    },
+    deriveKey: async function (algorithm, baseKey, derivedKeyType, extractable, usages) {
+      var bits = await subtle.deriveBits(algorithm, baseKey, Number(derivedKeyType.length || 256));
+      return subtle.importKey('raw', bits, derivedKeyType, extractable, usages);
+    },
+    wrapKey: async function (format, key, wrappingKey, wrapAlgorithm) {
+      var raw = await subtle.exportKey(format, key);
+      return subtle.encrypt(wrapAlgorithm, wrappingKey, raw);
+    },
+    unwrapKey: async function (format, wrappedKey, unwrappingKey, unwrapAlgorithm, unwrappedKeyAlgorithm, extractable, usages) {
+      var raw = await subtle.decrypt(unwrapAlgorithm, unwrappingKey, wrappedKey);
+      return subtle.importKey(format, raw, unwrappedKeyAlgorithm, extractable, usages);
+    },
+  };
+
+  function Crypto() {}
+  Crypto.prototype.getRandomValues = function (arr) {
+    if (arr.byteLength > 65536) {
+      var e = new Error('The ArrayBufferView\'s byte length (' + arr.byteLength + ') exceeds the number of bytes of entropy available via this API (65536)');
+      e.name = 'QuotaExceededError';
+      e.code = 22;
+      throw e;
+    }
+    return fillRandom(arr);
+  };
+  Crypto.prototype.randomUUID = function () {
+    return crypto.randomUUID();
+  };
+  Object.defineProperty(Crypto.prototype, 'subtle', {
+    get: function () {
+      return subtle;
+    },
+  });
+  Object.defineProperty(Crypto.prototype, Symbol.toStringTag, { value: 'Crypto' });
+  crypto.webcrypto = new Crypto();
+  crypto.subtle = subtle;
+  crypto.getRandomValues = function (arr) {
+    return crypto.webcrypto.getRandomValues(arr);
+  };
+
+  // The names this runtime does not have. A package reads them at import time
   // (`const { createHash } = require('node:crypto')`), and the guard below
   // would otherwise answer that access with a throw before the module even
   // finished loading. Present and named, they fail where they are used.
   [
-    'createHmac', 'createSign', 'createVerify', 'createCipheriv', 'createDecipheriv',
-    'createDiffieHellman', 'createECDH', 'createSecretKey', 'createPrivateKey',
-    'createPublicKey', 'generateKey', 'generateKeyPair', 'generateKeyPairSync',
-    'generateKeySync', 'pbkdf2', 'pbkdf2Sync', 'scrypt', 'scryptSync', 'hkdf',
-    'hkdfSync', 'sign', 'verify', 'timingSafeEqual', 'getCipherInfo',
-    'getFips', 'setFips', 'getDiffieHellman',
-    'diffieHellman', 'privateDecrypt', 'privateEncrypt', 'publicDecrypt',
-    'publicEncrypt', 'randomFill', 'webcipher', 'X509Certificate', 'Certificate',
-    'KeyObject', 'checkPrime', 'checkPrimeSync', 'hash',
+    'createDiffieHellman', 'createDiffieHellmanGroup', 'createECDH', 'DiffieHellman',
+    'DiffieHellmanGroup', 'ECDH', 'diffieHellman', 'getDiffieHellman',
+    'checkPrime', 'checkPrimeSync', 'generatePrime', 'generatePrimeSync',
   ].forEach(function (k) {
     if (crypto[k] === undefined) crypto[k] = unsupportedFn('crypto.' + k);
   });
-  crypto.webcrypto = crypto;
   G.crypto = crypto;
 
   // --------------------------------------------------------------- buffer

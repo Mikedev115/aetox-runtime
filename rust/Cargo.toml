@@ -41,6 +41,11 @@ sha2 = { version = "0.10", features = ["oid"] }
 # The RNG `rsa`'s key generation takes: `rand_core`'s trait, filled from
 # `ring`'s system random, so there is one entropy source in the process.
 rand_core = "0.6"
+# `crypto.publicEncrypt`'s default padding is RSA-OAEP *with SHA-1*, which is
+# what Node hands OpenSSL when the caller names no `oaepHash`. `sha2` has no
+# SHA-1, and `rsa`'s OAEP needs a `Digest`, so the one extra hash comes from
+# here rather than from a second hand-written SHA-1.
+sha1 = "0.10"
 # AES as a block cipher, for CBC. `ring` ships AEAD constructions only
 # (GCM, ChaCha20-Poly1305) and no mode that encrypts a block on its own.
 aes = "0.8"
