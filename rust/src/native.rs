@@ -3351,6 +3351,367 @@ fn cb_net_lookup_sync(
     rv.set(v8::String::new(scope, &out).unwrap().into());
 }
 
+// ---- http2 ---------------------------------------------------------------
+//
+// One driver thread per connection (`http2.rs` holds the frame layer). The
+// listener is the TLS listener above plus one decision: the protocol the
+// handshake agreed on picks the h2 driver, or — under `allowHTTP1` — the
+// HTTP/1.1 parser the server already has, on the same socket queue. Nothing
+// here touches protocol state: commands are queued and events are pushed.
+
+#[derive(serde::Deserialize, Default)]
+struct H2ListenOpts {
+    #[serde(default)]
+    cert: String,
+    #[serde(default)]
+    key: String,
+    #[serde(rename = "allowHTTP1", default)]
+    allow_http1: bool,
+    #[serde(default)]
+    secure: bool,
+}
+
+/// `h2Listen(host, port, optsJson)` — binds and accepts. A secure listener
+/// handshakes each connection on its own thread and then follows the ALPN
+/// answer; a cleartext one is h2 from the first byte (`h2c` prior knowledge,
+/// which is what `http2.createServer()` is).
+fn cb_h2_listen(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let st = j.net.clone();
+    let (host, port) = net_addr(scope, &a);
+    let opts: H2ListenOpts = serde_json::from_str(&js_str(scope, a.get(2))).unwrap_or_default();
+    let id = st.new_id();
+    rv.set(v8::Number::new(scope, id as f64).into());
+    let hostport = format!("{}:{}", host, port);
+    if !j.allow_host(&host) {
+        let msg = j.denied("net", &hostport);
+        st.push(id, "error", msg.into_bytes());
+        st.push(id, "close", Vec::new());
+        return;
+    }
+    let cfg = if opts.secure {
+        match crate::http2::server_config(&opts.cert, &opts.key, opts.allow_http1) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                st.push(id, "error", e.into_bytes());
+                st.push(id, "close", Vec::new());
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let listener = match std::net::TcpListener::bind((host.as_str(), port)) {
+        Ok(l) => l,
+        Err(e) => {
+            st.push(
+                id,
+                "error",
+                format!("listen {} {}: {}", e.kind(), hostport, e).into_bytes(),
+            );
+            st.push(id, "close", Vec::new());
+            return;
+        }
+    };
+    let actual = listener.local_addr().map(|x| x.port()).unwrap_or(port);
+    let _ = listener.set_nonblocking(true);
+    let entry = SockEntry::new();
+    entry.set_label(&format!(
+        "http2 listener {}:{}",
+        host,
+        actual
+    ));
+    st.register(id, entry.clone());
+    st.opened();
+    let allow_http1 = opts.allow_http1;
+    let st2 = st.clone();
+    std::thread::spawn(move || {
+        st2.push(id, "listen", actual.to_string().into_bytes());
+        loop {
+            if entry.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            match listener.accept() {
+                Ok((sock, peer)) => {
+                    let _ = sock.set_nonblocking(false);
+                    let peer_s = peer.to_string();
+                    let cfg2 = cfg.clone();
+                    let secure = cfg2.is_some();
+                    let st3 = st2.clone();
+                    std::thread::spawn(move || {
+                        let stream: Box<dyn tls::TlsIo> = match cfg2 {
+                            Some(c) => match tls::accept(sock, c) {
+                                Ok(s) => Box::new(s),
+                                Err(e) => {
+                                    // Node's name for a client that failed the
+                                    // handshake: the listener keeps accepting.
+                                    st3.push(id, "tls-error", e.into_bytes());
+                                    return;
+                                }
+                            },
+                            None => Box::new(sock),
+                        };
+                        let alpn = stream.alpn();
+                        // A client that asked for HTTP/1.1 and is allowed it is
+                        // handed to the parser that already exists, on the same
+                        // queue: 'connection' carries the socket id, exactly as
+                        // the TLS listener above reports it.
+                        if allow_http1 && alpn == "http/1.1" {
+                            let sid = st3.new_id();
+                            let se = SockEntry::new();
+                            let (stx, srx) = mpsc::channel::<SockCmd>();
+                            se.set_tx(stx);
+                            st3.register(sid, se.clone());
+                            st3.opened();
+                            st3.push(
+                                id,
+                                "connection",
+                                format!("{}|{}", sid, peer_s).into_bytes(),
+                            );
+                            st3.push(sid, "open", peer_s.clone().into_bytes());
+                            tls_pump(st3, sid, se, stream, srx);
+                            return;
+                        }
+                        let sid = st3.new_id();
+                        let he = crate::host::H2Entry::new();
+                        let (htx, hrx) = mpsc::channel::<crate::http2::H2Cmd>();
+                        he.set_tx(htx);
+                        he.set_label(&crate::http2::label(secure, &peer_s));
+                        st3.h2_register(sid, he.clone());
+                        st3.opened();
+                        st3.push(
+                            id,
+                            "h2-session",
+                            format!("{}\0{}", sid, peer_s).into_bytes(),
+                        );
+                        crate::http2::drive_server(st3, sid, he, stream, hrx, alpn);
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => st2.wait(2),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    st2.push(id, "error", format!("accept {}: {}", e.kind(), e).into_bytes());
+                    break;
+                }
+            }
+        }
+        st2.push(id, "close", Vec::new());
+        st2.forget(id);
+        st2.closed();
+    });
+}
+
+#[derive(serde::Deserialize, Default)]
+struct H2ConnectOpts {
+    #[serde(default)]
+    ca: String,
+    #[serde(rename = "rejectUnauthorized", default = "yes")]
+    reject_unauthorized: bool,
+    #[serde(rename = "servername", default)]
+    servername: String,
+    #[serde(default)]
+    secure: bool,
+}
+
+/// `h2Connect(host, port, optsJson)` — the client side of the same. 'connect'
+/// arrives once the TLS handshake and the HTTP/2 preface have both finished,
+/// which is what makes `session.on('connect')` mean what it means in Node.
+fn cb_h2_connect(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let st = j.net.clone();
+    let (host, mut port) = net_addr(scope, &a);
+    let opts: H2ConnectOpts = serde_json::from_str(&js_str(scope, a.get(2))).unwrap_or_default();
+    if port == 0 {
+        port = if opts.secure { 443 } else { 80 };
+    }
+    let id = st.new_id();
+    rv.set(v8::Number::new(scope, id as f64).into());
+    let hostport = format!("{}:{}", host, port);
+    if !j.allow_host(&host) {
+        let msg = j.denied("net", &hostport);
+        st.push(id, "h2-error", msg.into_bytes());
+        st.push(id, "h2-close", Vec::new());
+        return;
+    }
+    let server_name = if opts.servername.is_empty() {
+        host.clone()
+    } else {
+        opts.servername.clone()
+    };
+    let cfg = if opts.secure {
+        match crate::http2::client_config(&opts.ca, opts.reject_unauthorized) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                st.push(id, "h2-error", e.into_bytes());
+                st.push(id, "h2-close", Vec::new());
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let he = crate::host::H2Entry::new();
+    let (htx, hrx) = mpsc::channel::<crate::http2::H2Cmd>();
+    he.set_tx(htx);
+    he.set_label(&crate::http2::label(opts.secure, &hostport));
+    st.h2_register(id, he.clone());
+    st.opened();
+    let st2 = st.clone();
+    std::thread::spawn(move || {
+        let stream: Box<dyn tls::TlsIo> = match cfg {
+            Some(c) => match tls::connect(&host, port, &server_name, c) {
+                Ok(c) => Box::new(c.stream),
+                Err(e) => {
+                    st2.push(id, "h2-error", e.into_bytes());
+                    if !he.released.swap(true, Ordering::SeqCst) {
+                        st2.closed();
+                    }
+                    st2.h2_forget(id);
+                    st2.push(id, "h2-close", Vec::new());
+                    return;
+                }
+            },
+            None => match TcpStream::connect((host.as_str(), port)) {
+                Ok(s) => Box::new(s),
+                Err(e) => {
+                    st2.push(
+                        id,
+                        "h2-error",
+                        format!("connect {} {}: {}", e.kind(), hostport, e).into_bytes(),
+                    );
+                    if !he.released.swap(true, Ordering::SeqCst) {
+                        st2.closed();
+                    }
+                    st2.h2_forget(id);
+                    st2.push(id, "h2-close", Vec::new());
+                    return;
+                }
+            },
+        };
+        let alpn = stream.alpn();
+        if opts.secure && alpn != "h2" {
+            st2.push(
+                id,
+                "h2-error",
+                format!("Protocol error. ALPN negotiated {:?}, not h2", alpn).into_bytes(),
+            );
+            if !he.released.swap(true, Ordering::SeqCst) {
+                st2.closed();
+            }
+            st2.h2_forget(id);
+            st2.push(id, "h2-close", Vec::new());
+            return;
+        }
+        crate::http2::drive_client(st2, id, he, stream, hrx, alpn);
+    });
+}
+
+fn h2_entry(scope: &v8::PinScope, a: &v8::FunctionCallbackArguments) -> Option<(u32, Arc<crate::host::H2Entry>)> {
+    let sid = js_str(scope, a.get(0)).parse::<u32>().unwrap_or(0);
+    job().net.h2_get(sid).map(|e| (sid, e))
+}
+
+fn cb_h2_request(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    if let Some((_, e)) = h2_entry(scope, &a) {
+        e.send(crate::http2::H2Cmd::Request {
+            local: js_str(scope, a.get(1)).parse::<u32>().unwrap_or(0),
+            headers: js_str(scope, a.get(2)),
+            end_stream: a.get(3).boolean_value(scope),
+        });
+    }
+}
+
+fn cb_h2_respond(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    if let Some((_, e)) = h2_entry(scope, &a) {
+        e.send(crate::http2::H2Cmd::Respond {
+            local: js_str(scope, a.get(1)).parse::<u32>().unwrap_or(0),
+            headers: js_str(scope, a.get(2)),
+            end_stream: a.get(3).boolean_value(scope),
+        });
+    }
+}
+
+fn cb_h2_write(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    if let Some((_, e)) = h2_entry(scope, &a) {
+        e.send(crate::http2::H2Cmd::Write {
+            local: js_str(scope, a.get(1)).parse::<u32>().unwrap_or(0),
+            data: raw_bytes(scope, a.get(2)),
+        });
+    }
+}
+
+fn cb_h2_end(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    if let Some((_, e)) = h2_entry(scope, &a) {
+        e.send(crate::http2::H2Cmd::End {
+            local: js_str(scope, a.get(1)).parse::<u32>().unwrap_or(0),
+        });
+    }
+}
+
+fn cb_h2_reset(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    if let Some((_, e)) = h2_entry(scope, &a) {
+        e.send(crate::http2::H2Cmd::Reset {
+            local: js_str(scope, a.get(1)).parse::<u32>().unwrap_or(0),
+            code: js_str(scope, a.get(2)).parse::<u32>().unwrap_or(0),
+        });
+    }
+}
+
+fn cb_h2_trailers(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    if let Some((_, e)) = h2_entry(scope, &a) {
+        e.send(crate::http2::H2Cmd::Trailers {
+            local: js_str(scope, a.get(1)).parse::<u32>().unwrap_or(0),
+            headers: js_str(scope, a.get(2)),
+        });
+    }
+}
+
+/// `h2SessionClose(id)` — GOAWAY once the open streams finish. Idempotent.
+fn cb_h2_session_close(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let st = job().net.clone();
+    if let Some((_, e)) = h2_entry(scope, &a) {
+        e.stop.store(true, Ordering::SeqCst);
+        e.send(crate::http2::H2Cmd::Close);
+        st.cv.notify_all();
+    }
+}
+
 // ---- dgram ---------------------------------------------------------------
 //
 // One `UdpSocket` per dgram handle, read by one thread with a 200 ms timeout.
@@ -3991,6 +4352,15 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "dgramBroadcast", cb_dgram_broadcast);
     put!(scope, obj, "dgramTTL", cb_dgram_ttl);
     put!(scope, obj, "dgramMembership", cb_dgram_membership);
+    put!(scope, obj, "h2Listen", cb_h2_listen);
+    put!(scope, obj, "h2Connect", cb_h2_connect);
+    put!(scope, obj, "h2Request", cb_h2_request);
+    put!(scope, obj, "h2Respond", cb_h2_respond);
+    put!(scope, obj, "h2Write", cb_h2_write);
+    put!(scope, obj, "h2End", cb_h2_end);
+    put!(scope, obj, "h2Reset", cb_h2_reset);
+    put!(scope, obj, "h2Trailers", cb_h2_trailers);
+    put!(scope, obj, "h2SessionClose", cb_h2_session_close);
     crate::worker::install(scope, obj);
     let _ = global.set(scope, v8::String::new(scope, "__aetox").unwrap().into(), obj.into());
 }
@@ -4087,6 +4457,15 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_dgram_broadcast.map_fn_to() },
         v8::ExternalReference { function: cb_dgram_ttl.map_fn_to() },
         v8::ExternalReference { function: cb_dgram_membership.map_fn_to() },
+        v8::ExternalReference { function: cb_h2_listen.map_fn_to() },
+        v8::ExternalReference { function: cb_h2_connect.map_fn_to() },
+        v8::ExternalReference { function: cb_h2_request.map_fn_to() },
+        v8::ExternalReference { function: cb_h2_respond.map_fn_to() },
+        v8::ExternalReference { function: cb_h2_write.map_fn_to() },
+        v8::ExternalReference { function: cb_h2_end.map_fn_to() },
+        v8::ExternalReference { function: cb_h2_reset.map_fn_to() },
+        v8::ExternalReference { function: cb_h2_trailers.map_fn_to() },
+        v8::ExternalReference { function: cb_h2_session_close.map_fn_to() },
     ]
     .into_iter()
     .chain(crate::worker::external_references())

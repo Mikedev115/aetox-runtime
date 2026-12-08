@@ -51,6 +51,23 @@ scrypt = "0.11"
 x509-parser = "0.16"
 rustls-pemfile = "2.2.0"
 webpki-roots = "1.0.12"
+# `node:http2`: the frame layer and HPACK. SETTINGS negotiation, per-stream
+# flow control, CONTINUATION, huffman-coded header blocks, GOAWAY and
+# RST_STREAM are one protocol with one set of state machines, and this crate
+# (MIT) is that protocol — the same one hyper speaks. A hand-rolled half of it
+# would be the half that works against curl and not against node.
+h2 = "0.4"
+# The request and response types `h2` is generic over: `Request<()>` and
+# `Response<()>` carry the pseudo-header list, and `HeaderName`/`HeaderValue`
+# are the only spelling `h2` accepts. Same crate `h2` itself uses.
+http = "1"
+# `h2`'s buffers: `SendStream::send_data` takes a `Bytes` and `RecvStream::data`
+# yields one. Naming the same crate `h2` names adds no copy and no second type.
+bytes = "1"
+# `h2` is async and generic over tokio's `AsyncRead`/`AsyncWrite`. Only those
+# traits are used: the socket thread drives the connection future with its own
+# poll loop, so no tokio runtime, reactor or worker is ever started.
+tokio = { version = "1", default-features = false }
 # The module resolver. `exports`/`imports` condition matching, the `main`
 # fields, the extension order, the node_modules walk and the realpath of the
 # answer are one algorithm, and this crate (MIT) is that algorithm — the rule

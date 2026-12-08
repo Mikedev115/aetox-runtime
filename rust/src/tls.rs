@@ -118,22 +118,47 @@ pub fn default_client() -> Arc<ClientConfig> {
 }
 
 pub fn build_client(ca_pem: &str, reject_unauthorized: bool) -> Result<Arc<ClientConfig>, String> {
+    build_client_alpn(ca_pem, reject_unauthorized, &[])
+}
+
+/// The same, offering `alpn` as the protocol list. `http2.connect` offers
+/// `h2`; `fetch` and `https` offer nothing, which is what keeps them on the
+/// HTTP/1.1 path the server already answers.
+pub fn build_client_alpn(
+    ca_pem: &str,
+    reject_unauthorized: bool,
+    alpn: &[&[u8]],
+) -> Result<Arc<ClientConfig>, String> {
     let b = ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?;
-    if reject_unauthorized {
+    let mut cfg = if reject_unauthorized {
         let roots = roots_with(ca_pem)?;
-        Ok(Arc::new(b.with_root_certificates(roots).with_no_client_auth()))
+        b.with_root_certificates(roots).with_no_client_auth()
     } else {
-        Ok(Arc::new(
-            b.dangerous()
-                .with_custom_certificate_verifier(Arc::new(TrustAny))
-                .with_no_client_auth(),
-        ))
+        b.dangerous()
+            .with_custom_certificate_verifier(Arc::new(TrustAny))
+            .with_no_client_auth()
+    };
+    if !alpn.is_empty() {
+        cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     }
+    Ok(Arc::new(cfg))
 }
 
 pub fn build_server(cert_pem: &str, key_pem: &str) -> Result<Arc<ServerConfig>, String> {
+    build_server_alpn(cert_pem, key_pem, &[])
+}
+
+/// The same, advertising `alpn`. A server that answers both protocols offers
+/// `h2` first and keeps `http/1.1` behind it, which is the whole of
+/// `allowHTTP1`: the client picks, and the handshake records what it picked in
+/// `alpn_protocol()`.
+pub fn build_server_alpn(
+    cert_pem: &str,
+    key_pem: &str,
+    alpn: &[&[u8]],
+) -> Result<Arc<ServerConfig>, String> {
     let mut r = Cursor::new(cert_pem.as_bytes());
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut r)
         .collect::<Result<_, _>>()
@@ -150,12 +175,20 @@ pub fn build_server(cert_pem: &str, key_pem: &str) -> Result<Arc<ServerConfig>, 
     let key = rustls_pemfile::private_key(&mut kr)
         .map_err(|e| format!("key: {}", e))?
         .ok_or_else(|| "key: no PEM private key in the string".to_string())?;
-    let cfg = ServerConfig::builder_with_provider(provider())
+    let mut cfg = ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("cert/key: {}", e))?;
+    if !alpn.is_empty() {
+        cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        // The server's order, not the client's, decides: a client that offers
+        // both must get `h2`, which is what listing `h2` first means. rustls
+        // otherwise follows the client's preference, and a client that lists
+        // `http/1.1` first would silently never see HTTP/2.
+        cfg.ignore_client_order = true;
+    }
     Ok(Arc::new(cfg))
 }
 
@@ -168,6 +201,24 @@ impl<T: Read + Write + Send> Conn for T {}
 pub trait TlsIo: Read + Write + Send {
     fn send_close_notify(&mut self);
     fn set_read_timeout(&self, d: Duration);
+    /// The protocol the handshake agreed on: `h2`, `http/1.1`, or nothing when
+    /// the client offered no list. This is the whole of `allowHTTP1` — the
+    /// server does not decide, the client does, and this reports its answer.
+    fn alpn(&self) -> String;
+}
+
+/// So the HTTP/2 driver can be written once over `TlsIo` and handed either a
+/// TLS stream or a cleartext socket behind one boxed trait object.
+impl TlsIo for Box<dyn TlsIo> {
+    fn send_close_notify(&mut self) {
+        (**self).send_close_notify();
+    }
+    fn set_read_timeout(&self, d: Duration) {
+        (**self).set_read_timeout(d);
+    }
+    fn alpn(&self) -> String {
+        (**self).alpn()
+    }
 }
 
 macro_rules! tls_io {
@@ -179,11 +230,33 @@ macro_rules! tls_io {
             fn set_read_timeout(&self, d: Duration) {
                 let _ = self.sock.set_read_timeout(Some(d));
             }
+            fn alpn(&self) -> String {
+                self.conn
+                    .alpn_protocol()
+                    .map(|p| String::from_utf8_lossy(p).to_string())
+                    .unwrap_or_default()
+            }
         }
     };
 }
 tls_io!(rustls::StreamOwned<ClientConnection, TcpStream>);
 tls_io!(rustls::StreamOwned<ServerConnection, TcpStream>);
+
+/// A cleartext socket, so the HTTP/2 pump can be written once over `TlsIo`
+/// instead of twice. `h2c` (`http2.createServer()`, and curl's prior-knowledge
+/// form) has no records to close and no certificate to check, so the
+/// close-notify is the FIN `shutdown(Write)` sends.
+impl TlsIo for TcpStream {
+    fn send_close_notify(&mut self) {
+        let _ = self.shutdown(std::net::Shutdown::Write);
+    }
+    fn set_read_timeout(&self, d: Duration) {
+        let _ = self.set_read_timeout(Some(d));
+    }
+    fn alpn(&self) -> String {
+        String::new()
+    }
+}
 
 pub struct Client {
     pub stream: rustls::StreamOwned<ClientConnection, TcpStream>,
