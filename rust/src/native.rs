@@ -1604,7 +1604,9 @@ fn keygen_json(kind: &str, param: &str) -> Result<serde_json::Value, String> {
         }));
     }
     if kind == "ec" {
-        let (oid, _, named, _) = ec_curve(param).ok_or_else(|| format!("unsupported curve: {param}"))?;
+        // `named` is the form `ec_signer` takes; `short` is the OpenSSL name
+        // Node reports back in `asymmetricKeyDetails.namedCurve`.
+        let (oid, _, named, short) = ec_curve(param).ok_or_else(|| format!("unsupported curve: {param}"))?;
         let alg = ec_signer(named);
         let rng = ring::rand::SystemRandom::new();
         let doc = ring::signature::EcdsaKeyPair::generate_pkcs8(alg, &rng).map_err(|_| "key generation failed".to_string())?;
@@ -1617,7 +1619,7 @@ fn keygen_json(kind: &str, param: &str) -> Result<serde_json::Value, String> {
             "asymmetricKeyType": "ec",
             "isPrivate": true,
             "bits": 0,
-            "namedCurve": named,
+            "namedCurve": short,
             "private": pem_encode("PRIVATE KEY", doc.as_ref()),
             "public": pem_encode("PUBLIC KEY", &spki),
             "privatePkcs1": "",
@@ -1667,13 +1669,13 @@ fn key_info_json(der: &[u8]) -> Option<serde_json::Value> {
         let alg = ec_signer(named);
         if let Ok(kp) = ring::signature::EcdsaKeyPair::from_pkcs8(alg, der, &rng) {
             use ring::signature::KeyPair;
-            let (oid, _, canonical, _) = ec_curve(named)?;
+            let (oid, _, _, short) = ec_curve(named)?;
             let spki = ec_spki(oid, kp.public_key().as_ref());
             return Some(serde_json::json!({
                 "type": "ec",
                 "isPrivate": true,
                 "asymmetricKeyType": "ec",
-                "namedCurve": canonical,
+                "namedCurve": short,
                 "bits": 0,
                 "private": pem_encode("PRIVATE KEY", der),
                 "privatePkcs1": "",
@@ -1683,12 +1685,12 @@ fn key_info_json(der: &[u8]) -> Option<serde_json::Value> {
         }
     }
     if let (Some(point), Some(named)) = (ec_point_of_spki(der), ec_curve_of_der(der)) {
-        let (oid, _, canonical, _) = ec_curve(named)?;
+        let (oid, _, _, short) = ec_curve(named)?;
         return Some(serde_json::json!({
             "type": "ec",
             "isPrivate": false,
             "asymmetricKeyType": "ec",
-            "namedCurve": canonical,
+            "namedCurve": short,
             "bits": 0,
             "private": "",
             "privatePkcs1": "",
@@ -1947,6 +1949,428 @@ fn cb_x509(
         "subjectAltName": "",
     });
     rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+}
+
+// ---- HKDF -----------------------------------------------------------------
+
+/// The output length `Prk::expand` is asked for. `ring`'s trait carries the
+/// length only, which is all RFC 5869 needs to know.
+struct OkmLen(usize);
+
+impl ring::hkdf::KeyType for OkmLen {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+fn hkdf_algo(name: &str) -> Option<ring::hkdf::Algorithm> {
+    let n = name.to_ascii_lowercase().replace(['-', '_'], "");
+    Some(match n.as_str() {
+        "sha1" => ring::hkdf::HKDF_SHA1_FOR_LEGACY_USE_ONLY,
+        "sha256" => ring::hkdf::HKDF_SHA256,
+        "sha384" => ring::hkdf::HKDF_SHA384,
+        "sha512" => ring::hkdf::HKDF_SHA512,
+        _ => return None,
+    })
+}
+
+/// `hkdf(digest, ikm, salt, info, keylen)` → the derived bytes. Both halves of
+/// RFC 5869 are `ring`'s: extract is HMAC over the salt, expand is HMAC over
+/// the PRK, and an empty salt is the same key HMAC pads with zeros.
+fn cb_hkdf(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let digest = arg(scope, &a, 0);
+    let ikm = raw_bytes(scope, a.get(1));
+    let salt = raw_bytes(scope, a.get(2));
+    let info = raw_bytes(scope, a.get(3));
+    let keylen = num_arg(scope, &a, 4) as usize;
+    let Some(alg) = hkdf_algo(&digest) else {
+        throw_code(scope, "ERR_CRYPTO_INVALID_DIGEST", &format!("Invalid digest: {digest}"));
+        return;
+    };
+    let prk = ring::hkdf::Salt::new(alg, &salt).extract(&ikm);
+    let mut out = vec![0u8; keylen];
+    let filled = prk.expand(&[&info[..]], OkmLen(keylen)).and_then(|okm| okm.fill(&mut out));
+    match filled {
+        Ok(()) => set_ab(scope, &mut rv, out),
+        Err(_) => throw_code(scope, "ERR_CRYPTO_OPERATION_FAILED", "Deriving bits failed"),
+    }
+}
+
+// ---- RSA encryption -------------------------------------------------------
+//
+// `publicEncrypt`/`privateDecrypt` are the two directions of the same
+// operation, and `privateEncrypt`/`publicDecrypt` are the same two with the
+// roles swapped — which is how PKCS#1 v1.5 type-1 padding gets used as a
+// "signature" by callers that predate `sign`. The crate supplies the padded
+// pair; the swapped pair is the raw modular exponentiation underneath it.
+
+/// Whether `oaepHash` names a digest this runtime has. Node's default is
+/// SHA-1, so that one has to be among them.
+fn oaep_hash_ok(hash: &str) -> bool {
+    matches!(
+        hash.to_ascii_lowercase().replace(['-', '_'], "").as_str(),
+        "sha1" | "sha256" | "sha384" | "sha512"
+    )
+}
+
+fn oaep_encrypt(pk: &rsa::RsaPublicKey, hash: &str, msg: &[u8]) -> Result<Vec<u8>, String> {
+    let mut rng = SysRng;
+    let out = match hash.to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+        "sha1" => pk.encrypt(&mut rng, rsa::Oaep::new::<sha1::Sha1>(), msg),
+        "sha256" => pk.encrypt(&mut rng, rsa::Oaep::new::<sha2::Sha256>(), msg),
+        "sha384" => pk.encrypt(&mut rng, rsa::Oaep::new::<sha2::Sha384>(), msg),
+        "sha512" => pk.encrypt(&mut rng, rsa::Oaep::new::<sha2::Sha512>(), msg),
+        _ => return Err(format!("unsupported oaep hash: {hash}")),
+    };
+    out.map_err(|e| e.to_string())
+}
+
+fn oaep_decrypt(sk: &rsa::RsaPrivateKey, hash: &str, ct: &[u8]) -> Result<Vec<u8>, String> {
+    let mut rng = SysRng;
+    let out = match hash.to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+        "sha1" => sk.decrypt(rsa::Oaep::new::<sha1::Sha1>(), ct),
+        "sha256" => sk.decrypt(rsa::Oaep::new::<sha2::Sha256>(), ct),
+        "sha384" => sk.decrypt(rsa::Oaep::new::<sha2::Sha384>(), ct),
+        "sha512" => sk.decrypt(rsa::Oaep::new::<sha2::Sha512>(), ct),
+        _ => return Err(format!("unsupported oaep hash: {hash}")),
+    };
+    let _ = &mut rng;
+    out.map_err(|e| e.to_string())
+}
+
+/// PKCS#1 v1.5 type-1 block: `00 01 FF…FF 00 <message>`.
+fn pad_type1(k: usize, msg: &[u8]) -> Result<Vec<u8>, String> {
+    if msg.len() + 11 > k {
+        return Err("data too large for key size".to_string());
+    }
+    let mut em = vec![0xffu8; k];
+    em[0] = 0x00;
+    em[1] = 0x01;
+    em[k - msg.len() - 1] = 0x00;
+    em[k - msg.len()..].copy_from_slice(msg);
+    Ok(em)
+}
+
+fn unpad_type1(em: &[u8]) -> Option<Vec<u8>> {
+    if em.len() < 11 || em[0] != 0x00 || em[1] != 0x01 {
+        return None;
+    }
+    let sep = em.iter().skip(2).position(|&b| b != 0xff)? + 2;
+    if em[sep] != 0x00 {
+        return None;
+    }
+    Some(em[sep + 1..].to_vec())
+}
+
+/// The private-key half of `privateEncrypt`: type-1 padding, then `m^d mod n`.
+fn rsa_private_encrypt(k: &rsa::RsaPrivateKey, msg: &[u8]) -> Result<Vec<u8>, String> {
+    use rsa::traits::{PrivateKeyParts, PublicKeyParts};
+    let em = pad_type1(k.size(), msg)?;
+    let m = rsa::BigUint::from_bytes_be(&em);
+    let s = m.modpow(k.d(), k.n());
+    let mut out = s.to_bytes_be();
+    while out.len() < k.size() {
+        out.insert(0, 0);
+    }
+    Ok(out)
+}
+
+/// The public-key half of `publicDecrypt`: `s^e mod n`, then type-1 unpadding.
+fn rsa_public_decrypt(k: &rsa::RsaPublicKey, ct: &[u8]) -> Result<Vec<u8>, String> {
+    use rsa::traits::PublicKeyParts;
+    if ct.len() != k.size() {
+        return Err("wrong signature length".to_string());
+    }
+    let s = rsa::BigUint::from_bytes_be(ct);
+    let mut em = s.modpow(k.e(), k.n()).to_bytes_be();
+    while em.len() < k.size() {
+        em.insert(0, 0);
+    }
+    unpad_type1(&em).ok_or_else(|| "pkcs decoding error".to_string())
+}
+
+/// `rsaCrypt(op, keyPem, data, padding, oaepHash)` → the bytes. `op` is the
+/// Node function name so the error each direction raises stays its own.
+fn cb_rsa_crypt(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let op = arg(scope, &a, 0);
+    let key_text = arg(scope, &a, 1);
+    let data = raw_bytes(scope, a.get(2));
+    let padding = num_arg(scope, &a, 3);
+    let oaep_hash = arg(scope, &a, 4);
+    let Some(der) = pem_der(&key_text) else {
+        throw_code(scope, "ERR_CRYPTO_INVALID_KEYTYPE", "the key is not a PEM document");
+        return;
+    };
+    // A decryption that fails its padding check is Node's
+    // `ERR_CRYPTO_OPERATION_FAILED`, not a distinguishable parse error: the
+    // point of the padding is that the failure says nothing.
+    let fail = |scope: &mut v8::PinScope, what: &str| {
+        throw_code(scope, "ERR_CRYPTO_OPERATION_FAILED", what);
+    };
+    let hash = if oaep_hash.is_empty() { "sha1".to_string() } else { oaep_hash.clone() };
+    if padding != 1 && !oaep_hash_ok(&hash) {
+        throw_code(scope, "ERR_CRYPTO_INVALID_DIGEST", &format!("Invalid digest: {oaep_hash}"));
+        return;
+    }
+    match op.as_str() {
+        "publicEncrypt" => {
+            let Some(PubKey::Rsa(pk)) = parse_pub(&der) else {
+                fail(scope, "error:02001003:rsa routines::no public key");
+                return;
+            };
+            let out = if padding == 1 {
+                let mut rng = SysRng;
+                pk.encrypt(&mut rng, rsa::Pkcs1v15Encrypt, &data).map_err(|e| e.to_string())
+            } else {
+                oaep_encrypt(&pk, &hash, &data)
+            };
+            match out {
+                Ok(out) => set_ab(scope, &mut rv, out),
+                Err(e) => fail(scope, &e),
+            }
+        }
+        "privateDecrypt" => {
+            let Some(PrivKey::Rsa(sk)) = parse_priv(&der) else {
+                fail(scope, "error:02001003:rsa routines::no private key");
+                return;
+            };
+            let out = if padding == 1 {
+                sk.decrypt(rsa::Pkcs1v15Encrypt, &data).map_err(|e| e.to_string())
+            } else {
+                oaep_decrypt(&sk, &hash, &data)
+            };
+            match out {
+                Ok(out) => set_ab(scope, &mut rv, out),
+                Err(e) => fail(scope, &e),
+            }
+        }
+        "privateEncrypt" => {
+            let Some(PrivKey::Rsa(sk)) = parse_priv(&der) else {
+                fail(scope, "error:02001003:rsa routines::no private key");
+                return;
+            };
+            match rsa_private_encrypt(&sk, &data) {
+                Ok(out) => set_ab(scope, &mut rv, out),
+                Err(e) => fail(scope, &e),
+            }
+        }
+        _ => {
+            let Some(PubKey::Rsa(pk)) = parse_pub(&der) else {
+                fail(scope, "error:02001003:rsa routines::no public key");
+                return;
+            };
+            match rsa_public_decrypt(&pk, &data) {
+                Ok(out) => set_ab(scope, &mut rv, out),
+                Err(e) => fail(scope, &e),
+            }
+        }
+    }
+}
+
+// ---- the rest of a certificate --------------------------------------------
+//
+// `X509Certificate` reads four more things than the JSON `x509Parse` fills:
+// the subject's public key (as a `KeyObject`), the extended key usages, the
+// subject alternative names, and the two questions a caller asks a
+// certificate — does this private key belong to it, and does this key verify
+// its signature. All three are answers about DER, so they are answered here.
+
+/// One dotted OID out of the bytes of a DER `OBJECT IDENTIFIER`, its tag and
+/// length already stripped.
+fn oid_text(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<u64> = vec![(bytes[0] / 40) as u64, (bytes[0] % 40) as u64];
+    let mut acc: u64 = 0;
+    for &b in &bytes[1..] {
+        acc = (acc << 7) | (b & 0x7f) as u64;
+        if b & 0x80 == 0 {
+            parts.push(acc);
+            acc = 0;
+        }
+    }
+    parts.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(".")
+}
+
+/// The EKU OIDs a certificate lists, in the order the extension holds them.
+/// The extension's value is a DER SEQUENCE of OIDs and nothing else, so the
+/// list is read off it directly rather than rebuilt from a parsed struct.
+fn eku_oids(cert: &x509_parser::certificate::X509Certificate) -> Vec<String> {
+    const EKU: &str = "2.5.29.37";
+    let mut out: Vec<String> = Vec::new();
+    for ext in cert.extensions() {
+        if ext.oid.to_string() != EKU {
+            continue;
+        }
+        let mut i = 0usize;
+        let v = ext.value;
+        while i + 1 < v.len() {
+            if v[i] != 0x06 {
+                i += 1;
+                continue;
+            }
+            let len = v[i + 1] as usize;
+            let start = i + 2;
+            if start + len > v.len() {
+                break;
+            }
+            out.push(oid_text(&v[start..start + len]));
+            i = start + len;
+        }
+        break;
+    }
+    out
+}
+
+/// `DNS:example.com, IP Address:1.2.3.4` — Node's rendering of the SAN list.
+fn san_text(cert: &x509_parser::certificate::X509Certificate) -> String {
+    use x509_parser::extensions::{GeneralName, ParsedExtension};
+    let mut parts: Vec<String> = Vec::new();
+    for ext in cert.extensions() {
+        if let ParsedExtension::SubjectAlternativeName(san) = ext.parsed_extension() {
+            for name in &san.general_names {
+                match name {
+                    GeneralName::DNSName(d) => parts.push(format!("DNS:{d}")),
+                    GeneralName::RFC822Name(m) => parts.push(format!("email:{m}")),
+                    GeneralName::URI(u) => parts.push(format!("URI:{u}")),
+                    GeneralName::IPAddress(ip) => {
+                        let text = match ip.len() {
+                            4 => format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
+                            16 => {
+                                let mut groups: Vec<String> = Vec::new();
+                                for c in ip.chunks(2) {
+                                    groups.push(format!("{:x}", u16::from_be_bytes([c[0], c[1]])));
+                                }
+                                groups.join(":")
+                            }
+                            _ => hex_colon(ip),
+                        };
+                        parts.push(format!("IP Address:{text}"));
+                    }
+                    other => parts.push(format!("{other:?}")),
+                }
+            }
+        }
+    }
+    parts.join(", ")
+}
+
+fn cert_of(der: &[u8]) -> Option<x509_parser::certificate::X509Certificate<'_>> {
+    use x509_parser::prelude::FromDer;
+    x509_parser::certificate::X509Certificate::from_der(der).ok().map(|(_, c)| c)
+}
+
+/// `x509PublicKey(pem)` → the subject's SPKI (PEM), the EKU list and the SAN
+/// text, as one JSON object.
+fn cb_x509_public_key(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(der) = pem_der(&arg(scope, &a, 0)) else {
+        throw_code(scope, "ERR_CRYPTO_X509_INVALID", "the certificate is not a PEM document");
+        return;
+    };
+    let Some(cert) = cert_of(&der) else {
+        throw_code(scope, "ERR_CRYPTO_X509_INVALID", "the certificate could not be parsed");
+        return;
+    };
+    let spki = cert.tbs_certificate.subject_pki.raw;
+    let out = serde_json::json!({
+        "public": pem_encode("PUBLIC KEY", spki),
+        "keyUsage": eku_oids(&cert),
+        "subjectAltName": san_text(&cert),
+    });
+    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+}
+
+/// The SPKI a private key stands for, in the same DER a certificate carries.
+fn spki_of_private(der: &[u8]) -> Option<Vec<u8>> {
+    use rsa::pkcs8::EncodePublicKey;
+    match parse_priv(der)? {
+        PrivKey::Rsa(k) => k.to_public_key().to_public_key_der().ok().map(|d| d.as_bytes().to_vec()),
+        PrivKey::Ec(named, kp) => {
+            use ring::signature::KeyPair;
+            let (oid, _, _, _) = ec_curve(&named)?;
+            Some(ec_spki(oid, kp.public_key().as_ref()))
+        }
+    }
+}
+
+/// `x509CheckPrivateKey(certPem, keyPem)` → does that key belong to the
+/// certificate. Node compares the two public halves; so does this, first as
+/// the DER they encode to and then, when an encoder wrote the same key with
+/// different parameters, by the modulus or the point itself.
+fn cb_x509_check_private_key(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let ok = (|| {
+        let cert_der = pem_der(&arg(scope, &a, 0))?;
+        let cert = cert_of(&cert_der)?;
+        let key_der = pem_der(&arg(scope, &a, 1))?;
+        let theirs = spki_of_private(&key_der)?;
+        if theirs == cert.tbs_certificate.subject_pki.raw {
+            return Some(true);
+        }
+        // A second reading of "same key": the public key parsed out of both
+        // sides, compared on the numbers that define it.
+        let mine = parse_pub(&theirs);
+        let cert_pub = parse_pub(cert.tbs_certificate.subject_pki.raw);
+        Some(match (mine, cert_pub) {
+            (Some(PubKey::Rsa(x)), Some(PubKey::Rsa(y))) => {
+                use rsa::traits::PublicKeyParts;
+                x.n() == y.n() && x.e() == y.e()
+            }
+            (Some(PubKey::Ec(_, x)), Some(PubKey::Ec(_, y))) => x == y,
+            _ => false,
+        })
+    })()
+    .unwrap_or(false);
+    rv.set(v8::Boolean::new(scope, ok).into());
+}
+
+/// `x509Verify(certPem, keyPem)` → did that key sign this certificate. The
+/// signature is over the TBS DER, which the parser keeps, and the algorithm is
+/// the one the certificate names in its outer signature field.
+fn cb_x509_verify(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let ok = (|| {
+        let cert_der = pem_der(&arg(scope, &a, 0))?;
+        let cert = cert_of(&cert_der)?;
+        let key_der = pem_der(&arg(scope, &a, 1))?;
+        let pub_key = pub_from_der(&key_der)?;
+        let tbs: &[u8] = cert.tbs_certificate.as_ref();
+        let sig: &[u8] = &cert.signature_value.data;
+        let oid = cert.signature_algorithm.algorithm.to_string();
+        Some(match (oid.as_str(), pub_key) {
+            ("1.2.840.113549.1.1.11", PubKey::Rsa(k)) => rsa_verify_json(&k, "sha256", tbs, sig),
+            ("1.2.840.113549.1.1.12", PubKey::Rsa(k)) => rsa_verify_json(&k, "sha384", tbs, sig),
+            ("1.2.840.113549.1.1.13", PubKey::Rsa(k)) => rsa_verify_json(&k, "sha512", tbs, sig),
+            ("1.2.840.10045.4.3.2", PubKey::Ec(named, point)) => {
+                ring::signature::UnparsedPublicKey::new(ec_verifier(&named), &point).verify(tbs, sig).is_ok()
+            }
+            ("1.2.840.10045.4.3.3", PubKey::Ec(named, point)) => {
+                ring::signature::UnparsedPublicKey::new(ec_verifier(&named), &point).verify(tbs, sig).is_ok()
+            }
+            _ => false,
+        })
+    })()
+    .unwrap_or(false);
+    rv.set(v8::Boolean::new(scope, ok).into());
 }
 
 fn crc32_bytes(data: &[u8]) -> u32 {
@@ -4315,6 +4739,11 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "signKey", cb_sign);
     put!(scope, obj, "verifyKey", cb_verify);
     put!(scope, obj, "x509Parse", cb_x509);
+    put!(scope, obj, "x509PublicKey", cb_x509_public_key);
+    put!(scope, obj, "x509CheckPrivateKey", cb_x509_check_private_key);
+    put!(scope, obj, "x509Verify", cb_x509_verify);
+    put!(scope, obj, "hkdf", cb_hkdf);
+    put!(scope, obj, "rsaCrypt", cb_rsa_crypt);
     put!(scope, obj, "watchStart", cb_watch_start);
     put!(scope, obj, "watchStop", cb_watch_stop);
     put!(scope, obj, "watchRef", cb_watch_ref);
@@ -4420,6 +4849,11 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_sign.map_fn_to() },
         v8::ExternalReference { function: cb_verify.map_fn_to() },
         v8::ExternalReference { function: cb_x509.map_fn_to() },
+        v8::ExternalReference { function: cb_x509_public_key.map_fn_to() },
+        v8::ExternalReference { function: cb_x509_check_private_key.map_fn_to() },
+        v8::ExternalReference { function: cb_x509_verify.map_fn_to() },
+        v8::ExternalReference { function: cb_hkdf.map_fn_to() },
+        v8::ExternalReference { function: cb_rsa_crypt.map_fn_to() },
         v8::ExternalReference { function: cb_watch_start.map_fn_to() },
         v8::ExternalReference { function: cb_watch_stop.map_fn_to() },
         v8::ExternalReference { function: cb_watch_ref.map_fn_to() },
