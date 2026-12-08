@@ -209,6 +209,48 @@ impl UdpEntry {
     }
 }
 
+/// One HTTP/2 session, held by the queue the same way a socket is: the driver
+/// thread owns the connection and the TLS state, and the JS thread only posts
+/// commands into `tx` and reads events off the net queue. `stop` is what
+/// `session.close()` and job end set; the driver notices it at its next turn.
+pub struct H2Entry {
+    pub tx: Mutex<Option<mpsc::Sender<crate::http2::H2Cmd>>>,
+    pub stop: AtomicBool,
+    pub released: AtomicBool,
+    pub label: Mutex<String>,
+}
+
+impl H2Entry {
+    pub fn new() -> Arc<H2Entry> {
+        Arc::new(H2Entry {
+            tx: Mutex::new(None),
+            stop: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+            label: Mutex::new(String::new()),
+        })
+    }
+    pub fn set_label(&self, label: &str) {
+        if let Ok(mut l) = self.label.lock() {
+            *l = label.to_string();
+        }
+    }
+    pub fn label(&self) -> String {
+        self.label.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+    pub fn set_tx(&self, tx: mpsc::Sender<crate::http2::H2Cmd>) {
+        if let Ok(mut slot) = self.tx.lock() {
+            *slot = Some(tx);
+        }
+    }
+    pub fn send(&self, cmd: crate::http2::H2Cmd) {
+        if let Ok(slot) = self.tx.lock() {
+            if let Some(tx) = slot.as_ref() {
+                let _ = tx.send(cmd);
+            }
+        }
+    }
+}
+
 pub struct NetState {
     pub queue: Mutex<VecDeque<NetEvent>>,
     /// Wakes the event loop the moment an event is queued, so the 2 ms poll is
@@ -219,6 +261,7 @@ pub struct NetState {
     pub live: AtomicU64,
     pub socks: Mutex<HashMap<u32, Arc<SockEntry>>>,
     pub udp: Mutex<HashMap<u32, Arc<UdpEntry>>>,
+    pub h2: Mutex<HashMap<u32, Arc<H2Entry>>>,
     next: AtomicU32,
 }
 
@@ -230,6 +273,7 @@ impl NetState {
             live: AtomicU64::new(0),
             socks: Mutex::new(HashMap::new()),
             udp: Mutex::new(HashMap::new()),
+            h2: Mutex::new(HashMap::new()),
             next: AtomicU32::new(0),
         })
     }
@@ -284,6 +328,19 @@ impl NetState {
             m.remove(&id);
         }
     }
+    pub fn h2_register(&self, id: u32, e: Arc<H2Entry>) {
+        if let Ok(mut m) = self.h2.lock() {
+            m.insert(id, e);
+        }
+    }
+    pub fn h2_get(&self, id: u32) -> Option<Arc<H2Entry>> {
+        self.h2.lock().ok().and_then(|m| m.get(&id).cloned())
+    }
+    pub fn h2_forget(&self, id: u32) {
+        if let Ok(mut m) = self.h2.lock() {
+            m.remove(&id);
+        }
+    }
     /// Every live handle with its label, for the wait report. A bound UDP
     /// socket is a live handle like any other, so a job kept alive by one names
     /// it here instead of hanging with no explanation.
@@ -293,6 +350,9 @@ impl NetState {
             Err(_) => Vec::new(),
         };
         if let Ok(m) = self.udp.lock() {
+            out.extend(m.iter().map(|(id, e)| (*id, e.label())));
+        }
+        if let Ok(m) = self.h2.lock() {
             out.extend(m.iter().map(|(id, e)| (*id, e.label())));
         }
         out
@@ -317,6 +377,14 @@ impl NetState {
         for e in entries {
             e.stop.store(true, Ordering::SeqCst);
             e.send(SockCmd::Close);
+        }
+        let sessions: Vec<Arc<H2Entry>> = match self.h2.lock() {
+            Ok(m) => m.values().cloned().collect(),
+            Err(_) => Vec::new(),
+        };
+        for e in sessions {
+            e.stop.store(true, Ordering::SeqCst);
+            e.send(crate::http2::H2Cmd::Close);
         }
         self.cv.notify_all();
         for _ in 0..200 {
