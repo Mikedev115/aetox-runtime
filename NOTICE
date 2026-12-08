@@ -155,8 +155,15 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 --------------------------------------------------------------------------------
-Rust crates
+Ports from other projects
 --------------------------------------------------------------------------------
+
+A file that is a translated copy of another project's code carries that
+project's terms in this section, and names the source file in a comment at the
+port site. docs/PORTING.md holds the rule that decides which ports happen at
+all. No ported source is in the tree today; entries are added in the same commit
+as the port that needs them, so this list never claims code that is not here.
+
 
 The remaining Rust crates this host links (serde, serde_json and the tree
 recorded in Cargo.lock) are each under the license their own manifest names —
