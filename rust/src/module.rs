@@ -102,6 +102,9 @@ pub fn execute(
             crate::loader::RESOLVE_MISSES.load(std::sync::atomic::Ordering::Relaxed)
         );
     }
+    // `--inspect-brk` stops on the first statement of the entry module: this is
+    // the last moment before it runs, and the first line of user code.
+    crate::inspector::before_entry();
     let eval = {
         v8::tc_scope!(let tc, scope);
         match module.evaluate(tc) {
@@ -1331,6 +1334,9 @@ fn pump(
     loop {
         j.iso().perform_microtask_checkpoint();
         j.sample_heap(scope);
+        // Whatever the debugger sent since the last turn: dispatched here, on
+        // the isolate thread, with the job's own scope.
+        crate::inspector::drain(scope);
         if let NetDrain::Stop(v) = drain_net(scope, j) {
             return v;
         }

@@ -1,6 +1,7 @@
 //! aetox-rtd — the V8 host. Speaks protocol v0 on stdio.
 
 mod host;
+mod inspector;
 mod loader;
 mod module;
 mod napi;
@@ -30,7 +31,10 @@ fn main() {
     // --print-module <name> prints the source the host answers for a bare
     // specifier and exits before V8 is set up: the browser test page serves the
     // same shim the host does, and there is one copy of it in this binary.
-    let argv: Vec<String> = std::env::args().collect();
+    let mut argv: Vec<String> = std::env::args().collect();
+    // `--inspect[=host:port]` / `--inspect-brk[=host:port]` are taken out of
+    // the line here, before `run` parses its own flags, so both orders work.
+    inspector::remember(inspector::take_flags(&mut argv));
     if argv.len() == 3 && argv[1] == "--print-module" {
         let src = module::builtin_source(&argv[2]);
         if src.is_empty() {
@@ -533,6 +537,21 @@ fn run_cli(args: &[String]) -> ! {
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
+    if let Some(cfg) = inspector::configured() {
+        // The listener is up before the job exists, so a debugger that is
+        // already waiting finds the target on its first poll rather than
+        // racing the program it came to stop.
+        match inspector::start(&cfg, &entry, &cwd) {
+            Ok(url) => eprintln!("Debugger listening on {}", url),
+            Err(e) => {
+                eprintln!("aetox-rt: --inspect: {}", e);
+                std::process::exit(1);
+            }
+        }
+        if cfg.brk {
+            eprintln!("For help, see: https://nodejs.org/en/docs/inspector");
+        }
+    }
     let spec = proto::JobSpec {
         entry,
         cwd: Some(cwd),
