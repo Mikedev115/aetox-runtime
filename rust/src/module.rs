@@ -148,7 +148,7 @@ pub fn execute(
         "ms":j.ms(),"peak_heap_mb":j.peak_mb()}))
 }
 
-pub fn killed_check(j: &Job) -> Option<serde_json::Value> {
+pub(crate) fn killed_check(j: &Job) -> Option<serde_json::Value> {
     use std::sync::atomic::Ordering::SeqCst;
     if j.cancel.timed_out.load(SeqCst) {
         j.iso().cancel_terminate_execution();
@@ -756,6 +756,7 @@ pub fn builtin_source(name: &str) -> &'static str {
         "timers/promises" => "const m = globalThis.__aetoxBuiltins['timers/promises'];\nexport default m;\nexport const setTimeout = m.setTimeout;\nexport const setImmediate = m.setImmediate;\nexport const setInterval = m.setInterval;\nexport const scheduler = m.scheduler;\n",
         "console" => "const m = globalThis.__aetoxBuiltins.console;\nexport default m;\nexport const console = m.console;\nexport const Console = m.Console;\nexport const clear = m.clear;\n",
         "worker_threads" => "const m = globalThis.__aetoxBuiltins.worker_threads;\nexport default m;\nexport const isMainThread = m.isMainThread;\nexport const threadId = m.threadId;\nexport const workerData = m.workerData;\nexport const parentPort = m.parentPort;\nexport const resourceLimits = m.resourceLimits;\nexport const SHARE_ENV = m.SHARE_ENV;\nexport const Worker = m.Worker;\nexport const MessagePort = m.MessagePort;\nexport const MessageChannel = m.MessageChannel;\nexport const BroadcastChannel = m.BroadcastChannel;\nexport const receiveMessageOnPort = m.receiveMessageOnPort;\nexport const markAsUntransferable = m.markAsUntransferable;\nexport const moveMessagePortToContext = m.moveMessagePortToContext;\nexport const setEnvironmentData = m.setEnvironmentData;\nexport const getEnvironmentData = m.getEnvironmentData;\n",
+        "cluster" => "const m = globalThis.__aetoxBuiltins.cluster;\nexport default m;\nexport const isPrimary = m.isPrimary;\nexport const isMaster = m.isMaster;\nexport const isWorker = m.isWorker;\nexport const worker = m.worker;\nexport const workers = m.workers;\nexport const settings = m.settings;\nexport const fork = m.fork;\nexport const disconnect = m.disconnect;\nexport const setupPrimary = m.setupPrimary;\nexport const setupMaster = m.setupMaster;\n",
         "stream/promises" => "const m = globalThis.__aetoxBuiltins['stream/promises'];\nexport default m;\nexport const pipeline = m.pipeline;\nexport const finished = m.finished;\n",
         "diagnostics_channel" => "const m = globalThis.__aetoxBuiltins.diagnostics_channel;\nexport default m;\nexport const channel = m.channel;\nexport const Channel = m.Channel;\nexport const subscribe = m.subscribe;\nexport const unsubscribe = m.unsubscribe;\nexport const hasSubscribers = m.hasSubscribers;\nexport const tracingChannel = m.tracingChannel;\n",
         "dns" => "const m = globalThis.__aetoxBuiltins.dns;\nexport default m;\nexport const lookup = m.lookup;\nexport const lookupService = m.lookupService;\nexport const resolve = m.resolve;\nexport const resolve4 = m.resolve4;\nexport const resolve6 = m.resolve6;\nexport const resolveAny = m.resolveAny;\nexport const resolveCname = m.resolveCname;\nexport const resolveMx = m.resolveMx;\nexport const resolveNs = m.resolveNs;\nexport const resolveSrv = m.resolveSrv;\nexport const resolveTxt = m.resolveTxt;\nexport const reverse = m.reverse;\nexport const promises = m.promises;\nexport const getServers = m.getServers;\nexport const setServers = m.setServers;\nexport const Resolver = m.Resolver;\n",
@@ -1334,6 +1335,11 @@ fn pump(
         if let NetDrain::Stop(v) = drain_net(scope, j) {
             return v;
         }
+        // A worker's message, error or exit arrives from another thread; it
+        // is delivered here, in the job's own scope, like a socket's event.
+        if let crate::worker::WDrain::Stop(v) = crate::worker::drain(scope, j) {
+            return v;
+        }
         // An addon's async completion runs here, in the job's scope and on the
         // job thread — the only place a callback into V8 is allowed.
         if let Some(c) = crate::napi::async_work::drain(scope) {
@@ -1435,6 +1441,13 @@ fn pump(
             return Some(json!({"v":0,"ev":"job.error","id":id,"code":"canceled",
                 "message":"job canceled","loc":null,"ms":j.ms()}));
         }
+        // `worker.terminate()` on a worker that is asleep in this loop rather
+        // than running JS: the interrupt alone never reaches it.
+        if crate::worker::stop_requested(j) {
+            j.iso().cancel_terminate_execution();
+            return Some(json!({"v":0,"ev":"job.killed","id":id,"reason":"terminated",
+                "ms":j.ms()}));
+        }
         if j.exit_code.get().is_some() {
             return None;
         }
@@ -1472,6 +1485,9 @@ fn pump(
         // Async work an addon queued keeps the loop alive the way a socket
         // does: `napi_queue_async_work` is an open handle in Node's terms.
         let napi_busy = crate::napi::async_work::live() > 0;
+        // An open worker is an open handle in Node's terms: no timer left is
+        // not the end of the job while one is running.
+        let worker_busy = crate::worker::live(j) > 0;
         let (deadline, tid, _repeat, interval) = match next {
             Some(t) => t,
             None => {
@@ -1481,6 +1497,10 @@ fn pump(
                 }
                 if net_busy {
                     j.net.wait(2);
+                    continue;
+                }
+                if worker_busy {
+                    crate::worker::wait(2);
                     continue;
                 }
                 return None;
@@ -1504,6 +1524,12 @@ fn pump(
                     // timer fired; 2 ms, woken early by the queue's condvar, is
                     // the waker. No busy spin: this call blocks.
                     j.net.wait(2);
+                    continue;
+                }
+                if worker_busy && wait > 2.0 {
+                    // A worker can answer long before this timer is due; its
+                    // queue's condvar is the waker.
+                    crate::worker::wait(2);
                     continue;
                 }
                 if wait > 1.0 {

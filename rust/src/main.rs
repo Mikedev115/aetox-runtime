@@ -12,6 +12,7 @@ mod snapshot;
 mod strip;
 mod tls;
 mod vm;
+mod worker;
 
 use host::{Cancel, Ev};
 use proto::InMsg;
