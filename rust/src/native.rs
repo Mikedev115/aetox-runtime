@@ -7,8 +7,9 @@ use crate::host::{
 use crate::tls;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 fn arg(scope: &v8::PinScope, a: &v8::FunctionCallbackArguments, i: i32) -> String {
     js_str(scope, a.get(i))
@@ -3200,26 +3201,52 @@ fn cb_net_listen(
         st.push(id, "close", Vec::new());
         return;
     }
-    let listener = match std::net::TcpListener::bind((host.as_str(), port)) {
-        Ok(l) => l,
-        Err(e) => {
-            st.push(
-                id,
-                "error",
-                format!("listen {} {}: {}", e.kind(), hostport, e).into_bytes(),
-            );
-            st.push(id, "close", Vec::new());
-            return;
-        }
-    };
-    let actual = listener.local_addr().map(|x| x.port()).unwrap_or(port);
     // A non-blocking listener plus a 2 ms wait is what lets `netClose` stop an
     // accept loop without a dummy connection: there is no portable way to
     // interrupt a blocking accept from another thread in std.
-    let _ = listener.set_nonblocking(true);
+    let (listener, actual) = if j.shared_ports.get() {
+        // `cluster`: every worker binds the same port, and the process keeps
+        // one listening socket for it. The OS hands each connection to
+        // whichever worker is accepting, which is what sharing a port means —
+        // and it is why the second bind does not have to fail.
+        let Some(l) = shared_listener(&host, port) else {
+            st.push(
+                id,
+                "error",
+                format!(
+                    "listen EADDRINUSE {}: the shared listener could not be bound",
+                    hostport
+                )
+                .into_bytes(),
+            );
+            st.push(id, "close", Vec::new());
+            return;
+        };
+        let actual = l.local_addr().map(|x| x.port()).unwrap_or(port);
+        (l, actual)
+    } else {
+        let l = match std::net::TcpListener::bind((host.as_str(), port)) {
+            Ok(l) => l,
+            Err(e) => {
+                st.push(
+                    id,
+                    "error",
+                    format!("listen {} {}: {}", e.kind(), hostport, e).into_bytes(),
+                );
+                st.push(id, "close", Vec::new());
+                return;
+            }
+        };
+        let actual = l.local_addr().map(|x| x.port()).unwrap_or(port);
+        let _ = l.set_nonblocking(true);
+        (Arc::new(l), actual)
+    };
     let entry = SockEntry::new();
     st.register(id, entry.clone());
     st.opened();
+    // A shared port is one socket with one accept queue, so without a pause
+    // the worker that just woke takes every connection waiting in it.
+    let shared = j.shared_ports.get();
     let st2 = st.clone();
     std::thread::spawn(move || {
         st2.push(id, "listen", actual.to_string().into_bytes());
@@ -3229,6 +3256,9 @@ fn cb_net_listen(
             }
             match listener.accept() {
                 Ok((sock, peer)) => {
+                    if shared {
+                        st2.wait(1);
+                    }
                     let _ = sock.set_nonblocking(false);
                     let peer_s = peer.to_string();
                     let sid = st2.new_id();
@@ -3271,6 +3301,23 @@ fn cb_net_listen(
         st2.forget(id);
         st2.closed();
     });
+}
+
+/// The one listening socket a port has in this process, for `cluster`: a
+/// worker's `listen()` joins it instead of binding a second time.
+fn shared_listener(host: &str, port: u16) -> Option<Arc<std::net::TcpListener>> {
+    static SHARED: OnceLock<Mutex<HashMap<String, Arc<std::net::TcpListener>>>> = OnceLock::new();
+    let m = SHARED.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = format!("{}:{}", host, port);
+    let mut g = m.lock().ok()?;
+    if let Some(l) = g.get(&key) {
+        return Some(l.clone());
+    }
+    let l = std::net::TcpListener::bind((host, port)).ok()?;
+    let _ = l.set_nonblocking(true);
+    let arc = Arc::new(l);
+    g.insert(key, arc.clone());
+    Some(arc)
 }
 
 /// `netLookup(host)` — a blocking resolver on its own thread, answering on the
@@ -3944,6 +3991,7 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "dgramBroadcast", cb_dgram_broadcast);
     put!(scope, obj, "dgramTTL", cb_dgram_ttl);
     put!(scope, obj, "dgramMembership", cb_dgram_membership);
+    crate::worker::install(scope, obj);
     let _ = global.set(scope, v8::String::new(scope, "__aetox").unwrap().into(), obj.into());
 }
 
@@ -4040,6 +4088,9 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_dgram_ttl.map_fn_to() },
         v8::ExternalReference { function: cb_dgram_membership.map_fn_to() },
     ]
+    .into_iter()
+    .chain(crate::worker::external_references())
+    .collect()
 }
 
 /// The machine facts `os` reports, as one JSON object: a single crossing for a

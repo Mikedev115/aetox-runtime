@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-pub const BUILTINS: [&str; 38] = [
+pub const BUILTINS: [&str; 39] = [
     "fs",
     "fs/promises",
     "path",
@@ -48,6 +48,7 @@ pub const BUILTINS: [&str; 38] = [
     "zlib",
     "diagnostics_channel",
     "worker_threads",
+    "cluster",
     "stream/promises",
     "v8",
     "console",

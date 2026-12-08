@@ -6030,76 +6030,480 @@
   }
 
   // -------------------------------------------------------- worker_threads
-  // A worker needs a second isolate running its own script; this runtime has
-  // one isolate per job and does not start another. The module exists so a
-  // graph that imports it (vite does, for its file watcher) still loads, and
-  // `new Worker(...)` says what is missing instead of resolving to undefined.
+  // One worker is one OS thread with its own V8 isolate (rust/src/worker.rs).
+  // What is here is Node's surface on top of the bridge: values cross as
+  // structured clones serialised by V8 on each side, and a MessagePort crosses
+  // as its endpoint id, so a port can be transferred to another thread.
+  //
+  // The three hooks below are called by the host on the loop thread. They are
+  // installed at load time, not when `worker_threads` is first required,
+  // because a worker's `workerData` is deserialised before its script has had
+  // a chance to require anything — and because the prelude snapshot carries
+  // them into every isolate.
+  var wtHooks = { portNew: null, deliver: null, event: null };
+  var wtEarlyPorts = [];
+  var wtEarlyEvents = [];
+  G.__aetoxPortNew = function (id) {
+    if (wtHooks.portNew === null) {
+      throw new Error('MessagePort is not available in this context');
+    }
+    return wtHooks.portNew(id);
+  };
+  G.__aetoxPortMessage = function (id, value) {
+    if (wtHooks.deliver === null) {
+      wtEarlyPorts.push([id, value]);
+      return;
+    }
+    wtHooks.deliver(id, value);
+  };
+  G.__aetoxWorkerEvent = function (id, kind, payload) {
+    if (wtHooks.event === null) {
+      wtEarlyEvents.push([id, kind, payload]);
+      return;
+    }
+    wtHooks.event(id, kind, payload);
+  };
+
   var wtBuilt = null;
   function workerThreadsModule() {
     if (wtBuilt === null) wtBuilt = makeWorkerThreads();
     return wtBuilt;
   }
   function makeWorkerThreads() {
-    function no() {
-      throw unsupportedError('node:worker_threads', 'unimplemented:node:worker_threads');
+    var info = G.__aetoxWorkerInfo || null;
+    var isMain = info === null;
+    var ports = new Map();
+    var handles = new Map();
+    var untransferable = new WeakSet();
+    var envData = Object.create(null);
+
+    // ---- MessagePort -----------------------------------------------------
+    // One end of a channel. Its endpoint lives in the host's registry, keyed
+    // by id, so the same port can be handed to another thread by number.
+    function MessagePort(id) {
+      EventEmitter.call(this);
+      this._id = id;
+      this._started = false;
+      this._closed = false;
+      this._queue = [];
+      Object.defineProperty(this, '__aetoxPortId', {
+        value: id,
+        enumerable: false,
+        writable: false,
+        configurable: false,
+      });
+      ports.set(id, this);
     }
-    function Worker() {
-      no();
-    }
-    Worker.prototype.postMessage = no;
-    Worker.prototype.terminate = no;
-    Worker.prototype.ref = function () {
+    Object.setPrototypeOf(MessagePort.prototype, EventEmitter.prototype);
+    MessagePort.prototype.constructor = MessagePort;
+
+    MessagePort.prototype.on = function (type, fn) {
+      EventEmitter.prototype.addListener.call(this, type, fn);
+      if (type === 'message') this.start();
       return this;
     };
-    Worker.prototype.unref = function () {
-      return this;
+    MessagePort.prototype.addListener = MessagePort.prototype.on;
+
+    // Node's rule: a port delivers nothing until it is started, and attaching
+    // a 'message' listener starts it.
+    MessagePort.prototype.start = function () {
+      if (this._started || this._closed) return;
+      this._started = true;
+      if (this._id === 0) N.parentPortRef(true);
+      var q = this._queue;
+      this._queue = [];
+      for (var i = 0; i < q.length; i++) this.emit('message', q[i]);
     };
-    function MessagePort() {
-      no();
-    }
-    MessagePort.prototype.postMessage = no;
-    MessagePort.prototype.close = no;
+
+    MessagePort.prototype.close = function () {
+      if (this._closed) return;
+      this._closed = true;
+      ports.delete(this._id);
+      if (this._id === 0) N.parentPortRef(false);
+      else N.portClose(this._id);
+    };
+
+    MessagePort.prototype.postMessage = function (value, transferList) {
+      if (this._closed) throw new Error('MessagePort is closed');
+      var list = checkTransfers(transferList);
+      if (this._id === 0) N.parentPortPost(value, list);
+      else N.portPost(this._id, value, list);
+      detachTransfers(list);
+    };
+
     MessagePort.prototype.ref = function () {
       return this;
     };
     MessagePort.prototype.unref = function () {
       return this;
     };
+    MessagePort.prototype.hasRef = function () {
+      return true;
+    };
+
+    // Called by the host for a message that reached this endpoint.
+    MessagePort.prototype._deliver = function (value) {
+      if (this._closed) return;
+      if (!this._started) {
+        this._queue.push(value);
+        return;
+      }
+      this.emit('message', value);
+    };
+
+    function checkTransfers(list) {
+      if (list === undefined || list === null) return [];
+      if (!Array.isArray(list)) {
+        throw new TypeError('The "transferList" argument must be an instance of Array');
+      }
+      for (var i = 0; i < list.length; i++) {
+        var t = list[i];
+        if (t instanceof MessagePort) {
+          if (t._closed) throw new Error('MessagePort is closed');
+          if (untransferable.has(t)) {
+            throw new Error('MessagePort is marked as untransferable');
+          }
+        }
+      }
+      return list;
+    }
+
+    // A transferred port leaves this thread: its wrapper goes, and this job
+    // stops draining the endpoint. The bytes were already serialised.
+    function detachTransfers(list) {
+      for (var i = 0; i < list.length; i++) {
+        var t = list[i];
+        if (t instanceof MessagePort) {
+          t._closed = true;
+          ports.delete(t._id);
+          if (t._id === 0) N.parentPortRef(false);
+          else N.portRelease(t._id);
+        }
+      }
+    }
+
     function MessageChannel() {
-      this.port1 = new MessagePort();
-      this.port2 = new MessagePort();
+      this.port1 = new MessagePort(N.portNew());
+      this.port2 = new MessagePort(N.portNew());
     }
+
+    // ---- Worker ----------------------------------------------------------
+    function Worker(filename, options) {
+      if (!(this instanceof Worker)) {
+        throw new TypeError("Class constructor Worker cannot be invoked without 'new'");
+      }
+      EventEmitter.call(this);
+      options = options || {};
+      var file = workerFile(filename);
+      var res = JSON.parse(N.workerNew(file, options.workerData, options.name || ''));
+      this.threadId = res.threadId;
+      this._id = res.id;
+      this._exited = false;
+      this._refd = true;
+      handles.set(this._id, this);
+      if (options.transferList) detachTransfers(checkTransfers(options.transferList));
+    }
+    Object.setPrototypeOf(Worker.prototype, EventEmitter.prototype);
+    Worker.prototype.constructor = Worker;
+
+    Worker.prototype.postMessage = function (value, transferList) {
+      if (this._exited) throw new Error('Worker is not running');
+      var list = checkTransfers(transferList);
+      N.workerPost(this._id, value, list);
+      detachTransfers(list);
+    };
+
+    Worker.prototype.terminate = function () {
+      var self = this;
+      if (this._exited) return Promise.resolve(0);
+      return new Promise(function (resolve) {
+        self.once('exit', function (code) {
+          resolve(code);
+        });
+        N.workerTerminate(self._id);
+      });
+    };
+
+    Worker.prototype.ref = function () {
+      this._refd = true;
+      N.workerRef(this._id, true);
+      return this;
+    };
+    Worker.prototype.unref = function () {
+      this._refd = false;
+      N.workerRef(this._id, false);
+      return this;
+    };
+    Worker.prototype.hasRef = function () {
+      return this._refd;
+    };
+
+    // `new Worker(new URL('./w.mjs', import.meta.url))` and `new Worker('./w.js')`:
+    // a file URL is a path, a relative path is relative to the process's cwd,
+    // which is where Node resolves it too.
+    function workerFile(f) {
+      if (
+        f &&
+        typeof f === 'object' &&
+        typeof f.protocol === 'string' &&
+        typeof f.href === 'string'
+      ) {
+        if (f.protocol !== 'file:') {
+          throw new TypeError('The URL must be of scheme file');
+        }
+        return G.__nodeUrl.fileURLToPath(f);
+      }
+      var p = String(f);
+      if (G.__nodePath.isAbsolute(p)) return p;
+      return G.__nodePath.resolve(G.process.cwd(), p);
+    }
+
+    // ---- what the host calls --------------------------------------------
+    wtHooks.portNew = function (id) {
+      var p = ports.get(id);
+      if (p) return p;
+      // A port transferred in from another thread: this job starts draining
+      // its endpoint now.
+      N.portAdopt(id);
+      return new MessagePort(id);
+    };
+    wtHooks.deliver = function (id, value) {
+      var p = ports.get(id);
+      if (p) p._deliver(value);
+    };
+    wtHooks.event = function (id, kind, payload) {
+      var w = handles.get(id);
+      if (!w) return;
+      if (kind === 'online') {
+        w.emit('online');
+      } else if (kind === 'message') {
+        w.emit('message', payload);
+      } else if (kind === 'error') {
+        // The worker's own error object cannot cross a thread boundary, so
+        // what arrives is its message; the event carries an Error built from
+        // it, which is what a listener reads `.message` off.
+        w._errored = true;
+        var err = new Error(payload);
+        err.stack = 'Error: ' + payload;
+        w.emit('error', err);
+      } else if (kind === 'exit') {
+        w._exited = true;
+        w.emit('exit', payload);
+        handles.delete(id);
+      }
+    };
+
+    var parentPort = null;
+    if (!isMain) parentPort = new MessagePort(0);
+
+    // Anything the host delivered before this module was built.
+    var early = wtEarlyPorts;
+    wtEarlyPorts = [];
+    for (var i = 0; i < early.length; i++) wtHooks.deliver(early[i][0], early[i][1]);
+    var earlyEv = wtEarlyEvents;
+    wtEarlyEvents = [];
+    for (var j = 0; j < earlyEv.length; j++) {
+      wtHooks.event(earlyEv[j][0], earlyEv[j][1], earlyEv[j][2]);
+    }
+
+    function receiveMessageOnPort(port) {
+      if (!(port instanceof MessagePort)) {
+        throw new TypeError('The "port" argument must be a MessagePort');
+      }
+      if (port._queue.length > 0) return { message: port._queue.shift() };
+      return N.portReceive(port._id);
+    }
+
     function BroadcastChannel() {
-      no();
+      throw unsupportedError(
+        'node:worker_threads#BroadcastChannel',
+        'unimplemented:node:worker_threads#BroadcastChannel'
+      );
     }
-    var envData = Object.create(null);
+
     return {
-      isMainThread: true,
-      threadId: 0,
-      workerData: null,
-      parentPort: null,
+      isMainThread: isMain,
+      threadId: isMain ? 0 : info.threadId,
+      workerData: isMain ? undefined : G.__aetoxWorkerData,
+      parentPort: parentPort,
       resourceLimits: {},
       SHARE_ENV: Symbol.for('nodejs.worker_threads.SHARE_ENV'),
       Worker: Worker,
       MessagePort: MessagePort,
       MessageChannel: MessageChannel,
       BroadcastChannel: BroadcastChannel,
-      receiveMessageOnPort: no,
-      markAsUntransferable: function () {},
-      markAsUncloneable: function () {},
-      isMarkedAsUntransferable: function () {
-        return false;
+      receiveMessageOnPort: receiveMessageOnPort,
+      markAsUntransferable: function (o) {
+        untransferable.add(o);
       },
-      moveMessagePortToContext: no,
+      markAsUncloneable: function () {},
+      isMarkedAsUntransferable: function (o) {
+        return untransferable.has(o);
+      },
+      // A vm context here is another context in the same isolate, so the port
+      // is already usable there: the object that comes back is the port.
+      moveMessagePortToContext: function (port) {
+        return port;
+      },
       setEnvironmentData: function (key, value) {
         envData[String(key)] = value;
       },
       getEnvironmentData: function (key) {
         return envData[String(key)];
       },
-      getHeapSnapshot: no,
-      setEnvironmentData_: no,
+      getHeapSnapshot: function () {
+        throw new Error('AetoxUnsupported: worker heap snapshots are not implemented');
+      },
     };
+  }
+
+  // ---------------------------------------------------------------- cluster
+  // `cluster` on top of worker_threads. A fork is a worker thread running the
+  // same entry with `workerData.__aetoxCluster` set, and every worker binds
+  // the same port because the process keeps one listening socket for it
+  // (`netSharePorts` hands the accept loop the shared listener).
+  //
+  // One honest difference from Node: these workers are threads of one process,
+  // so `process.pid` is the same in all of them. Node's cluster forks
+  // processes, which is why its pids differ; `cluster.worker.id` is the
+  // identity that is unique here, and it is the one a fork is addressed by.
+  var clusterBuilt = null;
+  function clusterModule() {
+    if (clusterBuilt === null) clusterBuilt = makeCluster();
+    return clusterBuilt;
+  }
+  function makeCluster() {
+    var wt = workerThreadsModule();
+    var data = G.__aetoxWorkerData;
+    var isWorker = !wt.isMainThread && !!data && data.__aetoxCluster === true;
+    var settings = { exec: null, args: [], execArgv: [] };
+    var workers = Object.create(null);
+    var nextId = 1;
+    var cluster = new EventEmitter();
+    cluster.isPrimary = !isWorker;
+    cluster.isMaster = !isWorker;
+    cluster.isWorker = isWorker;
+    cluster.settings = settings;
+    cluster.workers = workers;
+    cluster.worker = null;
+
+    if (isWorker) {
+      cluster.worker = {
+        id: data.id,
+        process: G.process,
+        send: function (msg) {
+          wt.parentPort.postMessage(msg);
+          return true;
+        },
+        disconnect: function () {
+          wt.parentPort.close();
+        },
+        kill: function () {},
+        isDead: function () {
+          return false;
+        },
+        isConnected: function () {
+          return true;
+        },
+      };
+      // Every worker listens on the same port; the process owns the socket.
+      N.netSharePorts(true);
+      var net = G.__aetoxBuiltins.net;
+      var proto = net.Server.prototype;
+      var origListen = proto.listen;
+      proto.listen = function () {
+        var self = this;
+        if (!self.__aetoxClusterHooked) {
+          self.__aetoxClusterHooked = true;
+          self.once('listening', function () {
+            var a = self.address();
+            wt.parentPort.postMessage({
+              __aetoxCluster: true,
+              ev: 'listening',
+              address: a ? { address: a.address, port: a.port } : null,
+            });
+          });
+        }
+        return origListen.apply(this, arguments);
+      };
+    }
+
+    cluster.fork = function () {
+      var id = nextId++;
+      var exec = settings.exec || G.process.argv[1];
+      var w = new wt.Worker(exec, {
+        workerData: { __aetoxCluster: true, id: id },
+      });
+      w.id = id;
+      // The shape `cluster.workers[id]` has in Node: a handle you send to,
+      // disconnect and kill, not the raw thread handle.
+      w.send = function (msg) {
+        w.postMessage(msg);
+        return true;
+      };
+      w.kill = function () {
+        w.terminate();
+      };
+      w.disconnect = function () {
+        w.postMessage({ __aetoxCluster: true, ev: 'disconnect' });
+      };
+      w.isDead = function () {
+        return w._exited;
+      };
+      w.isConnected = function () {
+        return !w._exited;
+      };
+      workers[id] = w;
+      cluster.emit('fork', w);
+      G.setImmediate(function () {
+        cluster.emit('online', w);
+      });
+      w.on('message', function (msg) {
+        if (msg && msg.__aetoxCluster === true) {
+          if (msg.ev === 'listening') cluster.emit('listening', w, msg.address);
+          return;
+        }
+        cluster.emit('message', w, msg);
+      });
+      w.on('error', function (err) {
+        if (cluster.listenerCount('error') > 0) cluster.emit('error', err, w);
+      });
+      w.on('exit', function (code, signal) {
+        delete workers[id];
+        cluster.emit('exit', w, code, signal);
+      });
+      return w;
+    };
+
+    cluster.setupPrimary = function (opts) {
+      if (opts) {
+        if (opts.exec) settings.exec = opts.exec;
+        if (opts.args) settings.args = opts.args;
+        if (opts.execArgv) settings.execArgv = opts.execArgv;
+      }
+      return settings;
+    };
+    cluster.setupMaster = cluster.setupPrimary;
+
+    cluster.disconnect = function (cb) {
+      var list = Object.keys(workers).map(function (k) {
+        return workers[k];
+      });
+      var left = list.length;
+      if (left === 0) {
+        if (cb) G.setImmediate(cb);
+        return;
+      }
+      list.forEach(function (w) {
+        w.once('exit', function () {
+          left -= 1;
+          if (left === 0 && cb) cb();
+        });
+        w.terminate();
+      });
+    };
+
+    return cluster;
   }
 
   // ---------------------------------------------------------------- v8/console
@@ -6391,6 +6795,11 @@
     configurable: true,
     enumerable: true,
     get: workerThreadsModule,
+  });
+  Object.defineProperty(G.__aetoxBuiltins, 'cluster', {
+    configurable: true,
+    enumerable: true,
+    get: clusterModule,
   });
   // `node:stream/promises` is the same object `stream.promises` already is.
   Object.defineProperty(G.__aetoxBuiltins, 'stream/promises', {

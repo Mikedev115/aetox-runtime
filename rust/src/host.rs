@@ -5,7 +5,7 @@ use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,7 +38,7 @@ static SNAPSHOT: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new
 #[cfg(feature = "embedded-snapshot")]
 static EMBEDDED: &[u8] = include_bytes!("../assets/prelude.snapshot");
 
-fn snapshot_bytes() -> Option<&'static [u8]> {
+pub(crate) fn snapshot_bytes() -> Option<&'static [u8]> {
     // The A/B the snapshot's budget line is measured with: set AETOX_NO_SNAPSHOT
     // and every job runs the prelude from source again, on the same binary.
     if std::env::var_os("AETOX_NO_SNAPSHOT").is_some() {
@@ -375,21 +375,49 @@ pub struct Job {
     /// shape as `net`: a worker thread queues, the job thread drains in
     /// `pump`, and `live()` keeps the loop alive while anything is outstanding.
     pub napi: Arc<crate::napi::async_work::State>,
+    /// The grants this job was started with, kept whole so a worker inherits
+    /// exactly them (`worker.rs` builds the worker's spec from this).
+    pub allow: crate::proto::Allow,
+    /// `MessageChannel` endpoints this job drains.
+    pub ports: RefCell<HashMap<u64, Arc<crate::worker::Endpoint>>>,
+    /// Workers this job owns: their events are this job's to deliver.
+    pub workers: RefCell<HashMap<u64, Arc<crate::worker::Handle>>>,
+    /// This job's own handle when the job *is* a worker: `parentPort`.
+    pub self_worker: RefCell<Option<Arc<crate::worker::Handle>>>,
+    /// `cluster` sets this in a worker: every worker binds the same port and
+    /// the process keeps one listening socket for it.
+    pub shared_ports: Cell<bool>,
 }
 
-static JOB: AtomicPtr<Job> = AtomicPtr::new(std::ptr::null_mut());
+// One job per thread. A worker (`worker.rs`) is a second isolate on a second
+// thread in the same process, so the pointer everything reaches through
+// `job()` is per-thread: the CLI's job lives on one thread and every worker's
+// on its own, and neither can see the other's.
+thread_local! {
+    static JOB: Cell<*mut Job> = const { Cell::new(std::ptr::null_mut()) };
+}
 
 pub fn job() -> &'static Job {
-    let p = JOB.load(Ordering::SeqCst);
+    let p = JOB.with(|c| c.get());
     assert!(!p.is_null(), "no job installed");
     unsafe { &*p }
+}
+
+/// Install this thread's job. `run_job` and a worker thread both come through
+/// here; nothing else may set it.
+pub fn install_job(jp: *mut Job) {
+    JOB.with(|c| c.set(jp));
+}
+
+pub fn clear_job() {
+    JOB.with(|c| c.set(std::ptr::null_mut()));
 }
 
 /// The isolate the running job owns, or null when none is installed. The heap
 /// guard's interrupt runs on the isolate's own thread and gets a raw pointer,
 /// not a scope; this is the way back to the isolate it belongs to.
 pub fn current_isolate() -> *mut v8::Isolate {
-    let p = JOB.load(Ordering::SeqCst);
+    let p = JOB.with(|c| c.get());
     if p.is_null() {
         return std::ptr::null_mut();
     }
@@ -398,7 +426,12 @@ pub fn current_isolate() -> *mut v8::Isolate {
 
 
 impl Job {
-    fn new(spec: &JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>) -> Box<Job> {
+    pub(crate) fn new(
+        spec: &JobSpec,
+        id: u64,
+        cancel: Arc<Cancel>,
+        tx: mpsc::Sender<Ev>,
+    ) -> Box<Job> {
         let cwd = match &spec.cwd {
             Some(c) if !c.is_empty() => {
                 let p = PathBuf::from(c);
@@ -515,6 +548,11 @@ impl Job {
             isolate: Cell::new(std::ptr::null_mut()),
             net: NetState::new(),
             napi: crate::napi::async_work::State::new(),
+            allow: spec.allow.clone(),
+            ports: RefCell::new(HashMap::new()),
+            workers: RefCell::new(HashMap::new()),
+            self_worker: RefCell::new(None),
+            shared_ports: Cell::new(false),
         })
     }
 
@@ -1018,6 +1056,30 @@ unsafe extern "C" fn near_limit(_data: *mut std::ffi::c_void, cur: usize, _init:
     cur * 2
 }
 
+/// Give a freshly built isolate the two guards a job always has: the handle a
+/// cancel (or a `terminate()`) reaches through, and the near-heap-limit
+/// callback that stops the job instead of letting V8 abort the process. A
+/// worker thread calls this too — its isolate is stopped the same way, only
+/// from the parent's `worker.terminate()`.
+pub(crate) fn guard_isolate(
+    isolate: &mut v8::OwnedIsolate,
+    cancel: Arc<Cancel>,
+) -> v8::IsolateHandle {
+    let handle = isolate.thread_safe_handle();
+    if let Ok(mut g) = cancel.handle.lock() {
+        *g = Some(handle.clone());
+    }
+    GUARD.with(|g| {
+        *g.borrow_mut() = Some(HeapGuard {
+            handle: handle.clone(),
+            cancel,
+            ctx: None,
+        })
+    });
+    isolate.add_near_heap_limit_callback(near_limit, std::ptr::null_mut());
+    handle
+}
+
 // ------------------------------------------------------------------ run
 
 /// Who ran the job, on every `job.*` line: a bug report that cannot name the
@@ -1064,7 +1126,7 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
         boxed.clock_base.set(now);
     }
     let jp: *mut Job = Box::into_raw(boxed);
-    JOB.store(jp, Ordering::SeqCst);
+    install_job(jp);
 
     tx.send(Ev::Line(
         json!({"v":0,"ev":"job.start","id":id}).to_string(),
@@ -1184,10 +1246,13 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
             ));
         }
         crate::native::kill_children();
+        // A worker thread of this job would otherwise outlive it, spinning in
+        // an isolate nobody drains.
+        crate::worker::kill_all(j);
         j.pending.borrow_mut().clear();
         j.modules.borrow_mut().clear();
     }
-    JOB.store(std::ptr::null_mut(), Ordering::SeqCst);
+    clear_job();
     unsafe {
         drop(Box::from_raw(jp));
     }
