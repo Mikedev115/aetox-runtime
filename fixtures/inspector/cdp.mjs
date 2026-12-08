@@ -17,7 +17,11 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-const BIN = path.join(ROOT, "bin", "aetox-rt.exe");
+// The runtime under test. The default is the Windows build this fixture was
+// written beside. AETOX_BIN lets the caller drive the binary it just built,
+// which is what verify/check.sh needs: it runs on Linux, where a .exe is a
+// separate process on a separate loopback and cannot be reached from here.
+const BIN = process.env.AETOX_BIN || path.join(ROOT, "bin", "aetox-rt.exe");
 const TARGET_REL = path.join("fixtures", "inspector", "target.mjs");
 const TARGET_ABS = path.join(ROOT, TARGET_REL);
 const PORT = Number(process.env.CDP_PORT || 9229);

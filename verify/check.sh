@@ -683,6 +683,12 @@ f23_h2() { # $1=aetox|node $2=server file $3=client file $4=tag
   fi
   kill "$pid" 2>/dev/null
   wait "$pid" 2>/dev/null
+  # The runtime's server prints its answers as it serves them, so its transcript
+  # is re-read here: the copy taken while waiting for the port holds the banner
+  # and nothing else.
+  if [ "$who" = aetox ]; then
+    python3 "$ROOT/verify/extract_text.py" "$TMP/f23-h2srv-$tag.jsonl" >"$TMP/f23-h2srv-$tag.txt" 2>/dev/null
+  fi
   grep -v '^LISTENING ' "$TMP/f23-h2srv-$tag.txt" >"$TMP/f23-h2srv-$tag.ans" 2>/dev/null
   grep -v '^LISTENING ' "$TMP/f23-h2cli-$tag.txt" >"$TMP/f23-h2cli-$tag.ans" 2>/dev/null
   if [ -s "$TMP/f23-h2cli-$tag.ans" ] && cmp -s "$TMP/f23-h2srv-$tag.ans" "$TMP/f23-h2cli-$tag.ans"; then
@@ -738,10 +744,11 @@ else
 fi
 
 # The inspector: node drives a real CDP client over the WebSocket server and
-# counts what it proved; eight of eight is the line. The client spawns
-# bin/aetox-rt.exe -- the path that fixture names -- so this line needs that
-# build on disk (verify/build-windows.ps1), which is also what a person runs.
-timeout 300 "$NODE" fixtures/inspector/cdp.mjs >"$TMP/f23-cdp.txt" 2>&1
+# counts what it proved; eight of eight is the line. AETOX_BIN points the client
+# at the binary this gate built -- its own default is bin/aetox-rt.exe, and on
+# this host that is a Windows process whose 127.0.0.1 the Linux client cannot
+# reach. Same assertions either way; only the path differs.
+AETOX_BIN="$AETOX" timeout 300 "$NODE" fixtures/inspector/cdp.mjs >"$TMP/f23-cdp.txt" 2>&1
 f23_cdp_rc=$?
 f23_cdp_pass=$(grep -c '^PASS ' "$TMP/f23-cdp.txt")
 f23_cdp_fail=$(grep -c '^FAIL ' "$TMP/f23-cdp.txt")
