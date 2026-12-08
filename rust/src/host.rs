@@ -1237,6 +1237,10 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
     timing("isolate", t_job);
     let iso_ptr: *mut v8::Isolate = &mut **isolate;
     unsafe { &*jp }.isolate.set(iso_ptr);
+    // `--inspect`: the session lives on this thread, because every V8 call the
+    // inspector makes has to be made from here. Nothing happens when the flag
+    // was not given.
+    crate::inspector::attach(&mut **isolate);
     crate::napi::async_work::install(unsafe { &*jp }.napi.clone());
     let handle = isolate.thread_safe_handle();
     if let Ok(mut g) = cancel.handle.lock() {
@@ -1286,11 +1290,16 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
             }
         });
         timing("context", t_job);
+        crate::inspector::context_created(scope, context);
         let scope = &mut v8::ContextScope::new(scope, context);
+        // `--inspect-brk` holds the program here, before the entry module is
+        // even compiled, so the debugger that attaches sees the first line.
+        crate::inspector::wait_for_debugger(scope, limits.timeout_ms);
         outcome = run(scope, &spec, id, from_snapshot);
         timing("execute", t_job);
     }
 
+    crate::inspector::detach();
     drop(dtx);
     let _ = watchdog.join();
     if let Ok(mut g) = cancel.handle.lock() {
