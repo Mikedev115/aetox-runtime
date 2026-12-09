@@ -57,7 +57,7 @@ above carries the log, because that is the number the night started from:
 No log of that exact command exists on this branch, so no number is claimed. For
 K7/K9/K10/K12/K13/K14 the last known figure, where one exists, is named in the
 same row with its source and marked as not this night's. Every one of them is
-settled by a command in the last section of this file.
+settled by a command in §The commands that fill the open cells below.
 
 ---
 
@@ -118,6 +118,53 @@ which is now deleted so only one copy exists. Only the header comments changed:
 
 It was **not run**: a benchmark with cargo/go alive is invalid (brief §3), and
 step 9 runs it in the quiet window.
+
+---
+
+## The commands that fill the open cells
+
+Quiet window, no lane building (brief §3). Each script prints its own builder
+check, so a run beside a build says so instead of producing a number.
+
+```powershell
+# K5 — startup, N=30. Target: RATIO aetox-rt/bun ≤ 1.1 on both files.
+python -I verify/bench/startup.py 30 *> .aetox-rt/overnight/K5-startup.log
+
+# K6 — http, 3 runs x 8 s, server cores 0-7 / load 8-15. Target: RATIO aetox-rt/node ≥ 1.0.
+pwsh -File verify/bench/http.ps1 *> .aetox-rt/overnight/K6-http.log
+
+# K7 — cold + warm install, 3 runs interleaved. Target: RATIO install cold aetox-rt/npm ≤ 1.0.
+pwsh -File verify/bench/install.ps1 -Runs 3 *> .aetox-rt/overnight/K7-install.log
+
+# K8 — AI SDK smoke, median of 3 warm runs. Target: RATIO ai-smoke aetox-rt/bun ≤ 1.1.
+pwsh -File verify/ai-smoke.ps1 *> .aetox-rt/overnight/K8-ai-smoke.log
+
+# K1 — the count on all four runtimes, then the floor gate that protects it.
+bin\aetox-nodesuite.exe baseline --runtimes=node,aetox,bun,deno --suite=.aetox-rt/node-src --out=.aetox-rt/node-suite *> .aetox-rt/overnight/K1-node-suite.log
+pwsh -File verify/node-suite.ps1
+
+# K2, K3, K4 — the scripts that already hold tonight's bar.
+pwsh -File verify/node-surface.ps1 *> .aetox-rt/overnight/K2-surface.log
+pwsh -File verify/stdio.ps1 *> .aetox-rt/overnight/K3-stdio.log
+pwsh -File verify/scripts.ps1 *> .aetox-rt/overnight/K4-scripts.log
+
+# K11 Windows — F26/F27 become PASS lines once nothing is building.
+pwsh -File verify/windows.ps1 *> .aetox-rt/overnight/K11-windows.log
+
+# K11 WSL — the 22/23 half has not been re-run since 2026-12-09; F18 stays red (D4).
+AETOX_BROWSER=/home/mikedev/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome AETOX_HARNESS=/home/mikedev/aetox-harness bash verify/check.sh
+```
+
+Rows with no script yet — the lane that adds the script defines the command, and
+until it exists no number can be honest:
+
+| row | owner | what the command must measure |
+|---|---|---|
+| K9 | lane M, M3 | peak heap on the 179-package graph, with node run from the **same cwd** as aetox; `v8.writeHeapSnapshot` before/after the second import |
+| K10 | lane M, M1 | median of 3 `vite build` wall times, node then aetox, besides the 375/375 identity `pwsh -File verify/vite-dist.ps1` already checks |
+| K12 | lane X | `verify/sandbox.ps1` + `verify/sandbox.sh`: OS denial of a write outside the granted root, a non-allowlisted host through the proxy, the secret's value absent from `process.env` |
+| K13 | lane D | `verify/bench/daemon.ps1`: 200 sequential warm jobs, p50 |
+| K14 | lane D | `verify/mcp-server.ps1` — it exists and scores the *fixture* server's `add` today; it becomes K14's row when `aetox-rt mcp` exposes `run_js` |
 
 ---
 
