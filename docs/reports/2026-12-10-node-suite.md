@@ -493,6 +493,16 @@ The runner and the gate are in place, so each of those rows can be measured the 
 `pwsh -File verify/node-suite.ps1` answers in ~10 s on the floor, and
 `bin\aetox-nodesuite.exe run --runtime=aetox …` re-measures the whole set in ~103 s.
 
+### Acceptance (brief §5.2)
+
+| §5.2 acceptance | result |
+|---|---|
+| node passes ≥ 95 % of the included set (sanity of the runner) | **PASS** — 98.4 % of the candidate set, 100 % of the included set (E11) |
+| bun and deno numbers produced by the same runner | **PASS** — one run, one included set, one working directory (E10) |
+| full aetox run wall time recorded | **PASS** — 103.0 s for 3,493 tests at concurrency 8 (E10) |
+| floor file committed | **PASS** — `verify/node-suite-floor.json`, 42 tests, naming the binary and its sha256 (E12) |
+| **K1 tonight target — aetox ≥ bun** | **FAIL** — 42 (1.2 %) against 2,668 (76.4 %); the cause and the queue are §1 and §8 |
+
 ---
 
 ## 9. Not done / risks
@@ -516,13 +526,20 @@ The runner and the gate are in place, so each of those rows can be measured the 
   v24 would need all three looked at again.
 - **The loader fix is not lane T's and is not in this branch.** It is named here, with its line numbers and
   its 3,149 tests, because the report would be misleading without it — not because lane T can land it.
+- **The runner source and the runner binary differ by one build stamp, not by code.** `bin/aetox-nodesuite.exe`
+  (sha256 `e87158d6…`) was built from the working tree while it was still dirty; the same source committed
+  at `0b55180` rebuilds to the same size and stack, with Go's VCS stamp reading `0b55180+dirty` instead of
+  `9a948d5+dirty` (`go version -m` on both: same go1.26.8, `GOOS=windows`, `GOARCH=amd64`, `CGO_ENABLED=0`).
+  A sha256 that cannot be reproduced byte-for-byte is the one thing a re-run cannot check.
 
 ---
 
 ## 10. Evidence
 
 Every row is one command, its log under `.aetox-rt/overnight/T/`, the result line verbatim, and that
-command's own exit code.
+command's own exit code. E1, E2 and E8 come from `t-evidence.ps1`; E3–E7 and E9 from `t-evidence2.ps1`,
+which re-ran each of them on its own so the `exit=` line belongs to the command quoted and not to its
+neighbour. Both scripts, like the logs, live in `.aetox-rt/overnight/T/` and are deliberately not in git.
 
 | # | claim | command (from the repo root) | log file | result line (verbatim) | exit |
 |---|---|---|---|---|---|
