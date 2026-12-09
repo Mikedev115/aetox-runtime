@@ -3,7 +3,7 @@
 use crate::host::*;
 use crate::loader::{self, Resolved};
 use crate::proto::JobSpec;
-use crate::strip;
+use crate::transform;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -140,7 +140,7 @@ pub fn execute(
     if j.cancel.timed_out.load(std::sync::atomic::Ordering::SeqCst) {
         return Some(json!({"v":0,"ev":"job.killed","id":j.id,"reason":"timeout","ms":j.ms()}));
     }
-    if j.cancel.heap_out.load(std::sync::atomic::Ordering::SeqCst) {
+    if heap_check(j) {
         return Some(json!({"v":0,"ev":"job.killed","id":j.id,"reason":"heap","ms":j.ms()}));
     }
     if j.cancel.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
@@ -159,6 +159,10 @@ pub(crate) fn killed_check(j: &Job) -> Option<serde_json::Value> {
     }
     if j.cancel.heap_out.load(SeqCst) {
         j.iso().cancel_terminate_execution();
+        // Out of heap before this point: said here, with the numbers, so a job
+        // stopped for its heap never reads as a bare `Error: null`.
+        let used = j.iso().get_heap_statistics().used_heap_size();
+        heap_stopped(j, Some(used));
         return Some(json!({"v":0,"ev":"job.killed","id":j.id,"reason":"heap","ms":j.ms()}));
     }
     if j.cancel.cancelled.load(SeqCst) {
@@ -769,6 +773,22 @@ pub fn builtin_source(name: &str) -> &'static str {
         "dns" => "const m = globalThis.__aetoxBuiltins.dns;\nexport default m;\nexport const lookup = m.lookup;\nexport const lookupService = m.lookupService;\nexport const resolve = m.resolve;\nexport const resolve4 = m.resolve4;\nexport const resolve6 = m.resolve6;\nexport const resolveAny = m.resolveAny;\nexport const resolveCname = m.resolveCname;\nexport const resolveMx = m.resolveMx;\nexport const resolveNs = m.resolveNs;\nexport const resolveSrv = m.resolveSrv;\nexport const resolveTxt = m.resolveTxt;\nexport const reverse = m.reverse;\nexport const promises = m.promises;\nexport const getServers = m.getServers;\nexport const setServers = m.setServers;\nexport const Resolver = m.Resolver;\n",
         "dgram" => "const m = globalThis.__aetoxBuiltins.dgram;\nexport default m;\nexport const createSocket = m.createSocket;\nexport const Socket = m.Socket;\n",
         "http2" => "const m = globalThis.__aetoxBuiltins.http2;\nexport default m;\nexport const connect = m.connect;\nexport const createServer = m.createServer;\nexport const createSecureServer = m.createSecureServer;\nexport const Http2Session = m.Http2Session;\nexport const ServerHttp2Session = m.ServerHttp2Session;\nexport const ClientHttp2Session = m.ClientHttp2Session;\nexport const Http2Stream = m.Http2Stream;\nexport const ServerHttp2Stream = m.ServerHttp2Stream;\nexport const ClientHttp2Stream = m.ClientHttp2Stream;\nexport const Http2Server = m.Http2Server;\nexport const Http2SecureServer = m.Http2SecureServer;\nexport const Http2ServerRequest = m.Http2ServerRequest;\nexport const Http2ServerResponse = m.Http2ServerResponse;\nexport const constants = m.constants;\nexport const sensitiveHeaders = m.sensitiveHeaders;\nexport const getDefaultSettings = m.getDefaultSettings;\nexport const getPackedSettings = m.getPackedSettings;\nexport const getUnpackedSettings = m.getUnpackedSettings;\n",
+        // `node:test` is plain JavaScript in the prelude; the shim is only the
+        // named bindings a test file imports.
+        "test" => "const m = globalThis.__aetoxBuiltins.test;\nexport default m;\nexport const test = m.test;\nexport const it = m.it;\nexport const describe = m.describe;\nexport const suite = m.suite;\nexport const before = m.before;\nexport const after = m.after;\nexport const beforeEach = m.beforeEach;\nexport const afterEach = m.afterEach;\nexport const mock = m.mock;\nexport const run = m.run;\n",
+        "test/reporters" => "const m = globalThis.__aetoxBuiltins['test/reporters'];\nexport default m;\nexport const spec = m.spec;\nexport const tap = m.tap;\nexport const dot = m.dot;\n",
+        // The constants table is 242 names; the default export is the whole of
+        // it and the named ones here are what an `import { F_OK }` in the wild
+        // asks for. A name that is not listed is still reachable through the
+        // default, which is how the module is read anyway.
+        "constants" => "const m = globalThis.__aetoxBuiltins.constants;\nexport default m;\nexport const F_OK = m.F_OK;\nexport const R_OK = m.R_OK;\nexport const W_OK = m.W_OK;\nexport const X_OK = m.X_OK;\nexport const O_RDONLY = m.O_RDONLY;\nexport const O_WRONLY = m.O_WRONLY;\nexport const O_RDWR = m.O_RDWR;\nexport const O_CREAT = m.O_CREAT;\nexport const O_TRUNC = m.O_TRUNC;\nexport const O_APPEND = m.O_APPEND;\nexport const O_EXCL = m.O_EXCL;\nexport const S_IFMT = m.S_IFMT;\nexport const S_IFREG = m.S_IFREG;\nexport const S_IFDIR = m.S_IFDIR;\nexport const COPYFILE_EXCL = m.COPYFILE_EXCL;\nexport const SSL_OP_ALL = m.SSL_OP_ALL;\n",
+        "punycode" => "const m = globalThis.__aetoxBuiltins.punycode;\nexport default m;\nexport const version = m.version;\nexport const ucs2 = m.ucs2;\nexport const decode = m.decode;\nexport const encode = m.encode;\nexport const toASCII = m.toASCII;\nexport const toUnicode = m.toUnicode;\n",
+        "domain" => "const m = globalThis.__aetoxBuiltins.domain;\nexport default m;\nexport const Domain = m.Domain;\nexport const create = m.create;\nexport const createDomain = m.createDomain;\nexport const active = m.active;\nexport const _stack = m._stack;\n",
+        "assert/strict" => "const m = globalThis.__aetoxBuiltins['assert/strict'];\nexport default m;\nexport const ok = m.ok;\nexport const fail = m.fail;\nexport const equal = m.equal;\nexport const notEqual = m.notEqual;\nexport const strictEqual = m.strictEqual;\nexport const notStrictEqual = m.notStrictEqual;\nexport const deepEqual = m.deepEqual;\nexport const deepStrictEqual = m.deepStrictEqual;\nexport const notDeepStrictEqual = m.notDeepStrictEqual;\nexport const throws = m.throws;\nexport const doesNotThrow = m.doesNotThrow;\nexport const rejects = m.rejects;\nexport const match = m.match;\nexport const ifError = m.ifError;\nexport const AssertionError = m.AssertionError;\nexport const strict = m.strict;\n",
+        "path/posix" => "const m = globalThis.__aetoxBuiltins['path/posix'];\nexport default m;\nexport const join = m.join;\nexport const resolve = m.resolve;\nexport const dirname = m.dirname;\nexport const basename = m.basename;\nexport const extname = m.extname;\nexport const sep = m.sep;\nexport const delimiter = m.delimiter;\nexport const posix = m.posix;\nexport const win32 = m.win32;\nexport const normalize = m.normalize;\nexport const isAbsolute = m.isAbsolute;\nexport const relative = m.relative;\nexport const parse = m.parse;\n",
+        "path/win32" => "const m = globalThis.__aetoxBuiltins['path/win32'];\nexport default m;\nexport const join = m.join;\nexport const resolve = m.resolve;\nexport const dirname = m.dirname;\nexport const basename = m.basename;\nexport const extname = m.extname;\nexport const sep = m.sep;\nexport const delimiter = m.delimiter;\nexport const posix = m.posix;\nexport const win32 = m.win32;\nexport const normalize = m.normalize;\nexport const isAbsolute = m.isAbsolute;\nexport const relative = m.relative;\nexport const parse = m.parse;\n",
+        "dns/promises" => "const m = globalThis.__aetoxBuiltins['dns/promises'];\nexport default m;\nexport const Resolver = m.Resolver;\nexport const lookup = m.lookup;\nexport const lookupService = m.lookupService;\nexport const resolve = m.resolve;\nexport const resolve4 = m.resolve4;\nexport const resolve6 = m.resolve6;\nexport const resolveAny = m.resolveAny;\nexport const resolveCaa = m.resolveCaa;\nexport const resolveCname = m.resolveCname;\nexport const resolveMx = m.resolveMx;\nexport const resolveNaptr = m.resolveNaptr;\nexport const resolveNs = m.resolveNs;\nexport const resolvePtr = m.resolvePtr;\nexport const resolveSoa = m.resolveSoa;\nexport const resolveSrv = m.resolveSrv;\nexport const resolveTlsa = m.resolveTlsa;\nexport const resolveTxt = m.resolveTxt;\nexport const reverse = m.reverse;\nexport const getServers = m.getServers;\nexport const setServers = m.setServers;\nexport const getDefaultResultOrder = m.getDefaultResultOrder;\nexport const setDefaultResultOrder = m.setDefaultResultOrder;\nexport const NODATA = m.NODATA;\nexport const NOTFOUND = m.NOTFOUND;\nexport const SERVFAIL = m.SERVFAIL;\nexport const TIMEOUT = m.TIMEOUT;\n",
+        "readline/promises" => "const m = globalThis.__aetoxBuiltins['readline/promises'];\nexport default m;\nexport const Interface = m.Interface;\nexport const Readline = m.Readline;\nexport const createInterface = m.createInterface;\n",
         _ => "",
     }
 }
@@ -792,9 +812,9 @@ fn load_one<'s>(
         let is_entry = entry_spelling.is_some();
         let display = loader::display_name(abs, &j.cwd, entry_spelling, is_entry);
         if loader::format_of(abs) == loader::Format::Cjs {
-            match cjs_wrapper_source(scope, abs) {
-                Some(s) => (display, s),
-                None => return None,
+            {
+                let s = cjs_wrapper_source(scope, abs)?;
+                (display, s)
             }
         } else {
         if !is_entry && !j.allow_module(abs) {
@@ -821,8 +841,8 @@ fn load_one<'s>(
             .extension()
             .map(|e| e.to_string_lossy().to_string())
             .unwrap_or_default();
-        let stripped = if ext == "ts" || ext == "mts" {
-            match strip::strip_ts(&raw) {
+        let stripped = if matches!(ext.as_str(), "ts" | "mts" | "tsx") {
+            match transform::transform(&raw, abs, &display) {
                 Ok(s) => s,
                 Err(e) => {
                     throw_full(
@@ -940,6 +960,9 @@ pub fn dyn_import_cb<'s>(
     _attrs: v8::Local<'s, v8::FixedArray>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
     let j = job();
+    if crate::host::heap_stop_js(scope, j) {
+        return None;
+    }
     let name = js_str(scope, resource);
     let importer = j.abs_by_display.borrow().get(&name).cloned();
     let spec = specifier.to_rust_string_lossy(scope);
@@ -1141,6 +1164,9 @@ pub fn caught(tc: &mut v8::PinnedRef<'_, v8::TryCatch<v8::HandleScope>>) -> Caug
             let col = msg.get_start_column() as u32 + 1;
             if let Some(f) = file {
                 if !f.starts_with("<aetox") {
+                    // A transformed `.ts` file: the line V8 counted is in the
+                    // JavaScript this host compiled, not in the source.
+                    let (line, col) = transform::remap(&f, line, col).unwrap_or((line, col));
                     c.file = Some(f);
                     c.line = line;
                     c.col = col;
@@ -1191,6 +1217,13 @@ pub fn describe(scope: &v8::PinScope, exc: v8::Local<v8::Value>) -> Caught {
         }
         if loc.is_none() {
             loc = loc_from_stack(scope, obj);
+        }
+    }
+    // A frame says where it ran in the code V8 compiled. For a transformed
+    // `.ts` file that is not where the person wrote it.
+    if let Some((f, l, cl)) = loc.as_ref() {
+        if let Some((l, cl)) = transform::remap(f, *l, *cl) {
+            loc = Some((f.clone(), l, cl));
         }
     }
     if name.is_empty() && message.is_empty() {
@@ -1299,8 +1332,11 @@ fn drain_net(scope: &mut v8::PinScope, j: &Job) -> NetDrain {
         let Some(kind) = v8::String::new(scope, ev.kind) else {
             continue;
         };
-        let text: String = ev.data.iter().map(|&b| b as char).collect();
-        let Some(data) = v8::String::new(scope, &text) else {
+        // One byte is one character, and the string is made straight from the
+        // bytes: `String::new` would decode UTF-8, which is wrong for binary
+        // data and scans every byte to do it.
+        let Some(data) = v8::String::new_from_one_byte(scope, &ev.data, v8::NewStringType::Normal)
+        else {
             continue;
         };
         let res = {
@@ -1323,6 +1359,170 @@ fn drain_net(scope: &mut v8::PinScope, j: &Job) -> NetDrain {
     NetDrain::Idle
 }
 
+/// The file-operation half of the same boundary: `globalThis.__aetoxIoEvent(id,
+/// kind, data)`, called on the isolate thread in the loop. Same latin1
+/// convention as `drain_net`, so bytes cross one for one.
+fn drain_io(scope: &mut v8::PinScope, j: &Job) -> NetDrain {
+    while j.io.queued() {
+        let Some(ev) = j.io.pop() else { break };
+        let global = scope.get_current_context().global(scope);
+        let Some(f) = get_prop(scope, global, "__aetoxIoEvent") else {
+            continue;
+        };
+        let Ok(f) = v8::Local::<v8::Function>::try_from(f) else {
+            continue;
+        };
+        let id = v8::Number::new(scope, ev.id as f64);
+        let Some(kind) = v8::String::new(scope, ev.kind) else {
+            continue;
+        };
+        // One byte is one character here too, and made from the bytes directly
+        // rather than decoded as UTF-8 and scanned.
+        let Some(data) = v8::String::new_from_one_byte(scope, &ev.data, v8::NewStringType::Normal)
+        else {
+            continue;
+        };
+        let res = {
+            v8::tc_scope!(let tc, scope);
+            match f.call(tc, global.into(), &[id.into(), kind.into(), data.into()]) {
+                Some(_) => Ok(()),
+                None => Err(caught(tc)),
+            }
+        };
+        if let Err(c) = res {
+            if j.exit_code.get().is_some() {
+                return NetDrain::Stop(None);
+            }
+            if let Some(k) = killed_check(j) {
+                return NetDrain::Stop(Some(k));
+            }
+            return NetDrain::Stop(Some(j.error_event(c)));
+        }
+        j.pumped.set(j.pumped.get() + 1);
+    }
+    NetDrain::Idle
+}
+
+// ---- rejections nobody took ----------------------------------------------
+//
+// A promise rejected with no handler is a job that stops making progress with
+// nothing to show for it: the `await` that was going to continue is gone, and
+// in Node the process says so and exits. This runtime used to say nothing at
+// all, which is the same picture as a promise nobody will ever settle. V8
+// reports each one as it happens; a job keeps the first few whole (message and
+// stack, which is the frame that rejected it) and the count of all of them.
+//
+// Not fatal, and not yet an unhandledRejection event: the report is the point,
+// because the shape that cost the most was a build that waited 300 s on one
+// that was already dead.
+
+thread_local! {
+    static REJECTS: std::cell::RefCell<(u64, Vec<String>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+}
+/// How many of the rejections are kept whole. The rest only reach the count.
+const REJECTS_KEPT: usize = 8;
+
+pub fn clear_rejects() {
+    REJECTS.with(|r| {
+        let mut r = r.borrow_mut();
+        r.0 = 0;
+        r.1.clear();
+    });
+}
+
+pub fn rejects_report() -> String {
+    REJECTS.with(|r| {
+        let r = r.borrow();
+        if r.0 == 0 {
+            return String::new();
+        }
+        let mut s = format!(
+            "{} promise{} rejected with no handler:",
+            r.0,
+            if r.0 == 1 { "" } else { "s" }
+        );
+        for line in r.1.iter() {
+            s.push_str("\n      ");
+            s.push_str(line);
+        }
+        s
+    })
+}
+
+/// V8's promise-reject hook. `PromiseRejectWithNoHandler` is the one that
+/// matters here; the others (`handler added after reject`, `reject after
+/// resolve`) are V8's own bookkeeping and say nothing about a stuck job.
+pub unsafe extern "C" fn promise_reject_cb(msg: v8::PromiseRejectMessage) {
+    if msg.get_event() != v8::PromiseRejectEvent::PromiseRejectWithNoHandler {
+        return;
+    }
+    let keep = REJECTS.with(|r| {
+        let mut r = r.borrow_mut();
+        r.0 += 1;
+        r.1.len() < REJECTS_KEPT
+    });
+    if !keep {
+        return;
+    }
+    let Some(value) = msg.get_value() else {
+        return;
+    };
+    // One line: what was rejected, then the top frames of the stack it carries.
+    let text = crate::host::with_job_context(|scope| {
+        let mut out = String::new();
+        if let Ok(obj) = v8::Local::<v8::Object>::try_from(value) {
+            let name = get_prop(scope, obj, "name").filter(|v| v.is_string());
+            let m = get_prop(scope, obj, "message").filter(|v| v.is_string());
+            let head = match (name, m) {
+                (Some(n), Some(m)) => format!("{}: {}", js_str(scope, n), js_str(scope, m)),
+                (None, Some(m)) => js_str(scope, m),
+                (Some(n), None) => js_str(scope, n),
+                (None, None) => String::new(),
+            };
+            out.push_str(if head.is_empty() { "<no message>" } else { &head });
+            if let Some(s) = get_prop(scope, obj, "stack").filter(|v| v.is_string()) {
+                let full = js_str(scope, s);
+                for line in full.lines().skip(1).take(4) {
+                    out.push_str("\n          ");
+                    out.push_str(line.trim());
+                }
+            }
+        } else {
+            out.push_str(&js_str(scope, value));
+        }
+        out
+    });
+    if let Some(t) = text {
+        REJECTS.with(|r| r.borrow_mut().1.push(t));
+    }
+}
+
+/// What the job's file operations are still waiting for, one line each, as
+/// `node:fs` named them when they started (`rust/src/js/node/fs.js`
+/// `__aetoxIoPending`). The registry lives on the JS side because that is the
+/// only place an operation and the path it was handed are both known: the host
+/// passes a string to the native call and never sees the caller's name for it.
+/// The wait report asks for it while a job waits, so a read that never comes
+/// back names its file instead of leaving the count as the whole story.
+fn js_io_pending(scope: &mut v8::PinScope) -> String {
+    let global = scope.get_current_context().global(scope);
+    let Some(f) = get_prop(scope, global, "__aetoxIoPending") else {
+        return String::new();
+    };
+    let Ok(f) = v8::Local::<v8::Function>::try_from(f) else {
+        return String::new();
+    };
+    v8::tc_scope!(let tc, scope);
+    let Some(v) = f.call(tc, global.into(), &[]) else {
+        return String::new();
+    };
+    let Some(s) = v.to_string(tc) else {
+        return String::new();
+    };
+    s.to_rust_string_lossy(tc)
+}
+
 fn pump(
     scope: &mut v8::PinScope,
     promise: Option<v8::Local<v8::Promise>>,
@@ -1337,12 +1537,29 @@ fn pump(
     let mut last_progress = j.now_ms();
     let mut waited_reported = false;
     loop {
+        // A microtask checkpoint is where a chain of `await`s actually runs —
+        // svelte compiling 200 components is one of them, 20 s long, with no
+        // event and no dynamic import in sight. Measured, so that work is not
+        // reported as a job that has nothing to do.
+        let t_checkpoint = std::time::Instant::now();
         j.iso().perform_microtask_checkpoint();
+        if t_checkpoint.elapsed().as_millis() >= 1 {
+            last_progress = j.now_ms();
+        }
+        // Any answer delivered to JS is progress too: the clock below is about
+        // the job having nothing left to do, not about the shape of the work.
+        let pumped_before = j.pumped.get();
         j.sample_heap(scope);
         // Whatever the debugger sent since the last turn: dispatched here, on
         // the isolate thread, with the job's own scope.
         crate::inspector::drain(scope);
         if let NetDrain::Stop(v) = drain_net(scope, j) {
+            return v;
+        }
+        // A file read or write that finished on its own thread. Delivered here,
+        // in the job's scope, immediately after the socket events, because it is
+        // the second half of the same queue boundary.
+        if let NetDrain::Stop(v) = drain_io(scope, j) {
             return v;
         }
         // A worker's message, error or exit arrives from another thread; it
@@ -1360,6 +1577,9 @@ fn pump(
                 return Some(k);
             }
             return Some(j.error_event(c));
+        }
+        if j.pumped.get() != pumped_before {
+            last_progress = j.now_ms();
         }
         let mut settled = 0usize;
         // Take the ready entries out of the RefCell before touching them: a
@@ -1427,23 +1647,28 @@ fn pump(
                     ));
                 }
                 eprintln!(
-                    "aetox-rt: job has waited {:.1} s with nothing settling\n    timers open: {} (first due in {:.0} ms)\n    dynamic imports pending: {}\n    sockets and children open: {}{}\n    addon async work: {}",
+                    "aetox-rt: job has waited {:.1} s with nothing settling\n    timers open: {} (first due in {:.0} ms)\n    dynamic imports pending: {}\n    sockets and children open: {}{}\n    file operations in flight: {} {}\n    addon async work: {}",
                     waited / 1000.0,
                     open_timers,
                     next_in,
                     j.pending.borrow().len(),
                     j.net_live(),
                     open,
+                    j.io.live(),
+                    js_io_pending(scope),
                     crate::napi::async_work::live()
                 );
+                let rejected = rejects_report();
+                if !rejected.is_empty() {
+                    eprintln!("    {}", rejected);
+                }
             }
         }
         if j.cancel.timed_out.load(SeqCst) {
             j.iso().cancel_terminate_execution();
             return Some(json!({"v":0,"ev":"job.killed","id":id,"reason":"timeout","ms":j.ms()}));
         }
-        if j.cancel.heap_out.load(SeqCst) {
-            j.iso().cancel_terminate_execution();
+        if heap_check(j) {
             return Some(json!({"v":0,"ev":"job.killed","id":id,"reason":"heap","ms":j.ms()}));
         }
         if j.cancel.cancelled.load(SeqCst) {
@@ -1492,6 +1717,11 @@ fn pump(
         // A live socket keeps the loop alive the way an open handle does in
         // Node: no timer left is not the end of the job while one is open.
         let net_busy = j.net_live() > 0;
+        // A file operation in flight is an open handle in Node's terms: the
+        // loop is not finished while one is outstanding, whatever the timers
+        // say. An open descriptor on its own is not (`Job.io` counts the
+        // operations, not the fds).
+        let io_busy = j.io.live() > 0;
         // Async work an addon queued keeps the loop alive the way a socket
         // does: `napi_queue_async_work` is an open handle in Node's terms.
         let napi_busy = crate::napi::async_work::live() > 0;
@@ -1507,6 +1737,10 @@ fn pump(
                 }
                 if net_busy {
                     j.net.wait(2);
+                    continue;
+                }
+                if io_busy {
+                    j.io.wait(2);
                     continue;
                 }
                 if worker_busy {
@@ -1534,6 +1768,12 @@ fn pump(
                     // timer fired; 2 ms, woken early by the queue's condvar, is
                     // the waker. No busy spin: this call blocks.
                     j.net.wait(2);
+                    continue;
+                }
+                if io_busy && wait > 2.0 {
+                    // Same for a read: the condvar wakes this the moment the
+                    // answer is queued.
+                    j.io.wait(2);
                     continue;
                 }
                 if worker_busy && wait > 2.0 {

@@ -38,7 +38,7 @@ fn resolver(require: bool) -> &'static Resolver {
 fn options(require: bool) -> ResolveOptions {
     let strings = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<String>>();
     ResolveOptions {
-        // The runtime executes TypeScript sources as source (`strip::strip_ts`),
+        // The runtime executes TypeScript sources as source (`transform::transform`),
         // so an extensionless request finds `.ts` where Node finds `.js`. This
         // is the only place the list is wider than Node's, and it is ordered
         // the way `loader::probe_file` ordered it: TypeScript first, because a
@@ -46,9 +46,9 @@ fn options(require: bool) -> ResolveOptions {
         extensions: if require {
             // A require keeps Node's order (`require(X)` is .js, .json, .node)
             // and only reaches TypeScript when none of them exists.
-            strings(&[".js", ".json", ".node", ".ts", ".mts"])
+            strings(&[".js", ".json", ".node", ".ts", ".mts", ".tsx"])
         } else {
-            strings(&[".ts", ".mts", ".js", ".mjs", ".json", ".node"])
+            strings(&[".ts", ".tsx", ".mts", ".js", ".mjs", ".json", ".node"])
         },
         main_files: strings(&["index"]),
         // `module` is a bundler field Node never reads. It stays as the
