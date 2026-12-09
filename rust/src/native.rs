@@ -6599,6 +6599,7 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "isTTY", cb_is_tty);
     put!(scope, obj, "stdinStart", cb_stdin_start);
     put!(scope, obj, "raw", cb_raw);
+    put!(scope, obj, "writeFdView", cb_write_fd_view);
     let _ = global.set(scope, v8::String::new(scope, "__aetox").unwrap().into(), obj.into());
 }
 
@@ -6752,6 +6753,7 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
     refs.push(v8::ExternalReference { function: cb_is_tty.map_fn_to() });
     refs.push(v8::ExternalReference { function: cb_stdin_start.map_fn_to() });
     refs.push(v8::ExternalReference { function: cb_raw.map_fn_to() });
+    refs.push(v8::ExternalReference { function: cb_write_fd_view.map_fn_to() });
     refs
 }
 
@@ -6888,6 +6890,48 @@ fn cb_stdin_start(
         io.closed();
     });
     rv.set(v8::Number::new(scope, id as f64).into());
+}
+
+/// `process.stdout.write(buf)` in raw mode, as bytes: the view's backing store
+/// goes to the descriptor and no string is built on the way.
+///
+/// The three arguments after the fd are the ones `write_file` already takes — an
+/// `ArrayBuffer`, an offset and a length — because that is the one shape this
+/// host reads bytes out of without a copy. The old path was four passes over
+/// the payload before the fd saw a byte: `latin1()` built a 50 M-code-unit
+/// string, `to_rust_string_lossy` walked it into UTF-8, `is_ascii()` scanned
+/// that, and `into_bytes()` moved it.
+///
+/// Answers `true` when the bytes were written and `false` when the view cannot
+/// be read (a detached or non-`ArrayBuffer` store), which puts the caller back
+/// on the string path rather than dropping the write.
+///
+/// Appended at the end of this file with its `put!` and its reference entry, so
+/// no existing callback index moves.
+fn cb_write_fd_view(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let fd = a.get(0).int32_value(scope).unwrap_or(1);
+    if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(a.get(1)) {
+        let off = a.get(2).uint32_value(scope).unwrap_or(0) as usize;
+        let len = a.get(3).uint32_value(scope).unwrap_or(0) as usize;
+        let store = ab.get_backing_store();
+        let total = store.len();
+        if let Some(data) = store.data() {
+            let end = off.saturating_add(len).min(total);
+            if off < end {
+                // The store lives as long as `ab`, and `ab` is a local of this
+                // callback: the slice cannot outlive the write below.
+                let all = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, total) };
+                job().write_std(fd, &all[off..end]);
+                rv.set(v8::Boolean::new(scope, true).into());
+                return;
+            }
+        }
+    }
+    rv.set(v8::Boolean::new(scope, false).into());
 }
 
 /// Whether this job's stdout and stderr are the program's own fds. The prelude

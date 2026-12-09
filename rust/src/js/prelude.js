@@ -709,6 +709,41 @@
   BufferCtor.prototype.includesUnused = function (value, byteOffset, enc) {
     return this.indexOfUnused(value, byteOffset, enc) !== -1;
   };
+  // Node's three searches take a string or a Buffer as well as a byte, and a
+  // typed array's own `indexOf` takes a number only: read through the inherited
+  // one, `buf.indexOf('\n')` answered -1 for every buffer, and everything built
+  // on it waited for a delimiter that could never be found (the MCP SDK's
+  // `ReadBuffer.readMessage` is exactly `buffer.indexOf('\n')`, so an MCP
+  // server over stdio read its whole stream and answered nothing).
+  //
+  // nodejs.org/api/buffer.html#bufindexofvalue-byteoffset-encoding — the needle
+  // is converted with the encoding for a string, `byteOffset` may be negative
+  // and counts from the end, and an offset past the end is the end.
+  BufferCtor.prototype.indexOf = BufferCtor.prototype.indexOfUnused;
+  BufferCtor.prototype.includes = BufferCtor.prototype.includesUnused;
+  BufferCtor.prototype.lastIndexOf = function (value, byteOffset, enc) {
+    var needle =
+      typeof value === 'number'
+        ? Uint8Array.of(value & 0xff)
+        : typeof value === 'string'
+          ? BufferCtor.from(value, enc || 'utf8')
+          : BufferCtor.from(value);
+    var last = Math.max(0, this.length - needle.length);
+    var from = byteOffset === undefined ? last : byteOffset | 0;
+    if (byteOffset !== undefined && from < 0) from = this.length + from;
+    if (from > last) from = last;
+    for (var i = from; i >= 0; i--) {
+      var hit = true;
+      for (var j = 0; j < needle.length; j++) {
+        if (this[i + j] !== needle[j]) {
+          hit = false;
+          break;
+        }
+      }
+      if (hit) return i;
+    }
+    return -1;
+  };
   BufferCtor.prototype.toJSON = function () {
     return { type: 'Buffer', data: Array.prototype.slice.call(this) };
   };
@@ -880,6 +915,16 @@
           s instanceof Uint8Array
             ? s
             : new Uint8Array(s.buffer, s.byteOffset || 0, s.byteLength || 0);
+        // The view's own bytes, with no string in between: `writeFdView` takes
+        // the ArrayBuffer it sits on and the range, and writes that slice to
+        // the descriptor once. It answers false for a buffer it cannot read
+        // (detached, or not an ArrayBuffer), and then the latin1 text is what
+        // is left. 50 MB through the string path was four passes over the
+        // payload — `latin1()`, `to_rust_string_lossy`, `is_ascii()`, a move —
+        // before the fd saw a byte of it.
+        if (typeof N.writeFdView === 'function') {
+          if (N.writeFdView(fd, view.buffer, view.byteOffset, view.byteLength)) return true;
+        }
         N.writeFd(fd, latin1(view));
         return true;
       }

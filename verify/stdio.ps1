@@ -81,7 +81,12 @@ if (-not $clientDir) {
   # directory: it is run from inside the project that has it.
   $client = Join-Path $proj '.aetox-mcp-client.mjs'
   Copy-Item (Join-Path $fx 'mcp-client.mjs') $client -Force
-  $out = & node $client $AETOX 'run' (Join-Path $PWD 'fixtures\audit\mcp-stdio.mjs') 2>&1 | Out-String
+  # `--cwd` is the project the server runs in: an MCP server is a program in a
+  # project and its imports resolve from there. Started from this gate's own
+  # directory, `@modelcontextprotocol/sdk` is not on that path — node refuses
+  # the same file with ERR_MODULE_NOT_FOUND — and the pipe closes before the
+  # handshake. The assertion below is unchanged.
+  $out = & node $client "--cwd=$proj" $AETOX 'run' (Join-Path $PWD 'fixtures\audit\mcp-stdio.mjs') 2>&1 | Out-String
   $code = $LASTEXITCODE
   $want = 'initialize ok' -match '.' -and $out -match 'initialize ok' -and $out -match 'tools/list add=yes' -and $out -match 'tools/call add=3'
   Record 'K3.5 mcp' ($code -eq 0 -and $want) "client => $(($out -split "`r?`n" | Where-Object { $_.Trim() }) -join ' / ') (exit $code)"
