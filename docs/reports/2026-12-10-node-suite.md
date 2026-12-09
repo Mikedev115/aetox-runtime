@@ -721,3 +721,39 @@ the two runs can be compared without trusting a ratio.
 The floor file E24 writes is committed with this section: it names the binary `bin/aetox-rt.exe`, its
 sha256 `c4414f4f8edf158381bd29b83231ddf089f64c03c32e5524902737bf546bf84b`, `included: 3492` and
 `passing: 1585`, so the gate's denominator can be checked without trusting a log.
+
+### 11.6 The K1 gate on the final tree, and two flaky floor tests
+
+The gate ran three times on this binary. It passed once and failed twice, always on the **same two**
+floor tests:
+
+| run | result line | wall |
+|---|---|---|
+| 23:57, before the report commit | `node-suite: PASS 1585/1585 floor tests pass, 262.7s` | 262.7 s |
+| 01:00, final tree | `node-suite: FAIL 1583/1585 floor tests pass, 2 regressed, 162.8s` | 162.8 s |
+| 01:05, final tree | `node-suite: FAIL 1583/1585 floor tests pass, 2 regressed, 184.2s` | 184.2 s |
+
+The two are:
+
+- **`test-worker-terminate-unrefed.js`** — `Error: Cannot find module '…\node-src\setTimeout(() => {},
+  1000000);'`. `rust/src/js/node/worker_threads.js` has no `eval` handling at all, so
+  `new Worker(code, { eval: true })` hands the worker's *source* to the module resolver as a path. The test
+  passes only when `worker.terminate()` reaches the worker before that resolution runs — a race, and one it
+  loses about two times in three (3 runs alone: **1 pass, 2 fail**,
+  `.aetox-rt/overnight/integrate/flake/`). This is a real gap in `node:worker_threads`, and it is the
+  first row the next worker lane should take.
+- **`test-http-client-abort-no-agent.js`** — `AssertionError: function should not have been called` at the
+  test's line 7: an abort that does not land before a callback runs. Alone it passed **3 of 3**; inside the
+  gate, with another test beside it, it fails. Timing, not a missing API.
+
+**Neither is a regression from the loader change**: neither name is in the 42-test floor the gate had
+before it (`git show 6862ea1:verify/node-suite-floor.json` contains neither), so before `70b707f` both died
+at `require is not defined` and could not pass or fail on their own behaviour. The floor is left as
+measured — 1,585 names, flaky ones included — because dropping a test that failed once is exactly the edit
+the brief forbids. The honest reading is that the suite is 45.4 % compatible and the gate is green whenever
+those two tests win their races.
+
+| # | claim | command (from the repo root) | log file | result line (verbatim) | exit |
+|---|---|---|---|---|---|
+| E29 | the gate on the final tree, twice, misses by the same two tests | `pwsh -File verify/node-suite.ps1 --concurrency=2` | `.aetox-rt/overnight/integrate/gate-node-suite-final.log` | `node-suite: FAIL 1583/1585 floor tests pass, 2 regressed, 184.2s` | 1 |
+| E30 | both are flaky, not broken: alone, three runs each | `bin\aetox-nodesuite.exe run --runtime=aetox --only=<test> …` (see `.aetox-rt/overnight/integrate/flake.sh`) | `.aetox-rt/overnight/integrate/flake/` | `test-http-client-abort-no-agent.js`: pass, pass, pass · `test-worker-terminate-unrefed.js`: pass, fail, fail | 0 |
