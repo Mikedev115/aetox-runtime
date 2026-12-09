@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-pub const BUILTINS: [&str; 39] = [
+pub const BUILTINS: [&str; 49] = [
     "fs",
     "fs/promises",
     "path",
@@ -57,6 +57,21 @@ pub const BUILTINS: [&str; 39] = [
     "util/types",
     "vm",
     "vitest",
+    // The test runner Node ships in the box, and its reporters: a test file
+    // imports them by these two names and nothing else.
+    "test",
+    "test/reporters",
+    // The constants table, RFC 3492, the legacy error domain, and the four
+    // names that are a view of a module above rather than a module of their
+    // own. Each answers from `js/node/`; none needs a host call.
+    "constants",
+    "punycode",
+    "domain",
+    "assert/strict",
+    "path/posix",
+    "path/win32",
+    "dns/promises",
+    "readline/promises",
 ];
 
 /// The sentence a `node:` specifier this runtime does not ship gets. It sits
@@ -290,7 +305,7 @@ pub fn format_of(abs: &Path) -> Format {
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "mjs" | "ts" | "mts" => return Format::Esm,
+        "mjs" | "ts" | "mts" | "tsx" => return Format::Esm,
         "cjs" => return Format::Cjs,
         _ => {}
     }
@@ -374,8 +389,6 @@ fn file_url_path(spec: &str) -> Option<PathBuf> {
             decoded.replace('/', "\\")
         }
     };
-    #[cfg(not(windows))]
-    let decoded = decoded;
     Some(PathBuf::from(decoded))
 }
 
