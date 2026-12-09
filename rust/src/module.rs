@@ -61,6 +61,19 @@ pub fn execute(
 ) -> Option<serde_json::Value> {
     let t_exec = std::time::Instant::now();
     let j = job();
+    // The on-disk code cache is written once, at the end of the job, the way
+    // Node writes its own when the instance is about to exit. A guard rather
+    // than a call on each of this function's dozen return paths.
+    struct FlushCache;
+    impl Drop for FlushCache {
+        fn drop(&mut self) {
+            crate::codecache::flush();
+            if std::env::var_os("AETOX_TIMING").is_some() {
+                eprintln!("timing {}", crate::codecache::report());
+            }
+        }
+    }
+    let _flush_cache = FlushCache;
     if from_snapshot {
         // Bridge and prelude both came back with the blob, so the only thing a
         // new job owes the prelude is the news that its values changed.
@@ -402,9 +415,46 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
         .abs_by_display
         .borrow_mut()
         .insert(display, abs.to_path_buf());
+    // The CommonJS half of the on-disk cache: the key is the wrapped source,
+    // which is the text V8 compiles.
+    let cache_key = crate::codecache::enabled()
+        .then(|| crate::codecache::key(&wrapped, "cjs", job().deterministic));
     let fail = {
         v8::tc_scope!(let tc, scope);
-        match v8::Script::compile(tc, src, Some(&origin)) {
+        let cached = cache_key.as_deref().and_then(crate::codecache::load);
+        let mut source_ = match &cached {
+            Some(bytes) => v8::script_compiler::Source::new_with_cached_data(
+                src,
+                Some(&origin),
+                v8::CachedData::new(bytes),
+            ),
+            None => v8::script_compiler::Source::new(src, Some(&origin)),
+        };
+        let opts = if cached.is_some() {
+            v8::script_compiler::CompileOptions::ConsumeCodeCache
+        } else {
+            v8::script_compiler::CompileOptions::NoCompileOptions
+        };
+        let script = v8::script_compiler::compile(
+            tc,
+            &mut source_,
+            opts,
+            v8::script_compiler::NoCacheReason::NoReason,
+        );
+        if let Some(k) = &cache_key {
+            let rejected = source_
+                .get_cached_data()
+                .map(|c| c.rejected())
+                .unwrap_or(false);
+            if cached.is_none() || rejected {
+                if let Some(s) = &script {
+                    if let Some(cc) = s.get_unbound_script(tc).create_code_cache() {
+                        crate::codecache::store(k.clone(), &cc);
+                    }
+                }
+            }
+        }
+        match script {
             None => Some(caught(tc)),
             Some(script) => match script.run(tc) {
                 None => Some(caught(tc)),
@@ -908,15 +958,52 @@ fn load_one<'s>(
     let origin = v8::ScriptOrigin::new(
         scope, name.into(), 0, 0, false, sid, None, false, false, true, None,
     );
+    // The key is the text V8 is about to see: a `.ts` file's transform is part
+    // of it, which is what makes the entry valid for the JavaScript this job
+    // actually compiled.
+    let cache_key = crate::codecache::enabled()
+        .then(|| crate::codecache::key(&source, "esm", j.deterministic));
     let compiled = {
         v8::tc_scope!(let tc, scope);
-        let mut source_ = v8::script_compiler::Source::new(src, Some(&origin));
+        let cached = cache_key.as_deref().and_then(crate::codecache::load);
+        let mut source_ = match &cached {
+            Some(bytes) => v8::script_compiler::Source::new_with_cached_data(
+                src,
+                Some(&origin),
+                v8::CachedData::new(bytes),
+            ),
+            None => v8::script_compiler::Source::new(src, Some(&origin)),
+        };
+        let opts = if cached.is_some() {
+            v8::script_compiler::CompileOptions::ConsumeCodeCache
+        } else {
+            v8::script_compiler::CompileOptions::NoCompileOptions
+        };
         let t_compile = std::time::Instant::now();
-        match v8::script_compiler::compile_module(tc, &mut source_) {
+        match v8::script_compiler::compile_module2(
+            tc,
+            &mut source_,
+            opts,
+            v8::script_compiler::NoCacheReason::NoReason,
+        ) {
             Some(m) => {
                 j.compile_ms
                     .set(j.compile_ms.get() + t_compile.elapsed().as_secs_f64() * 1000.0);
                 j.module_count.set(j.module_count.get() + 1);
+                // Nothing cached, or V8 threw the entry away (`rejected`):
+                // either way this module's bytecode is what the next job wants.
+                let rejected = source_
+                    .get_cached_data()
+                    .map(|c| c.rejected())
+                    .unwrap_or(false);
+                if let Some(k) = &cache_key {
+                    if cached.is_none() || rejected {
+                        let u = m.get_unbound_module_script(tc);
+                        if let Some(cc) = u.create_code_cache() {
+                            crate::codecache::store(k.clone(), &cc);
+                        }
+                    }
+                }
                 Ok(m)
             }
             None => Err(caught(tc)),
