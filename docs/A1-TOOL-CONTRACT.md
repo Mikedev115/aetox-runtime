@@ -63,6 +63,8 @@ A kill: `{"ev":"job.killed","id":1,"reason":"timeout","ms":1001,…}` where
 | `unsupported-syntax:<what>` | point at `loc`; node will not help, the code has to change |
 | `killed` with `reason` | show the reason and the time; offer "raise the limit" |
 | `module:not-found` | offer fetch/install, never the node button |
+| `mcp.server.exit` | a supervised MCP server exited on its own — §5.3 |
+| `mcp.server.capped` | its restart budget is spent and it stays down — §5.3 |
 
 The node button's action is the app's: switch the project's runtime to `node`
 (`docs/SPEC.md` §4 decision: per-project choice) and run the same entry with the
@@ -78,3 +80,98 @@ same `args`.
 Nothing above needs a new runtime feature. What is **not** in this contract and
 must not be assumed: per-project permission defaults, where run logs are stored,
 and how many runs may be in flight at once.
+
+## 5. The MCP surface
+
+`aetox-rt mcp` puts `run_js` behind MCP over stdio: JSON-RPC 2.0, one JSON object
+per line, the same framing as RUN-01 §4 and the same process the CLI runs. A
+session serves one client until stdin closes. Its flags are the session's
+defaults:
+
+    aetox-rt mcp [--cwd=DIR] [--audit=FILE]
+                 [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]... [--allow-env=NAME]...
+
+`--cwd` is the project root: what every `entry` resolves against. `--audit` is
+§5.4 below. The three `--allow-*` flags are the session's grants — a call may
+narrow them for its own job; nothing in a call widens them.
+
+### 5.1 `run_js`, and one parameter §1 did not have
+
+The tool is §1's, with one addition:
+
+| parameter | type | default | what it is |
+|---|---|---|---|
+| `cwd` | string | the session's `--cwd` | the job's working directory; `entry` resolves against it |
+
+`entry`, `args`, `timeout_ms`, `max_heap_mb`, `allow_fs`, `allow_net` and
+`allow_env` keep §1's meanings and defaults exactly; a screen written against §1
+needs no change beyond knowing `cwd` exists.
+
+`cwd` is where a job runs, **not a boundary**. Measured 10 Dec 2026: `cwd` may be
+`C:/Windows` or `<root>/..` and the call is accepted; the grants still decide
+what the job may read, reach and see. And an `fs` grant does not cover the module
+loader — with `--allow-fs` naming one directory, a job whose `cwd` sits outside it
+still `import`s a module from there, while `fs.readFileSync` on that same file is
+refused with `denied: fs … (allowed: …)`. That is SPEC §3.4's guardrail doing
+exactly what it claims and no more; the boundary that would close it is the
+OS-level sandbox.
+
+### 5.2 The result, unchanged
+
+One text block holding the object §1 defines: `{ok, ms, runtime, stdout, stderr,
+failure}`, and `failure` is `{code, message, loc, api, alternative}`. `ms` is the
+job's own duration as the host measured it; the round trip a model waits for is
+that plus ~1.5 ms of transport (measured: host 3 ms, client 4.5 ms on a
+`console.log(1+1)` job in a warm session).
+
+A failed job is **not** a protocol error: the result carries `failure` and
+`isError` stays `false`, so a screen branches on `failure.code` — the codes in §3
+— and never on `isError`.
+
+A session serves **one job at a time**. Measured: a call that runs into its
+500 ms timeout takes 923 ms end to end, and two calls sent at once take 1415 ms —
+the second waited for the first's 500 ms. Parallelism is bought with sessions,
+not with calls (ten sessions, five calls each, together peak at 65 MB).
+
+### 5.3 The codes §3 did not have
+
+| code | what the screen does |
+|---|---|
+| `mcp.server.exit` | a supervised server exited on its own; if its restart budget allows, it is being restarted — retry once, then show it as down |
+| `mcp.server.capped` | that server's restart budget is spent and it stays failed; every other server in the session keeps answering — show this one as down, do not retry |
+
+Both belong to the supervising form of the session, `aetox-rt mcp --config
+aetox-mcp.json`, where the tools are the configured servers' tools namespaced
+`<server>__<tool>` rather than `run_js`. The neighbouring codes there are
+`mcp.server.timeout` and `mcp.server.rss` (a server killed for its memory
+budget); `verify/mcp-server.ps1` asserts the `rss` one, the hog being killed and
+restarted while the other two keep answering.
+
+### 5.4 The audit, and what replay does not promise
+
+`--audit=FILE` writes one JSONL line per decision the host made — `kind`
+(`fs`, `net`, `env`, `run`, `native`), `target`, `decision` (`allow`/`deny`),
+`rule` — plus one `"kind":"job"` record at the start that holds the entry, argv,
+grants, limits and, under `--deterministic`, the clock and seed. Five decisions
+give five decision lines and nothing else (measured: three `allow` and two `deny`
+from `fixtures/audit/grants.mjs`, in the order they happened).
+
+`aetox-rt replay <audit>:<job>` re-runs that record: same entry, same argv, same
+grants, same limits, same clock and seed. Measured: a UUID, `Math.random()` and
+`Date.now()` all come back identical, a throwing job's `job.error` comes back
+identical but for `ms`, and a job recorded by `aetox-rt mcp --audit` replays
+through the MCP surface's own record.
+
+**What replay does not promise** is the part the record never held:
+
+- network answers — a replay of a job that called `fetch` can return different
+  bytes, and a denial stays a denial only because the grant was recorded;
+- file contents and directory listings — the record names paths, not what was in
+  them; a replay reads whatever is there now;
+- filesystem metadata — mtimes, sizes, inode-ish identity;
+- the host environment beyond the granted names, and anything else time- or
+  machine-dependent that deterministic mode does not pin.
+
+So "replay reproduces a job" means: everything the job *did* with what the
+record holds. A job whose output depends on the world outside that list is
+reproducible only while the world is.
