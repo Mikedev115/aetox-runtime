@@ -205,17 +205,19 @@ func Clusters(rows []Row) []Cluster {
 	return out
 }
 
-// clusterKey prefers the error code when the output named one, and otherwise
-// strips the parts of a first line that differ between two instances of the
-// same failure (paths, line:column, addresses, timings).
+// clusterKey is the first output line, normalised. The error class alone is
+// not enough: 3059 of aetox's failures are the same "ReferenceError", and
+// grouping them under that one word would hide both the message that names the
+// real cause and every cluster behind it. Code is the fallback for a row that
+// captured no text at all.
 func clusterKey(r Row) string {
+	if r.Detail != "" {
+		return NormalizeDetail(r.Detail)
+	}
 	if r.Code != "" {
 		return r.Code
 	}
-	if r.Detail == "" {
-		return "(no output, exit " + fmt.Sprint(r.Exit) + ")"
-	}
-	return NormalizeDetail(r.Detail)
+	return "(no output, exit " + fmt.Sprint(r.Exit) + ")"
 }
 
 var (

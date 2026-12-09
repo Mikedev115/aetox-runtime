@@ -62,6 +62,8 @@ func run(args []string) error {
 		return cmdBaseline(args[1:])
 	case "report":
 		return cmdReport(args[1:])
+	case "floor":
+		return cmdFloor(args[1:])
 	default:
 		usage()
 		return fmt.Errorf("unknown command %q", args[0])
@@ -404,6 +406,11 @@ func runOne(ctx context.Context, c *common, spec nodesuite.Spec, envExcl map[str
 // selectSet applies the filter, the static classification and node's env
 // exclusions, and returns the one included set every runtime is measured on.
 func selectSet(prep []nodesuite.Prepared, f *filter, envExcl map[string]string, runtimeName string) (included []nodesuite.Test, excluded []nodesuite.Row) {
+	// A single-runtime run carries its env exclusions on the command line
+	// (--exclude-from); a baseline run passes them in from node's own pass.
+	if envExcl == nil {
+		envExcl = f.exclude
+	}
 	for _, p := range prep {
 		name := p.Test.Name
 		if f.only != "" && !globMatch(f.only, name) {

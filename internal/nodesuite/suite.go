@@ -46,6 +46,9 @@ type Test struct {
 	Module string   // fs
 	Flags  []string // from the // Flags: header, in order
 	FlagsSet bool   // whether a // Flags: line was found at all
+	// NodeTest is true when the file imports node:test, which decides whether
+	// a runtime is invoked through its test subcommand (see Spec.NodeTestPrefix).
+	NodeTest bool
 }
 
 // testNamePattern is Node's own filter (testpy/__init__.py:36). Node only
@@ -96,6 +99,7 @@ func (s *Suite) Enumerate() ([]Test, error) {
 			Module:   Module(e.Name()),
 			Flags:    flags,
 			FlagsSet: found,
+			NodeTest: usesNodeTest(src),
 		})
 	}
 	sort.Slice(tests, func(i, j int) bool { return tests[i].Name < tests[j].Name })
@@ -111,6 +115,13 @@ func parseFlags(src []byte) ([]string, bool) {
 		return nil, false
 	}
 	return strings.Fields(string(m[1])), true
+}
+
+// usesNodeTest is Deno's own detection, byte for byte
+// (tests/node_compat/mod.rs:514).
+func usesNodeTest(src []byte) bool {
+	s := string(src)
+	return strings.Contains(s, "'node:test'") || strings.Contains(s, "\"node:test\"")
 }
 
 // Module is the compatibility module a test belongs to: the token after

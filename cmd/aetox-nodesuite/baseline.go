@@ -126,9 +126,16 @@ func cmdBaseline(args []string) error {
 		}
 	}
 
+	// The floor is aetox's, so it is written from aetox's run and from no
+	// other: the last runtime to run would otherwise overwrite it.
+	floorPath := c.emitFloor
 	for _, name := range []string{"aetox", "bun", "deno"} {
 		if !want[name] {
 			continue
+		}
+		c.emitFloor = ""
+		if name == "aetox" {
+			c.emitFloor = floorPath
 		}
 		spec, err := c.spec(name)
 		if err != nil {
@@ -212,6 +219,52 @@ func writeModuleMarkdown(dir, name string, byModule map[string]*nodesuite.Tally,
 		return err
 	}
 	return os.WriteFile(filepath.Join(dir, name+".md"), []byte(md), 0o644)
+}
+
+// cmdFloor writes verify/node-suite-floor.json from a finished run: the set of
+// tests the runtime passed, which the gate then refuses to let shrink.
+func cmdFloor(args []string) error {
+	var dir, runtimeName, out, binary string
+	fs := flag.NewFlagSet("floor", flag.ExitOnError)
+	fs.StringVar(&dir, "dir", ".aetox-rt/node-suite", "directory holding <runtime>.jsonl")
+	fs.StringVar(&runtimeName, "runtime", "aetox", "which run to take the floor from")
+	fs.StringVar(&out, "out", filepath.Join("verify", "node-suite-floor.json"), "floor file to write")
+	fs.StringVar(&binary, "binary", filepath.Join("bin", exeName("aetox-rt")), "the binary the run used")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rows, err := nodesuite.ReadJSONL(filepath.Join(dir, runtimeName+".jsonl"))
+	if err != nil {
+		return err
+	}
+	var passing []string
+	tot := nodesuite.Totals(nodesuite.Summarize(rows))
+	for _, r := range rows {
+		if r.Status == nodesuite.StatusPass {
+			passing = append(passing, r.Test)
+		}
+	}
+	sort.Strings(passing)
+	sha, _ := fileSHA256(binary)
+	fl := Floor{
+		Schema: 1, Suite: suiteVersion, Runtime: runtimeName,
+		Generated: time.Now().UTC().Format(time.RFC3339),
+		Binary:    binary, BinarySHA: sha,
+		Included: tot.Total, Passing: len(passing),
+		Floor: passing,
+	}
+	data, err := json.MarshalIndent(fl, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(out, append(data, '\n'), 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("floor: %d of %d in the included set -> %s\n", len(passing), tot.Total, out)
+	return nil
 }
 
 // --- report ----------------------------------------------------------------

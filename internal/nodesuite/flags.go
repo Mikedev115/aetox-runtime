@@ -23,8 +23,15 @@ const (
 type Spec struct {
 	Name     string
 	Bin      string
-	Prefix   []string          // fixed arguments placed before the test's own // Flags:
-	Accepted map[string]bool   // Node flags this runtime accepts; nil means "all"
+	Prefix   []string        // fixed arguments placed before the test's own // Flags:
+	Accepted map[string]bool // Node flags this runtime accepts; nil means "all"
+	// NodeTestPrefix replaces Prefix when the file imports node:test. Deno's
+	// own compat runner does exactly this -- `deno test` instead of `deno run`
+	// when the source mentions node:test (tests/node_compat/mod.rs:514) -- and
+	// Bun needs it too: `bun <file>` refuses describe()/it() with "Cannot use
+	// describe outside of the test runner". A runtime with no entry here runs
+	// node:test files the same way it runs everything else.
+	NodeTestPrefix []string
 }
 
 // AcceptedAll reports whether the runtime takes every Node flag (the reference
@@ -58,9 +65,13 @@ func (s *Spec) MissingFlag(flags []string) string {
 // then any fixed prefix arguments, then the test's own flags, then the test
 // path last (test/testpy/__init__.py:58-96).
 func (s *Spec) Argv(t *Test) []string {
-	argv := make([]string, 0, len(s.Prefix)+len(t.Flags)+2)
+	prefix := s.Prefix
+	if s.NodeTestPrefix != nil && t.NodeTest {
+		prefix = s.NodeTestPrefix
+	}
+	argv := make([]string, 0, len(prefix)+len(t.Flags)+2)
 	argv = append(argv, s.Bin)
-	argv = append(argv, s.Prefix...)
+	argv = append(argv, prefix...)
 	argv = append(argv, t.Flags...)
 	return append(argv, t.Abs)
 }
@@ -95,7 +106,7 @@ func AetoxSpec(bin, suiteRoot, tmpDir string) Spec {
 // does (test/js/node/test/parallel/CLAUDE.md: "these tests are meant to be run
 // directly without the Bun test runner").
 func BunSpec(bin string) Spec {
-	return Spec{Name: "bun", Bin: bin, Accepted: bunFlags}
+	return Spec{Name: "bun", Bin: bin, Accepted: bunFlags, NodeTestPrefix: []string{"test"}}
 }
 
 // DenoSpec runs with all permissions, the way Deno's own node_compat runner
@@ -103,7 +114,12 @@ func BunSpec(bin string) Spec {
 // --unsafe-proto and no --quiet: both would change behaviour or hide the
 // stderr the report reads.
 func DenoSpec(bin string) Spec {
-	return Spec{Name: "deno", Bin: bin, Prefix: []string{"run", "-A"}, Accepted: denoFlags}
+	return Spec{
+		Name: "deno", Bin: bin,
+		Prefix:         []string{"run", "-A"},
+		NodeTestPrefix: []string{"test", "-A", "--no-check"},
+		Accepted:       denoFlags,
+	}
 }
 
 // aetoxFlags are the Node-compatible flags aetox-rt's run front door defines.
