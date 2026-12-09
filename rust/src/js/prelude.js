@@ -518,6 +518,142 @@
   BufferCtor.compare = function (a, b) {
     return BufferCtor.from(a).compare(BufferCtor.from(b));
   };
+  // ---- fixed-width numbers ----------------------------------------------
+  // Node's whole `readUInt16BE` / `writeUInt32LE` family, over a `DataView`
+  // onto the same bytes. It is the one thing every wire protocol reaches for
+  // first — a WebSocket frame header is two bytes read with `readUInt16BE`,
+  // and Vite's dev server reads exactly that on every frame — so a Buffer
+  // without it is a dev server that dies on the first HMR message.
+  function viewOfBuf(b) {
+    return new DataView(b.buffer, b.byteOffset, b.byteLength);
+  }
+  function rangeOf(b, off, bytes, name) {
+    if (off < 0 || off + bytes > b.length) {
+      var e = new RangeError(
+        'The value of "offset" is out of range. It must be >= 0 and <= ' +
+          (b.length - bytes) +
+          '. Received ' +
+          off
+      );
+      e.code = 'ERR_OUT_OF_RANGE';
+      throw e;
+    }
+  }
+  var NUMBERVIEWS = {
+    UInt8: ['getUint8', 'setUint8', 1, undefined],
+    Int8: ['getInt8', 'setInt8', 1, undefined],
+    UInt16LE: ['getUint16', 'setUint16', 2, true],
+    UInt16BE: ['getUint16', 'setUint16', 2, false],
+    Int16LE: ['getInt16', 'setInt16', 2, true],
+    Int16BE: ['getInt16', 'setInt16', 2, false],
+    UInt32LE: ['getUint32', 'setUint32', 4, true],
+    UInt32BE: ['getUint32', 'setUint32', 4, false],
+    Int32LE: ['getInt32', 'setInt32', 4, true],
+    Int32BE: ['getInt32', 'setInt32', 4, false],
+    FloatLE: ['getFloat32', 'setFloat32', 4, true],
+    FloatBE: ['getFloat32', 'setFloat32', 4, false],
+    DoubleLE: ['getFloat64', 'setFloat64', 8, true],
+    DoubleBE: ['getFloat64', 'setFloat64', 8, false],
+    BigUInt64LE: ['getBigUint64', 'setBigUint64', 8, true],
+    BigUInt64BE: ['getBigUint64', 'setBigUint64', 8, false],
+    BigInt64LE: ['getBigInt64', 'setBigInt64', 8, true],
+    BigInt64BE: ['getBigInt64', 'setBigInt64', 8, false],
+  };
+  Object.keys(NUMBERVIEWS).forEach(function (name) {
+    var spec = NUMBERVIEWS[name];
+    var getter = spec[0];
+    var setter = spec[1];
+    var bytes = spec[2];
+    var little = spec[3];
+    BufferCtor.prototype['read' + name] = function (off) {
+      var o = off === undefined ? 0 : off | 0;
+      rangeOf(this, o, bytes, 'read' + name);
+      var d = viewOfBuf(this);
+      return little === undefined ? d[getter](o) : d[getter](o, little);
+    };
+    BufferCtor.prototype['write' + name] = function (value, off) {
+      var o = off === undefined ? 0 : off | 0;
+      rangeOf(this, o, bytes, 'write' + name);
+      var d = viewOfBuf(this);
+      if (little === undefined) d[setter](o, value);
+      else d[setter](o, value, little);
+      return o + bytes;
+    };
+  });
+  // The variable-width pair (`readUIntLE(offset, byteLength)`), up to six
+  // bytes, which is what Node allows and what "a 48-bit timestamp" needs.
+  function readVar(b, off, len, signed, little, name) {
+    var o = off === undefined ? 0 : off | 0;
+    if (!(len > 0 && len <= 6)) {
+      var e = new RangeError(
+        'The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received ' + len
+      );
+      e.code = 'ERR_OUT_OF_RANGE';
+      throw e;
+    }
+    rangeOf(b, o, len, name);
+    var n = 0;
+    for (var i = 0; i < len; i++) {
+      var byte = b[little ? o + i : o + len - 1 - i];
+      n = n * 256 + byte;
+    }
+    if (signed) {
+      var half = Math.pow(2, len * 8 - 1);
+      if (n >= half) n -= half * 2;
+    }
+    return n;
+  }
+  function writeVar(b, value, o0, len, little, name) {
+    var o = o0 === undefined ? 0 : o0 | 0;
+    if (!(len > 0 && len <= 6)) {
+      var e = new RangeError(
+        'The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received ' + len
+      );
+      e.code = 'ERR_OUT_OF_RANGE';
+      throw e;
+    }
+    rangeOf(b, o, len, name);
+    var n = value | 0;
+    if (value < 0) n = value + 0x100000000 * Math.ceil(-value / 0x100000000);
+    for (var i = 0; i < len; i++) {
+      b[little ? o + i : o + len - 1 - i] = (n / Math.pow(256, i)) & 0xff;
+    }
+    return o + len;
+  }
+  BufferCtor.prototype.readUIntLE = function (off, len) {
+    return readVar(this, off, len, false, true, 'readUIntLE');
+  };
+  BufferCtor.prototype.readUIntBE = function (off, len) {
+    return readVar(this, off, len, false, false, 'readUIntBE');
+  };
+  BufferCtor.prototype.readIntLE = function (off, len) {
+    return readVar(this, off, len, true, true, 'readIntLE');
+  };
+  BufferCtor.prototype.readIntBE = function (off, len) {
+    return readVar(this, off, len, true, false, 'readIntBE');
+  };
+  BufferCtor.prototype.writeUIntLE = function (v, off, len) {
+    return writeVar(this, v, off, len, true, 'writeUIntLE');
+  };
+  BufferCtor.prototype.writeUIntBE = function (v, off, len) {
+    return writeVar(this, v, off, len, false, 'writeUIntBE');
+  };
+  BufferCtor.prototype.writeIntLE = function (v, off, len) {
+    return writeVar(this, v, off, len, true, 'writeIntLE');
+  };
+  BufferCtor.prototype.writeIntBE = function (v, off, len) {
+    return writeVar(this, v, off, len, false, 'writeIntBE');
+  };
+  // `readUint8`/`writeUint8` and friends: the same functions under the
+  // lowercase spelling Node added beside them.
+  Object.keys(NUMBERVIEWS).forEach(function (name) {
+    var lower = 'readUint' + name.slice(4);
+    var lowerSet = 'writeUint' + name.slice(4);
+    if (name.slice(0, 4) === 'UInt') {
+      BufferCtor.prototype[lower] = BufferCtor.prototype['read' + name];
+      BufferCtor.prototype[lowerSet] = BufferCtor.prototype['write' + name];
+    }
+  });
   BufferCtor.isEncodingUnused = function (enc) {
     if (typeof enc !== 'string') return false;
     var e = enc.toLowerCase();
@@ -820,7 +956,10 @@
     memoryUsage: function () {
       var h = N.heap();
       return {
-        rss: h.used + 20 * 1024 * 1024,
+        // The job's real resident set, from the OS, the way Node reports it: a
+        // body held as a typed array is memory the process has, whatever the
+        // JavaScript heap statistics say about it.
+        rss: N.rss ? N.rss() : h.used + 20 * 1024 * 1024,
         heapTotal: h.total,
         heapUsed: h.used,
         external: 0,
@@ -864,6 +1003,7 @@
       exitCode = Number(v) | 0;
     },
   });
+
   G.process = processObj;
   G.global = G;
 
@@ -1420,9 +1560,21 @@
   };
   fs.Stats = Stats;
   fs.Dirent = Dirent;
+  // The bytes as the one-byte-per-char string the bridge carries, in 8 K steps.
+  // One `+=` per byte looks harmless and is not: V8 keeps the result as a rope
+  // of cons cells, so a 5 MB `fs.writeFileSync` built 5 M of them — 90 MB of
+  // heap against the 64 MB default, which is how a plain 5 MB write came to be
+  // killed for being out of memory. Slicing keeps every temporary flat, and the
+  // string it builds is the same bytes.
   function latin1(u8) {
     var s = '';
-    for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+    if (typeof u8.subarray !== 'function') {
+      for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+      return s;
+    }
+    for (var i = 0; i < u8.length; i += 8192) {
+      s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+    }
     return s;
   }
   fs.realpathSync = function (p) {
@@ -3535,81 +3687,12 @@
       return G.Buffer.from(G.Buffer.from(src, from).toString(to), 'latin1');
     },
   };
-
-  // ----------------------------------------------------------------- fetch
-  function Response_(o) {
-    this.ok = o.ok;
-    this.status = o.status;
-    this.statusText = o.statusText;
-    this.url = o.url;
-    this.headers = {
-      get: function (k) {
-        var v = o.headers[String(k).toLowerCase()];
-        return v === undefined ? null : v;
-      },
-      has: function (k) {
-        return o.headers[String(k).toLowerCase()] !== undefined;
-      },
-      forEach: function (cb) {
-        Object.keys(o.headers).forEach(function (k) {
-          cb(o.headers[k], k);
-        });
-      },
-    };
-    this.__body = o.body;
-  }
-  Response_.prototype.text = function () {
-    var self = this;
-    return Promise.resolve(globalThis.__aetoxDecodeUtf8(globalThis.__aetoxB64.decode(self.__body)));
-  };
-  Response_.prototype.json = function () {
-    return this.text().then(function (t) {
-      return JSON.parse(t);
-    });
-  };
-  Response_.prototype.arrayBuffer = function () {
-    var b = globalThis.__aetoxB64.decode(this.__body);
-    var ab = new ArrayBuffer(b.length);
-    new Uint8Array(ab).set(b);
-    return Promise.resolve(ab);
-  };
-  Response_.prototype.clone = function () {
-    return new Response_({
-      ok: this.ok,
-      status: this.status,
-      statusText: this.statusText,
-      url: this.url,
-      headers: {},
-      body: this.__body,
-    });
-  };
-
-  G.fetch = function (input, init) {
-    var init_ = init || {};
-    var urlStr = typeof input === 'string' ? input : input && input.url ? input.url : String(input);
-    var method = (init_.method || (input && input.method) || 'GET').toUpperCase();
-    var headers = {};
-    var hs = init_.headers || (input && input.headers) || {};
-    if (typeof hs.forEach === 'function') {
-      hs.forEach(function (v, k) {
-        headers[String(k).toLowerCase()] = String(v);
-      });
-    } else {
-      Object.keys(hs).forEach(function (k) {
-        headers[String(k).toLowerCase()] = String(hs[k]);
-      });
-    }
-    var body = init_.body;
-    var bodyStr = body === undefined || body === null ? '' : String(body);
-    return new Promise(function (resolve, reject) {
-      try {
-        var raw = JSON.parse(N.fetch(method, urlStr, JSON.stringify(headers), bodyStr));
-        resolve(new Response_(raw));
-      } catch (e) {
-        reject(e);
-      }
-    });
-  };
+  // ----------------------------------------------------------------- web
+  // The web platform — streams, encoding streams, Blob/File/FormData, Headers,
+  // Request/Response, `fetch` and `WebSocket` — is the last part of this file,
+  // appended after this IIFE so it can be read as one piece. It replaced the
+  // `Response_` shim that used to sit here: a response whose body was one base64
+  // string could not be a stream, and every caller below it wanted one.
 
   // ------------------------------------------------------- structuredClone
   function clone(v, seen) {
@@ -3718,4 +3801,2080 @@
   Math.random = function () {
     return N.rand();
   };
+})();
+
+// ------------------------------------------------------------- web platform
+// The WHATWG surface a package graph reaches for through `fetch`, `undici`,
+// `Response`, `Blob` and `WebSocket`. Four families, one part:
+//
+//   * the streams (`ReadableStream`, `WritableStream`, `TransformStream` and
+//     the two encoding streams) — a pull model, so a body nobody reads is a
+//     download that does not happen;
+//   * the body types (`Blob`, `File`, `FormData`, `Headers`, `Request`,
+//     `Response`) — WHATWG shapes, which is what `undici` and `fetch`'s own
+//     callers already expect;
+//   * `fetch` — the head arrives as one event and the body is pulled one chunk
+//     at a time from `native.rs` (`fetchStart`/`fetchChunk`), so a 100 MB body
+//     does not have to exist in the heap at once;
+//   * `WebSocket` (client) and `WebSocketServer` (the `http.Server` 'upgrade'
+//     path), framed by `rust/src/websocket.rs`.
+//
+// This part replaces the `Response_` shim the fetch section used to hold: a
+// response whose body was one base64 string could not be a stream.
+(function () {
+  'use strict';
+  var N = globalThis.__aetox;
+  var G = globalThis;
+  var toBytes = G.__aetoxToBytes;
+  var utf8Decode = G.__aetoxDecodeUtf8;
+  var b64 = G.__aetoxB64;
+  var setBuf = G.__aetoxSetBuf;
+
+  function isFn(f) {
+    return typeof f === 'function';
+  }
+  function isThenable(p) {
+    return p !== null && (typeof p === 'object' || typeof p === 'function') && isFn(p.then);
+  }
+  /** A promise whose reject is never an unhandled rejection on its own. */
+  function deferred() {
+    var d = {};
+    d.promise = new Promise(function (res, rej) {
+      d.resolve = res;
+      d.reject = rej;
+    });
+    d.promise.catch(function () {});
+    return d;
+  }
+  /** Bytes to the one-character-per-byte string the native bridge reads. */
+  function latin1(u8) {
+    var s = '';
+    for (var i = 0; i < u8.length; i += 8192) {
+      s += String.fromCharCode.apply(null, u8.subarray(i, Math.min(i + 8192, u8.length)));
+    }
+    return s;
+  }
+  function unlatin1(s) {
+    var u8 = new Uint8Array(s.length);
+    for (var i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i) & 0xff;
+    return u8;
+  }
+  function concatBytes(list) {
+    var total = 0;
+    for (var i = 0; i < list.length; i++) total += list[i].length;
+    var out = new Uint8Array(total);
+    var at = 0;
+    for (var k = 0; k < list.length; k++) {
+      out.set(list[k], at);
+      at += list[k].length;
+    }
+    return out;
+  }
+  /** Whatever a body was given as, as bytes. */
+  function bytesOf(v) {
+    if (v === null || v === undefined) return new Uint8Array(0);
+    if (typeof v === 'string') return toBytes(v);
+    if (v instanceof ArrayBuffer) return new Uint8Array(v);
+    if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+    if (G.Blob && v instanceof G.Blob) return v._bytes;
+    if (G.URLSearchParams && v instanceof G.URLSearchParams) return toBytes(String(v));
+    return toBytes(String(v));
+  }
+
+  // ---- ReadableStream ----------------------------------------------------
+  //
+  // The queue holds chunks; `_reads` holds the promises waiting for one. A pull
+  // is asked for when the queue is below its high-water mark or when something
+  // is already waiting, which is the whole of the backpressure: nothing is read
+  // ahead of what the consumer asked for.
+  function ReadableStream(source, strategy) {
+    if (!(this instanceof ReadableStream)) return new ReadableStream(source, strategy);
+    source = source || {};
+    strategy = strategy || {};
+    var self = this;
+    this._q = [];
+    this._qSize = 0;
+    this._reads = [];
+    this._closed = false;
+    this._errored = null;
+    this._locked = false;
+    this._pulling = false;
+    this._pullAgain = false;
+    this._bytes = source.type === 'bytes';
+    // What a reader's `closed` settles on, without a poll of its own.
+    this._closedD = deferred();
+    this._cancelFn = isFn(source.cancel) ? source.cancel : null;
+    this._pullFn = isFn(source.pull) ? source.pull : null;
+    this._size = isFn(strategy.size) ? strategy.size : countSize;
+    this._hwm =
+      strategy.highWaterMark === undefined ? (this._bytes ? 0 : 1) : Number(strategy.highWaterMark);
+    this._controller = {
+      enqueue: function (chunk) {
+        self._enqueue(chunk);
+      },
+      close: function () {
+        self._close();
+      },
+      error: function (e) {
+        self._error(e);
+      },
+      get desiredSize() {
+        return self.desiredSize;
+      },
+      get byobRequest() {
+        return null;
+      },
+    };
+    if (isFn(source.start)) {
+      var r;
+      try {
+        r = source.start(this._controller);
+      } catch (e) {
+        this._error(e);
+        return;
+      }
+      if (isThenable(r)) {
+        r.then(null, function (e) {
+          self._error(e);
+        });
+      }
+    }
+    this._maybePull();
+  }
+  function countSize() {
+    return 1;
+  }
+  function byteSize(chunk) {
+    return chunk && chunk.byteLength !== undefined ? chunk.byteLength : 1;
+  }
+  Object.defineProperty(ReadableStream.prototype, 'locked', {
+    get: function () {
+      return this._locked;
+    },
+  });
+  Object.defineProperty(ReadableStream.prototype, 'desiredSize', {
+    get: function () {
+      if (this._errored) return null;
+      if (this._closed) return 0;
+      return this._hwm - this._qSize;
+    },
+  });
+  ReadableStream.prototype._enqueue = function (chunk) {
+    if (this._closed || this._errored) return;
+    if (this._bytes) {
+      if (chunk instanceof ArrayBuffer) chunk = new Uint8Array(chunk);
+      else if (ArrayBuffer.isView(chunk)) chunk = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      else throw new TypeError('a byte stream only takes bytes');
+      this._size = byteSize;
+    }
+    if (this._reads.length) {
+      this._reads.shift().resolve({ value: chunk, done: false });
+    } else {
+      this._q.push(chunk);
+      this._qSize += this._size(chunk);
+    }
+    // A pull already in flight cannot be asked again from here; recording that
+    // it is wanted is what makes `done()` ask once more when it lands.
+    if (this._pulling) this._pullAgain = true;
+    else this._maybePull();
+  };
+  ReadableStream.prototype._maybePull = function () {
+    if (!this._pullFn || this._pulling || this._closed || this._errored) return;
+    if (!this._reads.length && this.desiredSize <= 0) return;
+    var self = this;
+    this._pulling = true;
+    var done = function () {
+      self._pulling = false;
+      if (self._pullAgain) {
+        self._pullAgain = false;
+        self._maybePull();
+      }
+    };
+    var r;
+    try {
+      r = this._pullFn(this._controller);
+    } catch (e) {
+      done();
+      this._error(e);
+      return;
+    }
+    if (isThenable(r)) {
+      r.then(done, function (e) {
+        done();
+        self._error(e);
+      });
+    } else {
+      done();
+    }
+  };
+  ReadableStream.prototype._close = function () {
+    if (this._closed || this._errored) return;
+    this._closed = true;
+    var reads = this._reads;
+    this._reads = [];
+    for (var i = 0; i < reads.length; i++) reads[i].resolve({ value: undefined, done: true });
+    this._closedD.resolve();
+  };
+  ReadableStream.prototype._error = function (e) {
+    if (this._errored) return;
+    this._errored = e || new TypeError('stream error');
+    this._closed = true;
+    var reads = this._reads;
+    this._reads = [];
+    for (var i = 0; i < reads.length; i++) reads[i].reject(this._errored);
+    this._closedD.reject(this._errored);
+  };
+  ReadableStream.prototype.getReader = function (opts) {
+    if (opts && opts.mode === 'byob') {
+      throw new TypeError('AetoxUnsupported: ReadableStream BYOB readers are not implemented');
+    }
+    if (this._locked) throw new TypeError('ReadableStream is locked to another reader');
+    this._locked = true;
+    return new ReadableStreamDefaultReader(this);
+  };
+  ReadableStream.prototype.cancel = function (reason) {
+    if (this._locked) return Promise.reject(new TypeError('ReadableStream is locked'));
+    this._close();
+    this._q = [];
+    this._qSize = 0;
+    if (!this._cancelFn) return Promise.resolve();
+    try {
+      var r = this._cancelFn(reason);
+      return isThenable(r) ? r : Promise.resolve();
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  };
+  ReadableStream.prototype.pipeTo = function (dest, opts) {
+    opts = opts || {};
+    var self = this;
+    var reader = this.getReader();
+    var writer = dest.getWriter();
+    var signal = opts.signal;
+    if (signal && signal.aborted) {
+      reader.releaseLock();
+      writer.releaseLock();
+      return Promise.reject(signal.reason || new Error('AbortError'));
+    }
+    function pump() {
+      return reader.read().then(function (r) {
+        if (r.done) {
+          if (opts.preventClose === true) return undefined;
+          return writer.close();
+        }
+        return writer.write(r.value).then(pump);
+      });
+    }
+    return pump().then(
+      function () {
+        reader.releaseLock();
+        writer.releaseLock();
+      },
+      function (e) {
+        var settled = opts.preventAbort === true ? Promise.resolve() : writer.abort(e);
+        var cancelled = opts.preventCancel === true ? Promise.resolve() : reader.cancel(e);
+        return Promise.all([settled, cancelled]).then(function () {
+          reader.releaseLock();
+          writer.releaseLock();
+          throw e;
+        });
+      }
+    );
+  };
+  ReadableStream.prototype.pipeThrough = function (transform, opts) {
+    this.pipeTo(transform.writable, opts).then(null, function () {});
+    return transform.readable;
+  };
+  ReadableStream.prototype.tee = function () {
+    var reader = this.getReader();
+    var a = new Branch();
+    var b = new Branch();
+    (function pump() {
+      reader.read().then(
+        function (r) {
+          if (r.done) {
+            a.close();
+            b.close();
+            reader.releaseLock();
+            return;
+          }
+          a.push(r.value);
+          b.push(r.value);
+          pump();
+        },
+        function (e) {
+          a.fail(e);
+          b.fail(e);
+        }
+      );
+    })();
+    return [new ReadableStream(a.source()), new ReadableStream(b.source())];
+  };
+  ReadableStream.prototype.values = function () {
+    return this[Symbol.asyncIterator]();
+  };
+  ReadableStream.prototype[Symbol.asyncIterator] = function () {
+    var reader = this.getReader();
+    var self = this;
+    return {
+      next: function () {
+        return reader.read();
+      },
+      return: function () {
+        reader.releaseLock();
+        return reader.cancel().then(function () {
+          return { value: undefined, done: true };
+        });
+      },
+      [Symbol.asyncIterator]: function () {
+        return this;
+      },
+    };
+  };
+  // One branch of a `tee`: a queue that a stream reads from.
+  function Branch() {
+    this.q = [];
+    // A pull that arrived before its chunk: the controller is kept so the
+    // chunk can be handed to it, and the promise settles to end the pull.
+    this.reads = [];
+    this.closed = false;
+    this.errored = null;
+  }
+  Branch.prototype.push = function (chunk) {
+    if (this.reads.length) {
+      var w = this.reads.shift();
+      w.ctl.enqueue(chunk);
+      w.release();
+    } else {
+      this.q.push(chunk);
+    }
+  };
+  Branch.prototype.close = function () {
+    this.closed = true;
+    var reads = this.reads;
+    this.reads = [];
+    for (var i = 0; i < reads.length; i++) {
+      reads[i].ctl.close();
+      reads[i].release();
+    }
+  };
+  Branch.prototype.fail = function (e) {
+    this.errored = e;
+    var reads = this.reads;
+    this.reads = [];
+    for (var i = 0; i < reads.length; i++) {
+      reads[i].ctl.error(e);
+      reads[i].release();
+    }
+  };
+  Branch.prototype.source = function () {
+    var b = this;
+    return {
+      pull: function (c) {
+        if (b.q.length) {
+          c.enqueue(b.q.shift());
+          return undefined;
+        }
+        if (b.errored) {
+          c.error(b.errored);
+          return undefined;
+        }
+        if (b.closed) {
+          c.close();
+          return undefined;
+        }
+        return new Promise(function (release) {
+          b.reads.push({ ctl: c, release: release });
+        });
+      },
+    };
+  };
+
+  function ReadableStreamDefaultReader(stream) {
+    this._stream = stream;
+    this._released = false;
+  }
+  Object.defineProperty(ReadableStreamDefaultReader.prototype, 'closed', {
+    get: function () {
+      return this._stream._closedD.promise;
+    },
+  });
+  ReadableStreamDefaultReader.prototype.read = function () {
+    var s = this._stream;
+    if (s._q.length) {
+      var chunk = s._q.shift();
+      s._qSize -= s._size(chunk);
+      s._maybePull();
+      return Promise.resolve({ value: chunk, done: false });
+    }
+    if (s._errored) return Promise.reject(s._errored);
+    if (s._closed) return Promise.resolve({ value: undefined, done: true });
+    // The waiter goes in before the pull is asked for. A byte stream's
+    // high-water mark is 0, so a pull with nobody waiting is a no-op — and the
+    // `read()` that registers afterwards would then never see its chunk. With
+    // the waiter first, a source that enqueues from inside `pull` resolves it
+    // directly and one that waits is already parked.
+    var p = new Promise(function (res, rej) {
+      s._reads.push({ resolve: res, reject: rej });
+    });
+    if (s._pulling) s._pullAgain = true;
+    else s._maybePull();
+    return p;
+  };
+  ReadableStreamDefaultReader.prototype.cancel = function (reason) {
+    this._released = true;
+    this._stream._locked = false;
+    return this._stream.cancel(reason);
+  };
+  ReadableStreamDefaultReader.prototype.releaseLock = function () {
+    if (this._released) return;
+    this._released = true;
+    this._stream._locked = false;
+  };
+
+  // ---- WritableStream ----------------------------------------------------
+  //
+  // Writes are queued and run one at a time, in order, each waiting for the
+  // sink's promise; `ready` and `desiredSize` are the backpressure a `pipeTo`
+  // reads. A sink that never settles one write stops the queue, which is the
+  // point of a sink that returns a promise.
+  function WritableStream(sink, strategy) {
+    if (!(this instanceof WritableStream)) return new WritableStream(sink, strategy);
+    sink = sink || {};
+    strategy = strategy || {};
+    var self = this;
+    this._sink = sink;
+    this._size = isFn(strategy.size) ? strategy.size : countSize;
+    this._hwm = strategy.highWaterMark === undefined ? 1 : Number(strategy.highWaterMark);
+    this._q = [];
+    this._qSize = 0;
+    this._state = 'writable';
+    this._errored = null;
+    this._locked = false;
+    this._busy = false;
+    this._closeD = deferred();
+    this._readyD = deferred();
+    this._controller = {
+      error: function (e) {
+        self._error(e);
+      },
+      get desiredSize() {
+        return self.desiredSize;
+      },
+    };
+    if (isFn(sink.start)) {
+      var r;
+      try {
+        r = sink.start(this._controller);
+      } catch (e) {
+        this._error(e);
+        return;
+      }
+      if (isThenable(r)) {
+        r.then(null, function (e) {
+          self._error(e);
+        });
+      }
+    }
+  }
+  Object.defineProperty(WritableStream.prototype, 'locked', {
+    get: function () {
+      return this._locked;
+    },
+  });
+  Object.defineProperty(WritableStream.prototype, 'desiredSize', {
+    get: function () {
+      if (this._errored) return null;
+      if (this._state !== 'writable') return 0;
+      return this._hwm - this._qSize;
+    },
+  });
+  WritableStream.prototype.getWriter = function () {
+    if (this._locked) throw new TypeError('WritableStream is locked to another writer');
+    this._locked = true;
+    return new WritableStreamDefaultWriter(this);
+  };
+  WritableStream.prototype._error = function (e) {
+    if (this._errored) return;
+    this._errored = e || new TypeError('writable stream error');
+    this._state = 'errored';
+    var q = this._q;
+    this._q = [];
+    this._qSize = 0;
+    for (var i = 0; i < q.length; i++) q[i].reject(this._errored);
+    this._closeD.reject(this._errored);
+    this._readyD.reject(this._errored);
+  };
+  WritableStream.prototype._complete = function (op, err) {
+    this._busy = false;
+    this._qSize -= this._opSize(op);
+    if (this._qSize < 0) this._qSize = 0;
+    if (err) {
+      op.reject(err);
+      this._error(err);
+      return;
+    }
+    op.resolve();
+    if (op.kind === 'close') {
+      this._state = 'closed';
+      this._closeD.resolve();
+    }
+    if (this.desiredSize > 0) this._readyD.resolve();
+    this._advance();
+  };
+  WritableStream.prototype._opSize = function (op) {
+    if (op.chunk === undefined || op.chunk === null) return 0;
+    try {
+      return this._size(op.chunk);
+    } catch (e) {
+      return 0;
+    }
+  };
+  WritableStream.prototype._advance = function () {
+    if (this._busy || this._errored) return;
+    if (!this._q.length) {
+      if (this.desiredSize > 0) this._readyD.resolve();
+      return;
+    }
+    var self = this;
+    var op = this._q[0];
+    this._busy = true;
+    var settled = function (err) {
+      if (!self._busy) return;
+      self._q.shift();
+      self._complete(op, err);
+    };
+    try {
+      if (op.kind === 'close') {
+        var r = isFn(this._sink.close) ? this._sink.close() : undefined;
+        if (isThenable(r)) r.then(function () { settled(null); }, settled);
+        else settled(null);
+      } else {
+        var w = isFn(this._sink.write) ? this._sink.write(op.chunk, this._controller) : undefined;
+        if (isThenable(w)) w.then(function () { settled(null); }, settled);
+        else settled(null);
+      }
+    } catch (e) {
+      settled(e);
+    }
+  };
+  WritableStream.prototype._write = function (chunk) {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      if (self._errored) {
+        reject(self._errored);
+        return;
+      }
+      if (self._state !== 'writable') {
+        reject(new TypeError('the stream is not writable'));
+        return;
+      }
+      var op = { kind: 'write', chunk: chunk, resolve: resolve, reject: reject };
+      self._q.push(op);
+      self._qSize += self._opSize(op);
+      if (self.desiredSize <= 0) {
+        self._readyD = deferred();
+      }
+      self._advance();
+    });
+  };
+  WritableStream.prototype._closeStream = function () {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      if (self._errored) {
+        reject(self._errored);
+        return;
+      }
+      if (self._state === 'closed') {
+        resolve();
+        return;
+      }
+      if (self._state !== 'writable') {
+        reject(new TypeError('the stream is not writable'));
+        return;
+      }
+      var op = { kind: 'close', chunk: undefined, resolve: resolve, reject: reject };
+      self._q.push(op);
+      self._state = 'closing';
+      self._advance();
+    });
+  };
+  WritableStream.prototype._abort = function (reason) {
+    var sink = this._sink;
+    this._error(reason || new TypeError('aborted'));
+    if (!isFn(sink.abort)) return Promise.resolve();
+    try {
+      var r = sink.abort(reason);
+      return isThenable(r) ? r : Promise.resolve();
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  };
+
+  function WritableStreamDefaultWriter(stream) {
+    this._stream = stream;
+  }
+  Object.defineProperty(WritableStreamDefaultWriter.prototype, 'closed', {
+    get: function () {
+      return this._stream._closeD.promise;
+    },
+  });
+  Object.defineProperty(WritableStreamDefaultWriter.prototype, 'ready', {
+    get: function () {
+      return this._stream._readyD.promise;
+    },
+  });
+  Object.defineProperty(WritableStreamDefaultWriter.prototype, 'desiredSize', {
+    get: function () {
+      return this._stream.desiredSize;
+    },
+  });
+  WritableStreamDefaultWriter.prototype.write = function (chunk) {
+    return this._stream._write(chunk);
+  };
+  WritableStreamDefaultWriter.prototype.close = function () {
+    return this._stream._closeStream();
+  };
+  WritableStreamDefaultWriter.prototype.abort = function (reason) {
+    return this._stream._abort(reason);
+  };
+  WritableStreamDefaultWriter.prototype.releaseLock = function () {
+    this._stream._locked = false;
+  };
+
+  // ---- TransformStream ---------------------------------------------------
+  //
+  // The readable side has a high-water mark of 0: a chunk is only handed over
+  // when something is reading, so `write()` waits for the reader and a piped
+  // 100 MB body does not become a 100 MB queue.
+  function TransformStream(transformer, writableStrategy, readableStrategy) {
+    if (!(this instanceof TransformStream)) {
+      return new TransformStream(transformer, writableStrategy, readableStrategy);
+    }
+    transformer = transformer || {};
+    var room = [];
+    var ctl = null;
+    var failed = false;
+    var readable = new ReadableStream(
+      {
+        start: function (c) {
+          ctl = c;
+        },
+        pull: function () {
+          if (room.length) room.shift()();
+        },
+      },
+      // One chunk of slack: the writable's own queue is what holds the
+      // producer back, and a transform that needed a reader to ask before it
+      // could even start would deadlock a pipeline that is set up in the
+      // other order.
+      withHwm(readableStrategy, 1)
+    );
+    // The transformer's own controller: it enqueues into the readable side and
+    // never into the writable one — a `start(controller)` that called the
+    // writable's `enqueue` would be calling a method that is not there.
+    var tctl = {
+      enqueue: function (chunk) {
+        ctl.enqueue(chunk);
+      },
+      error: function (e) {
+        fail(e);
+      },
+      terminate: function () {
+        ctl.close();
+      },
+      get desiredSize() {
+        return ctl.desiredSize;
+      },
+    };
+    function fail(e) {
+      failed = true;
+      ctl.error(e);
+      while (room.length) room.shift()(e);
+    }
+    var writable = new WritableStream(
+      {
+        start: function () {
+          if (isFn(transformer.start)) return transformer.start(tctl);
+          return undefined;
+        },
+        write: function (chunk) {
+          return new Promise(function (resolve, reject) {
+            var run = function (err) {
+              if (err) {
+                reject(err);
+                return;
+              }
+              var r;
+              try {
+                r = isFn(transformer.transform)
+                  ? transformer.transform(chunk, tctl)
+                  : (ctl.enqueue(chunk), undefined);
+              } catch (e) {
+                fail(e);
+                reject(e);
+                return;
+              }
+              if (isThenable(r)) r.then(resolve, function (e) { fail(e); reject(e); });
+              else resolve();
+            };
+            if (failed) {
+              reject(new TypeError('the transform errored'));
+              return;
+            }
+            // Either there is room in the readable's queue, or something is
+            // already waiting for it — no pull will come for the second case.
+            if (readable.desiredSize > 0 || readable._reads.length) {
+              run();
+              return;
+            }
+            room.push(run);
+          });
+        },
+        close: function () {
+          if (isFn(transformer.flush)) {
+            return Promise.resolve(transformer.flush(tctl)).then(function () {
+              ctl.close();
+            });
+          }
+          ctl.close();
+          return undefined;
+        },
+        abort: function (reason) {
+          fail(reason);
+        },
+      },
+      writableStrategy
+    );
+    this.readable = readable;
+    this.writable = writable;
+  }
+  function withHwm(strategy, hwm) {
+    var s = strategy || {};
+    return { highWaterMark: s.highWaterMark === undefined ? hwm : s.highWaterMark, size: s.size };
+  }
+
+  // ---- TextEncoderStream / TextDecoderStream -----------------------------
+  var encoderStream = { transform: function (chunk, c) { c.enqueue(new TextEncoder().encode(String(chunk))); } };
+  function TextEncoderStream() {
+    if (!(this instanceof TextEncoderStream)) return new TextEncoderStream();
+    this.encoding = 'utf-8';
+    var t = new TransformStream(encoderStream);
+    this.readable = t.readable;
+    this.writable = t.writable;
+  }
+
+  // An incremental UTF-8 decoder: a chunk boundary can land in the middle of a
+  // multi-byte character, and a decoder that decodes each chunk alone turns
+  // one such split into a replacement character. The tail is held until the
+  // rest of the sequence arrives.
+  function Utf8Incremental() {
+    this.tail = new Uint8Array(0);
+    this.broken = false;
+  }
+  Utf8Incremental.prototype.write = function (u8) {
+    if (this.tail.length) {
+      var merged = concatBytes([this.tail, u8]);
+      u8 = merged;
+      this.tail = new Uint8Array(0);
+    }
+    var cut = u8.length;
+    for (var back = Math.min(3, u8.length); back >= 1; back--) {
+      var b = u8[u8.length - back];
+      if (b < 0x80) break;
+      if (b >= 0xc0) {
+        var need = b >= 0xf0 ? 4 : b >= 0xe0 ? 3 : 2;
+        if (back < need) cut = u8.length - back;
+        break;
+      }
+    }
+    if (cut < u8.length) {
+      this.tail = u8.slice(cut);
+      u8 = u8.subarray(0, cut);
+    }
+    return utf8Decode(u8);
+  };
+  Utf8Incremental.prototype.flush = function () {
+    var rest = this.tail;
+    this.tail = new Uint8Array(0);
+    return rest.length ? utf8Decode(rest) : '';
+  };
+
+  function TextDecoderStream(label, opts) {
+    if (!(this instanceof TextDecoderStream)) return new TextDecoderStream(label, opts);
+    var dec = new Utf8Incremental();
+    var enc = String(label || 'utf-8').toLowerCase();
+    this.encoding = enc;
+    this.fatal = !!(opts && opts.fatal);
+    this.ignoreBOM = !!(opts && opts.ignoreBOM);
+    var t = new TransformStream({
+      transform: function (chunk, c) {
+        var u8 = chunk instanceof Uint8Array ? chunk : new Uint8Array(bytesOf(chunk));
+        var out = dec.write(u8);
+        if (out) c.enqueue(out);
+      },
+      flush: function (c) {
+        var out = dec.flush();
+        if (out) c.enqueue(out);
+      },
+    });
+    this.readable = t.readable;
+    this.writable = t.writable;
+  }
+
+  G.ReadableStream = ReadableStream;
+  G.ReadableStreamDefaultReader = ReadableStreamDefaultReader;
+  G.WritableStream = WritableStream;
+  G.WritableStreamDefaultWriter = WritableStreamDefaultWriter;
+  G.TransformStream = TransformStream;
+  G.TextEncoderStream = TextEncoderStream;
+  G.TextDecoderStream = TextDecoderStream;
+  G.CountQueuingStrategy = function CountQueuingStrategy(opts) {
+    this.highWaterMark = (opts && opts.highWaterMark) || 1;
+  };
+  G.CountQueuingStrategy.prototype.size = function () {
+    return 1;
+  };
+  G.ByteLengthQueuingStrategy = function ByteLengthQueuingStrategy(opts) {
+    this.highWaterMark = (opts && opts.highWaterMark) || 1;
+  };
+  G.ByteLengthQueuingStrategy.prototype.size = byteSize;
+
+  // ---- Headers -----------------------------------------------------------
+  //
+  // A list of pairs, lower-cased names, values kept as they were written —
+  // which is what makes `getSetCookie` and a repeated header survive a copy.
+  var TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+  function headerName(v) {
+    var s = String(v);
+    if (!TOKEN.test(s)) throw new TypeError('invalid header name: ' + JSON.stringify(s));
+    return s.toLowerCase();
+  }
+  function headerValue(v) {
+    var s = String(v).replace(/^[\s]+|[\s]+$/g, '');
+    if (/[\0\r\n]/.test(s)) throw new TypeError('invalid header value: ' + JSON.stringify(s));
+    return s;
+  }
+  function Headers(init) {
+    if (!(this instanceof Headers)) return new Headers(init);
+    this._l = [];
+    if (init !== undefined && init !== null) this._fill(init);
+  }
+  Headers.prototype._fill = function (init) {
+    var self = this;
+    if (init instanceof Headers) {
+      for (var i = 0; i < init._l.length; i++) this._l.push([init._l[i][0], init._l[i][1]]);
+      return;
+    }
+    if (typeof init[Symbol.iterator] === 'function' && !Array.isArray(init)) {
+      var it = init[Symbol.iterator]();
+      for (var step = it.next(); !step.done; step = it.next()) {
+        var e = step.value;
+        this.append(e[0], e[1]);
+      }
+      return;
+    }
+    if (Array.isArray(init)) {
+      for (var k = 0; k < init.length; k++) this.append(init[k][0], init[k][1]);
+      return;
+    }
+    Object.keys(init).forEach(function (k) {
+      self.append(k, init[k]);
+    });
+  };
+  Headers.prototype.append = function (name, value) {
+    var n = headerName(name);
+    var v = headerValue(value);
+    this._l.push([n, v]);
+  };
+  Headers.prototype.set = function (name, value) {
+    var n = headerName(name);
+    var v = headerValue(value);
+    var out = [];
+    var placed = false;
+    for (var i = 0; i < this._l.length; i++) {
+      if (this._l[i][0] === n) {
+        if (!placed) {
+          out.push([n, v]);
+          placed = true;
+        }
+      } else {
+        out.push(this._l[i]);
+      }
+    }
+    if (!placed) out.push([n, v]);
+    this._l = out;
+  };
+  Headers.prototype.get = function (name) {
+    var n = String(name).toLowerCase();
+    var vals = [];
+    for (var i = 0; i < this._l.length; i++) if (this._l[i][0] === n) vals.push(this._l[i][1]);
+    if (!vals.length) return null;
+    // `get` combines a repeated header with ", " — including `set-cookie`,
+    // which is why `getSetCookie` exists beside it.
+    return vals.join(', ');
+  };
+  /** The list a caller iterates: names in order, values combined, except
+   *  `set-cookie`, whose every value is its own entry (WHATWG "sort and
+   *  combine"). */
+  Headers.prototype._sorted = function () {
+    var names = [];
+    var byName = Object.create(null);
+    for (var i = 0; i < this._l.length; i++) {
+      var n = this._l[i][0];
+      if (!byName[n]) {
+        byName[n] = [];
+        names.push(n);
+      }
+      byName[n].push(this._l[i][1]);
+    }
+    names.sort();
+    var out = [];
+    for (var k = 0; k < names.length; k++) {
+      var name = names[k];
+      if (name === 'set-cookie') {
+        for (var j = 0; j < byName[name].length; j++) out.push([name, byName[name][j]]);
+      } else {
+        out.push([name, byName[name].join(', ')]);
+      }
+    }
+    return out;
+  };
+  Headers.prototype.getSetCookie = function () {
+    var out = [];
+    for (var i = 0; i < this._l.length; i++) if (this._l[i][0] === 'set-cookie') out.push(this._l[i][1]);
+    return out;
+  };
+  Headers.prototype.has = function (name) {
+    var n = String(name).toLowerCase();
+    for (var i = 0; i < this._l.length; i++) if (this._l[i][0] === n) return true;
+    return false;
+  };
+  Headers.prototype.delete = function (name) {
+    var n = String(name).toLowerCase();
+    this._l = this._l.filter(function (p) {
+      return p[0] !== n;
+    });
+  };
+  Headers.prototype.forEach = function (cb, thisArg) {
+    var list = this._sorted();
+    for (var i = 0; i < list.length; i++) cb.call(thisArg, list[i][1], list[i][0], this);
+  };
+  Headers.prototype.keys = function () {
+    return this._sorted()
+      .map(function (p) {
+        return p[0];
+      })
+      [Symbol.iterator]();
+  };
+  Headers.prototype.values = function () {
+    return this._sorted()
+      .map(function (p) {
+        return p[1];
+      })
+      [Symbol.iterator]();
+  };
+  Headers.prototype.entries = function () {
+    return this._sorted()[Symbol.iterator]();
+  };
+  Headers.prototype[Symbol.iterator] = function () {
+    return this.entries();
+  };
+  Object.defineProperty(Headers.prototype, Symbol.toStringTag, { value: 'Headers' });
+
+  // ---- Blob / File -------------------------------------------------------
+  //
+  // A blob's bytes are the concatenation of its parts, so this needs no codec
+  // and no stream: `stream()` hands the same bytes out in one chunk.
+  function Blob(parts, opts) {
+    if (!(this instanceof Blob)) return new Blob(parts, opts);
+    var list = [];
+    var arr = parts || [];
+    for (var i = 0; i < arr.length; i++) {
+      var p = arr[i];
+      list.push(p instanceof Blob || (p && p._bytes) ? p._bytes : bytesOf(p));
+    }
+    this._bytes = concatBytes(list);
+    this.size = this._bytes.length;
+    var t = String((opts && opts.type) || '').toLowerCase();
+    this.type = /^[\x20-\x7e]*$/.test(t) ? t : '';
+  }
+  Blob.prototype.text = function () {
+    return Promise.resolve(utf8Decode(this._bytes));
+  };
+  Blob.prototype.arrayBuffer = function () {
+    var copy = this._bytes.slice();
+    return Promise.resolve(copy.buffer);
+  };
+  Blob.prototype.bytes = function () {
+    return Promise.resolve(this._bytes.slice());
+  };
+  Blob.prototype.stream = function () {
+    var u8 = this._bytes;
+    return new ReadableStream({
+      type: 'bytes',
+      start: function (c) {
+        if (u8.length) c.enqueue(u8);
+        c.close();
+      },
+    });
+  };
+  Blob.prototype.slice = function (start, end, type) {
+    var n = this._bytes.length;
+    var s = start === undefined ? 0 : start < 0 ? Math.max(n + start, 0) : Math.min(start, n);
+    var e = end === undefined ? n : end < 0 ? Math.max(n + end, 0) : Math.min(end, n);
+    if (e < s) e = s;
+    var b = new Blob([]);
+    b._bytes = this._bytes.slice(s, e);
+    b.size = b._bytes.length;
+    b.type = /^[\x20-\x7e]*$/.test(String(type || '').toLowerCase()) ? String(type || '').toLowerCase() : '';
+    return b;
+  };
+  Object.defineProperty(Blob.prototype, Symbol.toStringTag, { value: 'Blob' });
+
+  function File(parts, name, opts) {
+    if (!(this instanceof File)) return new File(parts, name, opts);
+    Blob.call(this, parts, opts);
+    this.name = String(name);
+    this.lastModified = opts && opts.lastModified !== undefined ? Number(opts.lastModified) : Date.now();
+  }
+  File.prototype = Object.create(Blob.prototype);
+  File.prototype.constructor = File;
+  Object.defineProperty(File.prototype, Symbol.toStringTag, { value: 'File' });
+
+  // ---- FormData ----------------------------------------------------------
+  function FormData(form) {
+    if (!(this instanceof FormData)) return new FormData(form);
+    this._e = [];
+    if (form) {
+      var self = this;
+      if (typeof form.elements !== 'undefined' && form.tagName === 'FORM') {
+        throw new Error('AetoxUnsupported: new FormData(<form>) needs a DOM');
+      }
+    }
+  }
+  FormData.prototype.append = function (name, value, filename) {
+    this._e.push([String(name), toFormValue(value, filename)]);
+  };
+  FormData.prototype.set = function (name, value, filename) {
+    var n = String(name);
+    var v = toFormValue(value, filename);
+    var at = -1;
+    this._e = this._e.filter(function (p, i) {
+      if (p[0] !== n) return true;
+      if (at < 0) {
+        at = i;
+        return true;
+      }
+      return false;
+    });
+    if (at < 0) this._e.push([n, v]);
+    else this._e[at] = [n, v];
+  };
+  FormData.prototype.get = function (name) {
+    var n = String(name);
+    for (var i = 0; i < this._e.length; i++) if (this._e[i][0] === n) return this._e[i][1];
+    return null;
+  };
+  FormData.prototype.getAll = function (name) {
+    var n = String(name);
+    var out = [];
+    for (var i = 0; i < this._e.length; i++) if (this._e[i][0] === n) out.push(this._e[i][1]);
+    return out;
+  };
+  FormData.prototype.has = function (name) {
+    return this.get(name) !== null;
+  };
+  FormData.prototype.delete = function (name) {
+    var n = String(name);
+    this._e = this._e.filter(function (p) {
+      return p[0] !== n;
+    });
+  };
+  FormData.prototype.forEach = function (cb, thisArg) {
+    for (var i = 0; i < this._e.length; i++) cb.call(thisArg, this._e[i][1], this._e[i][0], this);
+  };
+  FormData.prototype.entries = function () {
+    return this._e
+      .map(function (p) {
+        return [p[0], p[1]];
+      })
+      [Symbol.iterator]();
+  };
+  FormData.prototype.keys = function () {
+    return this._e
+      .map(function (p) {
+        return p[0];
+      })
+      [Symbol.iterator]();
+  };
+  FormData.prototype.values = function () {
+    return this._e
+      .map(function (p) {
+        return p[1];
+      })
+      [Symbol.iterator]();
+  };
+  FormData.prototype[Symbol.iterator] = function () {
+    return this.entries();
+  };
+  Object.defineProperty(FormData.prototype, Symbol.toStringTag, { value: 'FormData' });
+  function toFormValue(value, filename) {
+    if (value instanceof Blob) {
+      if (filename !== undefined) return new File([value._bytes], filename, { type: value.type });
+      return value;
+    }
+    return String(value);
+  }
+  /** A form as `multipart/form-data`: the boundary, the bytes, and the type. */
+  function formDataPayload(fd) {
+    var raw = new Uint8Array(N.randBytes(12));
+    var hex = '';
+    for (var i = 0; i < raw.length; i++) hex += (raw[i] < 16 ? '0' : '') + raw[i].toString(16);
+    var boundary = '----AetoxFormBoundary' + hex;
+    var head = [];
+    var body = [];
+    for (var k = 0; k < fd._e.length; k++) {
+      var name = fd._e[k][0];
+      var value = fd._e[k][1];
+      head.push('--' + boundary + '\r\n');
+      if (value && value._bytes) {
+        var fname = esc(value.name || 'blob');
+        head.push(
+          'Content-Disposition: form-data; name="' +
+            esc(name) +
+            '"; filename="' +
+            fname +
+            '"\r\nContent-Type: ' +
+            (value.type || 'application/octet-stream') +
+            '\r\n\r\n'
+        );
+        body.push(toBytes(head.join('')));
+        head = [];
+        body.push(value._bytes);
+        body.push(toBytes('\r\n'));
+      } else {
+        head.push('Content-Disposition: form-data; name="' + esc(name) + '"\r\n\r\n' + String(value) + '\r\n');
+      }
+    }
+    if (head.length) body.push(toBytes(head.join('')));
+    body.push(toBytes('--' + boundary + '--\r\n'));
+    return {
+      bytes: concatBytes(body),
+      contentType: 'multipart/form-data; boundary=' + boundary,
+    };
+  }
+  function esc(s) {
+    return String(s).replace(/["\r\n]/g, function (m) {
+      return m === '"' ? '%22' : m === '\r' ? '%0D' : '%0A';
+    });
+  }
+
+  // ---- the body Request and Response share -------------------------------
+  //
+  // A body is either bytes (constructed here, or a string/blob/form) or a
+  // stream (a response being downloaded). Reading it is one shot: `bodyUsed`
+  // is set by the first reader, and a second read is the TypeError the spec
+  // asks for, not a silent second copy.
+  function BodyMixin() {}
+  BodyMixin.prototype._setBody = function (body) {
+    this.bodyUsed = false;
+    this._stream = null;
+    this._bytes = null;
+    this._nullBody = body === null || body === undefined;
+    this._bodyType = '';
+    if (this._nullBody) return;
+    if (body instanceof ReadableStream) {
+      this._stream = body;
+      return;
+    }
+    if (body instanceof Blob) {
+      this._bytes = body._bytes;
+      this._bodyType = body.type;
+      return;
+    }
+    if (body instanceof FormData) {
+      var p = formDataPayload(body);
+      this._bytes = p.bytes;
+      this._bodyType = p.contentType;
+      return;
+    }
+    if (G.URLSearchParams && body instanceof G.URLSearchParams) {
+      this._bytes = toBytes(String(body));
+      this._bodyType = 'application/x-www-form-urlencoded;charset=UTF-8';
+      return;
+    }
+    if (typeof body === 'string') {
+      this._bytes = toBytes(body);
+      this._bodyType = 'text/plain;charset=UTF-8';
+      return;
+    }
+    this._bytes = bytesOf(body);
+  };
+  Object.defineProperty(BodyMixin.prototype, 'body', {
+    get: function () {
+      if (this._nullBody) return null;
+      if (this._stream) return this._stream;
+      if (this.bodyUsed) return null;
+      var b = this._bytes || new Uint8Array(0);
+      this._stream = new ReadableStream({
+        type: 'bytes',
+        start: function (c) {
+          if (b.length) c.enqueue(b);
+          c.close();
+        },
+      });
+      return this._stream;
+    },
+  });
+  /** The whole body as bytes, once. */
+  BodyMixin.prototype._readAll = function () {
+    var self = this;
+    if (this.bodyUsed) return Promise.reject(new TypeError('body stream already read'));
+    this.bodyUsed = true;
+    if (this._bytes) return Promise.resolve(this._bytes);
+    if (!this._stream) return Promise.resolve(new Uint8Array(0));
+    var chunks = [];
+    var reader = this._stream.getReader();
+    function pump() {
+      return reader.read().then(function (r) {
+        if (r.done) return concatBytes(chunks);
+        chunks.push(r.value instanceof Uint8Array ? r.value : new Uint8Array(bytesOf(r.value)));
+        return pump();
+      });
+    }
+    return pump();
+  };
+  BodyMixin.prototype.text = function () {
+    return this._readAll().then(function (b) {
+      return utf8Decode(b);
+    });
+  };
+  BodyMixin.prototype.json = function () {
+    return this.text().then(function (t) {
+      return JSON.parse(t);
+    });
+  };
+  BodyMixin.prototype.arrayBuffer = function () {
+    return this._readAll().then(function (b) {
+      var copy = b.slice();
+      return copy.buffer;
+    });
+  };
+  BodyMixin.prototype.bytes = function () {
+    return this._readAll().then(function (b) {
+      return b.slice();
+    });
+  };
+  BodyMixin.prototype.blob = function () {
+    var self = this;
+    return this._readAll().then(function (b) {
+      var t = self.headers ? self.headers.get('content-type') || '' : '';
+      return new Blob([b], { type: t });
+    });
+  };
+  BodyMixin.prototype.formData = function () {
+    return this._readAll().then(function (b) {
+      var ct = this.headers ? String(this.headers.get('content-type') || '') : '';
+      return parseFormBody(ct, b);
+    }.bind(this));
+  };
+  // A urlencoded or multipart body back into a `FormData`. Only what a form
+  // sends is here; a nested multipart is not something `fetch` produces.
+  function parseFormBody(ct, bytes) {
+    var fd = new FormData();
+    var type = ct.toLowerCase();
+    if (type.indexOf('application/x-www-form-urlencoded') >= 0) {
+      var params = new G.URLSearchParams(utf8Decode(bytes));
+      params.forEach(function (v, k) {
+        fd.append(k, v);
+      });
+      return fd;
+    }
+    var m = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(ct);
+    if (type.indexOf('multipart/form-data') < 0 || !m) {
+      throw new TypeError('the body is not a form');
+    }
+    var boundary = '--' + (m[1] || m[2]);
+    var text = utf8Decode(bytes);
+    var parts = text.split(boundary);
+    for (var i = 0; i < parts.length; i++) {
+      var part = parts[i];
+      if (!part || part === '--\r\n' || part === '--') continue;
+      var split = part.indexOf('\r\n\r\n');
+      if (split < 0) continue;
+      var head = part.slice(0, split);
+      var value = part.slice(split + 4).replace(/\r\n$/, '');
+      var name = /name="([^"]*)"/i.exec(head);
+      var file = /filename="([^"]*)"/i.exec(head);
+      var ctype = /content-type:\s*([^\r\n]+)/i.exec(head);
+      if (!name) continue;
+      if (file) {
+        fd.append(name[1], new File([toBytes(value)], file[1], { type: ctype ? ctype[1].trim() : '' }));
+      } else {
+        fd.append(name[1], value);
+      }
+    }
+    return fd;
+  }
+
+  // ---- Response ----------------------------------------------------------
+  function Response(body, init) {
+    if (!(this instanceof Response)) return new Response(body, init);
+    init = init || {};
+    this.status = init.status === undefined ? 200 : Number(init.status);
+    if (this.status < 200 || this.status > 599) {
+      throw new RangeError('init.status must be in 200..599');
+    }
+    this.statusText = init.statusText === undefined ? '' : String(init.statusText);
+    // 204, 205 and 304 have no body, and giving one is a TypeError rather than
+    // a body nobody can read.
+    if ((this.status === 204 || this.status === 205 || this.status === 304) && body !== null && body !== undefined) {
+      throw new TypeError('Response with null body status cannot have body');
+    }
+    this.headers = init.headers instanceof Headers ? init.headers : new Headers(init.headers);
+    this.type = init.type || 'default';
+    this.url = init.url === undefined ? '' : String(init.url);
+    this.redirected = !!init.redirected;
+    this._setBody(body);
+    if (this._bodyType && !this.headers.has('content-type')) {
+      this.headers.set('content-type', this._bodyType);
+    }
+  }
+  Object.setPrototypeOf(Response.prototype, BodyMixin.prototype);
+  Response.prototype.constructor = Response;
+  Response.prototype.clone = function () {
+    if (this.bodyUsed) throw new TypeError('the body has already been read');
+    var copy = new Response(null, {
+      status: this.status,
+      statusText: this.statusText,
+      headers: new Headers(this.headers),
+      type: this.type,
+      url: this.url,
+      redirected: this.redirected,
+    });
+    if (this._stream) {
+      var pair = this._stream.tee();
+      this._stream = pair[0];
+      copy._stream = pair[1];
+      copy._nullBody = false;
+    } else {
+      copy._bytes = this._bytes;
+      copy._bodyType = this._bodyType;
+    }
+    return copy;
+  };
+  Object.defineProperty(Response.prototype, 'ok', {
+    get: function () {
+      return this.status >= 200 && this.status <= 299;
+    },
+  });
+  Response.json = function (data, init) {
+    var i = init || {};
+    var h = new Headers(i.headers);
+    if (!h.has('content-type')) h.set('content-type', 'application/json');
+    return new Response(JSON.stringify(data), {
+      status: i.status === undefined ? 200 : i.status,
+      statusText: i.statusText,
+      headers: h,
+    });
+  };
+  Response.error = function () {
+    var r = new Response(null, { status: 200, type: 'error' });
+    r.status = 0;
+    return r;
+  };
+  Response.redirect = function (url, status) {
+    var s = status === undefined ? 302 : status;
+    if ([301, 302, 303, 307, 308].indexOf(s) < 0) {
+      throw new RangeError('invalid redirect status: ' + s);
+    }
+    return new Response(null, { status: s, headers: { location: String(url) } });
+  };
+  Object.defineProperty(Response.prototype, Symbol.toStringTag, { value: 'Response' });
+
+  // ---- Request -----------------------------------------------------------
+  function Request(input, init) {
+    if (!(this instanceof Request)) return new Request(input, init);
+    init = init || {};
+    var base = input instanceof Request ? input : null;
+    var url;
+    if (base) {
+      url = init.url === undefined ? base.url : String(init.url);
+    } else {
+      url = String(input);
+    }
+    try {
+      url = String(new G.URL(url));
+    } catch (e) {
+      throw new TypeError('Failed to construct Request: cannot parse URL from string "' + url + '"');
+    }
+    this.url = url;
+    this.method = String(init.method || (base && base.method) || 'GET').toUpperCase();
+    this.headers = new Headers(init.headers !== undefined ? init.headers : base ? base.headers : undefined);
+    this.redirect = String(init.redirect || (base && base.redirect) || 'follow');
+    this.credentials = String(init.credentials || (base && base.credentials) || 'same-origin');
+    this.mode = String(init.mode || (base && base.mode) || 'cors');
+    this.referrer = 'about:client';
+    this.destination = '';
+    this.integrity = String(init.integrity || '');
+    this.keepalive = !!init.keepalive;
+    this.signal = init.signal || (base && base.signal) || null;
+    this.duplex = init.duplex || (base && base.duplex) || 'half';
+    var body = init.body !== undefined ? init.body : null;
+    this._setBody(body);
+    if (this._bodyType && !this.headers.has('content-type')) {
+      this.headers.set('content-type', this._bodyType);
+    }
+  }
+  Object.setPrototypeOf(Request.prototype, BodyMixin.prototype);
+  Request.prototype.constructor = Request;
+  Request.prototype.clone = function () {
+    if (this.bodyUsed) throw new TypeError('the body has already been read');
+    var copy = new Request(this.url, {
+      method: this.method,
+      headers: new Headers(this.headers),
+      redirect: this.redirect,
+      credentials: this.credentials,
+      mode: this.mode,
+      signal: this.signal,
+      duplex: this.duplex,
+    });
+    if (this._stream) {
+      var pair = this._stream.tee();
+      this._stream = pair[0];
+      copy._stream = pair[1];
+      copy._nullBody = false;
+    } else {
+      copy._bytes = this._bytes;
+      copy._bodyType = this._bodyType;
+    }
+    return copy;
+  };
+  Request.prototype._pairs = function () {
+    var out = {};
+    for (var i = 0; i < this.headers._l.length; i++) out[this.headers._l[i][0]] = this.headers._l[i][1];
+    return out;
+  };
+  Object.defineProperty(Request.prototype, Symbol.toStringTag, { value: 'Request' });
+
+  G.Headers = Headers;
+  G.Blob = Blob;
+  G.File = File;
+  G.FormData = FormData;
+  G.Request = Request;
+  G.Response = Response;
+
+  // ---- the io-event dispatcher -------------------------------------------
+  //
+  // `node/fs.js` (a fragment that loads after this file) assigns
+  // `globalThis.__aetoxIoEvent`, and every id it sees is an fd operation's.
+  // Three more families ride the same queue — a streaming `fetch` body, a
+  // WebSocket client, and (through this same hook) nothing else — so the
+  // assignment is captured here and their ids are answered first; everything
+  // else goes to the owner unchanged.
+  var ioOwner = null;
+  var fetches = Object.create(null);
+  var sockets = Object.create(null);
+
+  // One extra loop turn, for the *last* event of a request only. That event
+  // closes the stream, so the request stops being the loop's reason to run in
+  // the same breath — and the continuation that notices is a microtask away,
+  // while the loop's "nothing left to do" check sits between the two. A 0 ms
+  // timer is exactly one turn. Not per chunk: a timer per chunk on Windows
+  // costs a whole system tick (15 ms), which would cap a download at 4 MB/s.
+  var nudged = false;
+  function nudge() {
+    if (nudged) return;
+    nudged = true;
+    G.setTimeout(function () {
+      nudged = false;
+    }, 0);
+  }
+  function ioDispatch(id, kind, data) {
+    if (fetches[id]) {
+      onFetchEvent(id, kind, data);
+      // A request in flight keeps the loop alive on its own; only its last
+      // event needs the extra turn.
+      if (kind === 'end' || kind === 'error') nudge();
+      return;
+    }
+    if (sockets[id]) {
+      // An open socket is an open handle: the loop is not looking for a reason
+      // to stop while one is here.
+      onWsEvent(id, kind, data);
+      return;
+    }
+    if (ioOwner) ioOwner(id, kind, data);
+  }
+  Object.defineProperty(G, '__aetoxIoEvent', {
+    configurable: true,
+    enumerable: false,
+    get: function () {
+      return ioDispatch;
+    },
+    set: function (fn) {
+      ioOwner = fn;
+    },
+  });
+
+  // ---- fetch -------------------------------------------------------------
+  //
+  // The promise settles when the *head* arrives, not when the body does. The
+  // body is a stream whose pull asks `native.rs` for one more chunk, so what a
+  // caller has not read yet is still in the socket, not in the heap.
+  G.fetch = function (input, init) {
+    var req;
+    try {
+      req = input instanceof Request && !init ? input : new Request(input, init);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    var bytes = req.bodyUsed ? new Uint8Array(0) : req._bytes || new Uint8Array(0);
+    return new Promise(function (resolve, reject) {
+      var id;
+      try {
+        // The streamed body of a request is sent whole: `fetch`'s upload path
+        // is the one place a body is not read incrementally yet.
+        id = N.fetchStart(req.method, req.url, JSON.stringify(req._pairs()), latin1(bytes));
+      } catch (e) {
+        reject(e);
+        return;
+      }
+      var ctl = null;
+      var stream = new ReadableStream({
+        type: 'bytes',
+        start: function (c) {
+          ctl = c;
+        },
+        pull: function () {
+          N.fetchChunk(id);
+        },
+        cancel: function () {
+          N.fetchCancel(id);
+        },
+      });
+      fetches[id] = {
+        url: req.url,
+        resolve: resolve,
+        reject: reject,
+        stream: stream,
+        ctl: ctl,
+        res: null,
+      };
+    });
+  };
+
+  function onFetchEvent(id, kind, data) {
+    var f = fetches[id];
+    if (!f) return;
+    if (kind === 'head') {
+      var head;
+      try {
+        head = JSON.parse(data);
+      } catch (e) {
+        delete fetches[id];
+        f.reject(new TypeError('fetch failed: malformed response head'));
+        return;
+      }
+      var headers = new Headers();
+      for (var i = 0; i < head.headers.length; i++) {
+        headers.append(head.headers[i][0], head.headers[i][1]);
+      }
+      var res = new Response(f.stream, {
+        status: head.status,
+        statusText: head.statusText,
+        headers: headers,
+        url: f.url,
+        type: 'basic',
+      });
+      f.res = res;
+      f.resolve(res);
+      return;
+    }
+    if (kind === 'data') {
+      // The event is the wake-up; the bytes are taken as an ArrayBuffer. A
+      // latin1 string per chunk would be a body's worth of heap held until a
+      // major GC, which for a 100 MB download is 100 MB of resident memory.
+      var buf = N.fetchTake(id);
+      if (buf && buf.byteLength && f.ctl) f.ctl.enqueue(new Uint8Array(buf));
+      return;
+    }
+    if (kind === 'end') {
+      delete fetches[id];
+      // Whatever the last wake-up announced but the consumer has not taken yet
+      // goes out before the stream closes: `end` is the last event, so this is
+      // the last chance to hand the tail over.
+      if (f.ctl) {
+        for (var rest = N.fetchTake(id); rest && rest.byteLength; rest = N.fetchTake(id)) {
+          f.ctl.enqueue(new Uint8Array(rest));
+        }
+        f.ctl.close();
+      }
+      // The request is over: this is what releases its native state (the last
+      // chunks were still in it until a moment ago).
+      N.fetchCancel(id);
+      return;
+    }
+    if (kind === 'error') {
+      delete fetches[id];
+      var err = new TypeError(String(data));
+      if (!f.res) f.reject(err);
+      if (f.ctl) f.ctl.error(err);
+      N.fetchCancel(id);
+    }
+  }
+
+  // ---- WebSocket (client) ------------------------------------------------
+  //
+  // WHATWG shape: `readyState`, `send`, `close`, and the four events. The
+  // framing, masking, ping/pong and close handshake are `websocket.rs`'s; what
+  // arrives here is already a whole message.
+  var WS_CONNECTING = 0;
+  var WS_OPEN = 1;
+  var WS_CLOSING = 2;
+  var WS_CLOSED = 3;
+
+  function wsURL(u) {
+    var s = String(u);
+    s = s.replace(/^http(s?):\/\//i, function (m, secure) {
+      return secure === 's' ? 'wss://' : 'ws://';
+    });
+    if (!/^wss?:\/\//i.test(s)) {
+      throw new SyntaxError("Failed to construct 'WebSocket': The URL '" + u + "' is invalid.");
+    }
+    return s;
+  }
+  function wsEvent(type, init) {
+    var ev = init || {};
+    ev.type = type;
+    ev.bubbles = false;
+    ev.cancelable = false;
+    ev.timeStamp = Date.now();
+    return ev;
+  }
+  function WebSocket(url, protocols) {
+    if (!(this instanceof WebSocket)) {
+      throw new TypeError("Failed to construct 'WebSocket': use new");
+    }
+    this.url = wsURL(url);
+    this.readyState = WS_CONNECTING;
+    this.bufferedAmount = 0;
+    this.extensions = '';
+    this.protocol = '';
+    this.binaryType = 'blob';
+    this.onopen = null;
+    this.onmessage = null;
+    this.onerror = null;
+    this.onclose = null;
+    // `ping`/`pong` are not WHATWG events; a socket library that watches them
+    // (this file's own `WebSocketServer`, `ws`'s client) needs them here, and
+    // a browser-only caller simply never subscribes.
+    this._events = { open: [], message: [], error: [], close: [], ping: [], pong: [] };
+    var headers = {};
+    var list = protocols === undefined ? [] : typeof protocols === 'string' ? [protocols] : protocols;
+    if (list && list.length) {
+      headers['Sec-WebSocket-Protocol'] = Array.prototype.join.call(list, ', ');
+    }
+    this._id = N.wsConnect(this.url, JSON.stringify(headers));
+    sockets[this._id] = this;
+  }
+  WebSocket.CONNECTING = WS_CONNECTING;
+  WebSocket.OPEN = WS_OPEN;
+  WebSocket.CLOSING = WS_CLOSING;
+  WebSocket.CLOSED = WS_CLOSED;
+  Object.defineProperty(WebSocket.prototype, 'CONNECTING', { value: WS_CONNECTING });
+  Object.defineProperty(WebSocket.prototype, 'OPEN', { value: WS_OPEN });
+  Object.defineProperty(WebSocket.prototype, 'CLOSING', { value: WS_CLOSING });
+  Object.defineProperty(WebSocket.prototype, 'CLOSED', { value: WS_CLOSED });
+  WebSocket.prototype.addEventListener = function (type, fn) {
+    if (this._events[type] && isFn(fn)) this._events[type].push(fn);
+  };
+  WebSocket.prototype.removeEventListener = function (type, fn) {
+    var l = this._events[type];
+    if (!l) return;
+    var i = l.indexOf(fn);
+    if (i >= 0) l.splice(i, 1);
+  };
+  WebSocket.prototype.dispatchEvent = function (ev) {
+    this._emit(ev.type, ev);
+    return true;
+  };
+  WebSocket.prototype._emit = function (type, ev) {
+    ev.target = this;
+    ev.currentTarget = this;
+    var h = this['on' + type];
+    var listeners = (this._events[type] || []).slice();
+    if (isFn(h)) listeners.unshift(h);
+    for (var i = 0; i < listeners.length; i++) {
+      try {
+        listeners[i].call(this, ev);
+      } catch (e) {
+        // A throwing listener is the listener's problem, as in a browser; it
+        // must not stop the ones after it.
+        G.setTimeout(function () {
+          throw e;
+        }, 0);
+      }
+    }
+  };
+  WebSocket.prototype.send = function (data) {
+    if (this.readyState !== WS_OPEN) {
+      throw new Error('WebSocket is not open: readyState ' + this.readyState);
+    }
+    if (typeof data === 'string') {
+      N.wsSend(this._id, 1, latin1(toBytes(data)), true);
+    } else if (data instanceof Blob) {
+      N.wsSend(this._id, 2, latin1(data._bytes), true);
+    } else {
+      N.wsSend(this._id, 2, latin1(bytesOf(data)), true);
+    }
+  };
+  WebSocket.prototype.sendBinary = function (data) {
+    if (this.readyState !== WS_OPEN) {
+      throw new Error('WebSocket is not open: readyState ' + this.readyState);
+    }
+    N.wsSend(this._id, 2, latin1(bytesOf(data)), true);
+  };
+  WebSocket.prototype.ping = function (data) {
+    if (this.readyState !== WS_OPEN) return;
+    N.wsSend(this._id, 9, latin1(bytesOf(data || new Uint8Array(0))), true);
+  };
+  WebSocket.prototype.close = function (code, reason) {
+    if (this.readyState === WS_CLOSING || this.readyState === WS_CLOSED) return;
+    var c = code === undefined ? 1000 : code;
+    if (c !== 1000 && (c < 3000 || c > 4999)) {
+      throw new TypeError('invalid close code: ' + c);
+    }
+    this.readyState = WS_CLOSING;
+    N.wsClose(this._id, String(c), String(reason || ''));
+  };
+  WebSocket.prototype.terminate = function () {
+    this.readyState = WS_CLOSED;
+    N.wsKill(this._id);
+  };
+  Object.defineProperty(WebSocket.prototype, Symbol.toStringTag, { value: 'WebSocket' });
+
+  function onWsEvent(id, kind, data) {
+    var ws = sockets[id];
+    if (!ws) return;
+    if (kind === 'open') {
+      ws.readyState = WS_OPEN;
+      ws.protocol = String(data);
+      ws._emit('open', wsEvent('open'));
+      return;
+    }
+    if (kind === 'text') {
+      ws._emit('message', wsEvent('message', { data: utf8Decode(unlatin1(data)), origin: '' }));
+      return;
+    }
+    if (kind === 'bin') {
+      var u8 = unlatin1(data);
+      var payload = ws.binaryType === 'arraybuffer' ? u8.slice().buffer : new Blob([u8]);
+      ws._emit('message', wsEvent('message', { data: payload, origin: '' }));
+      return;
+    }
+    if (kind === 'ping' || kind === 'pong') {
+      // Every ping is answered with a pong by the framing layer; these are the
+      // events a socket library exposes on top of that.
+      ws._emit(kind, wsEvent(kind, { data: unlatin1(data) }));
+      return;
+    }
+    if (kind === 'close') {
+      var parts = String(data).split('\u0000');
+      ws.readyState = WS_CLOSED;
+      delete sockets[id];
+      ws._emit(
+        'close',
+        wsEvent('close', {
+          code: parseInt(parts[0], 10) || 1005,
+          reason: parts[1] || '',
+          wasClean: true,
+        })
+      );
+      return;
+    }
+    if (kind === 'error') {
+      var msg = String(data);
+      var err = new Error(msg);
+      ws._emit('error', wsEvent('error', { message: msg, error: err }));
+    }
+  }
+
+  // ---- WebSocket server --------------------------------------------------
+  //
+  // What `http.Server`'s 'upgrade' hands over is a socket and the bytes that
+  // came with the request. The handshake is answered here, and from then on the
+  // socket's bytes are frames: parsed by `websocket.rs`, framed there too, and
+  // written back through the same `net.Socket` the server was already using.
+  function WebSocketServer(opts, cb) {
+    if (!(this instanceof WebSocketServer)) return new WebSocketServer(opts, cb);
+    if (typeof opts === 'function') {
+      cb = opts;
+      opts = {};
+    }
+    opts = opts || {};
+    this.clients = [];
+    this._events = { connection: [], close: [], error: [], listening: [] };
+    this._server = null;
+    if (isFn(cb)) this.on('connection', cb);
+    if (opts.server) this.attach(opts.server);
+    else if (opts.port !== undefined) this.listen(opts.port, opts.host);
+  }
+  WebSocketServer.prototype.on = function (type, fn) {
+    if (!this._events[type]) this._events[type] = [];
+    this._events[type].push(fn);
+    return this;
+  };
+  WebSocketServer.prototype.once = function (type, fn) {
+    var self = this;
+    var once = function () {
+      self.removeListener(type, once);
+      fn.apply(self, arguments);
+    };
+    return this.on(type, once);
+  };
+  WebSocketServer.prototype.removeListener = function (type, fn) {
+    var l = this._events[type];
+    if (!l) return this;
+    var i = l.indexOf(fn);
+    if (i >= 0) l.splice(i, 1);
+    return this;
+  };
+  WebSocketServer.prototype.emit = function (type) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    var l = (this._events[type] || []).slice();
+    for (var i = 0; i < l.length; i++) l[i].apply(this, args);
+    return l.length > 0;
+  };
+  WebSocketServer.prototype.attach = function (server) {
+    var self = this;
+    this._server = server;
+    server.on('upgrade', function (req, socket, head) {
+      self.handleUpgrade(req, socket, head);
+    });
+    return this;
+  };
+  WebSocketServer.prototype.listen = function (port, host) {
+    var compat = G.__aetoxNodeCompat;
+    if (!compat || !compat.http) {
+      throw new Error('AetoxUnsupported: WebSocketServer.listen needs node:http');
+    }
+    var self = this;
+    var server = compat.http.createServer(function (req, res) {
+      res.statusCode = 426;
+      res.setHeader('content-type', 'text/plain');
+      res.end('upgrade required');
+    });
+    this.attach(server);
+    server.listen(port, host, function () {
+      self.emit('listening');
+    });
+    return this;
+  };
+  WebSocketServer.prototype.address = function () {
+    return this._server && this._server.address ? this._server.address() : null;
+  };
+  WebSocketServer.prototype.close = function (cb) {
+    for (var i = 0; i < this.clients.length; i++) this.clients[i].close(1001, 'going away');
+    this.clients = [];
+    if (this._server && this._server.close) this._server.close(cb);
+    else if (isFn(cb)) cb();
+    this.emit('close');
+    return this;
+  };
+  WebSocketServer.prototype.handleUpgrade = function (req, socket, head, cb) {
+    var key = req.headers ? req.headers['sec-websocket-key'] : null;
+    if (!key) {
+      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    var accept = N.wsAcceptKey(String(key));
+    var offered = String((req.headers && req.headers['sec-websocket-protocol']) || '');
+    // RFC 6455 §4.1: a subprotocol name is a token. Anything else is not
+    // echoed back into a response header, whatever the request said.
+    var first = offered ? offered.split(',')[0].trim() : '';
+    var proto = TOKEN.test(first) ? first : '';
+    var res =
+      'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+      'Sec-WebSocket-Accept: ' +
+      accept +
+      '\r\n';
+    if (proto) res += 'Sec-WebSocket-Protocol: ' + proto + '\r\n';
+    res += '\r\n';
+    socket.write(res);
+    var conn = new WebSocketConnection(this, socket, req, proto);
+    this.clients.push(conn);
+    var self = this;
+    socket.on('data', function (d) {
+      conn._feed(d);
+    });
+    socket.on('close', function () {
+      conn._socketClosed();
+    });
+    socket.on('error', function (e) {
+      conn._fail(e);
+    });
+    // Bytes that arrived with the request header block are the first frames.
+    if (head && head.length) conn._feed(head);
+    if (isFn(cb)) cb(conn, req);
+    this.emit('connection', conn, req);
+  };
+  Object.defineProperty(WebSocketServer.prototype, Symbol.toStringTag, {
+    value: 'WebSocketServer',
+  });
+
+  // One accepted connection. `ws`-shaped rather than WHATWG-shaped, because
+  // this half only exists on a server and `ws` is the library a package graph
+  // already knows: `send`, `ping`, `on('message'|'ping'|'pong'|'close')`.
+  function WebSocketConnection(server, socket, req, protocol) {
+    this._server = server;
+    this._socket = socket;
+    this.req = req;
+    this.protocol = protocol || '';
+    this.readyState = WS_OPEN;
+    this.remoteAddress = (socket && socket.remoteAddress) || '';
+    this._events = { message: [], ping: [], pong: [], close: [], error: [] };
+    this._pid = N.wsParserNew(true, 0);
+    this._closed = false;
+  }
+  WebSocketConnection.prototype.on = function (type, fn) {
+    if (!this._events[type]) this._events[type] = [];
+    this._events[type].push(fn);
+    return this;
+  };
+  WebSocketConnection.prototype.once = function (type, fn) {
+    var self = this;
+    var once = function () {
+      self.removeListener(type, once);
+      fn.apply(self, arguments);
+    };
+    return this.on(type, once);
+  };
+  WebSocketConnection.prototype.removeListener = function (type, fn) {
+    var l = this._events[type];
+    if (!l) return this;
+    var i = l.indexOf(fn);
+    if (i >= 0) l.splice(i, 1);
+    return this;
+  };
+  WebSocketConnection.prototype.emit = function (type) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    var l = (this._events[type] || []).slice();
+    for (var i = 0; i < l.length; i++) l[i].apply(this, args);
+    return l.length > 0;
+  };
+  WebSocketConnection.prototype._sendFrame = function (op, payload, fin) {
+    if (this._closed) return;
+    var bytes = N.wsFrame(op, latin1(payload), false, fin !== false);
+    try {
+      this._socket.write(bytes, 'latin1');
+    } catch (e) {
+      this._fail(e);
+    }
+  };
+  WebSocketConnection.prototype.send = function (data) {
+    if (this.readyState !== WS_OPEN) {
+      throw new Error('WebSocket is not open: readyState ' + this.readyState);
+    }
+    if (typeof data === 'string') this._sendFrame(1, toBytes(data), true);
+    else this._sendFrame(2, bytesOf(data), true);
+  };
+  WebSocketConnection.prototype.ping = function (data) {
+    this._sendFrame(9, bytesOf(data || new Uint8Array(0)), true);
+  };
+  WebSocketConnection.prototype.pong = function (data) {
+    this._sendFrame(10, bytesOf(data || new Uint8Array(0)), true);
+  };
+  WebSocketConnection.prototype.close = function (code, reason) {
+    if (this._closed) return;
+    var c = code === undefined ? 1000 : code;
+    var r = String(reason || '');
+    var body = new Uint8Array(2 + r.length);
+    body[0] = (c >> 8) & 0xff;
+    body[1] = c & 0xff;
+    body.set(toBytes(r), 2);
+    this.readyState = WS_CLOSING;
+    this._sendFrame(8, body, true);
+    this._finish(c, r);
+  };
+  WebSocketConnection.prototype.terminate = function () {
+    if (this._closed) return;
+    this._finish(1006, '');
+    try {
+      this._socket.destroy();
+    } catch (e) {
+      // the socket was already gone
+    }
+  };
+  WebSocketConnection.prototype._finish = function (code, reason) {
+    if (this._closed) return;
+    this._closed = true;
+    this.readyState = WS_CLOSED;
+    N.wsParserFree(this._pid);
+    var i = this._server ? this._server.clients.indexOf(this) : -1;
+    if (i >= 0) this._server.clients.splice(i, 1);
+    try {
+      this._socket.end();
+    } catch (e) {
+      // the socket was already gone
+    }
+    this.emit('close', code, reason);
+  };
+  WebSocketConnection.prototype._socketClosed = function () {
+    this._finish(1006, '');
+  };
+  WebSocketConnection.prototype._fail = function (e) {
+    if (this._closed) return;
+    this.emit('error', e instanceof Error ? e : new Error(String(e)));
+    this.terminate();
+  };
+  WebSocketConnection.prototype._feed = function (buf) {
+    if (this._closed) return;
+    var u8;
+    if (buf instanceof Uint8Array) u8 = buf;
+    else if (buf instanceof ArrayBuffer) u8 = new Uint8Array(buf);
+    else u8 = new Uint8Array(buf.buffer, buf.byteOffset || 0, buf.byteLength);
+    if (!u8.length) return;
+    var events;
+    try {
+      events = JSON.parse(N.wsParserFeed(this._pid, latin1(u8)));
+    } catch (e) {
+      this._fail(e);
+      return;
+    }
+    for (var i = 0; i < events.length; i++) {
+      var ev = events[i];
+      if (ev.op === 'text') {
+        this.emit('message', utf8Decode(b64.decode(ev.d)), false);
+      } else if (ev.op === 'binary') {
+        this.emit('message', b64.decode(ev.d), true);
+      } else if (ev.op === 'ping') {
+        // RFC 6455 §5.5.3: answer before anything else happens.
+        this._sendFrame(10, b64.decode(ev.d), true);
+        this.emit('ping', b64.decode(ev.d));
+      } else if (ev.op === 'pong') {
+        this.emit('pong', b64.decode(ev.d));
+      } else if (ev.op === 'close') {
+        if (!this._closed) {
+          var body = new Uint8Array(2);
+          body[0] = (ev.code >> 8) & 0xff;
+          body[1] = ev.code & 0xff;
+          this._sendFrame(8, body, true);
+          this._finish(ev.code, ev.reason || '');
+        }
+        return;
+      } else if (ev.op === 'error') {
+        this._fail(new Error(String(ev.d)));
+        return;
+      }
+    }
+  };
+  Object.defineProperty(WebSocketConnection.prototype, Symbol.toStringTag, {
+    value: 'WebSocketConnection',
+  });
+
+  G.WebSocket = G.WebSocket || WebSocket;
+  G.WebSocketServer = WebSocketServer;
 })();

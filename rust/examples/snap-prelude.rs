@@ -2,8 +2,9 @@
 //!
 //!   cargo +stable-x86_64-pc-windows-msvc run --release --example snap-prelude
 //!
-//! (a) building the blob from `js/prelude.js` + `js/nodecompat.js` — exactly the
-//!     text `host::PRELUDE` embeds (`include_str!`, same `"\n;\n"` join);
+//! (a) building the blob from `js/prelude.js` + `js/node/*.js` — exactly the
+//!     text `host::PRELUDE` embeds (`include_str!`, same `"\n;\n"` join, list in
+//!     `src/nodecompat.rs`);
 //! (b) `Context::new` on an isolate restored from that blob, which is what a job
 //!     pays instead of compiling and running the prelude;
 //! (c) the prelude compiled and run once in a fresh isolate, the way
@@ -21,12 +22,13 @@ mod snapshot;
 
 use std::time::Instant;
 
-/// The prelude as `host.rs` builds it: two files, one script, same separator.
-const PRELUDE: &str = concat!(
-    include_str!("../src/js/prelude.js"),
-    "\n;\n",
-    include_str!("../src/js/nodecompat.js")
-);
+#[path = "../src/nodecompat.rs"]
+mod nodecompat;
+
+/// The prelude as `host.rs` builds it: one script, one separator. The list of
+/// files and their order is the crate's own (`src/nodecompat.rs`), so this
+/// example measures exactly the text the host embeds.
+const PRELUDE: &str = nodecompat::PRELUDE;
 
 fn ms(d: std::time::Duration) -> f64 {
     d.as_secs_f64() * 1000.0

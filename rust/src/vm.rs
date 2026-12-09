@@ -57,23 +57,23 @@ pub fn create(scope: &mut v8::PinScope, sandbox: v8::Local<v8::Value>) -> Option
     ctx.set_security_token(token);
     let mut keys: Vec<(v8::Global<v8::Value>, v8::Global<v8::Value>)> = Vec::new();
     {
-        let mut cs = v8::ContextScope::new(scope, ctx);
+        let cs = v8::ContextScope::new(scope, ctx);
         let global = ctx.global(&cs);
-        let names = obj.get_own_property_names(&mut cs, v8::GetPropertyNamesArgs::default())?;
+        let names = obj.get_own_property_names(&cs, v8::GetPropertyNamesArgs::default())?;
         for i in 0..names.length() {
-            let Some(key) = names.get_index(&mut cs, i) else {
+            let Some(key) = names.get_index(&cs, i) else {
                 continue;
             };
-            let Ok(key_str) = key.to_string(&mut cs).ok_or(()) else {
+            let Ok(key_str) = key.to_string(&cs).ok_or(()) else {
                 continue;
             };
             // A key whose getter throws (jsdom's window has a few that only
             // answer after a document exists) is skipped, not fatal: the
             // caller's realm is untouched either way.
-            let Some(value) = obj.get(&mut cs, key_str.into()) else {
+            let Some(value) = obj.get(&cs, key_str.into()) else {
                 continue;
             };
-            let _ = global.set(&mut cs, key_str.into(), value);
+            let _ = global.set(&cs, key_str.into(), value);
             let kv: v8::Local<v8::Value> = key_str.into();
             keys.push((v8::Global::new(&cs, kv), v8::Global::new(&cs, value)));
         }
@@ -133,17 +133,17 @@ pub fn run<'s>(
     let ctx = CONTEXTS.with(|m| {
         let b = m.borrow();
         b.get(&id)
-            .map(|e| v8::Local::new(&mut *scope, &e.ctx))
+            .map(|e| v8::Local::new(&*scope, &e.ctx))
             .ok_or_else(|| format!("vm: no context with id {}", id))
     })?;
     let result = {
         let mut cs = v8::ContextScope::new(scope, ctx);
-        let Some(src) = v8::String::new(&mut cs, code) else {
+        let Some(src) = v8::String::new(&cs, code) else {
             return Err("vm: source too large".to_string());
         };
-        let name = v8::String::new(&mut cs, filename).unwrap_or_else(|| v8::String::empty(&cs));
+        let name = v8::String::new(&cs, filename).unwrap_or_else(|| v8::String::empty(&cs));
         let origin = v8::ScriptOrigin::new(
-            &mut cs, name.into(), 0, 0, false, 0, None, false, false, false, None,
+            &cs, name.into(), 0, 0, false, 0, None, false, false, false, None,
         );
         v8::tc_scope!(let tc, &mut cs);
         let Some(script) = v8::Script::compile(tc, src, Some(&origin)) else {
@@ -173,12 +173,12 @@ pub fn run<'s>(
             return;
         };
         {
-            let sandbox = v8::Local::new(&mut *scope, sandbox_global);
-            let c = v8::Local::new(&mut *scope, &e.ctx);
+            let sandbox = v8::Local::new(&*scope, sandbox_global);
+            let c = v8::Local::new(&*scope, &e.ctx);
             let global = c.global(&*scope);
             for (k, initial) in &e.keys {
-                let key = v8::Local::new(&mut *scope, k);
-                let init = v8::Local::new(&mut *scope, initial);
+                let key = v8::Local::new(&*scope, k);
+                let init = v8::Local::new(&*scope, initial);
                 if let Some(v) = global.get(&*scope, key) {
                     if !v.strict_equals(init) {
                         let _ = sandbox.set(&*scope, key, v);

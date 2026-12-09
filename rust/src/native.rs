@@ -8,10 +8,11 @@ use crate::tls;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
-fn arg(scope: &v8::PinScope, a: &v8::FunctionCallbackArguments, i: i32) -> String {
+pub(crate) fn arg(scope: &v8::PinScope, a: &v8::FunctionCallbackArguments, i: i32) -> String {
     js_str(scope, a.get(i))
 }
 
@@ -19,7 +20,7 @@ fn arg(scope: &v8::PinScope, a: &v8::FunctionCallbackArguments, i: i32) -> Strin
 /// latin1 string (`prelude.js` `latin1()`), one byte per code unit, so the
 /// inverse is one byte per character — `js_str` + `as_bytes()` re-encodes
 /// 0x80–0xFF as UTF-8 and writes 384 bytes where Node writes 256.
-fn raw_bytes(scope: &v8::PinScope, v: v8::Local<v8::Value>) -> Vec<u8> {
+pub(crate) fn raw_bytes(scope: &v8::PinScope, v: v8::Local<v8::Value>) -> Vec<u8> {
     let s = v
         .to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
@@ -106,6 +107,63 @@ fn cb_heap(
     set_num(scope, obj, "total", st.total_heap_size() as f64);
     set_num(scope, obj, "limit", st.heap_size_limit() as f64);
     rv.set(obj.into());
+}
+
+/// `rss()` — the process's resident set, which is what Node's
+/// `process.memoryUsage().rss` reports. V8's heap statistics are the
+/// JavaScript heap alone: a 100 MB body held as a typed array appears in
+/// neither `used_heap_size` nor `total_heap_size`, so the one number a
+/// streaming claim is measured by has to come from the operating system.
+#[cfg(windows)]
+fn cb_rss(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    /// `PROCESS_MEMORY_COUNTERS` from psapi.h, in its own order and widths.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        page_faults: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        quota_peak_paged: usize,
+        quota_paged: usize,
+        quota_peak_nonpaged: usize,
+        quota_nonpaged: usize,
+        pagefile: usize,
+        peak_pagefile: usize,
+    }
+    #[link(name = "psapi")]
+    extern "system" {
+        fn GetProcessMemoryInfo(h: *mut std::ffi::c_void, c: *mut Counters, cb: u32) -> i32;
+    }
+    let mut c = Counters::default();
+    c.cb = std::mem::size_of::<Counters>() as u32;
+    // `GetCurrentProcess()` is a macro for the constant -1, not an export.
+    let me = -1isize as *mut std::ffi::c_void;
+    let ok = unsafe { GetProcessMemoryInfo(me, &mut c, c.cb) };
+    let bytes = if ok != 0 { c.working_set as f64 } else { 0.0 };
+    rv.set(v8::Number::new(scope, bytes).into());
+}
+
+#[cfg(unix)]
+fn cb_rss(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let bytes = std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| {
+            s.split_whitespace()
+                .nth(1)
+                .and_then(|f| f.parse::<f64>().ok())
+        })
+        .map(|pages| pages * 4096.0)
+        .unwrap_or(0.0);
+    rv.set(v8::Number::new(scope, bytes).into());
 }
 
 fn set_num(scope: &mut v8::PinScope, obj: v8::Local<v8::Object>, k: &str, v: f64) {
@@ -197,6 +255,23 @@ fn cb_cwd(
     }
 }
 
+/// `process.execPath` — the image this job is running. It is a call and not a
+/// value read at load because the startup snapshot is built by one copy of the
+/// binary and the job runs another: a path frozen into the snapshot would name
+/// the build's file, not the job's.
+fn cb_exec_path(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let s = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if let Some(v) = v8::String::new(scope, &s) {
+        rv.set(v.into());
+    }
+}
+
 // Node names the platform win32 on Windows; a runtime that answers "windows"
 // would make every `process.platform === 'win32'` check in the wild fail.
 #[cfg(windows)]
@@ -232,20 +307,29 @@ fn cb_versions(
 /// probes `src/tsconfig.json`, `x.js`, `x.ts` for every import — decides on
 /// `e.code === 'ENOENT'`, so a generic 'error' turns a normal miss into a fatal
 /// one. The sentence is Node's too: `ENOENT: no such file or directory, stat '…'`.
+/// The code, errno and phrase Node prints for an `io::Error`. One table, so a
+/// thrown error and an error that arrives on the io queue cannot disagree about
+/// what went wrong.
+fn fs_code(e: &std::io::Error) -> (&'static str, i32, &'static str) {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        NotFound => ("ENOENT", -4058, "no such file or directory"),
+        PermissionDenied => ("EACCES", -4092, "permission denied"),
+        AlreadyExists => ("EEXIST", -4075, "file already exists"),
+        InvalidInput => ("EINVAL", -4071, "invalid argument"),
+        IsADirectory => ("EISDIR", -4068, "illegal operation on a directory"),
+        NotADirectory => ("ENOTDIR", -4059, "not a directory"),
+        _ => ("EIO", -4094, "i/o error"),
+    }
+}
+
 fn throw_fs(
     scope: &mut v8::PinScope,
     syscall: &str,
     p: &std::path::Path,
     e: &std::io::Error,
 ) {
-    use std::io::ErrorKind::*;
-    let (code, errno, what) = match e.kind() {
-        NotFound => ("ENOENT", -4058, "no such file or directory"),
-        PermissionDenied => ("EACCES", -4092, "permission denied"),
-        AlreadyExists => ("EEXIST", -4075, "file already exists"),
-        InvalidInput => ("EINVAL", -4071, "invalid argument"),
-        _ => ("EIO", -4094, "i/o error"),
-    };
+    let (code, errno, what) = fs_code(e);
     let msg = format!("{}: {}, {} '{}'", code, what, syscall, p.display());
     let Some(m) = v8::String::new(scope, &msg) else { return };
     let err = v8::Exception::error(scope, m);
@@ -599,6 +683,584 @@ fn cb_rename(
     if let Err(e) = std::fs::rename(&from, &to) {
         throw_fs(scope, "rename", &from, &e);
     }
+}
+
+// ---- file descriptors ----------------------------------------------------
+//
+// `fs.open` and its companions. Node runs these on libuv's thread pool; here
+// each call is a thread that does the blocking work and posts its answer on the
+// io queue (`host.rs` `IoState`, drained in `module.rs` `pump`), so the job's
+// thread is never held for the length of a read or a write. The `*Sync` form is
+// the same code on the caller's own thread, which is what its name promises.
+//
+// The grant is checked once, at open, on the real path — and again on the real
+// path of what was actually opened, because a link can be swapped in between
+// the resolve and the open. An fd is a capability after that: every later
+// operation on it stays inside the file the grant admitted. Deno and Bun draw
+// the boundary in the same place; the alternative is re-resolving a path on
+// every read, with a window between the check and the use.
+//
+// The table is keyed by job id, so a number one job holds means nothing to
+// another — two jobs in one process (the `--host` loop, a worker) do not share
+// a namespace, and `close_job_fds` empties one without touching the rest.
+
+use crate::host::FdEntry;
+
+struct FdTable {
+    next: u32,
+    by_job: std::collections::HashMap<u64, std::collections::HashMap<u32, Arc<FdEntry>>>,
+}
+
+fn fd_table() -> &'static std::sync::Mutex<FdTable> {
+    static T: std::sync::OnceLock<std::sync::Mutex<FdTable>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        std::sync::Mutex::new(FdTable {
+            // Node hands 0, 1 and 2 to the stdio streams; nothing here can
+            // reach them, and `fs.fstatSync(1)` is a caller asking about stdout
+            // rather than about a file this job opened.
+            next: 3,
+            by_job: std::collections::HashMap::new(),
+        })
+    })
+}
+
+fn fd_add(job_id: u64, e: Arc<FdEntry>) -> u32 {
+    let mut t = fd_table().lock().unwrap_or_else(|x| x.into_inner());
+    let n = t.next;
+    t.next = t.next.wrapping_add(1).max(3);
+    t.by_job.entry(job_id).or_default().insert(n, e);
+    n
+}
+
+fn fd_get(job_id: u64, fd: u32) -> Option<Arc<FdEntry>> {
+    let t = fd_table().lock().ok()?;
+    t.by_job.get(&job_id).and_then(|m| m.get(&fd)).cloned()
+}
+
+fn fd_take(job_id: u64, fd: u32) -> Option<Arc<FdEntry>> {
+    let mut t = fd_table().lock().ok()?;
+    t.by_job.get_mut(&job_id).and_then(|m| m.remove(&fd))
+}
+
+/// Job end. Every descriptor this job left open closes with it: the next job in
+/// this process starts empty, and a write still sitting in a handle is flushed
+/// when that handle drops.
+pub fn close_job_fds(job_id: u64) {
+    if let Ok(mut t) = fd_table().lock() {
+        t.by_job.remove(&job_id);
+    }
+}
+
+/// One error, in the four fields `__aetoxIoEvent` rebuilds a Node-shaped error
+/// from. The queue carries bytes, and NUL is the one byte a path and a message
+/// cannot contain.
+fn fs_err_data(code: &str, syscall: &str, path: &str, msg: &str) -> Vec<u8> {
+    format!("{}\0{}\0{}\0{}", code, syscall, path, msg).into_bytes()
+}
+
+fn fs_err_of(syscall: &str, p: &std::path::Path, e: &std::io::Error) -> Vec<u8> {
+    let (code, _, what) = fs_code(e);
+    let msg = format!("{}: {}, {} '{}'", code, what, syscall, p.display());
+    fs_err_data(code, syscall, &p.display().to_string(), &msg)
+}
+
+/// The Node flag strings, as an `OpenOptions`. The set is exactly the one
+/// `fs.open` documents; anything else is `EINVAL`, which is what Node answers
+/// for a flag it does not know.
+fn open_options(flags: &str) -> Option<std::fs::OpenOptions> {
+    let mut o = std::fs::OpenOptions::new();
+    match flags {
+        "r" | "rs" | "sr" => {
+            o.read(true);
+        }
+        "r+" | "rs+" | "sr+" => {
+            o.read(true).write(true);
+        }
+        "w" => {
+            o.write(true).create(true).truncate(true);
+        }
+        "wx" | "xw" => {
+            o.write(true).create(true).truncate(true).create_new(true);
+        }
+        "w+" => {
+            o.read(true).write(true).create(true).truncate(true);
+        }
+        "wx+" | "xw+" => {
+            o.read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .create_new(true);
+        }
+        "a" | "as" | "sa" => {
+            o.append(true).create(true);
+        }
+        "ax" | "xa" | "ax+" | "xa+" => {
+            o.append(true).create(true).create_new(true);
+        }
+        "a+" | "as+" | "sa+" => {
+            o.read(true).append(true).create(true);
+        }
+        _ => return None,
+    }
+    Some(o)
+}
+
+/// What an `open` is for, decided on the job's thread before any work starts: a
+/// path that exists (and its real form, for the after-open proof), or one about
+/// to be created — whose grant is the directory it lands in.
+enum OpenTarget {
+    Existing(std::path::PathBuf, std::path::PathBuf),
+    Create(std::path::PathBuf),
+}
+
+fn open_resolve(raw: &str) -> Result<OpenTarget, String> {
+    let j = job();
+    let disp = j.resolve_path(raw);
+    match crate::host::real_path_cached(&disp) {
+        Some(real) => {
+            if j.allow_real(&real) {
+                Ok(OpenTarget::Existing(disp, real))
+            } else {
+                Err(j.denied("fs", &disp.display().to_string()))
+            }
+        }
+        None => {
+            // Not there yet: `create` is what makes a job able to write a file
+            // that does not exist, and the directory it lands in is the grant.
+            let parent = disp.parent().unwrap_or(&disp);
+            match crate::host::real_path_cached(parent) {
+                Some(rp) => {
+                    let target = match disp.file_name() {
+                        Some(n) => rp.join(n),
+                        None => rp.clone(),
+                    };
+                    if j.allow_real(&target) {
+                        Ok(OpenTarget::Create(disp))
+                    } else {
+                        Err(j.denied("fs", &disp.display().to_string()))
+                    }
+                }
+                None => Err(j.denied("fs", &disp.display().to_string())),
+            }
+        }
+    }
+}
+
+fn under(roots: &[std::path::PathBuf], p: &std::path::Path) -> bool {
+    roots.iter().any(|a| p == a || p.starts_with(a))
+}
+
+type FdErr = (String, String, String);
+
+/// Open one descriptor, on whichever thread called this: it reaches for the job
+/// only through `gate`, which the caller has already done on the job's own
+/// thread (a thread doing IO must not touch `job()`).
+fn fd_open_at(
+    target: OpenTarget,
+    flags: &str,
+    job_id: u64,
+    roots: &[std::path::PathBuf],
+) -> Result<u32, FdErr> {
+    let (disp, real) = match target {
+        OpenTarget::Existing(d, r) => (d, Some(r)),
+        OpenTarget::Create(d) => (d, None),
+    };
+    let Some(opts) = open_options(flags) else {
+        let msg = format!("EINVAL: invalid argument, open '{}'", disp.display());
+        return Err(("EINVAL".to_string(), "open".to_string(), msg));
+    };
+    let append = flags.starts_with('a');
+    let f = match opts.open(&disp) {
+        Ok(f) => f,
+        Err(e) => {
+            let (code, _, what) = fs_code(&e);
+            let msg = format!("{}: {}, open '{}'", code, what, disp.display());
+            return Err((code.to_string(), "open".to_string(), msg));
+        }
+    };
+    // A write can move what a specifier resolves to.
+    crate::loader::fs_changed();
+    match real {
+        Some(real) => {
+            if !same_file(&f, &real) {
+                let msg = format!(
+                    "denied: fs {} (the path is a link to a file outside the grant)",
+                    disp.display()
+                );
+                return Err(("EACCES".to_string(), "open".to_string(), msg));
+            }
+        }
+        None => {
+            // Just created: what is really there now must still be inside the
+            // grant. This is the link-swapped-in case caught after the fact.
+            let after = crate::host::real_path(&disp);
+            let ok = match after {
+                Some(a) if under(roots, &a) => true,
+                _ => {
+                    let _ = std::fs::remove_file(&disp);
+                    false
+                }
+            };
+            if !ok {
+                let msg = format!(
+                    "denied: fs {} (the path led outside the grant)",
+                    disp.display()
+                );
+                return Err(("EACCES".to_string(), "open".to_string(), msg));
+            }
+        }
+    }
+    let fd = fd_add(
+        job_id,
+        Arc::new(FdEntry {
+            file: f,
+            pos: std::sync::Mutex::new(0),
+            path: disp,
+            append,
+        }),
+    );
+    Ok(fd)
+}
+
+/// One positional read. `pos < 0` means "where this descriptor is", which is
+/// the cursor kept in `FdEntry`; every access is positional, so two reads in
+/// flight never move each other's offset.
+fn fd_read(e: &FdEntry, len: usize, pos: i64) -> std::io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; len.max(1)];
+    let at = if pos < 0 {
+        *e.pos.lock().unwrap_or_else(|x| x.into_inner())
+    } else {
+        pos as u64
+    };
+    let n = pread(&e.file, &mut buf, at)?;
+    buf.truncate(n);
+    if pos < 0 {
+        if let Ok(mut p) = e.pos.lock() {
+            *p = at + n as u64;
+        }
+    }
+    Ok(buf)
+}
+
+/// One write, which may take several calls: a positional write on Windows may
+/// move fewer bytes than it was given. An 'a' handle appends whatever position
+/// the caller gave, which is what Node's append flag means.
+fn fd_write(e: &FdEntry, data: &[u8], pos: i64) -> std::io::Result<usize> {
+    if e.append {
+        use std::io::Write;
+        let mut f = &e.file;
+        f.write_all(data)?;
+        if let Ok(mut p) = e.pos.lock() {
+            *p = p.saturating_add(data.len() as u64);
+        }
+        return Ok(data.len());
+    }
+    let at = if pos < 0 {
+        *e.pos.lock().unwrap_or_else(|x| x.into_inner())
+    } else {
+        pos as u64
+    };
+    let mut done = 0usize;
+    while done < data.len() {
+        match pwrite(&e.file, &data[done..], at + done as u64) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    if pos < 0 {
+        if let Ok(mut p) = e.pos.lock() {
+            *p = at + done as u64;
+        }
+    }
+    Ok(done)
+}
+
+#[cfg(unix)]
+fn pread(f: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    f.read_at(buf, at)
+}
+
+#[cfg(windows)]
+fn pread(f: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    f.seek_read(buf, at)
+}
+
+#[cfg(unix)]
+fn pwrite(f: &std::fs::File, buf: &[u8], at: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    f.write_at(buf, at)
+}
+
+#[cfg(windows)]
+fn pwrite(f: &std::fs::File, buf: &[u8], at: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    f.seek_write(buf, at)
+}
+
+/// The shape `fs.stat` already answers with, from a descriptor.
+fn fd_stat_json(e: &FdEntry) -> std::io::Result<String> {
+    let md = e.file.metadata()?;
+    let kind = if md.is_dir() { "dir" } else { "file" };
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    Ok(format!(
+        "{{\"size\":{},\"mode\":{},\"mtime\":{},\"type\":\"{}\"}}",
+        md.len(),
+        mode_of(&md),
+        mtime,
+        kind
+    ))
+}
+
+fn int_arg(scope: &v8::PinScope, a: &v8::FunctionCallbackArguments, i: i32) -> i64 {
+    js_str(scope, a.get(i)).trim().parse::<i64>().unwrap_or(-1)
+}
+
+// ---- the sync half -------------------------------------------------------
+
+fn cb_fs_open_sync(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let job_id = j.id;
+    let roots = j.allow_fs.clone();
+    let raw = arg(scope, &a, 0);
+    let mut flags = arg(scope, &a, 1);
+    if flags.is_empty() {
+        flags = "r".to_string();
+    }
+    let target = match open_resolve(&raw) {
+        Ok(t) => t,
+        Err(msg) => {
+            throw_code(scope, "EACCES", &msg);
+            return;
+        }
+    };
+    match fd_open_at(target, &flags, job_id, &roots) {
+        Ok(fd) => rv.set(v8::Number::new(scope, fd as f64).into()),
+        Err((code, _, msg)) => throw_code(scope, &code, &msg),
+    }
+}
+
+fn cb_fs_read_sync(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let fd = int_arg(scope, &a, 0) as u32;
+    let len = int_arg(scope, &a, 1).clamp(1, 64 * 1024 * 1024) as usize;
+    let pos = int_arg(scope, &a, 2);
+    let Some(e) = fd_get(j.id, fd) else {
+        throw_code(scope, "EBADF", "EBADF: bad file descriptor, read");
+        return;
+    };
+    match fd_read(&e, len, pos) {
+        Ok(v) => rv.set(ab_of(scope, v).into()),
+        Err(err) => throw_fs(scope, "read", &e.path, &err),
+    }
+}
+
+fn cb_fs_write_sync(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let fd = int_arg(scope, &a, 0) as u32;
+    let data = raw_bytes(scope, a.get(1));
+    let pos = int_arg(scope, &a, 2);
+    let Some(e) = fd_get(j.id, fd) else {
+        throw_code(scope, "EBADF", "EBADF: bad file descriptor, write");
+        return;
+    };
+    match fd_write(&e, &data, pos) {
+        Ok(n) => rv.set(v8::Number::new(scope, n as f64).into()),
+        Err(err) => throw_fs(scope, "write", &e.path, &err),
+    }
+}
+
+fn cb_fs_close_sync(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let fd = int_arg(scope, &a, 0) as u32;
+    if fd_take(j.id, fd).is_none() {
+        throw_code(scope, "EBADF", "EBADF: bad file descriptor, close");
+    }
+}
+
+fn cb_fs_fstat_sync(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let fd = int_arg(scope, &a, 0) as u32;
+    let Some(e) = fd_get(j.id, fd) else {
+        throw_code(scope, "EBADF", "EBADF: bad file descriptor, fstat");
+        return;
+    };
+    match fd_stat_json(&e) {
+        Ok(s) => rv.set(v8::String::new(scope, &s).unwrap().into()),
+        Err(err) => throw_fs(scope, "fstat", &e.path, &err),
+    }
+}
+
+// ---- the asynchronous half ----------------------------------------------
+//
+// Each of these returns the operation's id at once and answers later on the io
+// queue. One event per operation, and the kind is the shape: `open` carries the
+// fd, `data` the bytes, `write` the count, `close` nothing, `stat` the JSON
+// `fs.stat` returns, `error` the four fields of an fs error.
+
+fn cb_fs_open_async(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let st = j.io.clone();
+    let id = st.new_id();
+    rv.set(v8::Number::new(scope, id as f64).into());
+    let job_id = j.id;
+    let roots = j.allow_fs.clone();
+    let raw = arg(scope, &a, 0);
+    let mut flags = arg(scope, &a, 1);
+    if flags.is_empty() {
+        flags = "r".to_string();
+    }
+    let disp = j.resolve_path(&raw);
+    let target = match open_resolve(&raw) {
+        Ok(t) => t,
+        Err(msg) => {
+            st.push(id, "error", fs_err_data("EACCES", "open", &disp.display().to_string(), &msg));
+            return;
+        }
+    };
+    st.opened();
+    let st2 = st.clone();
+    std::thread::spawn(move || {
+        match fd_open_at(target, &flags, job_id, &roots) {
+            Ok(fd) => st2.push(id, "open", fd.to_string().into_bytes()),
+            Err((code, syscall, msg)) => {
+                let path = disp.display().to_string();
+                st2.push(id, "error", fs_err_data(&code, &syscall, &path, &msg));
+            }
+        }
+        st2.closed();
+    });
+}
+
+fn cb_fs_read_async(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let st = j.io.clone();
+    let id = st.new_id();
+    rv.set(v8::Number::new(scope, id as f64).into());
+    let fd = int_arg(scope, &a, 0) as u32;
+    let len = int_arg(scope, &a, 1).clamp(1, 64 * 1024 * 1024) as usize;
+    let pos = int_arg(scope, &a, 2);
+    let Some(e) = fd_get(j.id, fd) else {
+        st.push(id, "error", fs_err_data("EBADF", "read", "", "EBADF: bad file descriptor, read"));
+        return;
+    };
+    st.opened();
+    let st2 = st.clone();
+    std::thread::spawn(move || {
+        match fd_read(&e, len, pos) {
+            Ok(v) => st2.push(id, "data", v),
+            Err(err) => st2.push(id, "error", fs_err_of("read", &e.path, &err)),
+        }
+        st2.closed();
+    });
+}
+
+fn cb_fs_write_async(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let st = j.io.clone();
+    let id = st.new_id();
+    rv.set(v8::Number::new(scope, id as f64).into());
+    let fd = int_arg(scope, &a, 0) as u32;
+    let data = raw_bytes(scope, a.get(1));
+    let pos = int_arg(scope, &a, 2);
+    let Some(e) = fd_get(j.id, fd) else {
+        st.push(id, "error", fs_err_data("EBADF", "write", "", "EBADF: bad file descriptor, write"));
+        return;
+    };
+    st.opened();
+    let st2 = st.clone();
+    std::thread::spawn(move || {
+        match fd_write(&e, &data, pos) {
+            Ok(n) => st2.push(id, "write", n.to_string().into_bytes()),
+            Err(err) => st2.push(id, "error", fs_err_of("write", &e.path, &err)),
+        }
+        st2.closed();
+    });
+}
+
+fn cb_fs_close_async(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let st = j.io.clone();
+    let id = st.new_id();
+    rv.set(v8::Number::new(scope, id as f64).into());
+    let fd = int_arg(scope, &a, 0) as u32;
+    // Closing is a table removal rather than a syscall: the handle itself closes
+    // when the last reference drops, which is when this entry leaves the map.
+    if fd_take(j.id, fd).is_some() {
+        st.push(id, "close", Vec::new());
+    } else {
+        st.push(id, "error", fs_err_data("EBADF", "close", "", "EBADF: bad file descriptor, close"));
+    }
+}
+
+fn cb_fs_fstat_async(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let st = j.io.clone();
+    let id = st.new_id();
+    rv.set(v8::Number::new(scope, id as f64).into());
+    let fd = int_arg(scope, &a, 0) as u32;
+    let Some(e) = fd_get(j.id, fd) else {
+        st.push(id, "error", fs_err_data("EBADF", "fstat", "", "EBADF: bad file descriptor, fstat"));
+        return;
+    };
+    st.opened();
+    let st2 = st.clone();
+    std::thread::spawn(move || {
+        match fd_stat_json(&e) {
+            Ok(s) => st2.push(id, "stat", s.into_bytes()),
+            Err(err) => st2.push(id, "error", fs_err_of("fstat", &e.path, &err)),
+        }
+        st2.closed();
+    });
 }
 
 // ---- hashes --------------------------------------------------------------
@@ -1306,7 +1968,7 @@ fn aes_decrypt_block(key: &[u8], block: &mut [u8; 16]) -> Result<(), String> {
 }
 
 fn cbc_encrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
-    if data.len() % 16 != 0 || iv.len() != 16 {
+    if !data.len().is_multiple_of(16) || iv.len() != 16 {
         return Err("unaligned input".to_string());
     }
     let mut prev = [0u8; 16];
@@ -1325,7 +1987,7 @@ fn cbc_encrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn cbc_decrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
-    if data.len() % 16 != 0 || iv.len() != 16 {
+    if !data.len().is_multiple_of(16) || iv.len() != 16 {
         return Err("bad decrypt".to_string());
     }
     let mut prev = [0u8; 16];
@@ -1347,7 +2009,7 @@ fn cbc_decrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
 
 fn pkcs7_pad(data: &mut Vec<u8>) {
     let n = 16 - data.len() % 16;
-    data.extend(std::iter::repeat(n as u8).take(n));
+    data.extend(std::iter::repeat_n(n as u8, n));
 }
 
 fn pkcs7_unpad(mut data: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -1727,7 +2389,7 @@ fn cb_key_info(
 
 enum PrivKey {
     Rsa(Box<rsa::RsaPrivateKey>),
-    Ec(String, ring::signature::EcdsaKeyPair),
+    Ec(String, Box<ring::signature::EcdsaKeyPair>),
 }
 
 fn parse_priv(der: &[u8]) -> Option<PrivKey> {
@@ -1740,7 +2402,7 @@ fn parse_priv(der: &[u8]) -> Option<PrivKey> {
     let rng = ring::rand::SystemRandom::new();
     for named in ["P-256", "P-384"] {
         if let Ok(kp) = ring::signature::EcdsaKeyPair::from_pkcs8(ec_signer(named), der, &rng) {
-            return Some(PrivKey::Ec(named.to_string(), kp));
+            return Some(PrivKey::Ec(named.to_string(), Box::new(kp)));
         }
     }
     None
@@ -2374,23 +3036,7 @@ fn cb_x509_verify(
 }
 
 fn crc32_bytes(data: &[u8]) -> u32 {
-    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        let mut t = [0u32; 256];
-        for n in 0..256u32 {
-            let mut c = n;
-            for _ in 0..8 {
-                c = if c & 1 != 0 { 0xedb88320 ^ (c >> 1) } else { c >> 1 };
-            }
-            t[n as usize] = c;
-        }
-        t
-    });
-    let mut c = 0xffff_ffffu32;
-    for &b in data {
-        c = table[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
-    }
-    c ^ 0xffff_ffff
+    crate::zlib::crc32(0, data)
 }
 
 fn zlib_level(level: i32) -> u8 {
@@ -2506,6 +3152,74 @@ fn cb_zlib_gunzip(
         Ok(v) => rv.set(ab_of(scope, v).into()),
         Err(e) => throw_code(scope, "Z_DATA_ERROR", &format!("Z_DATA_ERROR: {}", e)),
     }
+}
+
+// ---- the streaming codecs ------------------------------------------------
+//
+// `createGzip()` and the rest: one codec alive across chunks, held in
+// `zlib.rs`. These four are the whole bridge — a stream is an id, chunks go in
+// and come back as latin1, and the JS side is a Transform over it.
+
+fn cb_zlib_stream_new(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let name = arg(scope, &a, 0);
+    let opts = arg(scope, &a, 1);
+    let Some(kind) = crate::zlib::Kind::from_name(&name) else {
+        throw_code(
+            scope,
+            "ERR_INVALID_ARG_VALUE",
+            &format!("zlib: {name} is not a codec this runtime has"),
+        );
+        return;
+    };
+    match crate::zlib::create(kind, &opts) {
+        Ok(id) => rv.set(v8::Number::new(scope, id as f64).into()),
+        Err(e) => throw_code(scope, "Z_STREAM_ERROR", &format!("Z_STREAM_ERROR: {e}")),
+    }
+}
+
+fn zlib_throw(scope: &mut v8::PinScope, e: String) {
+    // Node answers a bad stream with Z_DATA_ERROR and a phrase from zlib; the
+    // code is what a caller branches on, so it travels on the error too.
+    throw_code(scope, "Z_DATA_ERROR", &format!("Z_DATA_ERROR: {e}"));
+}
+
+fn cb_zlib_stream_write(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = int_arg(scope, &a, 0) as u32;
+    let data = raw_bytes(scope, a.get(1));
+    let flush = arg(scope, &a, 2);
+    match crate::zlib::write_named(id, &data, &flush) {
+        Ok(v) => rv.set(ab_of(scope, v).into()),
+        Err(e) => zlib_throw(scope, e),
+    }
+}
+
+fn cb_zlib_stream_finish(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = int_arg(scope, &a, 0) as u32;
+    match crate::zlib::finish(id) {
+        Ok(v) => rv.set(ab_of(scope, v).into()),
+        Err(e) => zlib_throw(scope, e),
+    }
+}
+
+fn cb_zlib_stream_free(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = int_arg(scope, &a, 0) as u32;
+    crate::zlib::free(id);
 }
 
 // ---- fs.watch ------------------------------------------------------------
@@ -2818,11 +3532,7 @@ fn watch_loop(
             }
         }
     }
-    let base = if only.is_some() {
-        dir.clone()
-    } else {
-        dir.clone()
-    };
+    let base = dir.clone();
     let mut prev: Snap = std::collections::HashMap::new();
     walk(&base, recursive, &mut prev);
     loop {
@@ -2963,7 +3673,7 @@ fn cb_fetch(
 /// Loopback, private, link-local and unspecified addresses. A grant names a
 /// host, not whatever its resolver returns; without this, a name pointed at
 /// 127.0.0.1 or a LAN address reaches services the caller never granted.
-fn private_addr(ip: &std::net::IpAddr) -> bool {
+pub(crate) fn private_addr(ip: &std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast()
@@ -3107,7 +3817,7 @@ fn http_request(
     ))
 }
 
-fn b64(bytes: &[u8]) -> String {
+pub(crate) fn b64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for c in bytes.chunks(3) {
@@ -3128,6 +3838,547 @@ fn b64(bytes: &[u8]) -> String {
         });
     }
     out
+}
+
+// ---- streaming fetch -----------------------------------------------------
+//
+// `fetch` used to read the whole body on the isolate thread and hand it back as
+// one base64 string, so a 100 MB response was 100 MB of `Vec`, 100 MB of base64
+// and 100 MB of JavaScript string, all at once. `fetchStart`/`fetchChunk` are
+// the same request split at the body: the head arrives as one event and the
+// body is pulled one chunk at a time, so what the caller has not asked for yet
+// stays in the kernel's socket buffer instead of in the heap.
+//
+// The pull is the backpressure. `fetchChunk(id)` sets a flag (the consumer
+// wants exactly one more chunk) and the reader thread, parked on a condvar,
+// reads at most one chunk and pushes it. A consumer that stops reading stops
+// the download; a consumer that never starts one is not read for at all.
+
+/// How much one pull may bring back. A browser's own stream chunk is 64 KiB,
+/// and a wake-up across the io queue costs a loop turn on this host (a condvar
+/// timeout on Windows is a whole 15 ms tick), so 256 KiB is the size that makes
+/// a 100 MB body 400 turns instead of 1600. It is a chunk, not a buffer: the
+/// consumer still sees the body arrive in pieces.
+const FETCH_CHUNK: usize = 256 * 1024;
+
+/// How long the reader waits for a consumer that has stopped asking. A stream
+/// whose body nobody reads is not the job's reason to keep running: Node
+/// buffers such a body, this drops the request after the wait instead.
+const FETCH_IDLE: Duration = Duration::from_secs(5);
+
+struct FetchState {
+    want: Mutex<bool>,
+    cv: Condvar,
+    abort: AtomicBool,
+    /// Body bytes the reader thread has already pulled, waiting for the
+    /// consumer to take them. They cross the bridge as an ArrayBuffer and not
+    /// as a latin1 string: a 64 KiB string per chunk is memory only a major GC
+    /// gives back, and a body's worth of them is a body's worth of heap held
+    /// until then (the same reason `fs.read`'s cost shows up the same way).
+    queue: Mutex<std::collections::VecDeque<Vec<u8>>>,
+    /// A handle kept only so `fetchCancel` can shut the socket down from the
+    /// isolate thread and wake a parked read.
+    sock: Mutex<Option<TcpStream>>,
+}
+
+impl FetchState {
+    fn new() -> Arc<FetchState> {
+        Arc::new(FetchState {
+            want: Mutex::new(false),
+            cv: Condvar::new(),
+            abort: AtomicBool::new(false),
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            sock: Mutex::new(None),
+        })
+    }
+
+    fn pull(&self) {
+        if let Ok(mut w) = self.want.lock() {
+            *w = true;
+        }
+        self.cv.notify_all();
+    }
+
+    /// One chunk of body, as the consumer takes it.
+    fn take(&self) -> Vec<u8> {
+        self.queue
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front())
+            .unwrap_or_default()
+    }
+
+
+
+    fn cancel(&self) {
+        self.abort.store(true, Ordering::SeqCst);
+        if let Ok(s) = self.sock.lock() {
+            if let Some(sock) = s.as_ref() {
+                let _ = sock.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        self.cv.notify_all();
+    }
+
+    /// Block until the consumer asks for a chunk. `None` is "no request in the
+    /// window" and `Some(false)` is "aborted"; `Some(true)` means one chunk.
+    fn next_pull(&self) -> Option<bool> {
+        let mut w = self.want.lock().ok()?;
+        if !*w {
+            let (guard, timeout) = self
+                .cv
+                .wait_timeout(w, FETCH_IDLE)
+                .unwrap_or_else(|e| e.into_inner());
+            w = guard;
+            if timeout.timed_out() && !*w {
+                return None;
+            }
+        }
+        if self.abort.load(Ordering::SeqCst) {
+            return Some(false);
+        }
+        *w = false;
+        Some(true)
+    }
+}
+
+type FetchStates = Mutex<HashMap<(u64, u32), Arc<FetchState>>>;
+
+fn fetch_states() -> &'static FetchStates {
+    static T: OnceLock<FetchStates> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `fetchStart(method, url, headersJson, body)` — the head and the socket are
+/// the thread's; the id comes back at once and the answer arrives on the io
+/// queue as `head`, then `data`…, then `end` (or `error`).
+fn cb_fetch_start(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let method = arg(scope, &a, 0);
+    let url = arg(scope, &a, 1);
+    let headers_json = arg(scope, &a, 2);
+    let body = arg(scope, &a, 3);
+    let j = job();
+    let st = j.io.clone();
+    let id = st.new_id();
+    rv.set(v8::Number::new(scope, id as f64).into());
+    let Some((scheme, host, hostport, path)) = split_url(&url) else {
+        throw_code(scope, "error", &format!("Invalid URL: {}", url));
+        return;
+    };
+    if !(j.allow_host(&host) || j.allow_host(&hostport)) {
+        let msg = j.denied("net", &host);
+        throw_code(scope, &msg, &msg);
+        return;
+    }
+    if scheme != "http" && scheme != "https" {
+        throw_code(
+            scope,
+            "error",
+            &format!("AetoxUnsupported: fetch speaks http and https, not {}", scheme),
+        );
+        return;
+    }
+    let addrs: Vec<SocketAddr> = match hostport.to_socket_addrs() {
+        Ok(it) => it.collect(),
+        Err(e) => {
+            throw_code(scope, "error", &format!("fetch failed: {} does not resolve: {}", host, e));
+            return;
+        }
+    };
+    let named_ip = host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok();
+    let Some(addr) = addrs.iter().copied().find(|a| named_ip || !private_addr(&a.ip())) else {
+        let msg = format!("denied: net {} resolves only to a private address", host);
+        throw_code(scope, &msg, &msg);
+        return;
+    };
+    let tls_name = if scheme == "https" {
+        Some(host.clone())
+    } else {
+        None
+    };
+    let state = FetchState::new();
+    let job_id = j.id;
+    if let Ok(mut m) = fetch_states().lock() {
+        m.insert((job_id, id), state.clone());
+    }
+    st.opened();
+    std::thread::spawn(move || {
+        fetch_stream_body(st.clone(), id, state.clone(), &method, addr, tls_name, &hostport, &path, &headers_json, &body);
+        st.closed();
+        // The state outlives this thread on purpose: the last chunks are in its
+        // queue with a wake-up each, and the loop may still have those to drain.
+        // Removing it here dropped exactly the tail of every response that
+        // finished while the consumer was mid-read. `fetchCancel` is what
+        // releases it — the JavaScript side calls it once the stream is closed.
+    });
+}
+
+/// `fetchTake(id)` — the chunk the last `data` event announced, as an
+/// ArrayBuffer. Empty when there is nothing waiting (a duplicate wake-up).
+fn cb_fetch_take(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = arg(scope, &a, 0).parse::<u32>().unwrap_or(0);
+    let job_id = job().id;
+    let state = fetch_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(job_id, id)).cloned());
+    let bytes = state.map(|s| s.take()).unwrap_or_default();
+    set_ab(scope, &mut rv, bytes);
+}
+
+/// `fetchChunk(id)` — ask for one more chunk. Returns false when the request is
+/// already gone, which the caller reads as "the stream is over".
+fn cb_fetch_chunk(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = arg(scope, &a, 0).parse::<u32>().unwrap_or(0);
+    let job_id = job().id;
+    let state = fetch_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(job_id, id)).cloned());
+    match state {
+        Some(s) => {
+            s.pull();
+            rv.set(v8::Boolean::new(scope, true).into());
+        }
+        None => rv.set(v8::Boolean::new(scope, false).into()),
+    }
+}
+
+/// `fetchCancel(id)` — the consumer is done with the body. The socket goes and
+/// a parked read is woken so its thread can finish, and the state goes with it:
+/// this is the last thing a response's JavaScript side does, so a terminal
+/// event drained afterwards has nothing left to lose.
+fn cb_fetch_cancel(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = arg(scope, &a, 0).parse::<u32>().unwrap_or(0);
+    let job_id = job().id;
+    let state = fetch_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(job_id, id)).cloned());
+    if let Some(s) = state {
+        s.cancel();
+    }
+    if let Ok(mut m) = fetch_states().lock() {
+        m.remove(&(job_id, id));
+    }
+}
+
+/// The whole request, on its own thread: connect, write, read the head, then
+/// one chunk per pull. Every departure pushes exactly one terminal event, so
+/// the JavaScript stream is closed on every path.
+#[allow(clippy::too_many_arguments)]
+fn fetch_stream_body(
+    st: Arc<crate::host::IoState>,
+    id: u32,
+    state: Arc<FetchState>,
+    method: &str,
+    addr: SocketAddr,
+    tls_name: Option<String>,
+    hostport: &str,
+    path: &str,
+    headers_json: &str,
+    body: &str,
+) {
+    let mut stream: Box<dyn tls::Conn> = match &tls_name {
+        Some(server_name) => match tls::connect_addr(addr, server_name, tls::default_client()) {
+            Ok(s) => {
+                let _ = s.sock.set_read_timeout(None);
+                if let Ok(c) = s.sock.try_clone() {
+                    if let Ok(mut g) = state.sock.lock() {
+                        *g = Some(c);
+                    }
+                }
+                Box::new(s)
+            }
+            Err(e) => {
+                st.push(id, "error", format!("fetch failed: {}", e).into_bytes());
+                return;
+            }
+        },
+        None => match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                let _ = s.set_read_timeout(None);
+                if let Ok(c) = s.try_clone() {
+                    if let Ok(mut g) = state.sock.lock() {
+                        *g = Some(c);
+                    }
+                }
+                Box::new(s)
+            }
+            Err(e) => {
+                st.push(id, "error", format!("fetch failed: {}", e).into_bytes());
+                return;
+            }
+        },
+    };
+
+    let mut req = format!("{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n", method, path, hostport);
+    if let Ok(serde_json::Value::Object(m)) = serde_json::from_str::<serde_json::Value>(headers_json) {
+        for (k, v) in m {
+            if let Some(s) = v.as_str() {
+                req.push_str(&format!("{}: {}\r\n", k, s));
+            }
+        }
+    }
+    if !body.is_empty() {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req.push_str("\r\n");
+    if !body.is_empty() {
+        req.push_str(body);
+    }
+    if let Err(e) = stream.write_all(req.as_bytes()) {
+        st.push(id, "error", format!("fetch failed: {}", e).into_bytes());
+        return;
+    }
+
+    // The head, then whatever body bytes came with it.
+    let mut head: Vec<u8> = Vec::new();
+    let mut rest: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; FETCH_CHUNK];
+    loop {
+        if let Some(p) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            rest.extend_from_slice(&head[p + 4..]);
+            head.truncate(p);
+            break;
+        }
+        if head.len() > 256 * 1024 {
+            st.push(id, "error", b"fetch failed: response head was too long".to_vec());
+            return;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => {
+                st.push(id, "error", b"fetch failed: connection closed before a response".to_vec());
+                return;
+            }
+            Ok(n) => head.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                st.push(id, "error", format!("fetch failed: {}", e).into_bytes());
+                return;
+            }
+        }
+    }
+
+    let text = String::from_utf8_lossy(&head).to_string();
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let mut sp = status_line.splitn(3, ' ');
+    sp.next();
+    let status: u32 = sp.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let status_text = sp.next().unwrap_or("").to_string();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+            if key == "content-length" {
+                content_length = val.parse().ok();
+            }
+            pairs.push((key, val));
+        }
+    }
+    let head_json = serde_json::json!({
+        "status": status,
+        "statusText": status_text,
+        "headers": pairs
+            .iter()
+            .map(|(k, v)| serde_json::Value::Array(vec![
+                serde_json::Value::String(k.clone()),
+                serde_json::Value::String(v.clone()),
+            ]))
+            .collect::<Vec<_>>(),
+    })
+    .to_string();
+    st.push(id, "head", head_json.into_bytes());
+
+    // The body: one pull, one chunk, until the framing says it is over.
+    // Length-framed responses start from what came with the head, not from the
+    // header's promise alone: those bytes are body already and count.
+    let mut left = content_length.map(|n: usize| n.saturating_sub(rest.len()));
+    let mut pending = rest;
+    let mut chunks = ChunkedDecoder::new(chunked);
+    if chunked {
+        left = None;
+    }
+    // One body chunk, queued for `fetchTake` and announced with an empty
+    // `data` event. The bytes never become a JavaScript string.
+    let send_data = |bytes: Vec<u8>| {
+        if let Ok(mut q) = state.queue.lock() {
+            q.push_back(bytes);
+        }
+        st.push(id, "data", Vec::new());
+    };
+    loop {
+        // Anything already in hand goes out before the socket is touched again.
+        if !pending.is_empty() {
+            match chunks.filter(&mut pending) {
+                Ok(Some(piece)) => {
+                    if !piece.is_empty() {
+                        send_data(piece);
+                    }
+                    continue;
+                }
+                Ok(None) => {
+                    // The chunked body ended.
+                    st.push(id, "end", Vec::new());
+                    return;
+                }
+                Err(_) => {
+                    st.push(id, "error", b"fetch failed: malformed chunked body".to_vec());
+                    return;
+                }
+            }
+        }
+        if let Some(n) = left {
+            if n == 0 {
+                st.push(id, "end", Vec::new());
+                return;
+            }
+        }
+        match state.next_pull() {
+            Some(true) => {}
+            Some(false) => return,
+            None => {
+                // Nobody asked for five seconds: the body was abandoned.
+                st.push(id, "end", Vec::new());
+                return;
+            }
+        }
+        let cap = match left {
+            Some(n) => n.min(FETCH_CHUNK),
+            None => FETCH_CHUNK,
+        };
+        match stream.read(&mut buf[..cap.max(1)]) {
+            Ok(0) => {
+                if !pending.is_empty() {
+                    if let Ok(Some(piece)) = chunks.filter(&mut pending) {
+                        if !piece.is_empty() {
+                            send_data(piece);
+                        }
+                    }
+                }
+                // EOF before the framing said the body was over is a failed
+                // response, not a short one: the caller would otherwise take a
+                // truncated body for a whole one.
+                match left {
+                    Some(n) if n > 0 => {
+                        st.push(id, "error", b"fetch failed: response body was truncated".to_vec())
+                    }
+                    _ => {
+                        if chunks.eof_ok() {
+                            st.push(id, "end", Vec::new());
+                        } else {
+                            st.push(id, "error", b"fetch failed: truncated chunked body".to_vec());
+                        }
+                    }
+                }
+                return;
+            }
+            Ok(n) => {
+                if let Some(l) = left.as_mut() {
+                    *l = l.saturating_sub(n);
+                }
+                pending.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                st.push(id, "error", format!("fetch failed: {}", e).into_bytes());
+                return;
+            }
+        }
+    }
+}
+
+/// The `Transfer-Encoding: chunked` framing, one decoder per response. Pulls as
+/// much decoded body out of `pending` as the framing has completed and leaves
+/// the rest for the next read.
+struct ChunkedDecoder {
+    on: bool,
+    /// The declared size of the chunk being read, or `None` between chunks.
+    size: Option<usize>,
+    done: bool,
+}
+
+impl ChunkedDecoder {
+    fn new(on: bool) -> ChunkedDecoder {
+        ChunkedDecoder {
+            on,
+            size: None,
+            done: false,
+        }
+    }
+
+    /// Whether the body ended where the framing said it would.
+    fn eof_ok(&self) -> bool {
+        !self.on || self.done
+    }
+
+    /// Decode what `pending` already holds. `Ok(None)` is the terminating
+    /// chunk; `Ok(Some(bytes))` is one piece of body; `Err` is bad framing.
+    fn filter(&mut self, pending: &mut Vec<u8>) -> Result<Option<Vec<u8>>, ()> {
+        if !self.on {
+            let out = std::mem::take(pending);
+            return Ok(Some(out));
+        }
+        loop {
+            match self.size {
+                None => {
+                    let Some(eol) = pending.windows(2).position(|w| w == b"\r\n") else {
+                        return Ok(Some(Vec::new()));
+                    };
+                    let line = String::from_utf8_lossy(&pending[..eol]).to_string();
+                    let hex = line.split(';').next().unwrap_or("").trim().to_string();
+                    let size = usize::from_str_radix(&hex, 16).map_err(|_| ())?;
+                    pending.drain(..eol + 2);
+                    if size == 0 {
+                        self.done = true;
+                        // The trailer section, terminated by an empty line.
+                        if let Some(p) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                            pending.drain(..p + 4);
+                        } else if pending.starts_with(b"\r\n") {
+                            pending.drain(..2);
+                        }
+                        return Ok(None);
+                    }
+                    self.size = Some(size);
+                }
+                Some(n) => {
+                    if pending.len() < n + 2 {
+                        return Ok(Some(Vec::new()));
+                    }
+                    let out = pending[..n].to_vec();
+                    pending.drain(..n + 2);
+                    self.size = None;
+                    if !out.is_empty() {
+                        return Ok(Some(out));
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---- sockets -------------------------------------------------------------
@@ -4303,7 +5554,7 @@ fn cb_dgram_ttl(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = js_str(scope, a.get(0)).parse::<u32>().unwrap_or(0);
-    let ttl = a.get(1).uint32_value(scope).unwrap_or(1).min(255) as u32;
+    let ttl = a.get(1).uint32_value(scope).unwrap_or(1).min(255);
     let out = match job().net.udp_get(id) {
         Some(e) => match e.sock.set_ttl(ttl) {
             Ok(_) => String::new(),
@@ -4706,6 +5957,7 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "envKeys", cb_env_keys);
     put!(scope, obj, "envGet", cb_env_get);
     put!(scope, obj, "cwd", cb_cwd);
+    put!(scope, obj, "execPath", cb_exec_path);
     put!(scope, obj, "platform", cb_platform);
     put!(scope, obj, "versionsJson", cb_versions);
     put!(scope, obj, "readFile", cb_read_file);
@@ -4717,6 +5969,19 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "mkdir", cb_mkdir);
     put!(scope, obj, "rm", cb_rm);
     put!(scope, obj, "rename", cb_rename);
+    // fs.open and the four calls that take the fd it returns. The sync form is
+    // the same code on this thread; the async form posts its answer on the io
+    // queue, which `module.rs` drains in the loop.
+    put!(scope, obj, "fsOpenSync", cb_fs_open_sync);
+    put!(scope, obj, "fsReadSync", cb_fs_read_sync);
+    put!(scope, obj, "fsWriteSync", cb_fs_write_sync);
+    put!(scope, obj, "fsCloseSync", cb_fs_close_sync);
+    put!(scope, obj, "fsFstatSync", cb_fs_fstat_sync);
+    put!(scope, obj, "fsOpenAsync", cb_fs_open_async);
+    put!(scope, obj, "fsReadAsync", cb_fs_read_async);
+    put!(scope, obj, "fsWriteAsync", cb_fs_write_async);
+    put!(scope, obj, "fsCloseAsync", cb_fs_close_async);
+    put!(scope, obj, "fsFstatAsync", cb_fs_fstat_async);
     put!(scope, obj, "hashNew", cb_hash_new);
     put!(scope, obj, "hashUpdate", cb_hash_update);
     put!(scope, obj, "hashDigest", cb_hash_digest);
@@ -4751,9 +6016,25 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "zlibInflate", cb_zlib_inflate);
     put!(scope, obj, "zlibGzip", cb_zlib_gzip);
     put!(scope, obj, "zlibGunzip", cb_zlib_gunzip);
+    // The streaming half: an id in, chunks in, chunks out (`zlib.rs`).
+    put!(scope, obj, "zlibStreamNew", cb_zlib_stream_new);
+    put!(scope, obj, "zlibStreamWrite", cb_zlib_stream_write);
+    put!(scope, obj, "zlibStreamFinish", cb_zlib_stream_finish);
+    put!(scope, obj, "zlibStreamFree", cb_zlib_stream_free);
     put!(scope, obj, "timerAdd", cb_timer_add);
     put!(scope, obj, "timerClear", cb_timer_clear);
     put!(scope, obj, "fetch", cb_fetch);
+    // The streaming half of the same call: a head event, then a chunk per
+    // pull (`native.rs` "streaming fetch"). `fetch` itself stays for the
+    // one-shot JSON path the loader and `--make-snapshot` already use.
+    put!(scope, obj, "fetchStart", cb_fetch_start);
+    put!(scope, obj, "fetchChunk", cb_fetch_chunk);
+    put!(scope, obj, "fetchCancel", cb_fetch_cancel);
+    put!(scope, obj, "fetchTake", cb_fetch_take);
+    // RFC 6455: the client owns its socket on a thread, the server is driven
+    // by the JS side that already owns one (`websocket.rs`).
+    crate::websocket::install(scope, obj);
+    put!(scope, obj, "rss", cb_rss);
     put!(scope, obj, "osInfo", cb_os_info);
     put!(scope, obj, "netConnect", cb_net_connect);
     put!(scope, obj, "netConnectTls", cb_net_connect_tls);
@@ -4803,7 +6084,7 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
 /// in the build fails. `put!` in `install_bridge` and this list move together.
 pub fn external_references() -> Vec<v8::ExternalReference> {
     use v8::MapFnTo;
-    vec![
+    let mut refs: Vec<v8::ExternalReference> = vec![
         v8::ExternalReference { function: cb_print.map_fn_to() },
         v8::ExternalReference { function: cb_eprint.map_fn_to() },
         v8::ExternalReference { function: cb_now.map_fn_to() },
@@ -4816,6 +6097,10 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_env_keys.map_fn_to() },
         v8::ExternalReference { function: cb_env_get.map_fn_to() },
         v8::ExternalReference { function: cb_cwd.map_fn_to() },
+        // `install_bridge` registers `execPath` between `cwd` and `platform`;
+        // this list is the index V8 stores for each callback, so a name missing
+        // here is "Unknown external reference" at snapshot time.
+        v8::ExternalReference { function: cb_exec_path.map_fn_to() },
         v8::ExternalReference { function: cb_platform.map_fn_to() },
         v8::ExternalReference { function: cb_versions.map_fn_to() },
         v8::ExternalReference { function: cb_read_file.map_fn_to() },
@@ -4827,6 +6112,16 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_mkdir.map_fn_to() },
         v8::ExternalReference { function: cb_rm.map_fn_to() },
         v8::ExternalReference { function: cb_rename.map_fn_to() },
+        v8::ExternalReference { function: cb_fs_open_sync.map_fn_to() },
+        v8::ExternalReference { function: cb_fs_read_sync.map_fn_to() },
+        v8::ExternalReference { function: cb_fs_write_sync.map_fn_to() },
+        v8::ExternalReference { function: cb_fs_close_sync.map_fn_to() },
+        v8::ExternalReference { function: cb_fs_fstat_sync.map_fn_to() },
+        v8::ExternalReference { function: cb_fs_open_async.map_fn_to() },
+        v8::ExternalReference { function: cb_fs_read_async.map_fn_to() },
+        v8::ExternalReference { function: cb_fs_write_async.map_fn_to() },
+        v8::ExternalReference { function: cb_fs_close_async.map_fn_to() },
+        v8::ExternalReference { function: cb_fs_fstat_async.map_fn_to() },
         v8::ExternalReference { function: cb_hash_new.map_fn_to() },
         v8::ExternalReference { function: cb_hash_update.map_fn_to() },
         v8::ExternalReference { function: cb_hash_digest.map_fn_to() },
@@ -4861,9 +6156,24 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_zlib_inflate.map_fn_to() },
         v8::ExternalReference { function: cb_zlib_gzip.map_fn_to() },
         v8::ExternalReference { function: cb_zlib_gunzip.map_fn_to() },
+        v8::ExternalReference { function: cb_zlib_stream_new.map_fn_to() },
+        v8::ExternalReference { function: cb_zlib_stream_write.map_fn_to() },
+        v8::ExternalReference { function: cb_zlib_stream_finish.map_fn_to() },
+        v8::ExternalReference { function: cb_zlib_stream_free.map_fn_to() },
         v8::ExternalReference { function: cb_timer_add.map_fn_to() },
         v8::ExternalReference { function: cb_timer_clear.map_fn_to() },
         v8::ExternalReference { function: cb_fetch.map_fn_to() },
+    ];
+    // The order below is the order `install_bridge` registers them in, and V8
+    // stores each callback as its index here: a name out of place calls the
+    // wrong function and nothing about the build fails.
+    refs.push(v8::ExternalReference { function: cb_fetch_start.map_fn_to() });
+    refs.push(v8::ExternalReference { function: cb_fetch_chunk.map_fn_to() });
+    refs.push(v8::ExternalReference { function: cb_fetch_cancel.map_fn_to() });
+    refs.push(v8::ExternalReference { function: cb_fetch_take.map_fn_to() });
+    refs.extend(crate::websocket::external_references());
+    refs.push(v8::ExternalReference { function: cb_rss.map_fn_to() });
+    refs.extend(vec![
         v8::ExternalReference { function: cb_os_info.map_fn_to() },
         v8::ExternalReference { function: cb_net_connect.map_fn_to() },
         v8::ExternalReference { function: cb_net_connect_tls.map_fn_to() },
@@ -4900,10 +6210,9 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_h2_reset.map_fn_to() },
         v8::ExternalReference { function: cb_h2_trailers.map_fn_to() },
         v8::ExternalReference { function: cb_h2_session_close.map_fn_to() },
-    ]
-    .into_iter()
-    .chain(crate::worker::external_references())
-    .collect()
+    ]);
+    refs.extend(crate::worker::external_references());
+    refs
 }
 
 /// The machine facts `os` reports, as one JSON object: a single crossing for a

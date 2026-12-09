@@ -5,15 +5,15 @@ use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-pub const PRELUDE: &str = concat!(
-    include_str!("js/prelude.js"),
-    "\n;\n",
-    include_str!("js/nodecompat.js")
-);
+/// The script every job runs before its own: `js/prelude.js`, a separator,
+/// then the node-compat prelude. Both the text and its load order are
+/// `nodecompat::PRELUDE` -- one file per module under `js/node/`, which is
+/// what this used to spell as a single `js/nodecompat.js`.
+pub const PRELUDE: &str = crate::nodecompat::PRELUDE;
 
 /// Jobs this process has run. The second one is where the prelude's context is
 /// snapshotted, so a one-file run never pays for a blob it cannot amortise.
@@ -71,7 +71,21 @@ pub enum Ev {
 pub struct Cancel {
     pub cancelled: AtomicBool,
     pub timed_out: AtomicBool,
+    /// The job is out of its heap and stops: the terminal event is
+    /// `job.killed reason=heap`. Set by the near-heap-limit callback, which is
+    /// the only place that knows V8 has stopped being able to grow.
     pub heap_out: AtomicBool,
+    /// Near-heap-limit reports taken while the job was already told it is out of
+    /// heap: room for it to reach the code that receives the sentence, then the
+    /// terminate it would otherwise never get.
+    pub heap_after: AtomicU32,
+    /// Extra heap room the near-heap-limit callback has handed V8, in bytes.
+    /// A job that has been granted a whole ceiling's worth on top of its ceiling
+    /// needs more than the ceiling: that is the one that is stopped.
+    pub heap_granted: AtomicUsize,
+    /// The out-of-heap line has been said once already, so the event stream does
+    /// not repeat it for every boundary that asks.
+    pub heap_said: AtomicBool,
     pub handle: Mutex<Option<v8::IsolateHandle>>,
 }
 
@@ -81,6 +95,9 @@ impl Cancel {
             cancelled: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
             heap_out: AtomicBool::new(false),
+            heap_granted: AtomicUsize::new(0),
+            heap_after: AtomicU32::new(0),
+            heap_said: AtomicBool::new(false),
             handle: Mutex::new(None),
         })
     }
@@ -361,11 +378,19 @@ impl NetState {
     /// pushed. This is the "waker": the event loop sleeps, the socket thread
     /// calls `push`, the loop wakes with the event already in the queue.
     pub fn wait(&self, ms: u64) {
-        if let Ok(g) = self.queue.lock() {
-            let _ = self
-                .cv
-                .wait_timeout(g, Duration::from_millis(ms.max(1)));
+        let Ok(q) = self.queue.lock() else {
+            return;
+        };
+        // An event that arrived between the drain and here is already the
+        // reason to go round again: waiting for one that has been queued is
+        // two wasted milliseconds per request, and a service round trip is
+        // made of exactly this window.
+        if !q.is_empty() {
+            return;
         }
+        let _ = self
+            .cv
+            .wait_timeout(q, Duration::from_millis(ms.max(1)));
     }
     /// Job end: nothing the job opened may outlive it, or a `test` run of many
     /// files in one host leaks a thread per socket.
@@ -394,6 +419,110 @@ impl NetState {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+// ---- asynchronous file operations -----------------------------------------
+//
+// The same boundary the sockets use, drawn around a call that finishes instead
+// of one that stays open: the job thread issues an operation, a thread does the
+// blocking work and never touches V8, and the answer comes back as an event on
+// a queue only the job thread reads. `pump()` drains it in the loop, so every
+// call into JS still happens on the isolate thread.
+//
+// What differs from a socket is the lifetime. `live` counts operations in
+// flight, not open descriptors: an fd nobody touches is not a reason to keep a
+// job running in Node either, while a read in flight is exactly that. The
+// descriptor table below is the one thing a job owns for longer than one
+// operation, and it is keyed by job id, so a number one job holds means nothing
+// to another.
+
+pub struct IoEvent {
+    pub id: u32,
+    pub kind: &'static str,
+    pub data: Vec<u8>,
+}
+
+pub struct IoState {
+    queue: Mutex<VecDeque<IoEvent>>,
+    cv: Condvar,
+    live: AtomicU64,
+    next: AtomicU32,
+}
+
+impl IoState {
+    fn new() -> Arc<IoState> {
+        Arc::new(IoState {
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            live: AtomicU64::new(0),
+            next: AtomicU32::new(0),
+        })
+    }
+    pub fn push(&self, id: u32, kind: &'static str, data: Vec<u8>) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.push_back(IoEvent { id, kind, data });
+        }
+        self.cv.notify_all();
+    }
+    pub fn pop(&self) -> Option<IoEvent> {
+        self.queue.lock().ok().and_then(|mut q| q.pop_front())
+    }
+    pub fn queued(&self) -> bool {
+        self.queue.lock().map(|q| !q.is_empty()).unwrap_or(false)
+    }
+    pub fn new_id(&self) -> u32 {
+        self.next.fetch_add(1, Ordering::SeqCst) + 1
+    }
+    /// One operation started. A counter, not a `bool`: two reads on one fd are
+    /// two reasons the loop must keep turning.
+    pub fn opened(&self) {
+        self.live.fetch_add(1, Ordering::SeqCst);
+    }
+    pub fn closed(&self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+    pub fn live(&self) -> u64 {
+        self.live.load(Ordering::SeqCst)
+    }
+    /// Block until an answer is queued, at most `ms`.
+    pub fn wait(&self, ms: u64) {
+        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        // Same window as `NetState::wait`: an answer already in the queue is
+        // not a reason to sleep.
+        if !q.is_empty() {
+            return;
+        }
+        let _ = self.cv.wait_timeout(q, Duration::from_millis(ms.max(1)));
+    }
+    /// Job end: the operations in flight are the job's threads, and one that
+    /// outlives its isolate would push at a queue nobody reads. Nothing here
+    /// can cancel a `read_at` already inside the kernel, so this waits for the
+    /// counter the way `close_all` waits for sockets.
+    pub fn close_all(&self) {
+        self.cv.notify_all();
+        for _ in 0..500 {
+            if self.live() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// One open descriptor, numbered the way `fs.open` numbers them. The read
+/// cursor is ours: every access is positional (`pread`/`pwrite`), so two
+/// operations in flight on one fd never share the handle's own cursor, and a
+/// `position = null` read means "where this descriptor is now", which is a
+/// number kept here.
+pub struct FdEntry {
+    pub file: std::fs::File,
+    pub pos: Mutex<u64>,
+    /// The path it was opened by, for the error messages of the operations
+    /// that come after (`read` on a closed fd still names its file).
+    pub path: PathBuf,
+    /// Opened 'a': every write appends whatever position the caller gave.
+    pub append: bool,
 }
 
 pub struct Job {
@@ -432,6 +561,12 @@ pub struct Job {
     pub started: Instant,
     pub compile_ms: Cell<f64>,
     pub module_count: Cell<u32>,
+    /// Events delivered to JS since the loop started: sockets, file answers,
+    /// worker messages, addon completions. The loop's "nothing settling"
+    /// clock resets on this, because a build that is reading and transforming
+    /// is making progress even while no dynamic import is settling — a report
+    /// that calls that a wait is a report that cries wolf.
+    pub pumped: Cell<u64>,
     pub resolve_ms: Cell<f64>,
     pub resolve_count: Cell<u32>,
     pub read_ms: Cell<f64>,
@@ -439,6 +574,10 @@ pub struct Job {
     pub ansi_clock: Cell<f64>,
     pub isolate: Cell<*mut v8::Isolate>,
     pub net: Arc<NetState>,
+    /// File operations in flight. Same queue shape as `net`, and drained in the
+    /// same turn of the loop, but it is not a socket: an operation is finite,
+    /// and what `live()` counts is the operations, not the descriptors.
+    pub io: Arc<IoState>,
     /// Completions an addon's async work and threadsafe functions post. Same
     /// shape as `net`: a worker thread queues, the job thread drains in
     /// `pump`, and `live()` keeps the loop alive while anything is outstanding.
@@ -608,6 +747,7 @@ impl Job {
             started: Instant::now(),
             compile_ms: Cell::new(0.0),
             module_count: Cell::new(0),
+            pumped: Cell::new(0),
             resolve_ms: Cell::new(0.0),
             resolve_count: Cell::new(0),
             read_ms: Cell::new(0.0),
@@ -615,6 +755,7 @@ impl Job {
             ansi_clock: Cell::new(0.0),
             isolate: Cell::new(std::ptr::null_mut()),
             net: NetState::new(),
+            io: IoState::new(),
             napi: crate::napi::async_work::State::new(),
             allow: spec.allow.clone(),
             ports: RefCell::new(HashMap::new()),
@@ -813,6 +954,11 @@ impl Job {
     }
     pub fn iso(&self) -> &'static mut v8::Isolate {
         unsafe { &mut *self.isolate.get() }
+    }
+    /// The ceiling this job is held to: `--max-heap`, never below the 8 MB
+    /// floor the isolate is built with.
+    pub fn heap_ceiling(&self) -> usize {
+        self.heap_max.max(8 * 1024 * 1024)
     }
     pub fn peak_mb(&self) -> u64 {
         let b = self.heap_peak.get();
@@ -1047,6 +1193,9 @@ pub fn throw_full(
 struct HeapGuard {
     handle: v8::IsolateHandle,
     cancel: Arc<Cancel>,
+    /// What `--max-heap` asked for, which is what a job is held to even after
+    /// the callback has raised V8's own limit to give it room.
+    ceiling: usize,
     /// The context the job runs in. The interrupt gets an isolate pointer and
     /// no scope, so the one thing it cannot look up is kept here.
     ctx: Option<v8::Global<v8::Context>>,
@@ -1066,6 +1215,28 @@ unsafe extern "C" fn stack_then_stop(_raw: v8::UnsafeRawIsolatePtr, _data: *mut 
     let iso = unsafe { &mut *p };
     dump_stack(iso);
     iso.terminate_execution();
+}
+
+/// Run `f` with the job's context entered, from a callback V8 handed an
+/// isolate and no scope. The promise-reject hook is the one that needs it: it
+/// runs while JS is executing, so the context is the job's own, and the reject
+/// reason can be read the way `describe` reads a thrown value.
+pub fn with_job_context<R>(f: impl FnOnce(&mut v8::PinScope) -> R) -> Option<R> {
+    let p = current_isolate();
+    if p.is_null() {
+        return None;
+    }
+    let iso = unsafe { &mut *p };
+    let pinned = std::pin::pin!(v8::HandleScope::new(iso));
+    let scope = &mut pinned.init();
+    let ctx = GUARD.with(|g| {
+        g.borrow()
+            .as_ref()
+            .and_then(|gg| gg.ctx.as_ref().map(|c| v8::Local::new(&*scope, c)))
+    });
+    let ctx = ctx?;
+    let scope = &mut v8::ContextScope::new(scope, ctx);
+    Some(f(scope))
 }
 
 /// The JS stack at the moment the job was stopped, one frame per line.
@@ -1095,7 +1266,7 @@ fn dump_stack(iso: &mut v8::Isolate) {
         stack.get_frame_count()
     );
     for i in 0..stack.get_frame_count() {
-        let Some(frame) = stack.get_frame(scope, i as usize) else {
+        let Some(frame) = stack.get_frame(scope, i) else {
             continue;
         };
         let script = frame
@@ -1114,14 +1285,179 @@ fn dump_stack(iso: &mut v8::Isolate) {
     }
 }
 
+/// V8 saying "the heap is at its ceiling and cannot grow": the answer it expects
+/// is room, and this host used to answer with a kill.
+///
+/// V8 keeps whatever a ceiling leaves it — a job that imports 179 packages runs
+/// its whole loop inside one microtask checkpoint, so nothing collects while it
+/// allocates, and the heap fills to whatever limit it is given. Measured on
+/// `fixtures/nodecompat/packages.mjs`: at an 8 GB ceiling the job peaked at
+/// 3.4 GB and one collection at the end of it took the heap from 2613 MB to
+/// 120 MB — the work itself needs 120 MB, and everything above that is garbage
+/// V8 had no reason to collect. Reporting that as out-of-memory is what killed
+/// jobs that had already printed their result (`.aetox-rt/tmp/smoke-aetox-2g.txt`:
+/// `job.killed reason=heap` at 60.5 s with the summary on stdout).
+///
+/// So the limit is raised a step at a time, which is what keeps V8 from aborting
+/// the whole process, and the job is called out of heap only when it has been
+/// given half a ceiling of room on top of its ceiling and is still asking. That
+/// bounds the peak at 1.5x `--max-heap` — the measured overshoot for this job is
+/// 0.18x — and keeps the ceiling meaningful.
+///
+/// Collecting from here instead is not an option: a nested collection is a GC
+/// inside the GC that reported the limit, and it took the process down with it.
+/// `LowMemoryNotification` from a host callback is a no-op for the same reason —
+/// it frees nothing while this loop is running (measured 447 MB in, 447 MB out).
 unsafe extern "C" fn near_limit(_data: *mut std::ffi::c_void, cur: usize, _init: usize) -> usize {
+    let used = {
+        let p = current_isolate();
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { (*p).get_heap_statistics().used_heap_size() })
+        }
+    };
+    // 0: room granted, 1: the job has been told, 2: stop it now.
+    let mut act = 0u8;
+    let mut stop: Option<(v8::IsolateHandle, Arc<Cancel>)> = None;
+    let mut next = cur;
     GUARD.with(|g| {
         if let Some(guard) = g.borrow().as_ref() {
-            guard.cancel.heap_out.store(true, Ordering::SeqCst);
-            guard.handle.terminate_execution();
+            let ceiling = guard.ceiling;
+            let bump = (ceiling / 16).clamp(8 << 20, 64 << 20);
+            let granted = guard
+                .cancel
+                .heap_granted
+                .fetch_add(bump, Ordering::SeqCst)
+                + bump;
+            if guard.cancel.heap_out.load(Ordering::SeqCst) {
+                // Told once. Room for the job to reach the code that receives
+                // the sentence, twice, and then the stop: a job that allocates
+                // without ever calling back into the host is not waiting to be
+                // told anything. The limit is raised either way — V8 aborts the
+                // whole process on a callback that leaves it no room, and a
+                // killed job is what this host owes the caller.
+                next = cur + bump;
+                if guard.cancel.heap_after.fetch_add(1, Ordering::SeqCst) >= 2 {
+                    act = 2;
+                    stop = Some((guard.handle.clone(), guard.cancel.clone()));
+                }
+            } else if granted > ceiling / 2 {
+                guard.cancel.heap_out.store(true, Ordering::SeqCst);
+                act = 1;
+                stop = Some((guard.handle.clone(), guard.cancel.clone()));
+                next = cur + bump;
+            } else {
+                next = cur + bump;
+            }
         }
     });
-    cur * 2
+    if let Some((handle, cancel)) = stop {
+        if act == 1 {
+            let ceiling = GUARD.with(|g| g.borrow().as_ref().map(|x| x.ceiling).unwrap_or(0));
+            heap_say(&cancel, &heap_text(used, ceiling));
+        } else {
+            handle.terminate_execution();
+        }
+    }
+    if std::env::var_os("AETOX_HEAP_TRACE").is_some() {
+        eprintln!(
+            "aetox-rt: near-heap-limit: cur={} MB, used={} MB, {}",
+            mb(cur),
+            mb(used.unwrap_or(0)),
+            match act {
+                0 => "given room",
+                1 => "out of heap, telling the job",
+                _ => "stopped",
+            }
+        );
+    }
+    next
+}
+
+/// Tell the running job, through the exception its own `catch` will see, that it
+/// ran out of heap — and stop it at the next thing it tries to load.
+///
+/// This is what makes the failure a sentence instead of `Error: null`: V8's
+/// `terminate_execution` leaves a rejection with no message, which is the whole
+/// of what a job used to be able to say about why it died (the 64 MB smoke run
+/// printed `fail jsdom null`). A host callback is a place a real `Error` can be
+/// thrown into the running JS, and an import is the one every displaced job goes
+/// through.
+pub fn heap_stop_js(scope: &mut v8::PinScope, j: &Job) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !j.cancel.heap_out.load(SeqCst) {
+        return false;
+    }
+    // Every further import says the same thing, so a job that keeps going gets
+    // the sentence where it looks for it instead of a rejection with no message.
+    let used = j.iso().get_heap_statistics().used_heap_size();
+    let msg = heap_text(Some(used), j.heap_ceiling());
+    heap_stopped(j, Some(used));
+    throw_full(scope, "ERR_AETOX_HEAP_LIMIT", &msg, None);
+    true
+}
+
+fn mb(bytes: usize) -> usize {
+    bytes.div_ceil(1024 * 1024)
+}
+
+/// The one sentence a job stopped for its heap says, in its event stream and in
+/// the error its own `catch` receives.
+fn heap_text(used: Option<usize>, ceiling: usize) -> String {
+    match used {
+        Some(used) => format!(
+            "JavaScript heap out of memory: {} MB in use of the {} MB heap limit (--max-heap={}MB)",
+            mb(used),
+            mb(ceiling),
+            mb(ceiling)
+        ),
+        None => format!(
+            "JavaScript heap out of memory: still allocating past the {} MB heap limit (--max-heap={}MB)",
+            mb(ceiling),
+            mb(ceiling)
+        ),
+    }
+}
+
+/// Say it once, on the job's own stream. The near-heap-limit callback has no
+/// `Job` of its own — it reaches the one installed on this thread, the way
+/// `current_isolate` does.
+fn heap_say(cancel: &Cancel, text: &str) {
+    if cancel.heap_said.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let line = format!("aetox-rt: {}", text);
+    let jp = JOB.with(|c| c.get());
+    if jp.is_null() {
+        eprintln!("{line}");
+        return;
+    }
+    unsafe { (*jp).err_lines(&line) };
+}
+
+/// Say that the job ran out of heap, once, with the numbers in it.
+///
+/// The terminal event stays `job.killed reason=heap`, which is what the runner
+/// and the CLI parse; this line is the part a person reads, and it is why a job
+/// stopped for its heap no longer surfaces as `Error: null`.
+pub fn heap_stopped(j: &Job, used: Option<usize>) {
+    heap_say(&j.cancel, &heap_text(used, j.heap_ceiling()));
+}
+
+/// The event-loop half of the heap guard, for the jobs that come back to it.
+///
+/// Runs where no JS is on the stack — a turn of `pump`, or the moment the entry
+/// module has finished. Returns true when the job is out of heap and must stop.
+pub fn heap_check(j: &Job) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !j.cancel.heap_out.load(SeqCst) {
+        return false;
+    }
+    let used = j.iso().get_heap_statistics().used_heap_size();
+    heap_stopped(j, Some(used));
+    j.iso().cancel_terminate_execution();
+    true
 }
 
 /// Give a freshly built isolate the two guards a job always has: the handle a
@@ -1132,6 +1468,7 @@ unsafe extern "C" fn near_limit(_data: *mut std::ffi::c_void, cur: usize, _init:
 pub(crate) fn guard_isolate(
     isolate: &mut v8::OwnedIsolate,
     cancel: Arc<Cancel>,
+    ceiling: usize,
 ) -> v8::IsolateHandle {
     let handle = isolate.thread_safe_handle();
     if let Ok(mut g) = cancel.handle.lock() {
@@ -1141,6 +1478,7 @@ pub(crate) fn guard_isolate(
         *g.borrow_mut() = Some(HeapGuard {
             handle: handle.clone(),
             cancel,
+            ceiling,
             ctx: None,
         })
     });
@@ -1183,6 +1521,7 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
     let t_job = std::time::Instant::now();
     crate::loader::clear_probes();
     crate::vm::clear();
+    crate::module::clear_rejects();
     let boxed = Job::new(&spec, id, cancel.clone(), tx.clone());
     timing("job-new", t_job);
     if spec.deterministic.is_none() {
@@ -1202,7 +1541,7 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
     .ok();
 
     let limits = spec.limits.clone().unwrap_or_default();
-    let heap_max = unsafe { &*jp }.heap_max.max(8 * 1024 * 1024);
+    let heap_max = unsafe { &*jp }.heap_ceiling();
     let heap_init = (heap_max / 8).max(1024 * 1024);
 
     // The prelude's context is the same in every job, so once one job has paid
@@ -1240,7 +1579,7 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
     // `--inspect`: the session lives on this thread, because every V8 call the
     // inspector makes has to be made from here. Nothing happens when the flag
     // was not given.
-    crate::inspector::attach(&mut **isolate);
+    crate::inspector::attach(isolate);
     crate::napi::async_work::install(unsafe { &*jp }.napi.clone());
     let handle = isolate.thread_safe_handle();
     if let Ok(mut g) = cancel.handle.lock() {
@@ -1250,12 +1589,14 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
         *g.borrow_mut() = Some(HeapGuard {
             handle: handle.clone(),
             cancel: cancel.clone(),
+            ceiling: heap_max,
             ctx: None,
         })
     });
     isolate.add_near_heap_limit_callback(near_limit, std::ptr::null_mut());
     isolate.set_host_initialize_import_meta_object_callback(crate::module::import_meta_cb);
     isolate.set_host_import_module_dynamically_callback(crate::module::dyn_import_cb);
+    isolate.set_promise_reject_callback(crate::module::promise_reject_cb);
 
     // watchdog: the host's own time limit, enforced off the isolate thread
     let (dtx, drx) = mpsc::channel::<()>();
@@ -1312,6 +1653,15 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
         // stopped draining: a job that ends with a server still listening must
         // not leave a thread (or a bound port) behind for the next job.
         j.net.close_all();
+        // File operations in flight finish before the isolate goes: one that
+        // outlived it would push at a queue with no reader, and one holding an
+        // fd keeps a handle open for the next job in this process.
+        j.io.close_all();
+        crate::native::close_job_fds(j.id);
+        // A codec a job opened and never finished holds its dictionaries; the
+        // ids are process-wide, so one process running many jobs would keep one
+        // per forgotten stream.
+        crate::zlib::free_all();
         // Nothing an addon owns outlives its isolate: pending async work is
         // cancelled (its worker stops calling back in), then every env runs its
         // cleanup hooks and finalizers while V8 is still alive.

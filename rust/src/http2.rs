@@ -18,7 +18,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -62,13 +62,8 @@ pub enum H2Cmd {
 
 /// A waker that does nothing: the loop below is the executor, so a wake means
 /// "poll again", which is what the loop is about to do anyway.
-struct NoopWake;
-impl Wake for NoopWake {
-    fn wake(self: Arc<Self>) {}
-}
-
 fn noop_waker() -> Waker {
-    Waker::from(Arc::new(NoopWake))
+    Waker::noop().clone()
 }
 
 /// A blocking socket seen through tokio's async traits.
@@ -631,7 +626,7 @@ fn apply_server_cmd(
                 if let Some(send) = s.send.as_mut() {
                     send.send_reset(h2::Reason::from(code));
                 } else if let Some(mut respond) = s.respond.take() {
-                    let _ = respond.send_reset(h2::Reason::from(code));
+                    respond.send_reset(h2::Reason::from(code));
                 }
             }
             CmdOut::Ok
@@ -752,9 +747,10 @@ fn apply_client_cmd(
             let scheme = pseudo(&pairs, ":scheme").unwrap_or_else(|| "https".into());
             let authority = pseudo(&pairs, ":authority").unwrap_or_default();
             let path = pseudo(&pairs, ":path").unwrap_or_else(|| "/".into());
-            let uri_text = if path.starts_with("http://") || path.starts_with("https://") {
-                path.clone()
-            } else if authority.is_empty() {
+            let uri_text = if path.starts_with("http://")
+                || path.starts_with("https://")
+                || authority.is_empty()
+            {
                 path.clone()
             } else {
                 format!("{}://{}{}", scheme, authority, path)
@@ -780,7 +776,7 @@ fn apply_client_cmd(
             };
             // `poll_ready` is what makes the next `send_request` immediate: h2
             // answers it as soon as a stream can be created.
-            if let Poll::Pending = send_request.poll_ready(cx) {
+            if send_request.poll_ready(cx).is_pending() {
                 return CmdOut::Fail(local, "no stream capacity yet".into());
             }
             match send_request.send_request(req, end_stream) {

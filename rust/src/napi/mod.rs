@@ -565,7 +565,7 @@ pub unsafe extern "C" fn napi_get_cb_info(
             };
             let undef = unsafe { as_raw(v8::undefined(scope).into()) };
             for i in 0..want {
-                let v = if i < have { info.args[i] } else { undef };
+                let v = info.args.get(i).copied().unwrap_or(undef);
                 unsafe { *argv.add(i) = v };
             }
         }

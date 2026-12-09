@@ -31,6 +31,13 @@ ring = "0.17"
 # `zlib.gzip` and the rest of the zlib family: Vite reports every chunk's
 # gzipped size, and a failed report is a failed build.
 miniz_oxide = "0.8"
+# Brotli, which miniz has nothing to say about. Compression is the write-side
+# encoder (`CompressorWriter`), decompression the incremental one
+# (`DecompressorWriter`), and both are pure Rust — no C toolchain, no second
+# zlib in the binary. `rust/src/zlib.rs` holds one of these per stream; the
+# deflate family needs no crate of its own because miniz_oxide above already
+# publishes the incremental `compress`/`inflate` these streams are built on.
+brotli = "9"
 # `crypto.generateKeyPairSync('rsa')`. `ring` imports and signs with an RSA key
 # it is handed, and has no key *generation* at all, so the prime search has to
 # come from somewhere; this is the RustCrypto implementation of it.
@@ -79,6 +86,23 @@ tokio = { version = "1", default-features = false }
 # and its reasoning are in docs/PORTING.md. rust/src/resolve.rs configures it;
 # nothing of ours re-implements it.
 oxc_resolver = "11.25.0"
+# TypeScript in, JavaScript out, for `rust/src/transform.rs`. Parser,
+# transformer and code generator are one project and are taken at one version:
+# the transformer is written against that parser's AST, and it hands
+# `build_with_scoping` a `Scoping` only that version's `SemanticBuilder` builds.
+oxc_parser = "0.162.0"
+oxc_transformer = "0.162.0"
+oxc_codegen = "0.162.0"
+oxc_allocator = "0.162.0"
+oxc_span = "0.162.0"
+oxc_semantic = "0.162.0"
+# Generated line -> source line, which is what keeps an error pointing at the
+# `.ts` line the person wrote. It is the type `oxc_codegen` returns when asked
+# for a map, named here because the map is read rather than passed on.
+oxc_sourcemap = "11.0.0"
+# `OxcDiagnostic`: a parse or transform failure is reported as the line and
+# column it points at, and the span it carries is where those numbers come from.
+oxc_diagnostics = "0.162.0"
 
 [build-dependencies]
 # build.rs reads rust/napi/symbols.json: the export list and the list of

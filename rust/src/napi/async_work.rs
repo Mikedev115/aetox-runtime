@@ -91,11 +91,17 @@ impl State {
     /// The waker, exactly like `NetState::wait`: the loop sleeps here and a
     /// worker's `push` returns early.
     pub fn wait(&self, ms: u64) {
-        if let Ok(g) = self.queue.lock() {
-            let _ = self
-                .cv
-                .wait_timeout(g, std::time::Duration::from_millis(ms.max(1)));
+        let Ok(q) = self.queue.lock() else {
+            return;
+        };
+        // A completion already queued is not a reason to sleep; the same
+        // window as `NetState::wait`.
+        if !q.is_empty() {
+            return;
         }
+        let _ = self
+            .cv
+            .wait_timeout(q, std::time::Duration::from_millis(ms.max(1)));
     }
 }
 

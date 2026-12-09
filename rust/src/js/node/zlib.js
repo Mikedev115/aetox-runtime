@@ -1,0 +1,352 @@
+  var zlibBuilt = null;
+  function zlibModule() {
+    if (zlibBuilt === null) zlibBuilt = makeZlib();
+    return zlibBuilt;
+  }
+  // ------------------------------------------------------------------- zlib
+  // Two faces of one codec: the one-shot call (`zlib.gzipSync`) and the stream
+  // (`zlib.createGzip()`), which is the one a build tool uses — it gzips a
+  // 5 MB chunk list 64 kB at a time and never holds the whole file.
+  //
+  // Both halves live in the host (`rust/src/zlib.rs`): a stream is an id, and
+  // `zlibStreamWrite` hands it a chunk and takes back whatever it produced.
+  // There is no buffering in this file, which is the whole point — a Transform
+  // that accumulated its input would be `gzipSync` with extra steps.
+  function makeZlib() {
+    // The real constant values: a caller reads them at import time to build
+    // option objects (`ws` does), and a wrong number would only surface as a
+    // confusing failure later.
+    var constants = {
+      Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3,
+      Z_FINISH: 4, Z_BLOCK: 5, Z_TREES: 6,
+      Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9,
+      Z_DEFAULT_COMPRESSION: -1, Z_FILTERED: 1, Z_HUFFMAN_ONLY: 2, Z_RLE: 3,
+      Z_FIXED: 4, Z_DEFAULT_STRATEGY: 0,
+      Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2, Z_ERRNO: -1, Z_STREAM_ERROR: -2,
+      Z_DATA_ERROR: -3, Z_MEM_ERROR: -4, Z_BUF_ERROR: -5, Z_VERSION_ERROR: -6,
+      DEFLATE: 1, INFLATE: 2, GZIP: 3, GUNZIP: 4, DEFLATERAW: 5, INFLATERAW: 6,
+      UNZIP: 7, BROTLI_DECODE: 8, BROTLI_ENCODE: 9,
+      Z_MIN_WINDOWBITS: 8, Z_MAX_WINDOWBITS: 15, Z_DEFAULT_WINDOWBITS: 15,
+      Z_MIN_CHUNK: 64, Z_MAX_CHUNK: Infinity, Z_DEFAULT_CHUNK: 16384,
+      Z_MIN_MEMLEVEL: 1, Z_MAX_MEMLEVEL: 9, Z_DEFAULT_MEMLEVEL: 8,
+      Z_MIN_LEVEL: -1, Z_MAX_LEVEL: 9, Z_DEFAULT_LEVEL: -1,
+      BROTLI_OPERATION_PROCESS: 0, BROTLI_OPERATION_FLUSH: 1,
+      BROTLI_OPERATION_FINISH: 2, BROTLI_OPERATION_EMIT_METADATA: 3,
+      BROTLI_PARAM_MODE: 0, BROTLI_PARAM_QUALITY: 1, BROTLI_PARAM_LGWIN: 2,
+      BROTLI_PARAM_LGBLOCK: 3, BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING: 4,
+      BROTLI_PARAM_SIZE_HINT: 5, BROTLI_PARAM_LARGE_WINDOW: 6,
+      BROTLI_PARAM_NPOSTFIX: 7, BROTLI_PARAM_NDIRECT: 8,
+      BROTLI_MODE_GENERIC: 0, BROTLI_MODE_TEXT: 1, BROTLI_MODE_FONT: 2,
+      BROTLI_DEFAULT_QUALITY: 11, BROTLI_DEFAULT_WINDOW: 22,
+      BROTLI_MIN_QUALITY: 0, BROTLI_MAX_QUALITY: 11,
+    };
+    // crc32 needs no codec, and it is the one zlib export a caller can use
+    // without compressing anything.
+    var CRC = (function () {
+      var table = new Int32Array(256);
+      for (var n = 0; n < 256; n++) {
+        var c = n;
+        for (var k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        table[n] = c;
+      }
+      return table;
+    })();
+    function crc32(buf, value) {
+      var u8 = toBytesOf(buf);
+      var c = (value === undefined ? 0 : value) ^ -1;
+      for (var i = 0; i < u8.length; i++) c = CRC[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
+      return c ^ -1;
+    }
+
+    function bytes(v) {
+      return b2s(toBytesOf(v));
+    }
+    function outBuf(v) {
+      if (v instanceof ArrayBuffer) return netBuf(new Uint8Array(v));
+      return netBuf(v instanceof Uint8Array ? v : s2b(String(v)));
+    }
+    function levelOf(opts) {
+      var l = opts && typeof opts === 'object' ? opts.level : opts;
+      return typeof l === 'number' ? l : -1;
+    }
+    // The options object the host reads. Every key is present — `null` is "the
+    // default", which is also how Node treats an option it was not given.
+    function optsJson(o) {
+      o = o && typeof o === 'object' ? o : {};
+      var params = o.params && typeof o.params === 'object' ? o.params : null;
+      return JSON.stringify({
+        level: typeof o.level === 'number' ? o.level : null,
+        windowBits: typeof o.windowBits === 'number' ? o.windowBits : null,
+        strategy: typeof o.strategy === 'number' ? o.strategy : null,
+        quality: params && typeof params[constants.BROTLI_PARAM_QUALITY] === 'number'
+          ? params[constants.BROTLI_PARAM_QUALITY] : null,
+        lgwin: params && typeof params[constants.BROTLI_PARAM_LGWIN] === 'number'
+          ? params[constants.BROTLI_PARAM_LGWIN] : null,
+      });
+    }
+    function flushName(kind) {
+      switch (kind) {
+        case constants.Z_SYNC_FLUSH: return 'sync';
+        case constants.Z_FULL_FLUSH: return 'full';
+        case constants.Z_PARTIAL_FLUSH: return 'partial';
+        case constants.Z_FINISH: return 'finish';
+        default: return 'none';
+      }
+    }
+    function join(a, b) {
+      var x = a ? new Uint8Array(a) : new Uint8Array(0);
+      var y = b ? new Uint8Array(b) : new Uint8Array(0);
+      if (x.length === 0) return y;
+      if (y.length === 0) return x;
+      var out = new Uint8Array(x.length + y.length);
+      out.set(x, 0);
+      out.set(y, x.length);
+      return out;
+    }
+
+    // One codec, one buffer in, one buffer out. Every sync export is this.
+    function oneShot(kind, buf, opts) {
+      var id = N.zlibStreamNew(kind, optsJson(opts));
+      try {
+        var out = join(N.zlibStreamWrite(id, bytes(buf), 'none'), N.zlibStreamFinish(id));
+        return outBuf(out);
+      } catch (e) {
+        N.zlibStreamFree(id);
+        throw e;
+      }
+    }
+    function deflateSync(buf, opts) {
+      return oneShot('deflate', buf, opts);
+    }
+    function inflateSync(buf, opts) {
+      return oneShot('inflate', buf, opts);
+    }
+    function deflateRawSync(buf, opts) {
+      return oneShot('deflate-raw', buf, opts);
+    }
+    function inflateRawSync(buf, opts) {
+      return oneShot('inflate-raw', buf, opts);
+    }
+    function gzipSync(buf, opts) {
+      return oneShot('gzip', buf, opts);
+    }
+    function gunzipSync(buf, opts) {
+      return oneShot('gunzip', buf, opts);
+    }
+    function brotliCompressSync(buf, opts) {
+      return oneShot('brotli-compress', buf, opts);
+    }
+    function brotliDecompressSync(buf, opts) {
+      return oneShot('brotli-decompress', buf, opts);
+    }
+    // `unzip` is the one that reads the format off the data: a gzip member
+    // starts 1f 8b, anything else is a zlib stream.
+    function unzipSync(buf, opts) {
+      var u8 = toBytesOf(buf);
+      if (u8.length >= 2 && u8[0] === 0x1f && u8[1] === 0x8b) return gunzipSync(buf, opts);
+      return inflateSync(buf, opts);
+    }
+    function cbPair(syncFn) {
+      return function (buf, opts, cb) {
+        if (typeof opts === 'function') {
+          cb = opts;
+          opts = {};
+        }
+        defer(cb, function () {
+          return syncFn(buf, opts);
+        }, []);
+      };
+    }
+
+    // ---- the stream ------------------------------------------------------
+    // A Transform whose `_transform` is one call into the codec: the chunk goes
+    // in, whatever the codec could emit comes out. Nothing is accumulated, so a
+    // 1 MB file through `createGzip` holds one chunk.
+    var Transform = streamModule().Transform;
+
+    function Zlib(opts, kind) {
+      if (!(this instanceof Zlib)) return new Zlib(opts, kind);
+      var self = this;
+      Transform.call(this, opts || {});
+      this._kind = kind;
+      this._opts = opts || {};
+      this._closed = false;
+      this._id = N.zlibStreamNew(kind, optsJson(opts));
+      this._transform = function (chunk, enc, done) {
+        var out;
+        try {
+          out = N.zlibStreamWrite(self._id, bytes(chunk), 'none');
+        } catch (e) {
+          done(e);
+          return;
+        }
+        if (out && out.byteLength) self.push(outBuf(out));
+        done();
+      };
+      // Arity one on purpose: `stream.js`'s Transform calls a one-argument
+      // `_flush` with nothing and pushes the end itself, so the last bytes are
+      // pushed here, before that end.
+      this._flush = function () {
+        if (self._closed) return;
+        self._closed = true;
+        var out = N.zlibStreamFinish(self._id);
+        if (out && out.byteLength) self.push(outBuf(out));
+      };
+      this._destroy = function (err, cb) {
+        if (!self._closed) {
+          self._closed = true;
+          try {
+            N.zlibStreamFree(self._id);
+          } catch (e) {
+            /* nothing left to free */
+          }
+        }
+        cb(err || null);
+      };
+    }
+    Object.setPrototypeOf(Zlib.prototype, Transform.prototype);
+    Zlib.prototype.constructor = Zlib;
+    // Node's `flush(kind, cb)`: everything encoded so far, without ending the
+    // stream. A gzip member stays one member; the flush only forces the codec
+    // to emit what it was holding.
+    Zlib.prototype.flush = function (kind, cb) {
+      if (typeof kind === 'function') {
+        cb = kind;
+        kind = constants.Z_SYNC_FLUSH;
+      }
+      if (kind === undefined || kind === null) kind = constants.Z_SYNC_FLUSH;
+      var out = N.zlibStreamWrite(this._id, '', flushName(kind));
+      if (out && out.byteLength) this.push(outBuf(out));
+      if (typeof cb === 'function') cb();
+    };
+    Zlib.prototype.params = function (level, strategy, cb) {
+      // Levels are fixed when the codec is made, in this runtime as in zlib's
+      // own deflateParams for a stream already in flight.
+      if (typeof cb === 'function') cb();
+    };
+    Zlib.prototype.reset = function () {
+      if (this._closed) return;
+      N.zlibStreamFinish(this._id);
+      this._closed = true;
+      this._id = N.zlibStreamNew(this._kind, optsJson(this._opts));
+      this._closed = false;
+    };
+    Zlib.prototype.close = function (cb) {
+      if (!this._closed) {
+        this._closed = true;
+        N.zlibStreamFree(this._id);
+      }
+      if (typeof cb === 'function') cb();
+    };
+
+    function codecClass(name, kind) {
+      function C(opts) {
+        if (!(this instanceof C)) return new C(opts);
+        Zlib.call(this, opts, kind);
+      }
+      Object.setPrototypeOf(C.prototype, Zlib.prototype);
+      C.prototype.constructor = C;
+      C.prototype._codecName = name;
+      return C;
+    }
+    var Deflate = codecClass('Deflate', 'deflate');
+    var Inflate = codecClass('Inflate', 'inflate');
+    var Gzip = codecClass('Gzip', 'gzip');
+    var Gunzip = codecClass('Gunzip', 'gunzip');
+    var DeflateRaw = codecClass('DeflateRaw', 'deflate-raw');
+    var InflateRaw = codecClass('InflateRaw', 'inflate-raw');
+    var BrotliCompress = codecClass('BrotliCompress', 'brotli-compress');
+    var BrotliDecompress = codecClass('BrotliDecompress', 'brotli-decompress');
+
+    // `createUnzip` is the one stream that reads its format off the data, so it
+    // cannot name a codec until the first chunk arrives — and the first chunk
+    // may be one byte long. It holds the head until the answer is certain.
+    function Unzip(opts) {
+      if (!(this instanceof Unzip)) return new Unzip(opts);
+      var self = this;
+      Transform.call(this, opts || {});
+      this._opts = opts || {};
+      this._id = 0;
+      this._head = new Uint8Array(0);
+      this._closed = false;
+      this._transform = function (chunk, enc, done) {
+        var data = toBytesOf(chunk);
+        if (self._id === 0) {
+          var head = join(self._head, data);
+          if (head.length < 2) {
+            self._head = head;
+            done();
+            return;
+          }
+          self._head = new Uint8Array(0);
+          var kind = head[0] === 0x1f && head[1] === 0x8b ? 'gunzip' : 'inflate';
+          try {
+            self._id = N.zlibStreamNew(kind, optsJson(self._opts));
+            var out = N.zlibStreamWrite(self._id, b2s(head), 'none');
+            if (out && out.byteLength) self.push(outBuf(out));
+          } catch (e) {
+            done(e);
+            return;
+          }
+          done();
+          return;
+        }
+        var more;
+        try {
+          more = N.zlibStreamWrite(self._id, b2s(data), 'none');
+        } catch (e) {
+          done(e);
+          return;
+        }
+        if (more && more.byteLength) self.push(outBuf(more));
+        done();
+      };
+      this._flush = function () {
+        if (self._id !== 0 && !self._closed) {
+          self._closed = true;
+          var out = N.zlibStreamFinish(self._id);
+          if (out && out.byteLength) self.push(outBuf(out));
+        }
+      };
+      this._destroy = function (err, cb) {
+        if (self._id !== 0 && !self._closed) {
+          self._closed = true;
+          N.zlibStreamFree(self._id);
+        }
+        cb(err || null);
+      };
+    }
+    Object.setPrototypeOf(Unzip.prototype, Transform.prototype);
+    Unzip.prototype.constructor = Unzip;
+
+    function make(C, opts) {
+      return new C(opts);
+    }
+
+    return {
+      constants: constants,
+      crc32: crc32,
+      deflate: cbPair(deflateSync), deflateSync: deflateSync,
+      inflate: cbPair(inflateSync), inflateSync: inflateSync,
+      gzip: cbPair(gzipSync), gzipSync: gzipSync,
+      gunzip: cbPair(gunzipSync), gunzipSync: gunzipSync,
+      deflateRaw: cbPair(deflateRawSync), deflateRawSync: deflateRawSync,
+      inflateRaw: cbPair(inflateRawSync), inflateRawSync: inflateRawSync,
+      unzip: cbPair(unzipSync), unzipSync: unzipSync,
+      brotliCompress: cbPair(brotliCompressSync), brotliCompressSync: brotliCompressSync,
+      brotliDecompress: cbPair(brotliDecompressSync), brotliDecompressSync: brotliDecompressSync,
+      createDeflate: function (o) { return make(Deflate, o); },
+      createInflate: function (o) { return make(Inflate, o); },
+      createGzip: function (o) { return make(Gzip, o); },
+      createGunzip: function (o) { return make(Gunzip, o); },
+      createDeflateRaw: function (o) { return make(DeflateRaw, o); },
+      createInflateRaw: function (o) { return make(InflateRaw, o); },
+      createUnzip: function (o) { return make(Unzip, o); },
+      createBrotliCompress: function (o) { return make(BrotliCompress, o); },
+      createBrotliDecompress: function (o) { return make(BrotliDecompress, o); },
+      Zlib: Zlib,
+      Deflate: Deflate, Inflate: Inflate, Gzip: Gzip, Gunzip: Gunzip,
+      DeflateRaw: DeflateRaw, InflateRaw: InflateRaw, Unzip: Unzip,
+      BrotliCompress: BrotliCompress, BrotliDecompress: BrotliDecompress,
+    };
+  }

@@ -26,7 +26,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 
 /// The property a `MessagePort` wrapper carries its endpoint id on. The
 /// serializer's `is_host_object` looks for it, so the name is one contract
-/// between this file and `nodecompat.js`.
+/// between this file and the node-compat prelude (`js/node/worker_threads.js`).
 const PORT_TAG: &str = "__aetoxPortId";
 const TAG_PORT: u32 = 1;
 
@@ -313,7 +313,9 @@ fn envelope(side: &[(u32, Vec<u8>)], body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn unwrap_envelope(data: &[u8]) -> Option<(Vec<(u32, Vec<u8>)>, &[u8])> {
+type Envelope<'a> = (Vec<(u32, Vec<u8>)>, &'a [u8]);
+
+fn unwrap_envelope(data: &[u8]) -> Option<Envelope<'_>> {
     let mut at = 0usize;
     let n = get_u32(data, &mut at)? as usize;
     let mut side = Vec::with_capacity(n);
@@ -481,7 +483,7 @@ fn worker_main(st: &Start) -> i32 {
     {
         let isolate = &mut owned;
         j.isolate.set(&mut **isolate);
-        let ih = crate::host::guard_isolate(isolate, cancel);
+        let ih = crate::host::guard_isolate(isolate, cancel, heap_max);
         st.handle.set_iso(ih);
         isolate.set_host_initialize_import_meta_object_callback(crate::module::import_meta_cb);
         isolate.set_host_import_module_dynamically_callback(crate::module::dyn_import_cb);
@@ -532,7 +534,7 @@ fn worker_main(st: &Start) -> i32 {
 }
 
 /// `workerData`, `threadId` and the worker's identity, installed on the fresh
-/// context before the worker's script runs. `nodecompat.js` reads them when
+/// context before the worker's script runs. `js/node/worker_threads.js` reads them when
 /// `worker_threads` is first required, which is after this point.
 fn install_worker_globals(scope: &mut v8::PinScope, st: &Start) {
     let global = scope.get_current_context().global(scope);

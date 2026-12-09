@@ -262,7 +262,7 @@ fn read_head(stream: &TcpStream, carry: &mut Vec<u8>) -> Option<String> {
     let mut s = stream;
     let mut buf = [0u8; 2048];
     loop {
-        if let Some(end) = find(&carry, b"\r\n\r\n") {
+        if let Some(end) = find(carry, b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&carry[..end]).to_string();
             carry.drain(..end + 4);
             return Some(head);
@@ -546,8 +546,7 @@ fn websocket(stream: TcpStream, st: Arc<ServerState>, carry: Vec<u8>, head: &str
         stream,
         buf: carry,
     };
-    loop {
-        let Some(msg) = read_message(&mut r) else { break };
+    while let Some(msg) = read_message(&mut r) {
         if msg.is_empty() {
             continue;
         }
@@ -728,7 +727,9 @@ impl V8InspectorClientImpl for ClientImpl {
         // SAFETY: `local` points at a context this process holds in a `Global`,
         // so the object outlives the scope above. V8 reads the handle inside
         // its own handle scope, immediately after this returns.
-        Some(unsafe { std::mem::transmute(local) })
+        Some(unsafe {
+            std::mem::transmute::<v8::Local<'_, v8::Context>, v8::Local<'_, v8::Context>>(local)
+        })
     }
 }
 

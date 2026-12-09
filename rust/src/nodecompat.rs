@@ -1,0 +1,90 @@
+//! The startup script this host embeds, assembled from the files it is split
+//! into — and the one place its load order is written down.
+//!
+//! `host::PRELUDE` is this constant: `js/prelude.js`, a `"\n;\n"` separator,
+//! then the node-compat prelude, which used to be the single file
+//! `js/nodecompat.js` (7,757 lines) and is now one file per module under
+//! `js/node/`. The fragments are byte-range slices of that file, cut between
+//! top-level statements, so in this order they concatenate to exactly it and
+//! nothing about the script changed: `00-scope.js` opens the one IIFE the file
+//! always had, `registrations-final.js` closes it, and every fragment shares
+//! that scope (`var G`, `var N`, the function declarations across all of them).
+//!
+//! A fragment is not a module: it has no `require`, no exports, and on its own
+//! it does not parse — it is a slice of the IIFE. Two rules keep that true:
+//!
+//!   * a name another fragment reads must keep loading before it reads it —
+//!     the list below is the order, so insert where it has to load, and moving
+//!     a fragment is moving a declaration;
+//!   * adding a builtin means a new `js/node/<module>.js` plus its line here,
+//!     at the point in the order its code needs (a `var` initialized from
+//!     `G.__aetoxBuiltins` needs the prelude and whatever registers it first).
+//!
+//! The order is not cosmetic even where it looks free: `Object.defineProperty`
+//! runs at load, and the property order it gives `__aetoxBuiltins` is what
+//! `Object.keys` on it returns, so the registration block keeps its position
+//! and its internal order too.
+pub const PRELUDE: &str = concat!(
+    include_str!("js/prelude.js"),
+    "\n;\n",
+    include_str!("js/node/00-scope.js"),
+    // The rest of the `process` object, added onto the same proxy `prelude.js`
+    // builds: it needs only `G` and `N`, so it loads first among the fragments
+    // and every module after it sees the whole surface.
+    include_str!("js/node/process-extra.js"),
+    include_str!("js/node/events.js"),
+    include_str!("js/node/util.js"),
+    include_str!("js/node/stream.js"),
+    include_str!("js/node/os.js"),
+    include_str!("js/node/perf_hooks.js"),
+    include_str!("js/node/readline.js"),
+    include_str!("js/node/tty.js"),
+    include_str!("js/node/async_hooks.js"),
+    include_str!("js/node/module.js"),
+    include_str!("js/node/fs.js"),
+    include_str!("js/node/fs-watch.js"),
+    include_str!("js/node/assert.js"),
+    // The three modules with no host call in them at all: the constants table,
+    // RFC 3492, and the error domain. They load after `stream` because
+    // `domain` is an EventEmitter (`EE` is `stream.js`'s) and after `assert`
+    // because `assert/strict` below is a view of it.
+    include_str!("js/node/constants.js"),
+    include_str!("js/node/punycode.js"),
+    include_str!("js/node/domain.js"),
+    include_str!("js/node/querystring.js"),
+    include_str!("js/node/string_decoder.js"),
+    include_str!("js/node/web-streams.js"),
+    include_str!("js/node/web-streams-writable.js"),
+    include_str!("js/node/web-streams-transform.js"),
+    include_str!("js/node/blob.js"),
+    include_str!("js/node/message-channel.js"),
+    include_str!("js/node/net.js"),
+    include_str!("js/node/dgram.js"),
+    include_str!("js/node/http.js"),
+    include_str!("js/node/tls.js"),
+    include_str!("js/node/https.js"),
+    include_str!("js/node/dns.js"),
+    include_str!("js/node/child_process.js"),
+    include_str!("js/node/zlib.js"),
+    include_str!("js/node/diagnostics_channel.js"),
+    include_str!("js/node/worker_threads.js"),
+    include_str!("js/node/cluster.js"),
+    include_str!("js/node/v8.js"),
+    include_str!("js/node/console.js"),
+    include_str!("js/node/vm.js"),
+    include_str!("js/node/timers.js"),
+    include_str!("js/node/registrations-late.js"),
+    include_str!("js/node/http2.js"),
+    include_str!("js/node/registrations-network.js"),
+    // `node:test` registers itself (both `test` and `test/reporters`) where it
+    // is defined, so it loads last of the module fragments and adds no line to
+    // the registration block: it needs only what every fragment has by then,
+    // and the assert module, whose methods `t.assert` counts.
+    include_str!("js/node/test.js"),
+    // The builtin sub-paths (`assert/strict`, `path/posix`, `path/win32`,
+    // `dns/promises`, `readline/promises`) are views of modules registered
+    // above, so they load last of all, just before the block that closes the
+    // IIFE.
+    include_str!("js/node/subpaths.js"),
+    include_str!("js/node/registrations-final.js"),
+);

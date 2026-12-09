@@ -7,14 +7,17 @@ mod loader;
 mod module;
 mod napi;
 mod native;
+mod nodecompat;
 mod osinfo;
 mod proto;
 mod resolve;
 mod snapshot;
-mod strip;
 mod tls;
+mod transform;
 mod vm;
+mod websocket;
 mod worker;
+mod zlib;
 
 use host::{Cancel, Ev};
 use proto::InMsg;
@@ -578,16 +581,16 @@ fn run_cli(args: &[String]) -> ! {
     let cancel = Cancel::new();
     std::thread::spawn(move || host::run_job(spec, 1, cancel, tx));
     let mut code = 2;
-    loop {
-        match rx.recv() {
-            Ok(Ev::Line(l)) => {
+    while let Ok(ev) = rx.recv() {
+        match ev {
+            Ev::Line(l) => {
                 println!("{}", l);
                 let _ = std::io::stdout().flush();
                 if let Some(c) = terminal_code(&l) {
                     code = c;
                 }
             }
-            Ok(Ev::Done) | Err(_) => break,
+            Ev::Done => break,
         }
     }
     std::process::exit(code);
