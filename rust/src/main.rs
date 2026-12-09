@@ -1,5 +1,6 @@
 //! aetox-rtd — the V8 host. Speaks protocol v0 on stdio.
 
+mod coverage;
 mod host;
 mod http2;
 mod inspector;
@@ -11,6 +12,7 @@ mod nodecompat;
 mod osinfo;
 mod proto;
 mod resolve;
+mod sea;
 mod snapshot;
 mod tls;
 mod transform;
@@ -40,6 +42,15 @@ fn main() {
     // `--inspect[=host:port]` / `--inspect-brk[=host:port]` are taken out of
     // the line here, before `run` parses its own flags, so both orders work.
     inspector::remember(inspector::take_flags(&mut argv));
+    // A compiled program (`aetox-rt compile`) is this same binary with a
+    // trailer: no arguments means run what it carries, through the same job
+    // path `run` uses. No trailer means nothing here fires and the binary is
+    // the host it always was.
+    if argv.len() == 1 {
+        if let Some(payload) = sea::read_payload() {
+            sea::run(payload);
+        }
+    }
     if argv.len() == 3 && argv[1] == "--print-module" {
         let src = module::builtin_source(&argv[2]);
         if src.is_empty() {
@@ -277,6 +288,12 @@ fn main() {
     }
 
     let _ = out.flush();
+    // The report is written once every job has run: `run` starts one host and
+    // `test` starts one per worker, so the numbers have to be gathered from the
+    // process that measured them, not from a job.
+    if let Err(e) = coverage::write_report() {
+        eprintln!("aetox-rt: {}", e);
+    }
     if std::env::var_os("AETOX_TIMING").is_some() {
         let jobs = host::JOBS.load(Ordering::SeqCst);
         eprintln!(
@@ -465,6 +482,7 @@ fn run_cli(args: &[String]) -> ! {
     let mut heap_mb = 64u64;
     let mut max_rss_mb = 0u64;
     let mut deterministic = false;
+    let mut coverage: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
@@ -481,6 +499,10 @@ fn run_cli(args: &[String]) -> ! {
         };
         match name {
             "--deterministic" => deterministic = true,
+            // --coverage and --coverage=DIR both name a report directory, and
+            // neither takes a separate argument: `run --coverage app.js` has
+            // app.js as its entry, not as the report's home.
+            "--coverage" => coverage = Some(inline.unwrap_or("coverage").to_string()),
             "--workers" => {
                 let _ = flag_value(args, &mut i, inline);
             }
@@ -525,6 +547,12 @@ fn run_cli(args: &[String]) -> ! {
         None => usage_exit("want a <file.ts|.js|.mjs>"),
     };
     let argv_rest: Vec<String> = args[i + 1..].to_vec();
+    if coverage.is_some() && inspector::configured().is_some() {
+        // One V8 inspector per isolate: the profiler's session would take the
+        // debug delegate from the debugger, and breakpoints would stop arriving
+        // with nothing said. Named here rather than degraded quietly.
+        usage_exit("--coverage cannot be combined with --inspect");
+    }
     if max_rss_mb > 0 {
         let mut full = vec!["run".to_string()];
         full.extend(args.iter().cloned());
@@ -557,6 +585,8 @@ fn run_cli(args: &[String]) -> ! {
             eprintln!("For help, see: https://nodejs.org/en/docs/inspector");
         }
     }
+    coverage::remember(coverage);
+    coverage::reset_report();
     let spec = proto::JobSpec {
         entry,
         cwd: Some(cwd),
@@ -573,6 +603,13 @@ fn run_cli(args: &[String]) -> ! {
         }),
     };
 
+    run_one(spec)
+}
+
+/// One job, one process, the terminal event's exit status: the tail `run` and a
+/// compiled program share, so `app.exe` and `aetox-rt run app.mjs` cannot drift
+/// apart in how a job is started or how its status is read.
+fn run_one(spec: proto::JobSpec) -> ! {
     let platform = v8::new_default_platform(0, false).make_shared();
     v8::V8::initialize_platform(platform);
     v8::V8::initialize();
@@ -591,6 +628,14 @@ fn run_cli(args: &[String]) -> ! {
                 }
             }
             Ev::Done => break,
+        }
+    }
+    if let Err(e) = coverage::write_report() {
+        eprintln!("aetox-rt: {}", e);
+        // A job that ran and said why it failed keeps its own status: the
+        // report's absence is not a reason to overwrite that answer.
+        if code == 0 {
+            code = 2;
         }
     }
     std::process::exit(code);

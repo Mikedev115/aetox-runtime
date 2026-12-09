@@ -241,6 +241,22 @@ pub fn create_with(
         let ctx = v8::Local::new(scope, &ctx_global);
         unsafe { (*creator_ptr).set_default_context(ctx) };
     }
+    // A second context in the same blob: the bare realm `vm.createContext` hands
+    // out. Each vm realm used to come from `Context::new`, which on an isolate
+    // restored from this blob is the *default* context — the prelude's, with
+    // `process`, `Buffer`, `__aetox` and every table it installs copied into
+    // every realm (measured: 610 KB per realm against node's 250 KB, and a
+    // jsdom window that saw 536 globals against node's 488).
+    //
+    // Creating it here, before the blob, costs ~250 KB of snapshot bytes once
+    // per process and saves that copy per realm.
+    {
+        let scope = unsafe { &mut *creator_ptr };
+        let scope = std::pin::pin!(v8::HandleScope::new(scope));
+        let scope = &mut scope.init();
+        let bare = v8::Context::new(scope, Default::default());
+        unsafe { (*creator_ptr).add_context(bare) };
+    }
     // The trap: a persistent handle of the context alive at create_blob is
     // "handle not serialized: NativeContext", then a fatal check.
     drop(ctx_global);

@@ -46,6 +46,8 @@ func run(args []string) int {
 		return cmdRun(args[1:])
 	case "test":
 		return cmdTest(args[1:])
+	case "compile":
+		return cmdCompile(args[1:])
 	case "build":
 		return cmdBuild(args[1:])
 	case "dev":
@@ -62,6 +64,11 @@ func run(args []string) int {
 		usage(os.Stdout)
 		return 0
 	default:
+		// node's eval flags are spelled before any script, and `run` is never
+		// typed with them: `aetox-rt --allow-fs=. -p "1+2"` is the whole verb.
+		if hasEvalFlag(args) {
+			return cmdEval(args)
+		}
 		failf("unknown command %q", args[0])
 		usage(os.Stderr)
 		return 2
@@ -71,6 +78,26 @@ func run(args []string) int {
 // runtimeTag names the runtime and its version on every result line: a report
 // that cannot say who ran the file cannot be reproduced (AETOX-RT-CORE §7.4).
 func runtimeTag() string { return "aetox-rt " + cliVersion }
+
+// hasEvalFlag reports whether args ask for node's -e/--eval or -p/--print
+// before any positional argument, which is what makes the eval verb out of an
+// invocation that starts with flags. A well-formed eval puts its code right
+// after the flag, so the scan that matters stops at the first non-flag.
+func hasEvalFlag(args []string) bool {
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") || a == "--" {
+			return false
+		}
+		switch {
+		case a == "-e", a == "--eval", a == "-p", a == "--print":
+			return true
+		case strings.HasPrefix(a, "-e="), strings.HasPrefix(a, "--eval="),
+			strings.HasPrefix(a, "-p="), strings.HasPrefix(a, "--print="):
+			return true
+		}
+	}
+	return false
+}
 
 func cmdVersion() int {
 	b, err := json.Marshal(struct {
@@ -89,13 +116,30 @@ func cmdVersion() int {
 func usage(w io.Writer) {
 	fmt.Fprint(w, `aetox-rt — run JavaScript and TypeScript on the Aetox runtime
 
-  aetox-rt run  [--deterministic] [--timeout=30s] [--max-heap=64MB]
+  aetox-rt run  [--deterministic] [--timeout=30s] [--max-heap=64MB] [--watch]
+                [--coverage[=DIR]]
                 [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]... [--allow-env=NAME]...
                 [--allow-run=PROGRAM]... [--allow-native=PATH]... <entry> [args...]
+                --watch re-runs the entry when its directory tree changes,
+                until Ctrl+C; a run that fails does not stop it
+                --coverage writes V8 precise coverage as lcov.info into DIR
+                (default ./coverage) and one summary line per file on stderr
+  aetox-rt [the same flags] -e <code> [args...]
+  aetox-rt [the same flags] -p <expression> [args...]
+                run code from the command line instead of a file: -e runs it,
+                -p runs it and prints the value, node -p style; also
+                --eval/--print. The code is a CommonJS file written next to
+                the job and removed after it, so require('./x') resolves
+                against the current directory as node -e does
   aetox-rt test [--workers=4] [--timeout=30s] [--max-heap=64MB] [--max-rss=0]
-                [--deterministic] [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]...
+                [--deterministic] [--coverage[=DIR]]
+                [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]...
                 [--allow-env=NAME]... [--allow-run=PROGRAM]... [--allow-native=PATH]...
                 [--verbose] [--include=GLOB] <dir>...
+  aetox-rt compile [-o FILE] [--minify] [--host=FILE] <entry>
+                bundle the entry into the host binary and write FILE (default:
+                <entry name>.exe): the result runs the program with no source
+                beside it, exactly as "aetox-rt run <entry>" does
   aetox-rt build [--out=dist] [--minify] <dir>
                 bundle every *.html at <dir> into <dir>/dist
   aetox-rt check [--project=tsconfig.json] [--timeout=300s] <dir>
@@ -191,6 +235,9 @@ func cmdRun(args []string) int {
 	fs := newFlagSet("run")
 	var c common
 	c.bind(fs)
+	watch := fs.Bool("watch", false, "re-run when the entry's directory tree changes, until Ctrl+C")
+	var cov covFlag
+	fs.Var(&cov, "coverage", "write V8 precise coverage as lcov.info into DIR (default ./coverage)")
 	if err := fs.Parse(args); err != nil {
 		failf("run: %v", err)
 		return 2
@@ -215,6 +262,34 @@ func cmdRun(args []string) int {
 		failf("%v", err)
 		return 2
 	}
+	if *watch {
+		if cov.set {
+			// One report per run would erase the one before it: a watch that
+			// overwrites lcov.info is not a report of anything.
+			failf("run: --coverage cannot be combined with --watch")
+			return 2
+		}
+		return watchRun(c, cwd, rtdPath, entry, argv)
+	}
+	if err := cov.prepare(); err != nil {
+		failf("run: --coverage: %v", err)
+		return 2
+	}
+	term := execJob(c, cwd, rtdPath, entry, argv)
+	printTerminal(term)
+	if err := cov.verify(); err != nil {
+		failf("run: %v", err)
+		return 2
+	}
+	return jobExit("run", term)
+}
+
+// execJob runs one entry on a host of its own and says how it ended. Every
+// event the host writes on the way reaches stdout as it arrives, in the shape
+// it has always had; the terminal event is left to the caller, so -p can read
+// it before it is shown. `run`, `-e`/`-p` and `run --watch` all come through
+// here, which is what keeps their flags, grants and error lines one thing.
+func execJob(c common, cwd, rtdPath, entry string, argv []string) runner.Terminal {
 	out := func(raw []byte) {
 		os.Stdout.Write(raw)
 		os.Stdout.Write([]byte("\n"))
@@ -237,28 +312,42 @@ func cmdRun(args []string) int {
 	})
 	term := rn.Job(entry, argv)
 	rn.Close()
+	return term
+}
 
+// printTerminal writes the job's last line: the host's own, or the killed line
+// the CLI builds when it was the CLI that ended the job.
+func printTerminal(term runner.Terminal) {
+	out := func(raw []byte) {
+		os.Stdout.Write(raw)
+		os.Stdout.Write([]byte("\n"))
+	}
 	switch term.Ev {
-	case "job.result":
+	case "job.result", "job.error":
 		out(term.Raw)
-		if term.OK {
-			return 0
-		}
-		return 1
-	case "job.error":
-		out(term.Raw)
-		return 1
 	case "job.killed":
 		if term.Raw != nil {
 			out(term.Raw)
 		} else {
 			out(protocolKilled(1, term.Reason, term.MS))
 		}
-		return 1
-	default:
-		failf("run: %s", term.Internal)
-		return 2
 	}
+}
+
+// jobExit is the status the verb exits with for a terminal event: a job that
+// ran is the job's own 0 or 1, a job that could not be run at all is 2.
+func jobExit(verb string, term runner.Terminal) int {
+	switch term.Ev {
+	case "job.result":
+		if term.OK {
+			return 0
+		}
+		return 1
+	case "job.error", "job.killed":
+		return 1
+	}
+	failf("%s: %s", verb, term.Internal)
+	return 2
 }
 
 func cmdTest(args []string) int {
@@ -268,6 +357,8 @@ func cmdTest(args []string) int {
 	verbose := fs.Bool("verbose", false, "also print the host's event lines")
 	include := fs.String("include", "", "only files whose name matches this glob, e.g. '*.test.ts'")
 	dom := fs.String("dom", "auto", "send a test that needs a DOM to a real browser: auto|always|never")
+	var cov covFlag
+	fs.Var(&cov, "coverage", "write V8 precise coverage as lcov.info into DIR (default ./coverage)")
 	if err := fs.Parse(args); err != nil {
 		failf("test: %v", err)
 		return 2
@@ -320,6 +411,18 @@ func cmdTest(args []string) int {
 	rtdPath, err := rtd.Discover()
 	if err != nil {
 		failf("%v", err)
+		return 2
+	}
+	if cov.set && c.workers > 1 {
+		// Every host writes the report when it exits, and two hosts exiting
+		// together would each merge into the file the other is writing. One
+		// host is one writer; more than one is refused by name, never silently
+		// losing a file's numbers.
+		failf("test: --coverage cannot be combined with --workers>1")
+		return 2
+	}
+	if err := cov.prepare(); err != nil {
+		failf("test: --coverage: %v", err)
 		return 2
 	}
 	var event func([]byte)
@@ -496,6 +599,10 @@ func cmdTest(args []string) int {
 	}
 	fmt.Fprintln(os.Stdout, string(b))
 
+	if err := cov.verify(); err != nil {
+		failf("test: %v", err)
+		return 2
+	}
 	if testErr != nil {
 		failf("test: %v", testErr)
 		return 2

@@ -881,7 +881,15 @@ impl Job {
     pub fn resolve_path(&self, s: &str) -> PathBuf {
         let p = PathBuf::from(s);
         let p = if p.is_absolute() { p } else { self.cwd.join(p) };
-        norm(&p)
+        // `norm` rebuilds the path one component at a time, which costs an
+        // allocation per component on every fs call. It only has work to do
+        // when there is something to normalise, and every path `path.join`
+        // produces is already in that form (measured: this is the difference
+        // between 8.7 and 7 µs for one `statSync`).
+        if s.contains("..") || s.contains("/.") || s.contains("\\.") || s.contains("//") {
+            return norm(&p);
+        }
+        p
     }
     pub fn allow_host(&self, host: &str) -> bool {
         self.allow_net.iter().any(|g| g == host)
@@ -1064,27 +1072,218 @@ fn cached_real(p: &Path) -> Option<PathBuf> {
 /// from outside the process inside one write-free window can make a `stat`
 /// report the old target. It is a deliberate trade — see the report.
 pub fn real_path_cached(p: &Path) -> Option<PathBuf> {
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<Mutex<(u64, HashMap<PathBuf, PathBuf>)>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new((0, HashMap::new())));
+    real_path_and_attr(p).0
+}
+
+/// What a `stat` needs, from the cheapest call that answers it.
+///
+/// `std::fs::metadata` opens the file and asks the handle; measured on this
+/// tree that is 39-40 µs per call against 4.2 µs for the attribute query
+/// (`.aetox-rt/bench/stat.rs`, 4494 paths, two rounds each). `link` is what the
+/// directory cache below needs before it may answer "this file sits where its
+/// directory sits".
+#[derive(Clone, Copy)]
+pub struct Attr {
+    pub len: u64,
+    pub dir: bool,
+    pub mtime_ms: f64,
+    pub mode: u32,
+    /// A reparse point. Only Windows asks: there `real_path_and_attr` answers a
+    /// file's real path from its directory, and a leaf that is itself a link
+    /// must go through `canonicalize` instead. Unix resolves with
+    /// `canonicalize` either way, which follows links by itself, so the field
+    /// is filled false and read by nothing there.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub link: bool,
+}
+
+#[cfg(windows)]
+pub fn attr_of(p: &Path) -> Option<Attr> {
+    use std::os::windows::ffi::OsStrExt;
+    // GetFileAttributesExW, not std::fs::metadata: the latter is CreateFileW
+    // plus GetFileInformationByHandle, and this runtime asks for a stat
+    // several times per module Vite resolves.
+    #[repr(C)]
+    struct Raw {
+        attributes: u32,
+        creation: [u32; 2],
+        access: [u32; 2],
+        write: [u32; 2],
+        size_high: u32,
+        size_low: u32,
+    }
+    extern "system" {
+        fn GetFileAttributesExW(name: *const u16, level: i32, info: *mut Raw) -> i32;
+    }
+    const REPARSE_POINT: u32 = 0x400;
+    const DIRECTORY: u32 = 0x10;
+    const READONLY: u32 = 0x1;
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut out = std::mem::MaybeUninit::<Raw>::uninit();
+    if unsafe { GetFileAttributesExW(wide.as_ptr(), 0, out.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    let raw = unsafe { out.assume_init() };
+    let ticks = ((raw.write[1] as u64) << 32) | raw.write[0] as u64;
+    let dir = raw.attributes & DIRECTORY != 0;
+    let mode = if dir {
+        0o755
+    } else if raw.attributes & READONLY == 0 {
+        0o644
+    } else {
+        0o444
+    };
+    Some(Attr {
+        len: ((raw.size_high as u64) << 32) | raw.size_low as u64,
+        dir,
+        mtime_ms: (ticks as f64 / 10_000.0) - 11_644_473_600_000.0,
+        mode,
+        link: raw.attributes & REPARSE_POINT != 0,
+    })
+}
+
+#[cfg(unix)]
+pub fn attr_of(p: &Path) -> Option<Attr> {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::metadata(p).ok()?;
+    let mtime_ms = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    Some(Attr {
+        len: md.len(),
+        dir: md.is_dir(),
+        mtime_ms,
+        mode: md.mode(),
+        link: false,
+    })
+}
+
+type RealCache = std::sync::OnceLock<Mutex<(u64, HashMap<PathBuf, PathBuf>)>>;
+
+fn real_cache() -> &'static RealCache {
+    static CACHE: RealCache = std::sync::OnceLock::new();
+    &CACHE
+}
+
+fn cache_get(p: &Path) -> Option<PathBuf> {
+    let cache = real_cache().get_or_init(|| Mutex::new((0, HashMap::new())));
     let gen = crate::loader::FS_GEN.load(std::sync::atomic::Ordering::Relaxed);
-    if let Ok(mut g) = cache.lock() {
-        if g.0 != gen {
-            g.0 = gen;
-            g.1.clear();
-        }
-        if let Some(hit) = g.1.get(p) {
-            return Some(hit.clone());
+    let mut g = cache.lock().ok()?;
+    if g.0 != gen {
+        g.0 = gen;
+        g.1.clear();
+    }
+    g.1.get(p).cloned()
+}
+
+fn cache_put(p: &Path, real: &Path) {
+    let Some(cache) = real_cache().get() else {
+        return;
+    };
+    let Ok(mut g) = cache.lock() else { return };
+    if g.1.len() > 1 << 16 {
+        g.1.clear();
+    }
+    g.1.insert(p.to_path_buf(), real.to_path_buf());
+}
+
+/// The path an open should use: the real one, because the typed path may be a
+/// link and following it at the open would be a second resolution after the
+/// grant was checked.
+///
+/// No attribute query here, unlike `real_path_and_attr`: a link at the leaf is
+/// found by `attr_of` when the directory cache has to decide, and a plain file
+/// in a known directory needs no syscall at all.
+#[cfg(windows)]
+pub fn real_for_read(p: &Path) -> Option<PathBuf> {
+    if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+        if let Some(dir) = dir_real(parent) {
+            let cand = dir.join(name);
+            // A leaf that is itself a link must be resolved, or opening it would
+            // follow it — which is the one thing this path exists to avoid.
+            return match attr_of(&cand) {
+                Some(attr) if attr.link => real_path(&cand),
+                _ => Some(cand),
+            };
         }
     }
-    let real = real_path(p)?;
-    if let Ok(mut g) = cache.lock() {
-        if g.1.len() > 1 << 16 {
-            g.1.clear();
+    real_path_cached(p)
+}
+
+#[cfg(not(windows))]
+pub fn real_for_read(p: &Path) -> Option<PathBuf> {
+    real_path_cached(p)
+}
+
+/// The real path of `p` and, when the answer came without opening the file,
+/// its attributes — so a `stat` costs one syscall instead of two.
+///
+/// On Windows the directory is the part that pays: `canonicalize` on a file is
+/// ~60 µs (it opens it), while a plain file in a directory already resolved is
+/// that directory plus its name, provided the file itself is not a reparse
+/// point. Each directory is canonicalized once per write-free window instead of
+/// each file, which is what a build over ~2,600 modules needs.
+#[cfg(windows)]
+pub fn real_path_and_attr(p: &Path) -> (Option<PathBuf>, Option<Attr>) {
+    // The attribute query comes first, not a cache lookup: a `stat` answers
+    // with what is on disk now, and the cache only stands in for the expensive
+    // half (resolving the directory), never for the file's own state.
+    if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+        if let Some(dir) = dir_real(parent) {
+            let cand = dir.join(name);
+            match attr_of(&cand) {
+                Some(attr) if !attr.link => {
+                    cache_put(p, &cand);
+                    return (Some(cand), Some(attr));
+                }
+                // Not there yet: this is where a create would land, which is
+                // what `real_path` answers for a missing file too.
+                None => {
+                    cache_put(p, &cand);
+                    return (Some(cand), None);
+                }
+                Some(_) => {}
+            }
         }
-        g.1.insert(p.to_path_buf(), real.clone());
     }
+    match real_path(p) {
+        Some(real) => {
+            cache_put(p, &real);
+            (Some(real), None)
+        }
+        None => (None, None),
+    }
+}
+
+#[cfg(windows)]
+fn dir_real(dir: &Path) -> Option<PathBuf> {
+    if let Some(hit) = cache_get(dir) {
+        return Some(hit);
+    }
+    let real = real_path(dir)?;
+    cache_put(dir, &real);
     Some(real)
+}
+
+/// On unix `canonicalize` is one cheap syscall chain (statx/lstat per
+/// component, no file open), and it resolves a symlinked *file* whose directory
+/// cache would otherwise answer with the link's own name. Same answer, same
+/// cost as before: no directory cache here.
+#[cfg(not(windows))]
+pub fn real_path_and_attr(p: &Path) -> (Option<PathBuf>, Option<Attr>) {
+    if let Some(hit) = cache_get(p) {
+        return (Some(hit), None);
+    }
+    match real_path(p) {
+        Some(real) => {
+            cache_put(p, &real);
+            (Some(real), None)
+        }
+        None => (None, None),
+    }
 }
 
 /// The real path of `p`, with symlinks and junctions resolved. When `p` does
@@ -1580,6 +1779,9 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
     // inspector makes has to be made from here. Nothing happens when the flag
     // was not given.
     crate::inspector::attach(isolate);
+    // `--coverage`: the profiler's session, made here because the isolate is
+    // here, and started before any script of the job compiles.
+    crate::coverage::attach(isolate);
     crate::napi::async_work::install(unsafe { &*jp }.napi.clone());
     let handle = isolate.thread_safe_handle();
     if let Ok(mut g) = cancel.handle.lock() {
@@ -1632,15 +1834,21 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
         });
         timing("context", t_job);
         crate::inspector::context_created(scope, context);
+        crate::coverage::context_created(scope, context);
+        crate::coverage::start();
         let scope = &mut v8::ContextScope::new(scope, context);
         // `--inspect-brk` holds the program here, before the entry module is
         // even compiled, so the debugger that attaches sees the first line.
         crate::inspector::wait_for_debugger(scope, limits.timeout_ms);
         outcome = run(scope, &spec, id, from_snapshot);
+        // The numbers are taken while the scope the program ran in is still
+        // open: after this block the isolate is on its way out.
+        crate::coverage::finish(scope);
         timing("execute", t_job);
     }
 
     crate::inspector::detach();
+    crate::coverage::detach();
     drop(dtx);
     let _ = watchdog.join();
     if let Ok(mut g) = cancel.handle.lock() {

@@ -233,24 +233,17 @@
   };
   G.TextEncoder = TextEncoderShim;
 
+  // Decoded on the host: `String::from_utf8_lossy` is the same answer Node gives
+  // (U+FFFD where the bytes are not UTF-8) and one call, against a loop that
+  // built a rope one code point at a time and threw `RangeError: Invalid code
+  // point` on the first non-UTF-8 byte — three binary assets in the harness
+  // frontend hit exactly that.
   function decodeUtf8(buf) {
-    var out = '';
-    var i = 0;
-    while (i < buf.length) {
-      var b = buf[i++];
-      var cp;
-      if (b < 0x80) cp = b;
-      else if (b < 0xe0) cp = ((b & 31) << 6) | (buf[i++] & 63);
-      else if (b < 0xf0) cp = ((b & 15) << 12) | ((buf[i++] & 63) << 6) | (buf[i++] & 63);
-      else
-        cp =
-          ((b & 7) << 18) |
-          ((buf[i++] & 63) << 12) |
-          ((buf[i++] & 63) << 6) |
-          (buf[i++] & 63);
-      out += String.fromCodePoint(cp);
-    }
-    return out;
+    var ab = buf && buf.buffer;
+    if (ab instanceof ArrayBuffer) return N.decodeUtf8(ab, buf.byteOffset | 0, buf.byteLength | 0);
+    var copy = new Uint8Array(buf.length);
+    copy.set(buf);
+    return N.decodeUtf8(copy.buffer, 0, copy.length);
   }
 
   function TextDecoderShim(enc) {
@@ -304,9 +297,13 @@
     for (var i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i) & 0xff;
     return u8;
   }
+  // In 8 K blocks, for the reason `latin1()` gives below: one `+=` per byte is
+  // a cons cell per byte, and a 23 MB payload is 23 M of them.
   function latin1Decode(u8) {
     var s = '';
-    for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+    for (var i = 0; i < u8.length; i += 8192) {
+      s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+    }
     return s;
   }
   function hexEncode(u8) {
@@ -1447,21 +1444,24 @@
   Dirent.prototype = DirentProto;
   Object.defineProperty(DirentProto, 'constructor', { value: Dirent, writable: true, configurable: true });
 
+  // Filled on `new Stats()`, not on an object literal with
+  // `Object.setPrototypeOf` after it: changing the prototype of a finished
+  // object moves it to dictionary mode, and the measured cost of that was 9.5 µs
+  // per `statSync` (57 ms over 5992 calls). The four `Date` fields stay own
+  // properties because `etag` and others test `stat.mtime instanceof Date`.
   function mkStat(o) {
-    var s = {
-      size: o.size,
-      mode: o.mode,
-      mtimeMs: o.mtime,
-      atimeMs: o.mtime,
-      ctimeMs: o.mtime,
-      birthtimeMs: o.mtime,
-      mtime: new Date(o.mtime),
-      atime: new Date(o.mtime),
-      ctime: new Date(o.mtime),
-      birthtime: new Date(o.mtime),
-      __t: o.type,
-    };
-    Object.setPrototypeOf(s, StatProto);
+    var s = new Stats();
+    s.size = o.size;
+    s.mode = o.mode;
+    s.mtimeMs = o.mtime;
+    s.atimeMs = o.mtime;
+    s.ctimeMs = o.mtime;
+    s.birthtimeMs = o.mtime;
+    s.mtime = new Date(o.mtime);
+    s.atime = s.mtime;
+    s.ctime = s.mtime;
+    s.birthtime = s.mtime;
+    s.__t = o.type;
     return s;
   }
 
@@ -1511,31 +1511,28 @@
     },
     readdirSync: function (p, opts) {
       var dir = toPath(p);
-      var list = JSON.parse(N.readdir(dir));
       if (opts && (opts.withFileTypes === true)) {
         // A Dirent has to answer what a caller walks a tree with. readdirp
         // (chokidar's walker, and so Vite's) branches on `isDirectory()` and
         // recurses only where it is true: a Dirent that answers "file" for
         // everything is a corpus that watches one level of `src/` and reports
         // every edit below it as no change at all.
-        return list.map(function (n) {
-          var full = path.join(dir, n);
-          var t = 'file';
-          try {
-            t = JSON.parse(N.stat(full)).type;
-          } catch (e) {
-            /* a dangling link: not a file and not a directory */
-            t = 'other';
-          }
+        //
+        // The type comes from the enumeration itself (`readdirTypes`), so a
+        // directory of N entries is one syscall and not one stat per entry.
+        var flat = JSON.parse(N.readdirTypes(dir));
+        var out = [];
+        for (var i = 0; i < flat.length; i += 2) {
           var d = Object.create(DirentProto);
-          d.name = n;
+          d.name = flat[i];
           d.parentPath = dir;
           d.path = dir;
-          d.__t = t;
-          return d;
-        });
+          d.__t = flat[i + 1];
+          out.push(d);
+        }
+        return out;
       }
-      return list;
+      return JSON.parse(N.readdir(dir));
     },
     statSync: function (p) {
       return mkStat(JSON.parse(N.stat(toPath(p))));

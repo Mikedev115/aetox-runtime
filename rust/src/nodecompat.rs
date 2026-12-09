@@ -86,5 +86,10 @@ pub const PRELUDE: &str = concat!(
     // above, so they load last of all, just before the block that closes the
     // IIFE.
     include_str!("js/node/subpaths.js"),
+    // The names Node exports that this runtime had not, each backed by the
+    // thing above that already does the work. It loads after `subpaths.js`
+    // (it reads `readline/promises`) and before `registrations-final.js`, whose
+    // assignments only publish objects this one has already completed.
+    include_str!("js/node/surface-gap.js"),
     include_str!("js/node/registrations-final.js"),
 );

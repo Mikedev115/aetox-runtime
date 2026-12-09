@@ -119,9 +119,9 @@ func (s *Server) build() error {
 // than a watcher because the tree is small and a platform watcher is a
 // dependency with its own failure modes; 700 ms is under a person's patience.
 func (s *Server) watch() {
-	last := treeStamp(s.opt.Root)
+	last := TreeStamp(s.opt.Root)
 	for range time.Tick(s.opt.Poll) {
-		now := treeStamp(s.opt.Root)
+		now := TreeStamp(s.opt.Root)
 		if now.Equal(last) {
 			continue
 		}
@@ -131,8 +131,11 @@ func (s *Server) watch() {
 	}
 }
 
-// treeStamp is the newest mtime under root, skipping what is not source.
-func treeStamp(root string) time.Time {
+// TreeStamp is the newest mtime under root, skipping what is not source. It is
+// the one answer this repo has to "did the tree change": the dev server
+// rebuilds when it moves, and `aetox-rt run --watch` restarts on it, so both
+// verbs watch a directory the same way instead of growing a second watcher.
+func TreeStamp(root string) time.Time {
 	var newest time.Time
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil {

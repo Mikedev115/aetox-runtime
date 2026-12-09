@@ -38,6 +38,12 @@ miniz_oxide = "0.8"
 # deflate family needs no crate of its own because miniz_oxide above already
 # publishes the incremental `compress`/`inflate` these streams are built on.
 brotli = "9"
+# `zlib.zstdCompressSync` and the rest of the Zstd family (Node 22's). The
+# `zstd` crate is the reference implementation behind a safe API, with the
+# streaming encoder and the write-side decoder `rust/src/zlib.rs` needs — the
+# same shape `brotli` above has. There is no pure-Rust Zstd *encoder*, and a
+# frame this side could not decode is worse than one dependency.
+zstd = "0.14"
 # `crypto.generateKeyPairSync('rsa')`. `ring` imports and signs with an RSA key
 # it is handed, and has no key *generation* at all, so the prime search has to
 # come from somewhere; this is the RustCrypto implementation of it.
