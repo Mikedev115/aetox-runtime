@@ -29,6 +29,7 @@ per failure.
 | `measure.py` | wall time + peak RSS of a whole process tree, sampled every 2 ms |
 | `probe.py` | reads what `aetox-rt` printed and answers one F-line question |
 | `harness-svelte.sh` | F18: every `.svelte` of the harness frontend, preprocessed once on node, compiled by node and by aetox-rt on the same bytes → `fixtures/harness-svelte/golden.txt` |
+| `mcp-agent.ps1` | the MCP surface, measured: two rounds of M1–M7 (call latency, ten sessions' RSS, audit parity, replay, timeout kill) with the command behind each number and a table at the end; fixtures and the SDK driver in `mcp-agent/` |
 | `selftest.sh` | proves `probe.py` discriminates: 24 synthetic cases, known right answers |
 
 `selftest.sh` is the reason to trust the gate: a parser that says yes to
