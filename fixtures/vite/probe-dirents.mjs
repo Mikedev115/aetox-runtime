@@ -1,0 +1,12 @@
+import fs from "node:fs";
+const d = "D:/Aetox/aetox-runtime/fixtures/vite/.wtest/ch2";
+fs.writeFileSync(d + "/a.txt", "x");
+fs.mkdirSync(d + "/sub", { recursive: true });
+const names = fs.readdirSync(d);
+console.log("plain:", JSON.stringify(names));
+const ents = fs.readdirSync(d, { withFileTypes: true });
+console.log("dirents:", ents.length, typeof ents[0], ents.map(e => typeof e));
+const e0 = ents[0];
+console.log("has isDirectory:", typeof e0.isDirectory, "name:", e0.name);
+const pe = await fs.promises.readdir(d, { withFileTypes: true });
+console.log("promises dirents:", pe.length, typeof pe[0].isDirectory);

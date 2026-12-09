@@ -39,9 +39,12 @@ Record 'F3' ($r3.passed -eq 10 -and $r3.failed -eq 0) "passed=$($r3.passed)/$($r
 # ------------------------------------------------------------------ F4
 $e4 = JsonLines (& $AETOX test fixtures\strip\ 2>&1 | Out-String)
 $r4 = Report $e4
+# Nothing in this corpus is refused any more: the transform lowers enums,
+# namespaces, constructor parameter properties and decorators, so all 16 files
+# run. A refusal here means the lowering regressed to a "we cannot".
 $refused = @($e4 | Where-Object { $_.code -like 'unsupported-syntax:*' })
-Record 'F4' ($r4.passed -eq 12 -and $refused.Count -eq 4) `
-  "accepted $($r4.passed)/12, refused $($refused.Count)/4 named: $($refused.code -join ', ')"
+Record 'F4' ($r4.passed -eq 16 -and $r4.total -eq 16 -and $refused.Count -eq 0) `
+  "accepted $($r4.passed)/$($r4.total), refused $($refused.Count)"
 
 # ------------------------------------------------------------------ F5
 $srv = Start-Process python -ArgumentList '-m','http.server','8787','--bind','127.0.0.1','--directory','fixtures/api/httproot' -WindowStyle Hidden -PassThru

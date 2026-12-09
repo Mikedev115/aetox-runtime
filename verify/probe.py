@@ -237,18 +237,19 @@ def f3(text, rc, expect):
     return 0, 'passed=%s/%s (cycles, dynamic import, tla, import.meta included), exit 0' % (c['passed'], c['total'])
 
 
-REFUSE = {
-    'r01-enum.ts': ['enum'],
-    'r02-namespace.ts': ['namespace'],
-    'r03-paramprop.ts': ['parameter-property', 'parameter property', 'parameterProperty'],
-    'r04-decorator.ts': ['decorator'],
-}
+# No file in this corpus is refused any more: `rust/src/transform.rs` lowers
+# enums, namespaces, constructor parameter properties and decorators, so the
+# `r*` fixtures run like the `a*` ones and the parity check can compare them.
+# The table stays, empty, because what f4 asks is *which* of the two happened
+# for every file in the directory - and `r01` running is a stronger claim than
+# `r01` being refused with a word we recognise.
+REFUSE = {}
 
 
 def f4(text, rc, d):
-    accepted = listing(d, '.ts')
-    accepted = [f for f in accepted if f.startswith('a')]
-    refused = [f for f in accepted_files(d) if f.startswith('r')]
+    every = sorted(set(listing(d, '.ts')) | set(accepted_files(d)))
+    accepted = [f for f in every if f not in REFUSE]
+    refused = [f for f in every if f in REFUSE]
     problems = []
     ok_a = 0
     for f in accepted:
@@ -295,8 +296,9 @@ def f4(text, rc, d):
             named.append('%s@%s:%s' % (want[0], last_seg(loc['file']), loc['line']))
     if problems:
         return fails('accepted %s/%s, refused %s/%s' % (ok_a, len(accepted), ok_r, len(refused)), problems)
-    return 0, 'accepted %s/%s pass, refused %s/%s named (%s)' % (
-        ok_a, len(accepted), ok_r, len(refused), ', '.join(sorted(set(named))))
+    tail = ' (%s)' % ', '.join(sorted(set(named))) if named else ''
+    return 0, 'accepted %s/%s pass, refused %s/%s named%s' % (
+        ok_a, len(accepted), ok_r, len(refused), tail)
 
 
 def accepted_files(d):

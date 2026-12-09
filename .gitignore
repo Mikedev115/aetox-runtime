@@ -30,6 +30,14 @@ Thumbs.db
 /fixtures/svelte/node_modules
 /code/output/
 
+# vite-parity measurements: the two dist copies vite-dist.ps1 compares, its
+# per-run tables and the HMR probe's backup of the two files it edits.
+/fixtures/vite/*.out
+/fixtures/vite/*.csv
+/fixtures/vite/dist-aetox/
+/fixtures/vite/dist-node/
+/fixtures/vite/hmr-backup/
+
 # Project-local toolchain (clippy from the distro package, extracted, not vendored)
 .tools/
 

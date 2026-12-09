@@ -75,14 +75,14 @@ if [ "$SKIP_BUILD" = 0 ]; then
     BUILD_WHY="cargo build --release failed"
   if [ -z "$BUILD_WHY" ]; then
     mkdir -p rust/assets
-    rust/target/release/aetox-rt --make-snapshot rust/assets/prelude.snapshot \
+    target/release/aetox-rt --make-snapshot rust/assets/prelude.snapshot \
       >>"$TMP/build-rust.log" 2>&1 || BUILD_WHY="aetox-rt --make-snapshot failed"
   fi
   if [ -z "$BUILD_WHY" ]; then
     ( cd rust && timeout 1200 cargo build --release --features embedded-snapshot ) \
       >>"$TMP/build-rust.log" 2>&1 || BUILD_WHY="cargo build (embedded snapshot) failed"
   fi
-  [ -z "$BUILD_WHY" ] && cp rust/target/release/aetox-rt bin/aetox-rt
+  [ -z "$BUILD_WHY" ] && cp target/release/aetox-rt bin/aetox-rt
   timeout 1200 go build -o bin/aetox-rt-tools ./cmd/aetox-rt >"$TMP/build-go.log" 2>&1 ||
     BUILD_WHY="$BUILD_WHY go build -o bin/aetox-rt-tools ./cmd/aetox-rt failed"
 fi
