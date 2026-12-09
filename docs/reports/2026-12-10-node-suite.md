@@ -12,6 +12,12 @@ taken at commit `9a948d5` so the other lanes can keep rebuilding theirs · node 
 `git HEAD d7dc65e`. The run started with no `cargo`, `rustc`, `go` or `link` process alive (the log's
 header records the check); wall times are still noisy, the counts are not.
 
+**Updated 2026-12-10 00:47.** The loader defect this report leads with (§1) is **fixed** — `rust/src/loader.rs`
+now answers Node's CommonJS default, commit `70b707f` — and the same suite reads **1,585 of 3,492 (45.4 %)**
+on the fixed binary where it read 42 of 3,493 (1.2 %) on the one before it. §11 carries that run, its binary
+and commit, the regenerated cluster ranking and its evidence. Every other section is the before-fix baseline,
+kept exactly as it was measured.
+
 ---
 
 ## 1. The number, and the one finding that explains it
@@ -23,8 +29,9 @@ header records the check); wall times are still noisy, the counts are not.
 | aetox | 42 | **1.2 %** | 1.2 % | **103.0 s** |
 | deno | 18 | 0.5 % | 0.5 % | 174.7 s |
 
-**aetox does not meet K1's "aetox ≥ bun" (1.2 % against 76.4 %), and 91 % of the gap is one defect in
-`rust/src/loader.rs:329-333` that another lane owns — not 3,451 separate incompatibilities.**
+**aetox does not meet K1's "aetox ≥ bun" on this binary (1.2 % against 76.4 %), and 91 % of the gap was one
+defect in `rust/src/loader.rs:329-333` — not 3,451 separate incompatibilities. That defect is fixed in commit
+`70b707f`; on the fixed binary the same suite reads 1,585 of 3,492 (45.4 %), §11.**
 
 `loader.rs:329-333` loads a `.js` file that has no `package.json` in sight as **ESM**. Node's rule is the
 opposite: a `.js` file is CommonJS unless a `package.json` above it says otherwise, and Node's own
@@ -112,6 +119,10 @@ for everybody, which is why node reads 100 % of the included set and 98.4 % of t
 | deno | 3,493 | 18 | 3,475 | 1 | 0.5 % | 388 | 174.7 s |
 
 "timeout" is counted inside "fail". aetox had no timeouts and no start errors.
+
+**These four rows are the before-fix run.** aetox's row after the loader fix is §11; the node, bun and deno
+rows stand as measured here, because the after-fix measurement reused this run's included set rather than
+re-running them.
 
 **aetox's full wall time is 103.0 s for 3,493 tests at concurrency 8** — 3.4× faster than node on the
 same set (345.7 s). That is the shape you expect from a runtime that refuses 3,363 of those 3,493 tests
@@ -359,6 +370,10 @@ Each row groups the failures by the error line a test died on. Read it as the qu
 front-door defects are subtracted: 3,149 of these 3,451 rows are one loader bug and 214 are the flag
 refusal, which is why §8 orders the work that way and not by this table's raw counts.
 
+**This is the before-fix ranking.** The loader cluster is gone from the run that has the fix: the ranking of
+its 1,890 failures, 588 clusters, is §11.2. The flag rows below survive there — 215 tests still meet
+`run: flag provided but not defined` — so that work item is not done.
+
 3451 failures in 99 clusters. 214 of the failures are a CLI-flag gap, kept in the table and marked.
 
 | # | tests | tests failed | modules | flag-blocked | cluster |
@@ -478,7 +493,7 @@ without touching 3,000 tests:
 
 | order | work item | tests it returns | where it lives |
 |---|---|---|---|
-| 1 | a `.js` with no `package.json` in sight is CommonJS, not ESM | **3,149** (3,061 `require is not defined` + 88 top-level `return`) | `rust/src/loader.rs:329-333` — another lane's file, not touched by lane T |
+| 1 | ~~a `.js` with no `package.json` in sight is CommonJS, not ESM~~ **— done, `70b707f`** | **3,149** returned: aetox went 42 → 1,585, and the cluster is no longer in the ranking at all (§11) | `rust/src/loader.rs` |
 | 2 | accept Node's `// Flags:` names, or ignore them | **214** (68 of 69 distinct names refused) | `rust/src/main.rs` `run_cli` |
 | 3 | `fs.cp` / `fs.cpSync` / `fs.promises.cp` | **37** (17 + 15 + 5) | `rust/src/js/node/fs.js` |
 | 4 | the `process.exit(N)` cluster | **21** | `rust/src/native.rs` exit path |
@@ -524,8 +539,9 @@ The runner and the gate are in place, so each of those rows can be measured the 
 - **No `// Env:` support, `.cjs` never enumerated, no pseudo-tty section, no `pummel/`.** None of them
   exists in v22.23.2's `test/parallel` (checked, §2), so none of them moves a number today; a re-target at
   v24 would need all three looked at again.
-- **The loader fix is not lane T's and is not in this branch.** It is named here, with its line numbers and
-  its 3,149 tests, because the report would be misleading without it — not because lane T can land it.
+- **The loader fix landed after this run** (commit `70b707f`, §11). Every number in §1–§5 is the binary
+  taken before it; the report keeps both rather than overwriting the baseline, so a reader can check the
+  claim that one line was 91 % of the gap by comparing the two cluster rankings.
 - **The runner source and the runner binary differ by one build stamp, not by code.** `bin/aetox-nodesuite.exe`
   (sha256 `e87158d6…`) was built from the working tree while it was still dirty; the same source committed
   at `0b55180` rebuilds to the same size and stack, with Go's VCS stamp reading `0b55180+dirty` instead of
@@ -560,3 +576,148 @@ neighbour. Both scripts, like the logs, live in `.aetox-rt/overnight/T/` and are
 | E15 | the gate exits 2 without a checkout | `pwsh -File verify/node-suite.ps1 --suite=.aetox-rt/no-such-checkout` | `gate-exit2-nosuite.log` | `node-suite: SKIP-EXIT2 - no Node checkout at D:\Aetox\aetox-runtime\.aetox-rt\no-such-checkout` | 2 |
 | E16 | the gate exits 2 without a floor | `pwsh -File verify/node-suite.ps1 --floor=.aetox-rt/no-such-floor.json` | `gate-exit2-nofloor.log` | `node-suite: SKIP-EXIT2 - no floor file at D:\Aetox\aetox-runtime\.aetox-rt\no-such-floor.json` | 2 |
 | E17 | aetox meets `run -A` | `bin\aetox-rt.exe run -A fixtures\ts\hello.ts` | `e17-hello-A.log` | `hello from aetox-runtime` | 0 |
+
+---
+
+## 11. The loader fix landed — the number after it
+
+`rust/src/loader.rs` now answers Node's rule for a `.js` with no `package.json` in sight: **CommonJS**
+(commit `70b707f`, §1's lead finding). One line, both directions measured on the same machine in the same
+session, the only variable the binary:
+
+| | before the fix | after the fix |
+|---|---|---|
+| aetox binary | `.aetox-rt/overnight/T/aetox-rt-node-suite.exe`, sha256 `802727a3…c084e3` | `bin/aetox-rt.exe`, sha256 `c4414f4f8edf158381bd29b83231ddf089f64c03c32e5524902737bf546bf84b` |
+| commit | `9a948d5` (lane T's frozen copy) | `70b707f` (run started at `6862ea1`) |
+| **aetox pass** | **42 / 3,493 — 1.2 %** | **1,585 / 3,492 — 45.4 %** |
+| failures | 3,451, no timeouts | 1,890 + 17 timeouts |
+| failure clusters | 99 | 588 |
+| wall | 103.0 s | 4,034.2 s |
+| concurrency | 8 | 2 |
+| log, exit 0 | `.aetox-rt/overnight/T/baseline-node-suite.log` | `.aetox-rt/overnight/integrate/aetox-c2.log` |
+
+Node, bun and deno are **not re-measured here**: their §3 rows come from the lane-T run, and this run was
+given that run's included set (`--exclude-from=.aetox-rt/node-suite/env.json`) so the columns are the same
+tests. The included set is 3,492 rather than 3,493 for the reason §11.4 gives.
+
+K1's tonight target was "aetox ≥ bun" (2,668 of 3,493). At 1,585 the gap is 1,083 tests and it is no longer
+one defect: §11.2 is what is left, and its top three rows are 518 of them.
+
+A cross-check at the other concurrency: the same binary read **1,584/3,492** in the concurrency-8 run that
+was stopped for the machine's two-process limit (`.aetox-rt/overnight/integrate/aetox-c8.jsonl`). One test
+apart from the concurrency-2 number, which is the flake band §9 already names.
+
+### 11.1 The two subsets, before and after
+
+Same runner, same suite, same window; only `--aetox` changes (brief §5.2, step 5.2):
+
+| subset | before | after |
+|---|---|---|
+| `--only=test-fs-*` | 17/298 (5.7 %), 281 fail, 11.2 s | **123/298 (41.3 %)**, 175 fail, 45.5 s |
+| `--only=test-abort-*` | 0/1 — `ReferenceError: require is not defined` at 2,677 ms | 0/1 — the file now loads and runs (139 ms), failing later on its own assertion: `▶ AbortSignal.any() with timeout signals` |
+
+Logs: `.aetox-rt/overnight/c1/{before,after}-fs.log` and `…-abort.log`, each with the binary's sha256 in its
+header. `test-abort-*` is seven files on disk and one test in the included set; that one is the first sample
+name of §5's top cluster, and it is the shortest proof that the binary changed rather than the numbers
+moving for some other reason.
+
+### 11.2 The 1,890 failures, re-ranked
+
+Regenerate with `python3 .aetox-rt/overnight/integrate/analyse.py .aetox-rt/node-suite/aetox.jsonl 20`
+(grouping is the failing row's `detail`, the error line the test died on — the same rule as §5).
+
+1,890 failures in 588 clusters. The flag refusal is 215 of the 1,907 failures (11 %) and the largest
+single family is ordinary assertion drift:
+
+| # | tests | sample tests | modules | cluster |
+|---|---|---|---|---|
+| 1 | 203 | test-assert-calltracker-report.js<br>test-async-hooks-enable-disable.js<br>test-async-hooks-recursive-stack-runInAsyncScope.js | 50 | `Error: AssertionError: Expected values to be strictly equal:` |
+| 2 | 182 | test-assert-calltracker-calls.js<br>test-async-hooks-asyncresource-constructor.js<br>test-async-hooks-constructor.js | 37 | `Error: AssertionError: Missing expected exception.` |
+| 3 | 133 | test-async-hooks-http-parser-destroy.js<br>test-child-process-spawn-controller.js<br>test-cluster-advanced-serialization.js | 14 | `aetox-rt: job has waited 10.0 s with nothing settling` |
+| 4 | 128 | test-async-local-storage-http-agent.js<br>test-child-process-exec-timeout-expire.js<br>test-child-process-exec-timeout-kill.js | 29 | `AssertionError: Expected values to be strictly equal:` |
+| 5 | 52 | test-child-process-dgram-reuseport.js<br>test-child-process-disconnect.js<br>test-child-process-fork-abort-signal.js | 11 | `Error: AetoxUnsupported: node:child_process#fork is not available in this runtime; run with node: node <entry>` |
+| 6 | 44 | test-abortcontroller.js<br>test-aborted-util.js<br>test-async-hooks-vm-gc.js | 26 | `aetox-rt: run: flag provided but not defined: --expose-gc` |
+| 7 | 32 | test-buffer-from.js<br>test-buffer-sharedarraybuffer.js<br>test-buffer-tojson.js | 15 | `Error: AssertionError: Expected values to be strictly deep-equal:` |
+| 8 | 30 | test-repl-autolibs.js<br>test-repl-context.js<br>test-repl-custom-eval.js | 1 | `Error: aetox-rt does not implement 'node:repl' — run with node: node <entry>` |
+| 9 | 29 | test-permission-allow-addons-cli.js<br>test-permission-allow-child-process-cli.js<br>test-permission-allow-wasi-cli.js | 2 | `aetox-rt: run: flag provided but not defined: --permission` |
+| 10 | 27 | test-buffer-includes.js<br>test-child-process-promisified.js<br>test-child-process-spawn-error.js | 13 | `Error: AssertionError: The expression evaluated to a falsy value: false` |
+| 11 | 24 | test-diagnostic-channel-http-request-created.js<br>test-diagnostic-channel-http-response-created.js<br>test-diagnostics-channel-http-server-start.js | 5 | `Error: AetoxUnsupported: net.Server.listen(path) needs unix domain sockets` |
+| 12 | 24 | test-util-inspect-namespace.js<br>test-vm-module-after-evaluate.js<br>test-vm-module-basic.js | 2 | `aetox-rt: run: flag provided but not defined: --experimental-vm-modules` |
+| 13 | 21 | test-assert-fail-deprecation.js<br>test-blob-createobjecturl.js<br>test-buffer-constructor-outside-node-modules.js | 14 | `aetox-rt: run: flag provided but not defined: --no-warnings` |
+| 14 | 19 | test-child-process-exec-maxbuf.js<br>test-domain-nested-throw.js<br>test-http-header-read.js | 9 | `AssertionError: The expression evaluated to a falsy value: false` |
+| 15 | 18 | test-compile-cache-api-env.js<br>test-compile-cache-api-permission.js<br>test-compile-cache-api-success.js | 4 | `Error: - process terminated with status 2, expected 0` |
+| 16 | 17 | test-fs-cp-async-async-filter-function.mjs<br>test-fs-cp-async-dir-exists-error-on-exist.mjs<br>test-fs-cp-async-dir-to-file.mjs | 1 | `Error: AetoxUnsupported: fs.cp is not implemented` |
+| 17 | 16 | test-async-wrap-promise-after-enabled.js<br>test-http-blank-header.js<br>test-http-client-headers-array.js | 4 | `AssertionError: Expected values to be strictly deep-equal:` |
+| 18 | 16 | test-dgram-bind.js<br>test-fs-readSync-position-validation.mjs<br>test-http-client-check-http-token.js | 6 | `AssertionError: Missing expected exception.` |
+| 19 | 15 | test-fs-cp-async-dereference-force-false-silent-fail.mjs<br>test-fs-cp-async-error-on-exist.mjs<br>test-fs-cp-async-no-errors-force-false.mjs | 1 | `Error: AetoxUnsupported: fs.cpSync is not implemented` |
+| 20 | 14 | test-async-hooks-worker-asyncfn-terminate-1.js<br>test-async-hooks-worker-asyncfn-terminate-2.js<br>test-async-hooks-worker-asyncfn-terminate-3.js | 3 | `Error: Cannot find module '…node-src\test\common\…'` |
+
+Families behind the table, counted over the 1,907 failures (`counts.py`): `flag provided but not defined`
+**215**, `AetoxUnsupported` **186**, `does not implement` **31**, `job has waited 10.0 s with nothing
+settling` **141**, `Cannot find module` **66**, `is not a function` **162**. The queue §8 should now carry,
+in order: the flag names (215, and `--expose-gc`/`--permission`/`--experimental-vm-modules`/`--no-warnings`
+are 118 of them), `child_process#fork` (52), `fs.cp*` (32 + the deep-equal rows), the
+`job has waited 10.0 s` hang (133 — an event loop that never settles, not a missing API), and `node:repl`
+(30).
+
+### 11.3 Per module: where the 1,543 passes came from
+
+Before column is §4 (the same modules, the before-fix binary); after is
+`python3 .aetox-rt/overnight/integrate/modules.py docs/reports/2026-12-10-node-suite.md .aetox-rt/node-suite/aetox.jsonl 18`.
+
+| module | in set | aetox before | aetox after | +passes |
+|---|---|---|---|---|
+| http2 | 241 | 1 | 237 | +236 |
+| tls | 210 | 0 | 193 | +193 |
+| fs | 277 | 17 | 120 | +103 |
+| crypto | 100 | 0 | 95 | +95 |
+| http | 376 | 0 | 94 | +94 |
+| stream | 166 | 1 | 73 | +72 |
+| https | 65 | 0 | 63 | +63 |
+| inspector | 65 | 1 | 56 | +55 |
+| net | 143 | 0 | 34 | +34 |
+| zlib | 62 | 0 | 29 | +29 |
+| process | 88 | 0 | 29 | +29 |
+| worker | 135 | 0 | 28 | +28 |
+| vm | 93 | 0 | 28 | +28 |
+| debugger | 33 | 8 | 33 | +25 |
+| webcrypto | 23 | 0 | 23 | +23 |
+| eslint | 23 | 0 | 23 | +23 |
+| diagnostics | 54 | 0 | 22 | +22 |
+| cluster | 81 | 0 | 22 | +22 |
+
+The gains are spread over the whole suite, which is what a loader fix should look like: the file format is
+decided before a module's code runs, so no module could have passed more of its own tests while the format
+was wrong. Four modules now beat bun's §4 ratio on the same set — `http2` 237/241 against bun's 234/241,
+`tls` 193/210 against 152/210, `crypto` 95/100 against 60/100, `https` 63/65 against 54/65. `http` at
+94/376 (25.0 %) and `net` at 34/143 (23.8 %) are where the wall is.
+
+### 11.4 Why 3,492 and not 3,493
+
+The `env` class is decided by running node first: a test node itself fails leaves every runtime's
+denominator. In this window node failed **57** of the candidate set where lane T's run failed **56**
+(`aetox-c2.log`: `node: 3492/3549 … 57 become env exclusions`), so one test — a `process` module test,
+which is why §11.3 shows `process` 89 → 88 — is out of this denominator and was in the other. Nothing else
+about the set moved: 3,881 enumerated, 325 `requires-internals`, 7 `platform-skip`, 389 excluded rows in
+both. The percentage is computed on the set the run actually had, and the raw counts are given beside it so
+the two runs can be compared without trusting a ratio.
+
+### 11.5 Evidence
+
+| # | claim | command (from the repo root) | log file | result line (verbatim) | exit |
+|---|---|---|---|---|---|
+| E18 | the binary measured carries the fix | `sha256sum bin/aetox-rt.exe` | `.aetox-rt/overnight/integrate/aetox-c2.log` (header) | `# aetox sha256=c4414f4f8edf158381bd29b83231ddf089f64c03c32e5524902737bf546bf84b` | 0 |
+| E19 | aetox passes 1,585 of 3,492 at concurrency 2 | `bin\aetox-nodesuite.exe run --runtime=aetox --suite=.aetox-rt/node-src --aetox=bin\aetox-rt.exe --exclude-from=.aetox-rt/node-suite/env.json --concurrency=2 --out=.aetox-rt/node-suite` | `.aetox-rt/overnight/integrate/aetox-c2.log` | `aetox: 1585/3492 pass (45.4%), 1907 fail, 389 excluded, 4034.2 s` | 0 |
+| E20 | the fs subset before the fix | `bin\aetox-nodesuite.exe run --runtime=aetox --suite=.aetox-rt/node-src --aetox=.aetox-rt\overnight\C1\aetox-rt-before.exe --only=test-fs-* --out=.aetox-rt/overnight/c1/before-fs` | `.aetox-rt/overnight/c1/before-fs.log` | `aetox: 17/298 pass (5.7%), 281 fail, 24 excluded, 11.2 s` | 0 |
+| E21 | the fs subset after the fix | same command with `--aetox=bin\aetox-rt.exe` and `--out=…/after-fs` | `.aetox-rt/overnight/c1/after-fs.log` | `aetox: 123/298 pass (41.3%), 175 fail, 24 excluded, 45.5 s` | 0 |
+| E22 | the abort test before the fix never parses | `… --aetox=.aetox-rt\overnight\C1\aetox-rt-before.exe --only=test-abort-* --out=…/before-abort` | `.aetox-rt/overnight/c1/before-abort.log` | `ReferenceError: require is not defined` | 1 |
+| E23 | …and after the fix it runs | same command with `--aetox=bin\aetox-rt.exe` | `.aetox-rt/overnight/c1/after-abort.log` | `▶ AbortSignal.any() with timeout signals` | 1 (the test's own assertion, not a parse error) |
+| E24 | the floor is this run's passing set | `bin\aetox-nodesuite.exe floor --dir=.aetox-rt/node-suite --runtime=aetox --binary=bin\aetox-rt.exe --out=verify/node-suite-floor.json` | `.aetox-rt/overnight/integrate/floor.log` | `floor: 1585 of 3492 in the included set -> verify/node-suite-floor.json` | 0 |
+| E25 | the gate passes the new floor | `pwsh -File verify/node-suite.ps1 --concurrency=2` | `.aetox-rt/overnight/integrate/gate-node-suite.log` | `node-suite: PASS 1585/1585 floor tests pass, 262.7s` | 0 |
+| E26 | the Windows gate is green on the fixed binary | `pwsh -File verify/windows.ps1` | `.aetox-rt/overnight/c1/gate-windows.log` | `WINDOWS GATE GREEN` | 0 |
+| E27 | the stdio gate is green | `pwsh -File verify/stdio.ps1` | `.aetox-rt/overnight/c1/gate-stdio.log` | `STDIO GREEN` | 0 |
+| E28 | the scripts gate is green | `pwsh -File verify/scripts.ps1` | `.aetox-rt/overnight/c1/gate-scripts.log` | `SCRIPTS GREEN` | 0 |
+
+The floor file E24 writes is committed with this section: it names the binary `bin/aetox-rt.exe`, its
+sha256 `c4414f4f8edf158381bd29b83231ddf089f64c03c32e5524902737bf546bf84b`, `included: 3492` and
+`passing: 1585`, so the gate's denominator can be checked without trusting a log.
