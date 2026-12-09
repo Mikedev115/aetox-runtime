@@ -56,6 +56,8 @@ func run(args []string) int {
 		return cmdCheck(args[1:])
 	case "fetch":
 		return cmdFetch(args[1:])
+	case "mcp":
+		return cmdMCP(args[1:])
 	case "install":
 		return cmdInstall(args[1:])
 	case "run-script":
@@ -153,6 +155,10 @@ func usage(w io.Writer) {
                 the project's own TypeScript compiler, run as a job
   aetox-rt dev [--addr=127.0.0.1:0] [--out=<dir>/.aetox-rt/dev] <dir>
                 serve the project, rebuild on change, reload the page
+  aetox-rt mcp [--cwd=DIR] [--audit=FILE] [--allow-fs=PATH]...
+                [--allow-net=HOST[:PORT]]... [--allow-env=NAME]...
+                serve run_js to an MCP client over stdio (JSON-RPC 2.0, one
+                JSON object per line); the result is docs/A1-TOOL-CONTRACT.md
   aetox-rt fetch [--lock=aetox.lock.json] [--refresh]
   aetox-rt install [--frozen] [--lock=FILE] [--store=DIR] [--refresh] [--verbose]
                 [--ignore-scripts] [--script-timeout=300s]
