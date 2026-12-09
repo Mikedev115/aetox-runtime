@@ -533,13 +533,14 @@ otherwise, and each has its exit code beside it as `<log>.exit`.
 | E45 | K10 the sole real difference is source edited mid-run | byte diff of `dist-node/assets/Settings-BdM2hflc.js` against `dist-aetox/assets/Settings-DJAywO3-.js`, normalised for chunk names | same log + interactive | `NODE:  …modelId)?.kind!=="file"` / `AETOX: …modelId)?.kind??""));` — and `src/lib/rag/RagSettings.svelte` mtime `02:06:40`, between the node build (02:05:35) and the aetox build | n/a — a file and a timestamp |
 | E46 | K7's first attempt could not start npm at all | `pwsh -File verify/bench/install.ps1 -Runs 1` | `.aetox-rt/overnight/quiet/K7-install.attempt0-broken-launcher.log` | `An error occurred trying to start process 'C:\Program Files\nodejs\npm.ps1' … The specified executable is not a valid application for this OS platform.` | 1 |
 | E47 | K5 refused while a foreign `go` was alive (3 times) | `python -I verify/bench/startup.py 30` | `.aetox-rt/overnight/quiet/K5-startup.log`, `K5-startup.final.log` | `FAIL: cargo/rustc/go/link is running; this run is not a number (re-run with --allow-noisy for a direction-only number)` | 1 (each) |
-| E48 | the binary measured is the binary lane T measured K1 on | `sha256sum bin/aetox-rt.exe` (printed by both) | `K5-startup.retry1.log` and `.aetox-rt/overnight/integrate/aetox-c2.log` | `aetox-rt sha256 c4414f4f8edf158381bd29b83231ddf089f64c03c32e5524902737bf546bf84b` (identical in both) | n/a |
+| E48 | the binary measured is the binary lane T measured K1 on | `python -I verify/bench/startup.py 30` and `bin\aetox-nodesuite.exe run --runtime=aetox …` — both print the sha | `K5-startup.retry1.log` and `.aetox-rt/overnight/integrate/aetox-c2.log` | `aetox-rt sha256 c4414f4f8edf158381bd29b83231ddf089f64c03c32e5524902737bf546bf84b` (identical in both) | n/a |
 | E49 | a runaway orphan `bun` tree was killed; the box went quiet | `Get-Process bun` / `Get-CimInstance Win32_Process` filtered to `node-src`, then `Stop-Process -Id … -Force` | interactive (counts in this report's §Scoreboard preamble) | `bun now: 140` → `bun +20s: 223`, then `TOTAL KILLED 168`, `targets clear after round 1`, `bun left: 0` | 0 |
 | E50 | K11 Windows is green and was not re-run | `pwsh -File verify/windows.ps1` (run at 23:05 on the binary still in `bin\`) | `.aetox-rt/overnight/C1/gate-windows.log` | `WINDOWS GATE GREEN` / `EXIT=0`, with `SKIP F26 …` and `SKIP F27 …` | 0 (`EXIT=0` in the log) |
 | E51 | nothing under `rust/` changed after that gate | `git log --oneline 70b707f..HEAD -- rust/` | interactive (no output) | (empty) | 0 |
 | E52 | K11 WSL is 22/23 with F18 the only red — **not re-run tonight** | `AETOX_BROWSER=… AETOX_HARNESS=… bash verify/check.sh` | no log tonight; `docs/reports/2026-12-09-gap-gates.md:29` | `lines: 22 passed, 1 failed (failed: F18 )` | n/a — carried, as §Baseline already says |
 
-Two rows carry no exit code and say so: E28's log has no exit line (the harness
-printed `WALL=4038s` instead), and E45/E48/E51 are diffs and file reads rather
-than command runs. Nothing was re-run to make this table tidier; a refused run
+Five rows carry no exit code and say why: E28's log has no exit line (the
+harness printed `WALL=4038s` instead), E45/E48/E51 are diffs and file reads
+rather than command runs, and E52 is a number carried from the 2026-12-09
+report. Nothing was re-run to make this table tidier; a refused run
 stays a refused run.
