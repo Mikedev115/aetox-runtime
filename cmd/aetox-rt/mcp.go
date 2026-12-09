@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/aetox/aetox-runtime/internal/mcpserver"
+	"github.com/aetox/aetox-runtime/internal/mcpsupervisor"
 	"github.com/aetox/aetox-runtime/internal/rtd"
 )
 
@@ -23,6 +24,7 @@ func cmdMCP(args []string) int {
 	fs.Var(&allowFS, "allow-fs", "grant fs access to PATH for the session (repeatable)")
 	fs.Var(&allowNet, "allow-net", "grant net access to HOST[:PORT] for the session (repeatable)")
 	fs.Var(&allowEnv, "allow-env", "grant reading env NAME for the session (repeatable)")
+	config := fs.String("config", "", "supervisor config; default ./aetox-mcp.json when the file exists")
 	if err := fs.Parse(args); err != nil {
 		failf("mcp: %v", err)
 		return 2
@@ -49,6 +51,12 @@ func cmdMCP(args []string) int {
 		}
 		wd = abs
 	}
+	cfgPath := *config
+	if cfgPath == "" {
+		if st, err := os.Stat("aetox-mcp.json"); err == nil && !st.IsDir() {
+			cfgPath = "aetox-mcp.json"
+		}
+	}
 	auditAbs := *auditPath
 	if auditAbs != "" {
 		if abs, err := filepath.Abs(auditAbs); err == nil {
@@ -56,6 +64,9 @@ func cmdMCP(args []string) int {
 		}
 	}
 
+	if cfgPath != "" {
+		return runMCPSupervisor(cfgPath, auditAbs)
+	}
 	rtdPath, err := rtd.Discover()
 	if err != nil {
 		failf("mcp: %v", err)
@@ -78,3 +89,20 @@ func cmdMCP(args []string) int {
 	return 0
 }
 
+// runMCPSupervisor serves the servers aetox-mcp.json lists under one budget:
+// each in its own process group, each sampled for RSS, each restarted within
+// its policy, all behind one namespaced tools/list.
+func runMCPSupervisor(cfgPath, auditAbs string) int {
+	cfg, err := mcpsupervisor.Load(cfgPath)
+	if err != nil {
+		failf("mcp: %v", err)
+		return 2
+	}
+	fmt.Fprintf(os.Stderr, "aetox-rt: mcp supervisor: %d server(s) from %s\n", len(cfg.Servers), cfgPath)
+	sup := mcpsupervisor.New(cfg, auditAbs, os.Stderr)
+	if err := sup.Run(os.Stdin, os.Stdout); err != nil {
+		failf("mcp: %v", err)
+		return 2
+	}
+	return 0
+}

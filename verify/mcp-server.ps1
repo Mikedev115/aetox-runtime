@@ -100,6 +100,104 @@ process.exit(fail ? 1 : 0);
   Case 'A.exit' ($rcA -eq 0) "exit=$rcA"
 }
 
+# ---- B: the supervisor, three servers, one hog ---------------------------
+Section 'B supervisor (3 servers, one hog)'
+$supWork = Join-Path $work 'sup'
+New-Item -ItemType Directory -Force $supWork | Out-Null
+$fixture = (Join-Path $root 'internal/mcpsupervisor/testdata/server.mjs') -replace '\\', '/'
+$nodeJs = $node -replace '\\', '/'
+$cfg = Join-Path $supWork 'aetox-mcp.json'
+$cfgJson = @"
+{"servers":{
+  "a":{"command":"$nodeJs","args":["$fixture","alpha","echo"],"limits":{"rss_mb":80,"timeout_ms":15000},"restart":{"max":2,"backoff_ms":100}},
+  "b":{"command":"$nodeJs","args":["$fixture","beta","echo"],"limits":{"rss_mb":80,"timeout_ms":15000},"restart":{"max":2,"backoff_ms":100}},
+  "hog":{"command":"$nodeJs","args":["$fixture","hog","hog"],"limits":{"rss_mb":80,"timeout_ms":15000},"restart":{"max":2,"backoff_ms":100}}
+}}
+"@
+Set-Content $cfg $cfgJson -Encoding utf8
+
+$clientB = Join-Path $work 'aetox-supervisor-client.mjs'
+Set-Content $clientB @'
+import { spawn } from 'node:child_process';
+
+const bin = process.env.AETOX_RT;
+const cfg = process.env.AETOX_MCP_CONFIG;
+let fail = 0;
+const Case = (n, ok, detail) => { console.log((ok ? 'PASS ' : 'FAIL ') + n + ' ' + detail); if (!ok) fail++; };
+
+const child = spawn(bin, ['mcp', '--config', cfg], { stdio: ['pipe', 'pipe', 'pipe'] });
+let stderr = '';
+child.stderr.on('data', (d) => { stderr += d.toString(); });
+let buf = '';
+const pending = new Map();
+let id = 0;
+child.stdout.on('data', (d) => {
+  buf += d.toString();
+  for (let i; (i = buf.indexOf('\n')) >= 0; ) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    let m;
+    try { m = JSON.parse(line); } catch { continue; }
+    if (m.id != null && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); p(m); }
+  }
+});
+const rpc = (method, params, ms = 20000) => new Promise((resolve, reject) => {
+  const my = ++id;
+  const t = setTimeout(() => { pending.delete(my); reject(new Error('timeout ' + method)); }, ms);
+  pending.set(my, (m) => { clearTimeout(t); resolve(m); });
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: my, method, params }) + '\n');
+});
+const text = (r) => (((r.result || {}).content) || []).map((c) => c.text || '').join('');
+
+try {
+  await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'sup-check', version: '1.0.0' } });
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+  const list = await rpc('tools/list', {});
+  const names = (((list.result || {}).tools) || []).map((t) => t.name).sort();
+  const want = ['a__echo', 'b__echo', 'hog__hog'];
+  Case('sup.tools', want.every((n) => names.includes(n)), names.join(','));
+  const a = await rpc('tools/call', { name: 'a__echo', arguments: { text: 'alpha-ok' } });
+  Case('sup.a', text(a) === 'alpha-ok', text(a));
+  const t0 = Date.now();
+  const hog = await rpc('tools/call', { name: 'hog__hog', arguments: {} }, 20000);
+  const hogMS = Date.now() - t0;
+  let code = '';
+  try { code = JSON.parse(text(hog)).code; } catch {}
+  Case('sup.kill', (hog.result || {}).isError === true && code === 'mcp.server.rss', code + ' in ' + hogMS + ' ms');
+  const b = await rpc('tools/call', { name: 'b__echo', arguments: { text: 'beta-ok' } });
+  Case('sup.b', text(b) === 'beta-ok', text(b));
+  let back = false;
+  for (let i = 0; i < 100 && !back; i++) {
+    const r = await rpc('tools/call', { name: 'hog__echo', arguments: { text: 'hog-back' } });
+    back = r.result && !r.result.isError && text(r) === 'hog-back';
+    if (!back) await new Promise((res) => setTimeout(res, 50));
+  }
+  Case('sup.restart', back, back ? 'hog answered after its restart' : 'hog did not come back');
+} catch (e) {
+  Case('sup.client', false, String(e && e.stack ? e.stack.split('\n')[0] : e));
+}
+
+child.stdin.end();
+await new Promise((resolve) => child.on('exit', resolve));
+const sum = (stderr.split('\n').find((l) => l.includes('supervisor: servers=')) || '').trim();
+console.log('SUMMARY ' + sum);
+const num = (k) => { const m = sum.match(new RegExp(k + '=(\\d+)')); return m ? Number(m[1]) : -1; };
+Case('sup.total', num('total_peak_mb') >= 0 && num('total_peak_mb') <= 300, 'total_peak_mb=' + num('total_peak_mb') + ' ' + sum);
+Case('sup.kills', num('kills') >= 1 && num('restarts') >= 1 && num('failed') === 0, 'kills=' + num('kills') + ' restarts=' + num('restarts') + ' failed=' + num('failed'));
+process.exit(fail ? 1 : 0);
+'@ -Encoding utf8
+
+$env:AETOX_RT = $bin
+$env:AETOX_MCP_CONFIG = $cfg
+$outB = & $node $clientB 2>&1 | Out-String
+$rcB = $LASTEXITCODE
+Remove-Item Env:AETOX_RT -ErrorAction SilentlyContinue
+Remove-Item Env:AETOX_MCP_CONFIG -ErrorAction SilentlyContinue
+$outB
+Case 'B.exit' ($rcB -eq 0) "exit=$rcB"
+
+
 '---'
 if ($fail -eq 0) { "MCP GREEN" } else { "MCP RED: $fail case(s) failed" }
 $code = 0
