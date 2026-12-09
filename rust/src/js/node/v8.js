@@ -9,6 +9,36 @@
       throw new Error('AetoxUnsupported: the v8 heap snapshot and heap profiler APIs are not implemented');
     }
 
+    // ---- heap snapshots --------------------------------------------------
+    // `writeHeapSnapshot` is V8's own `HeapProfiler::TakeHeapSnapshot` behind
+    // `N.v8WriteHeapSnapshot` (Rust, `inspector.rs`): the document on disk is
+    // V8's untouched JSON, which is what lets Chrome DevTools open it. Node's
+    // default name is `Heap-${yyyymmdd}-${hhmmss}-${pid}-${thread_id}.heapsnapshot`
+    // with thread_id 0 on the main thread, and the call returns the path.
+    function twoDigit(n) {
+      return n < 10 ? '0' + n : String(n);
+    }
+    function defaultSnapshotName() {
+      var d = new Date();
+      return 'Heap-' + d.getFullYear() + twoDigit(d.getMonth() + 1) + twoDigit(d.getDate()) +
+        '-' + twoDigit(d.getHours()) + twoDigit(d.getMinutes()) + twoDigit(d.getSeconds()) +
+        '-' + process.pid + '-0.heapsnapshot';
+    }
+    function writeHeapSnapshot(filename, options) {
+      // Node accepts `options` alone in the first position; so does this.
+      if (filename !== null && typeof filename === 'object') {
+        options = filename;
+        filename = undefined;
+      }
+      var p = (filename === undefined || filename === null) ? defaultSnapshotName() : String(filename);
+      return N.v8WriteHeapSnapshot(p, !!(options && options.exposeInternals));
+    }
+    function getHeapSnapshot(options) {
+      var bytes = new Uint8Array(N.v8HeapSnapshotBytes());
+      var Readable = globalThis.__aetoxBuiltins.stream.Readable;
+      return Readable.from([bytes]);
+    }
+
     // ---- structured clone ------------------------------------------------
     // `v8.serialize` is V8's own `ValueSerializer` reached through the bridge
     // (`N.v8Serialize`), so the bytes are the bytes node produces for the same
@@ -134,8 +164,8 @@
       // left to differ — this runtime has the one delegate.
       DefaultSerializer: Serializer,
       DefaultDeserializer: Deserializer,
-      writeHeapSnapshot: no,
-      getHeapSnapshot: no,
+      writeHeapSnapshot: writeHeapSnapshot,
+      getHeapSnapshot: getHeapSnapshot,
       takeCoverage: no,
       stopCoverage: no,
       queryObjects: no,

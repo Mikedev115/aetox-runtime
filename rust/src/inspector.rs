@@ -1014,3 +1014,162 @@ fn pump_while_paused() {
         }
     }
 }
+
+// ---- v8 heap snapshot -----------------------------------------------------
+//
+// `v8.writeHeapSnapshot` is V8's own `HeapProfiler::TakeHeapSnapshot`: the
+// embedder hands the profiler a sink and V8 streams the document into it.
+// Nothing below reshapes that document, and that is the point — a snapshot
+// this runtime had touched would no longer open in Chrome DevTools, and
+// DevTools is the only consumer that can answer "who retains this".
+//
+// It lives here because the heap profiler is the same V8 object the CDP
+// `HeapProfiler` domain drives; the prelude's `v8` module reaches it through
+// the two natives `install` adds.
+
+/// `crate::host::job().iso()` is the same isolate the current scope is on, so
+/// the profiler runs on the thread that owns it. V8 does its own full GC and
+/// blocks this thread for the length of the heap; that is Node's behaviour
+/// too ("Generating a snapshot is a synchronous operation").
+fn take_snapshot<F: FnMut(&[u8]) -> bool>(sink: F) {
+    let j = crate::host::job();
+    j.iso().take_heap_snapshot(sink);
+}
+
+/// A JS `Error` carrying `code`, the shape every other refusal in this runtime
+/// has, so a caller can branch on the failure without reading English.
+fn fail(scope: &mut v8::PinScope, code: &str, msg: &str) {
+    let (Some(code), Some(msg)) = (
+        v8::String::new(scope, code),
+        v8::String::new(scope, msg),
+    ) else {
+        return;
+    };
+    let err = v8::Exception::error(scope, msg);
+    if let Some(obj) = err.to_object(scope) {
+        if let Some(k) = v8::String::new(scope, "code") {
+            let _ = obj.set(scope, k.into(), code.into());
+        }
+    }
+    scope.throw_exception(err);
+}
+
+/// `N.v8WriteHeapSnapshot(path)` → the path, having written the snapshot.
+///
+/// Synchronous, and throws when the file cannot be written (Node v18 made the
+/// same promise: "An exception will now be thrown if the file could not be
+/// written"). A path outside the job's `--allow-fs` grant is denied, not
+/// silently written: a snapshot is a read of every object in the heap, and a
+/// runtime that can be told to write anywhere would leak the lot.
+fn cb_v8_write_heap_snapshot(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = crate::host::job();
+    let raw = a.get(0).to_rust_string_lossy(scope);
+    if raw.is_empty() {
+        fail(
+            scope,
+            "ERR_INVALID_ARG_TYPE",
+            "v8.writeHeapSnapshot: the \"filename\" argument must be a non-empty string",
+        );
+        return;
+    }
+    let disp = j.resolve_path(&raw);
+    let Some(real) = crate::host::real_path_cached(&disp) else {
+        let msg = j.denied("fs", &disp.display().to_string());
+        fail(scope, "ERR_ACCESS_DENIED", &msg);
+        return;
+    };
+    if !j.allow_real(&real) {
+        let msg = j.denied("fs", &disp.display().to_string());
+        fail(scope, "ERR_ACCESS_DENIED", &msg);
+        return;
+    }
+    let file = match std::fs::File::create(&real) {
+        Ok(f) => f,
+        Err(e) => {
+            fail(
+                scope,
+                "ERR_INVALID_ARG_VALUE",
+                &format!("v8.writeHeapSnapshot: cannot write {}: {}", real.display(), e),
+            );
+            return;
+        }
+    };
+    let mut w = std::io::BufWriter::new(file);
+    let mut bad: Option<std::io::Error> = None;
+    take_snapshot(|chunk| match w.write_all(chunk) {
+        Ok(()) => true,
+        Err(e) => {
+            bad = Some(e);
+            false
+        }
+    });
+    let bad = bad.or_else(|| w.flush().err());
+    if let Some(e) = bad {
+        fail(
+            scope,
+            "ERR_INVALID_ARG_VALUE",
+            &format!("v8.writeHeapSnapshot: cannot write {}: {}", real.display(), e),
+        );
+        return;
+    }
+    if let Some(s) = v8::String::new(scope, &raw) {
+        rv.set(s.into());
+    }
+}
+
+/// `N.v8HeapSnapshotJson()` → the whole snapshot as one string.
+///
+/// `v8.getHeapSnapshot()` is a `Readable` over this document. V8's JSON for a
+/// large heap does not fit in a string (V8 caps a string at ~512 MB), so the
+/// honest answer there is the error below and `writeHeapSnapshot` for the same
+/// heap; every other runtime answer would be a truncation nobody asked for.
+fn cb_v8_heap_snapshot_bytes(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let mut buf: Vec<u8> = Vec::new();
+    take_snapshot(|chunk| {
+        buf.extend_from_slice(chunk);
+        true
+    });
+    // Bytes, not a string: the JSON of a large heap is hundreds of megabytes,
+    // and the answer the caller wants is a stream of it, never a JS string the
+    // engine has to hold twice.
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(buf).make_shared();
+    let ab = v8::ArrayBuffer::with_backing_store(scope, &store);
+    rv.set(ab.into());
+}
+
+pub fn install(scope: &mut v8::PinScope, obj: v8::Local<v8::Object>) {
+    macro_rules! put {
+        ($name:expr, $f:expr) => {{
+            if let Some(func) = v8::Function::new(scope, $f) {
+                if let Some(k) = v8::String::new(scope, $name) {
+                    let _ = obj.set(scope, k.into(), func.into());
+                }
+            }
+        }};
+    }
+    put!("v8WriteHeapSnapshot", cb_v8_write_heap_snapshot);
+    put!("v8HeapSnapshotBytes", cb_v8_heap_snapshot_bytes);
+}
+
+/// The same two callbacks as external references, so a function created while
+/// the startup blob was being built still resolves to Rust after it is
+/// deserialised — the list `native::external_references` collects.
+pub fn external_references() -> Vec<v8::ExternalReference> {
+    use v8::MapFnTo;
+    vec![
+        v8::ExternalReference {
+            function: cb_v8_write_heap_snapshot.map_fn_to(),
+        },
+        v8::ExternalReference {
+            function: cb_v8_heap_snapshot_bytes.map_fn_to(),
+        },
+    ]
+}

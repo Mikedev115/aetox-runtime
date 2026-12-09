@@ -1,5 +1,6 @@
 //! aetox-rtd — the V8 host. Speaks protocol v0 on stdio.
 
+mod codecache;
 mod coverage;
 mod host;
 mod http2;

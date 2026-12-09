@@ -6542,6 +6542,9 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     // RFC 6455: the client owns its socket on a thread, the server is driven
     // by the JS side that already owns one (`websocket.rs`).
     crate::websocket::install(scope, obj);
+    // `v8.writeHeapSnapshot` / `v8.getHeapSnapshot`: V8's heap profiler, sunk
+    // into a file or a string (`inspector.rs`).
+    crate::inspector::install(scope, obj);
     put!(scope, obj, "rss", cb_rss);
     put!(scope, obj, "osInfo", cb_os_info);
     put!(scope, obj, "netConnect", cb_net_connect);
@@ -6688,6 +6691,7 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
     refs.push(v8::ExternalReference { function: cb_fetch_cancel.map_fn_to() });
     refs.push(v8::ExternalReference { function: cb_fetch_take.map_fn_to() });
     refs.extend(crate::websocket::external_references());
+    refs.extend(crate::inspector::external_references());
     refs.push(v8::ExternalReference { function: cb_rss.map_fn_to() });
     refs.extend(vec![
         v8::ExternalReference { function: cb_os_info.map_fn_to() },
