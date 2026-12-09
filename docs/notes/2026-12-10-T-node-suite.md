@@ -136,21 +136,22 @@ the gap between them is almost entirely one mechanism:
 | `// Flags:` | parsed and **mapped**: V8 flags into `--v8-flags=a,b,c`, Node-compat flags into `NODE_OPTIONS`, `--inspect=PORT` into `--inspect=127.0.0.1:PORT`, everything else dropped by `_ => {}` (`parse_flags`) | each word passed through unchanged |
 | result | the figure Deno publishes | 18 of 3,493 (0.5%) |
 
-Measured, from `.aetox-rt/node-suite/deno.jsonl` (the baseline run in
-`.aetox-rt/overnight/T/baseline.log`), the deno failures cluster as:
+Measured, from `.aetox-rt/node-suite/deno.jsonl` (the four-runtime run in
+`.aetox-rt/overnight/T/baseline-node-suite.log`, counted into `.aetox-rt/overnight/T/e7-clusters.log`),
+the deno failures cluster as:
 
 | tests | first error line |
 |---|---|
-| 2,957 | `error: Uncaught (in promise) ReferenceError: require is not defined` |
+| 2,958 | `error: Uncaught (in promise) ReferenceError: require is not defined` |
 | 130 | `error: Test failed` |
 | 88 | `error: Uncaught SyntaxError: Illegal return statement` |
-| 49 | `error: unexpected argument '--expose-gc' found` |
+| 44 | `error: unexpected argument '--expose-gc' found` |
 | 29 | `error: unexpected argument '--permission' found` |
 | 24 | `error: unexpected argument '--experimental-vm-modules' found` |
 | 23 | `error: Uncaught SyntaxError: The requested module '../common/fixtures.js' does not provide an export named 'default'` |
 | 21 | `error: unexpected argument '--no-warnings' found` |
 
-2,957 of 3,474 failures are one thing: Node's repository has **no root `package.json`**
+2,958 of 3,475 failures are one thing: Node's repository has **no root `package.json`**
 (`git -C .aetox-rt/node-src show HEAD:package.json` → *does not exist*), so Node itself treats these `.js`
 files as CommonJS, while `deno run` treats a bare `.js` as ESM and leaves `require` undefined. The
 `--expose-gc` / `--permission` / `--no-warnings` lines are the flag words Deno's `run` refuses and its own
