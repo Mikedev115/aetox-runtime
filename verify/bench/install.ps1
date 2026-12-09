@@ -114,6 +114,15 @@ if (-not (Test-Path $Rtd)) { Write-Host 'FAIL: build first (verify/build-windows
 if (-not (Test-Path $bun)) { Write-Host "FAIL: bun is missing at $bun"; exit 1 }
 $npm = (Get-Command npm -ErrorAction SilentlyContinue).Source
 if (-not $npm) { Write-Host 'FAIL: npm is not on PATH'; exit 1 }
+# PowerShell resolves npm to npm.ps1 on Windows, and Process.Start cannot launch a
+# .ps1 (it is a shim, not an executable): every cold npm install failed at line 95
+# with "The specified executable is not a valid application for this OS platform".
+# npm.cmd beside it is the same npm CLI with the same arguments — prefer it. This
+# is the launcher, not the measurement: same binary, same flags, same timing.
+if ($npm -like '*.ps1') {
+  $cmd = [System.IO.Path]::ChangeExtension($npm, '.cmd')
+  if (Test-Path $cmd) { $npm = $cmd }
+}
 Write-Host "npm $npm"
 Write-Host "bun $bun"
 Write-Host "aetox-rt $Rtd"
