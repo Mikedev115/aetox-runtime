@@ -23,8 +23,11 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Masterminds/semver/v3"
+
+	"github.com/aetox/aetox-runtime/internal/pkg/report"
 )
 
 // pkgVersionRE is the shape of a version as a lockfile may carry it.
@@ -243,7 +246,24 @@ func (r *Resolver) Pick(parent, name, spec string) (*Version, Dist, error) {
 		p = &pick{rec: rec, dist: dist}
 		r.picks[name+"\x00"+spec] = p
 	}
+	r.prefetchDeps(p.rec)
 	return p.rec, p.dist, nil
+}
+
+// prefetchDeps starts the registry reads the walk is about to need: the picked
+// version's own dependencies, which drain() visits next. Only "dependencies" is
+// warmed — optional dependencies are the platform-specific binaries npm also
+// skips (esbuild's dozen @esbuild/* builds under vite, fsevents on Windows), and
+// asking for those would cost more than it saves.
+func (r *Resolver) prefetchDeps(rec *Version) {
+	if r == nil || r.Client == nil || rec == nil || len(rec.Dependencies) == 0 {
+		return
+	}
+	names := make([]string, 0, len(rec.Dependencies))
+	for name := range rec.Dependencies {
+		names = append(names, name)
+	}
+	r.Client.Prefetch(names)
 }
 
 func (r *Resolver) pickOne(name, spec string) (*Version, Dist, error) {
@@ -398,6 +418,16 @@ func NewTree(m *Manifest, res *Resolver) *Tree {
 // workspaces first: they are links node_modules always holds, and a link at the
 // root claims its name before any download can.
 func (t *Tree) Build() error {
+	start := time.Now()
+	defer func() {
+		// Drain the prefetch pool before the clock stops: the documents it asked
+		// for are reads this resolution caused, and leaving them running would
+		// both under-report the time and let work outlive the tree.
+		if t.res != nil && t.res.Client != nil {
+			t.res.Client.Wait()
+		}
+		report.AddResolve(time.Since(start))
+	}()
 	if err := t.loadWorkspaces(); err != nil {
 		return err
 	}
