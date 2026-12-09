@@ -84,7 +84,9 @@ try {
 
         $outFile = Join-Path $work 'stdout.txt'
         $errFile = Join-Path $work 'stderr.txt'
-        $argv = @($meta.flag -split '\s+') + $source
+        # --json: the case table reads the event lines, which is the mode that
+        # still prints them (D1 makes the program's own bytes the default).
+        $argv = @('--json') + @($meta.flag -split '\s+') + $source
         & $Cli @argv > $outFile 2> $errFile
         $exit = $LASTEXITCODE
 

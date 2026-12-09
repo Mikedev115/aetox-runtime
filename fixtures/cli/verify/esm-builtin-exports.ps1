@@ -39,7 +39,7 @@ New-Item -ItemType Directory -Path $work | Out-Null
 try {
     Push-Location $root
     try {
-        $raw = & $HostExe run $fixture 2>$null
+        $raw = & $HostExe run --json $fixture 2>$null
         $code = $LASTEXITCODE
     }
     finally { Pop-Location }

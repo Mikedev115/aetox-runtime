@@ -39,7 +39,7 @@ $nodeOut = & node $fixture 2>&1
 $nodeMap = Read-Surface $nodeOut
 
 Write-Host "== rtd"
-$rtdOut = & $Rtd run --allow-fs=D:\Aetox --allow-env=* $fixture 2>&1
+$rtdOut = & $Rtd run --json --allow-fs=D:\Aetox --allow-env=* $fixture 2>&1
 $rtdMap = Read-Surface $rtdOut
 
 $rows = @()

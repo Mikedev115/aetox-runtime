@@ -127,10 +127,10 @@ f1() {
 f1
 
 # ------------------------------------------------------------------ F2
-timeout 300 "$AETOX" run fixtures/ts/hello.ts >"$TMP/f2-hello.out" 2>&1
+timeout 300 "$AETOX" run --json fixtures/ts/hello.ts >"$TMP/f2-hello.out" 2>&1
 rc=$?
 d1=$(python3 verify/probe.py f2-run "$TMP/f2-hello.out" "$rc"); v1=$?
-timeout 300 "$AETOX" run fixtures/ts/throws.ts >"$TMP/f2-throws.out" 2>&1
+timeout 300 "$AETOX" run --json fixtures/ts/throws.ts >"$TMP/f2-throws.out" 2>&1
 rc=$?
 d2=$(python3 verify/probe.py f2-throws "$TMP/f2-throws.out" "$rc"); v2=$?
 if [ "$v1" -eq 0 ] && [ "$v2" -eq 0 ]; then
@@ -175,7 +175,7 @@ parity_one() { # $1 = fixture file; 0 = stdout byte-identical to Node
     */api/process.ts) extra="--allow-env=PATH" ;;
   esac
   # shellcheck disable=SC2086
-  timeout 120 "$AETOX" run $extra "$f" >"$raw" 2>"$err"
+  timeout 120 "$AETOX" run --json $extra "$f" >"$raw" 2>"$err"
   prc=$?
   if [ "$prc" -ne 0 ]; then
     printf 'aetox-rt run exit %s for %s: %s\n' "$prc" "$f" "$(tail -3 "$err" | tr '\n' ' ')" >>"$TMP/parity-errors.txt"
@@ -261,7 +261,7 @@ fi
 for f in fixtures/det/*.ts; do
   b=$(basename "$f")
   for i in 1 2 3; do
-    timeout 300 "$AETOX" run --deterministic "$f" >"$TMP/f8-run-$b-$i.out" 2>&1
+    timeout 300 "$AETOX" run --json --deterministic "$f" >"$TMP/f8-run-$b-$i.out" 2>&1
     det_norm "$TMP/f8-run-$b-$i.out" "$TMP/f8-run-$b-$i.norm"
   done
   if ! { cmp -s "$TMP/f8-run-$b-1.norm" "$TMP/f8-run-$b-2.norm" &&
@@ -316,7 +316,7 @@ fetch_rc=$?
 timeout 300 "$AETOX" test fixtures/pkg/ >"$TMP/f11.out" 2>&1
 rc=$?
 d=$(python3 verify/probe.py f11 "$TMP/f11.out" "$rc" 1); v=$?
-timeout 300 "$AETOX" run fixtures/pkg/pkg.ts >"$TMP/f11-run.out" 2>"$TMP/f11-run.err"
+timeout 300 "$AETOX" run --json fixtures/pkg/pkg.ts >"$TMP/f11-run.out" 2>"$TMP/f11-run.err"
 run_rc=$?
 python3 verify/probe.py stdout "$TMP/f11-run.out" "$TMP/f11-run.stdout" >/dev/null 2>&1
 out_ok=0
@@ -350,7 +350,7 @@ else
   # 120 s for the job itself: the compiler reads 20 fixtures and a 6.5 MB package
   # tree over drvfs, and on a cold cache that crossed the 30 s default twice on
   # 6 Dec (the assertion is untouched; only the wall limit moves).
-  timeout 300 "$AETOX" run --allow-fs="$ROOT" --timeout=120s fixtures/svelte/compile.mjs >"$TMP/f13.out" 2>"$TMP/f13.err"
+  timeout 300 "$AETOX" run --json --allow-fs="$ROOT" --timeout=120s fixtures/svelte/compile.mjs >"$TMP/f13.out" 2>"$TMP/f13.err"
   rc=$?
   python3 verify/probe.py stdout "$TMP/f13.out" "$TMP/f13.stdout" >/dev/null 2>&1
   d=$(python3 verify/probe.py f13 fixtures/golden/svelte.txt "$TMP/f13.stdout"); v=$?
@@ -381,7 +381,7 @@ f15_one() { # $1=file $2=the API its message must name $3=the code a UI branches
   local out err rc nrc
   out=$TMP/f15-"$1".out
   err=$TMP/f15-"$1".err
-  timeout 120 "$AETOX" run "fixtures/namedapi/$1" >"$out" 2>"$err"
+  timeout 120 "$AETOX" run --json "fixtures/namedapi/$1" >"$out" 2>"$err"
   rc=$?
   timeout 60 "$NODE" "fixtures/namedapi/$1" >"$TMP/f15-$1.node.out" 2>&1
   nrc=$?
@@ -410,7 +410,7 @@ f15_one() { # $1=file $2=the API its message must name $3=the code a UI branches
 f15_works() { # $1=file $2=the line both runtimes must print
   local out rc nrc
   out=$TMP/f15-"$1".out
-  timeout 120 "$AETOX" run "fixtures/namedapi/$1" >"$out" 2>&1
+  timeout 120 "$AETOX" run --json "fixtures/namedapi/$1" >"$out" 2>&1
   rc=$?
   timeout 60 "$NODE" "fixtures/namedapi/$1" >"$TMP/f15-$1.node.out" 2>&1
   nrc=$?
@@ -442,7 +442,7 @@ fi
 # The file count is asserted first, because two empty trees also "match".
 rm -rf "$TMP/writeback"
 mkdir -p "$TMP/writeback/aetox" "$TMP/writeback/node"
-( cd "$TMP/writeback/aetox" && timeout 120 "$AETOX" run --allow-fs="$TMP/writeback/aetox" \
+( cd "$TMP/writeback/aetox" && timeout 120 "$AETOX" run --json --allow-fs="$TMP/writeback/aetox" \
     "$ROOT/fixtures/writeback/write.mjs" ) >"$TMP/f16-aetox.out" 2>"$TMP/f16-aetox.err"
 F16_A=$?
 ( cd "$TMP/writeback/node" && timeout 120 "$NODE" \
@@ -468,9 +468,9 @@ fi
 # a bug report can be reproduced. Three shapes are checked — a passing run, a
 # refused call, and a test run whose per-file lines and summary the CLI builds.
 f17_bad=""
-timeout 120 "$AETOX" run fixtures/ts/hello.ts >"$TMP/f17-result.out" 2>&1
+timeout 120 "$AETOX" run --json fixtures/ts/hello.ts >"$TMP/f17-result.out" 2>&1
 grep -qE '"runtime":"aetox-rt [0-9]+\.[0-9]+' "$TMP/f17-result.out" || f17_bad="$f17_bad result"
-timeout 120 "$AETOX" run fixtures/perm/fs.ts >"$TMP/f17-error.out" 2>&1
+timeout 120 "$AETOX" run --json fixtures/perm/fs.ts >"$TMP/f17-error.out" 2>&1
 grep -qE '"runtime":"aetox-rt [0-9]+\.[0-9]+' "$TMP/f17-error.out" || f17_bad="$f17_bad error"
 timeout 120 "$AETOX" test fixtures/perm/ >"$TMP/f17-test.out" 2>&1
 grep -qE '"ev":"test".*"runtime":"aetox-rt [0-9]+\.[0-9]+' "$TMP/f17-test.out" || f17_bad="$f17_bad test-line"
@@ -592,7 +592,7 @@ f22_seen=0
 for f22_file in fixtures/nodecompat/surface.mjs fixtures/nodecompat/surface.cjs; do
   f22_base=$(basename "$f22_file")
   timeout 120 "$NODE" "$f22_file" >"$TMP/f22-node-$f22_base.txt" 2>&1 || f22_bad="$f22_bad node:$f22_base"
-  timeout 120 "$AETOX" run --allow-fs="$ROOT" "$f22_file" >"$TMP/f22-rt-$f22_base.jsonl" 2>&1 || f22_bad="$f22_bad aetox:$f22_base"
+  timeout 120 "$AETOX" run --json --allow-fs="$ROOT" "$f22_file" >"$TMP/f22-rt-$f22_base.jsonl" 2>&1 || f22_bad="$f22_bad aetox:$f22_base"
   python3 "$ROOT/verify/extract_text.py" "$TMP/f22-rt-$f22_base.jsonl" >"$TMP/f22-rt-$f22_base.txt"
   if ! cmp -s "$TMP/f22-node-$f22_base.txt" "$TMP/f22-rt-$f22_base.txt"; then
     f22_bad="$f22_bad differs:$f22_base"
@@ -630,7 +630,7 @@ f23_pair() { # $1=fixture $2=tag $3...=runtime grants before the fixture
   shift 2
   timeout 180 "$NODE" "$fixture" >"$TMP/f23-node-$tag.txt" 2>&1 ||
     f23_bad="$f23_bad node:$tag"
-  timeout 180 "$AETOX" run "$@" "$fixture" >"$TMP/f23-rt-$tag.jsonl" 2>&1 ||
+  timeout 180 "$AETOX" run --json "$@" "$fixture" >"$TMP/f23-rt-$tag.jsonl" 2>&1 ||
     f23_bad="$f23_bad aetox:$tag"
   python3 "$ROOT/verify/extract_text.py" "$TMP/f23-rt-$tag.jsonl" >"$TMP/f23-rt-$tag.txt"
   if cmp -s "$TMP/f23-node-$tag.txt" "$TMP/f23-rt-$tag.txt"; then
@@ -654,7 +654,7 @@ done
 f23_h2() { # $1=aetox|node $2=server file $3=client file $4=tag
   local who=$1 srv=$2 cli=$3 tag=$4 pid port=""
   if [ "$who" = aetox ]; then
-    "$AETOX" run --allow-net=127.0.0.1 --allow-fs=. "$srv" >"$TMP/f23-h2srv-$tag.jsonl" 2>&1 &
+    "$AETOX" run --json --allow-net=127.0.0.1 --allow-fs=. "$srv" >"$TMP/f23-h2srv-$tag.jsonl" 2>&1 &
   else
     "$NODE" "$srv" >"$TMP/f23-h2srv-$tag.txt" 2>&1 &
   fi
@@ -677,7 +677,7 @@ f23_h2() { # $1=aetox|node $2=server file $3=client file $4=tag
     timeout 120 "$NODE" "$cli" "$port" >"$TMP/f23-h2cli-$tag.txt" 2>&1 ||
       f23_bad="$f23_bad http2:$tag(client)"
   else
-    timeout 120 "$AETOX" run --allow-net=127.0.0.1 "$cli" "$port" >"$TMP/f23-h2cli-$tag.jsonl" 2>&1 ||
+    timeout 120 "$AETOX" run --json --allow-net=127.0.0.1 "$cli" "$port" >"$TMP/f23-h2cli-$tag.jsonl" 2>&1 ||
       f23_bad="$f23_bad http2:$tag(client)"
     python3 "$ROOT/verify/extract_text.py" "$TMP/f23-h2cli-$tag.jsonl" >"$TMP/f23-h2cli-$tag.txt"
   fi
@@ -703,7 +703,7 @@ f23_h2 node fixtures/http2/node-server.mjs fixtures/http2/aetox-client.mjs node-
 # ALPN: the handshake itself, four offers and the answer to each. A server that
 # answers h2 to a client offering http/1.1 first passes a request test and still
 # negotiates wrong, so the negotiation is asked directly.
-"$AETOX" run --allow-net=127.0.0.1 --allow-fs=. fixtures/http2/server.mjs >"$TMP/f23-alpn-srv.jsonl" 2>&1 &
+"$AETOX" run --json --allow-net=127.0.0.1 --allow-fs=. fixtures/http2/server.mjs >"$TMP/f23-alpn-srv.jsonl" 2>&1 &
 f23_alpn_pid=$!
 f23_port=""
 for _ in $(seq 1 150); do
@@ -733,7 +733,7 @@ wait "$f23_alpn_pid" 2>/dev/null
 
 # The roundtrip fixture is the runtime against itself -- server and client in one
 # file -- so it is a self-check rather than a comparison: twelve named checks.
-timeout 180 "$AETOX" run --allow-net=127.0.0.1 --allow-fs=. fixtures/http2/roundtrip.mjs \
+timeout 180 "$AETOX" run --json --allow-net=127.0.0.1 --allow-fs=. fixtures/http2/roundtrip.mjs \
   >"$TMP/f23-h2rt.jsonl" 2>&1 || f23_bad="$f23_bad http2:roundtrip(exit)"
 python3 "$ROOT/verify/extract_text.py" "$TMP/f23-h2rt.jsonl" >"$TMP/f23-h2rt.txt"
 f23_rt_ok=$(grep -c '^ok ' "$TMP/f23-h2rt.txt")

@@ -96,7 +96,7 @@ function Check([string]$name, [bool]$ok, [string]$expected, [string]$actual) {
 Set-Content -LiteralPath $app -Value 'console.log("console-run")' -NoNewline
 Set-Content -LiteralPath $data -Value 'v0' -NoNewline
 
-$proc = Start-Process -FilePath $Cli -ArgumentList @('run', '--watch', 'app.mjs') `
+$proc = Start-Process -FilePath $Cli -ArgumentList @('run', '--json', '--watch', 'app.mjs') `
     -WorkingDirectory $work -RedirectStandardOutput $outFile -RedirectStandardError $errFile `
     -PassThru -NoNewWindow
 
@@ -158,7 +158,7 @@ if (-not $python) {
 import signal, subprocess, sys, time
 work, cli, out, err = sys.argv[1:5]
 with open(out, "wb") as o, open(err, "wb") as e:
-    p = subprocess.Popen([cli, "run", "--watch", "app.mjs"], cwd=work, stdout=o, stderr=e,
+    p = subprocess.Popen([cli, "run", "--json", "--watch", "app.mjs"], cwd=work, stdout=o, stderr=e,
                          creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
     time.sleep(2.5)
     p.send_signal(signal.CTRL_BREAK_EVENT)

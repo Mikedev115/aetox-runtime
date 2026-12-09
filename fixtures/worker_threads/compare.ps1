@@ -28,7 +28,7 @@ function Invoke-Timed([string]$Exe, [string[]]$ArgList, [string]$Out, [string]$E
 }
 
 $c1 = Invoke-Timed 'node' @($Fixture) $nodeOut $nodeErr
-$c2 = Invoke-Timed (Join-Path $Root 'bin\aetox-rt.exe') @('run', $Fixture) $rtOut $rtErr
+$c2 = Invoke-Timed (Join-Path $Root 'bin\aetox-rt.exe') @('run', '--json', $Fixture) $rtOut $rtErr
 
 $nodeLines = @(Get-Content $nodeOut -ErrorAction SilentlyContinue)
 $all = @(Get-Content $rtOut -ErrorAction SilentlyContinue)
