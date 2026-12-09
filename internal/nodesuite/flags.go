@@ -81,23 +81,16 @@ func NodeSpec(bin string) Spec {
 	return Spec{Name: "node", Bin: bin}
 }
 
-// AetoxSpec is aetox-rt tonight. Lane S has not landed --allow-all, so the
-// grants are spelled out: the test's own checkout, a temp directory, loopback,
-// every environment variable, and every child process (test/common spawns
-// process.execPath for its fixtures). The grant set is recorded in the report.
-func AetoxSpec(bin, suiteRoot, tmpDir string) Spec {
+// AetoxSpec is aetox-rt with every permission granted, the way Deno's own
+// node_compat runner runs its suite ("run", "-A" -- tests/node_compat/mod.rs
+// RUN_ARGS). Brief §5.2 T2 spells the grants out until -A lands; lane S landed
+// it (commit ac2a84f), so the one flag replaces the six, and the reported
+// numbers are measured with the invocation a user would write.
+func AetoxSpec(bin string) Spec {
 	return Spec{
-		Name: "aetox",
-		Bin:  bin,
-		Prefix: []string{
-			"run",
-			"--allow-fs=" + suiteRoot,
-			"--allow-fs=" + tmpDir,
-			"--allow-net=127.0.0.1",
-			"--allow-net=localhost",
-			"--allow-env=*",
-			"--allow-run=*",
-		},
+		Name:     "aetox",
+		Bin:      bin,
+		Prefix:   []string{"run", "-A"},
 		Accepted: aetoxFlags,
 	}
 }
@@ -122,17 +115,15 @@ func DenoSpec(bin string) Spec {
 	}
 }
 
-// aetoxFlags are the Node-compatible flags aetox-rt's run front door defines.
-// Read from rust/src/main.rs's run_cli flag table (flags it accepts there:
-// --allow-env --allow-fs --allow-native --allow-net --allow-run --cjs
-// --coverage --deterministic --esm --import --max-heap --max-rss
-// --print-module --require --resolve --timeout --workers). Anything else is
-// rejected with "flag provided but not defined".
-var aetoxFlags = setOf(
-	"--require", "-r", "--import", "--max-heap", "--max-rss", "--timeout",
-	"--allow-env", "--allow-fs", "--allow-net", "--allow-run", "--allow-native",
-	"--cjs", "--esm", "--coverage", "--deterministic", "--workers",
-)
+// aetoxFlags is what the aetox build the floor names actually accepts of a
+// Node "// Flags:" header. Measured, not read off the source: every one of the
+// suite's distinct flags was handed to that binary, and the census in
+// .aetox-rt/overnight/T/flags-probe.log says 68 of 69 are rejected with
+// "aetox-rt: run: flag provided but not defined: <flag>"; only --inspect runs.
+// This is why the class exists: a test that cannot be started because of a CLI
+// gap is a front-door work item, not a wrong answer about the runtime, and the
+// report has to show how many tests it accounts for.
+var aetoxFlags = setOf("--inspect")
 
 // bunFlags are the Node flags Bun documents as accepted, plus the ones its own
 // vendored suite relies on. Bun is Node-flag-compatible in the large; the

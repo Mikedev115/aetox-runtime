@@ -227,6 +227,12 @@ func cmdDiscover(args []string) error {
 	for _, p := range prep {
 		byClass[orNone(p.Class)]++
 		for _, f := range p.Test.Flags {
+			// Node splits the header on whitespace, so a flag's value is its
+			// own word (--require ./test/fixtures/x.js). Only words that look
+			// like flags belong in the flag census.
+			if !strings.HasPrefix(f, "-") {
+				continue
+			}
 			name := f
 			if i := strings.IndexByte(name, '='); i > 0 {
 				name = name[:i]
@@ -312,16 +318,11 @@ func (c *common) spec(name string) (nodesuite.Spec, error) {
 	if err != nil {
 		return nodesuite.Spec{}, fmt.Errorf("runtime %s: %w", name, err)
 	}
-	suiteAbs, err := filepath.Abs(c.suite)
-	if err != nil {
-		return nodesuite.Spec{}, err
-	}
-	tmp := filepath.Join(os.TempDir())
 	switch name {
 	case "node":
 		return nodesuite.NodeSpec(resolved), nil
 	case "aetox":
-		return nodesuite.AetoxSpec(resolved, suiteAbs, tmp), nil
+		return nodesuite.AetoxSpec(resolved), nil
 	case "bun":
 		return nodesuite.BunSpec(resolved), nil
 	default:
