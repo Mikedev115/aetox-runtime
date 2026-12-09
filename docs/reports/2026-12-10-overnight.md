@@ -223,9 +223,10 @@ session on this machine was working in `D:\Aetox\Aetox` for the whole hour:
 1. its `go test ./internal/engine/` and `go test ./internal/skill` runs made the
    bench scripts refuse four times (`builders alive: go`), including two K5
    attempts after the first valid one (E47);
-2. its `npm`/`vite` work in that app's `desktop/frontend` inflated wall times
-   across the board — every runtime's absolute in K5 and K6 is worse than §Baseline
-   while the ratios move much less (node 94.6 ms → `hello.mjs` here, bun 32.6 ms);
+2. wall times are inflated across the board: node's own K6 median fell from
+   19,662 req/s (§Baseline) to 15,224 — 22 % slower for the *reference* runtime —
+   and K5's absolutes are roughly double for every runtime. That is what a loaded
+   box looks like, not a runtime getting slower; the ratios are the half to read;
 3. it edited `src/lib/rag/RagSettings.svelte` at **02:06:40**, between the node
    half and the aetox half of the K10 identity run, which is the entire content
    of K10's diff (E45).
@@ -233,8 +234,9 @@ session on this machine was working in `D:\Aetox\Aetox` for the whole hour:
 One runaway process tree was found and killed at 01:59: an orphaned chain of
 `bun.exe` running the Node suite's own tests from `.aetox-rt/node-src`, 140 → 223
 processes in 20 s, each spawning the next with no runner above it (E49). It
-predates no step of this report and is the reason K5's first valid run (01:45)
-is 12 s faster per case than anything measured after it.
+appeared between the K7 run and the K10 run, so it moved no row here — had it
+survived into the identity run, that run would have been void for a second
+reason.
 
 ## Scoreboard — the Final column
 
@@ -260,9 +262,11 @@ cell borrows a number from §1.2 or from the audit.
 | K14 | MCP server `run_js` | not measured | **not measured** — `verify/mcp-server.ps1` scores a fixture's `add` tool; `aetox-rt mcp`/`run_js` is not in the tree | pass | pass | — |
 
 **What moved.** One row moved a long way and it is the one that matters: K1 from
-42 to **1,585** passing tests, 45.4 % of the suite, against bun's 76.4 % — still
-inside the same 201 s gate because the floor protects 1,583 of them. K3 and K4
-hold green. **What did not:** K2 is byte-identical to its baseline (lane N's
+42 to **1,585** passing tests, 45.4 % of the suite, against bun's 76.4 %; the
+floor gate protects 1,583 of them and runs in 163 s. (aetox's included set is
+3,492 here against 3,493 in §Baseline, with 389 excluded against 388 — each run's
+percentage uses its own denominator.) K3 and K4 hold green. **What did not:** K2
+is identical to its baseline (lane N's
 work is not in this tree, see §Per lane), K6 is *lower* than its baseline
 (0.89 → 0.77, on a box that was 22 % slower for node itself in the same run), K5
 splits (`.mjs` 1.29 → 1.32, `.ts` 1.50 → 1.28), K8 is 1.07 → 1.27. K7 has its
