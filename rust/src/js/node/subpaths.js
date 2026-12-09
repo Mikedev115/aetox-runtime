@@ -30,10 +30,10 @@
     return out;
   }
 
-  // `node:readline/promises` — the same interface with `question()` returning a
-  // promise and an async line iterator. A job has no terminal to read, so a
-  // question resolves with no line, exactly as the callback interface calls
-  // back with none.
+  // `node:readline/promises` — the same interface as `node:readline` with
+  // `question()` returning a promise. Everything that reads bytes (the line
+  // splitting, 'line', the async iterator, close on end) is the callback
+  // interface's own implementation, inherited here.
   var readlinePromisesBuilt = null;
   function readlinePromisesModule() {
     if (readlinePromisesBuilt !== null) return readlinePromisesBuilt;
@@ -42,27 +42,15 @@
       base.Interface.call(this, opts);
     }
     Object.setPrototypeOf(Interface.prototype, base.Interface.prototype);
-    Interface.prototype.question = function () {
+    // `question()` here is the same question as the callback interface asks,
+    // answered by the same line: only the shape of the answer differs
+    // (`node:readline/promises` returns a promise). `for await` and 'line'
+    // are inherited from `readline.Interface`, which reads the stream.
+    Interface.prototype.question = function (query) {
+      var self = this;
       return new Promise(function (resolve) {
-        queueMicrotask(function () {
-          resolve(undefined);
-        });
+        base.Interface.prototype.question.call(self, query, resolve);
       });
-    };
-    Interface.prototype[Symbol.asyncIterator] = function () {
-      return {
-        next: function () {
-          // Nothing is ever read from a terminal here, so the iterator ends
-          // at once rather than hanging a job that awaits it.
-          return Promise.resolve({value: undefined, done: true});
-        },
-        return: function () {
-          return Promise.resolve({value: undefined, done: true});
-        },
-        [Symbol.asyncIterator]: function () {
-          return this;
-        },
-      };
     };
     readlinePromisesBuilt = {
       Interface: Interface,

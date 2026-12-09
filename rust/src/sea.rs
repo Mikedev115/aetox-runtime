@@ -155,6 +155,9 @@ pub fn run(p: Payload) -> ! {
             timeout_ms: 30_000,
         }),
         deterministic: None,
+        // A compiled program *is* a program: its stdout is its own bytes, the
+        // same as `aetox-rt run` gives the source it was built from.
+        raw: true,
     };
     crate::run_one(spec)
 }

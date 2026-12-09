@@ -188,6 +188,9 @@ fn cb_exit(
 ) {
     let code: i32 = js_str(scope, a.get(0)).parse().unwrap_or(0);
     job().exit_code.set(Some(code));
+    // The status the process ends with, next to the signal that stops it: raw
+    // mode exits with this (`process.exit(7)` is status 7, Node's answer).
+    PROCESS_EXIT.store(code, std::sync::atomic::Ordering::SeqCst);
     throw_code(scope, "internal", "process.exit");
 }
 
@@ -6580,6 +6583,16 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "h2Trailers", cb_h2_trailers);
     put!(scope, obj, "h2SessionClose", cb_h2_session_close);
     crate::worker::install(scope, obj);
+    // ---- stdio (lane S) ---------------------------------------------------
+    // The four calls the program's own streams are made of: whether this job
+    // writes raw, one write of bytes to fd 1/2, the exit status
+    // `process.exitCode` leaves behind, and whether an fd is a terminal.
+    put!(scope, obj, "raw", cb_raw);
+    put!(scope, obj, "writeFd", cb_write_fd);
+    put!(scope, obj, "setExitCode", cb_set_exit_code);
+    put!(scope, obj, "ttyFd", cb_tty_fd);
+    put!(scope, obj, "stdinStart", cb_stdin_start);
+    put!(scope, obj, "stdinRef", cb_stdin_ref);
     let _ = global.set(scope, v8::String::new(scope, "__aetox").unwrap().into(), obj.into());
 }
 
@@ -6728,6 +6741,13 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_h2_session_close.map_fn_to() },
     ]);
     refs.extend(crate::worker::external_references());
+    // stdio, in `install_bridge`'s order after the worker's own table.
+    refs.push(v8::ExternalReference { function: cb_raw.map_fn_to() });
+    refs.push(v8::ExternalReference { function: cb_write_fd.map_fn_to() });
+    refs.push(v8::ExternalReference { function: cb_set_exit_code.map_fn_to() });
+    refs.push(v8::ExternalReference { function: cb_tty_fd.map_fn_to() });
+    refs.push(v8::ExternalReference { function: cb_stdin_start.map_fn_to() });
+    refs.push(v8::ExternalReference { function: cb_stdin_ref.map_fn_to() });
     refs
 }
 
@@ -6777,4 +6797,168 @@ fn cb_make_require(
 #[allow(dead_code)]
 fn _unused(j: &Job) {
     let _ = j.cwd.clone();
+}
+
+// ---- stdio ---------------------------------------------------------------
+//
+// `process.stdout`/`process.stderr` are the program's own fds, not a log of
+// what it printed: Node writes the bytes to fd 1/2 (synchronously on Windows,
+// for a file, a pipe and a TTY alike — process.html "A note on process I/O"),
+// and `process.stdout.write(buf)` of 256 arbitrary bytes has to come back out
+// as those 256 bytes. Raw mode is therefore the default for the in-process
+// paths (`run`, `-e`/`-p`, a compiled program) and `--json` is the mode that
+// reproduces the event stream the gates parse.
+
+/// The status the program asked to exit with: `process.exit(n)`, and
+/// `process.exitCode = n` for a program that ends on its own. `-1` means the
+/// program never said, and the terminal event decides.
+pub static PROCESS_EXIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+fn cb_raw(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    rv.set(v8::Boolean::new(scope, job().raw).into());
+}
+
+/// The bytes a value carries: a view's own bytes, an ArrayBuffer's, or the
+/// UTF-8 bytes of a string. One conversion at the boundary, so nothing on the
+/// way to the fd can decode or re-encode what it was given.
+fn value_bytes(scope: &mut v8::PinScope, v: v8::Local<v8::Value>) -> Vec<u8> {
+    if let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(v) {
+        let len = view.byte_length();
+        let mut buf = vec![0u8; len];
+        view.copy_contents(&mut buf);
+        return buf;
+    }
+    if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(v) {
+        return ab
+            .get_backing_store()
+            .to_vec()
+            .into_iter()
+            .map(|c| c.get())
+            .collect();
+    }
+    js_str(scope, v).into_bytes()
+}
+
+/// `__aetox.writeFd(fd, chunk)` — one write of the program's own output.
+fn cb_write_fd(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let fd = a.get(0).int32_value(scope).unwrap_or(1);
+    let bytes = value_bytes(scope, a.get(1));
+    let j = job();
+    if j.raw {
+        crate::host::raw_write(fd, &bytes);
+    } else if fd == 2 {
+        j.err_bytes(&bytes);
+    } else {
+        j.out_bytes(&bytes);
+    }
+    rv.set(v8::Boolean::new(scope, true).into());
+}
+
+/// `__aetox.setExitCode(n)` — `process.exitCode = n`. Kept beside the exit
+/// status because the two are one answer to one question: what status does
+/// this process end with.
+fn cb_set_exit_code(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let code = a.get(0).int32_value(scope).unwrap_or(0);
+    // The status only. `job().exit_code` stays `process.exit`'s own signal —
+    // the one the job loop turns into a terminal event — so setting
+    // `process.exitCode` cannot change what a `--json` consumer is told.
+    PROCESS_EXIT.store(code, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `__aetox.ttyFd(fd)` — whether this fd is a terminal. Node's `isTTY` is a
+/// property of the descriptor (`echo foo | node -p "Boolean(process.stdin.isTTY)"`
+/// is false, a console is true), so it is asked of the OS, not decided here.
+fn cb_tty_fd(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    use std::io::IsTerminal;
+    let fd = a.get(0).int32_value(scope).unwrap_or(0);
+    let tty = if fd == 0 {
+        std::io::stdin().is_terminal()
+    } else if fd == 1 {
+        std::io::stdout().is_terminal()
+    } else {
+        std::io::stderr().is_terminal()
+    };
+    rv.set(v8::Boolean::new(scope, tty).into());
+}
+
+/// `__aetox.stdinStart()` — the one reader thread for fd 0, started the first
+/// time the program asks for input and not before: Node's stdin is a paused
+/// stream, so a program that never reads it must not have a thread sitting on
+/// the fd. Returns the queue id, or 0 when this job has no stdin of its own
+/// (`--host` mode: fd 0 there is the protocol channel).
+fn cb_stdin_start(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    if !j.raw {
+        rv.set(v8::Number::new(scope, 0.0).into());
+        return;
+    }
+    let started = j.stdin_id.get();
+    if started != 0 {
+        rv.set(v8::Number::new(scope, started as f64).into());
+        return;
+    }
+    let id = j.io.new_id();
+    j.stdin_id.set(id);
+    let io = j.io.clone();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut stdin = std::io::stdin();
+        let mut buf = vec![0u8; 65536];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => {
+                    io.push(id, "end", Vec::new());
+                    return;
+                }
+                Ok(n) => io.push(id, "data", buf[..n].to_vec()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    io.push(id, "end", Vec::new());
+                    return;
+                }
+            }
+        }
+    });
+    rv.set(v8::Number::new(scope, id as f64).into());
+}
+
+/// `__aetox.stdinRef(on)` — whether reading stdin is a reason for the loop to
+/// keep turning. A flowing stream holds it open (the program is waiting for
+/// input); a paused or unref'd one does not.
+fn cb_stdin_ref(
+    _scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let on = a.get(0).is_true();
+    let j = job();
+    if j.stdin_id.get() == 0 || j.stdin_ref.get() == on {
+        return;
+    }
+    j.stdin_ref.set(on);
+    if on {
+        j.io.opened();
+    } else {
+        j.io.closed();
+    }
 }

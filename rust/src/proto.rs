@@ -79,6 +79,12 @@ pub struct JobSpec {
     pub limits: Option<Limits>,
     #[serde(default)]
     pub deterministic: Option<Deterministic>,
+    /// The program's own bytes on fd 1/2 instead of one JSON event per line
+    /// (D1 of docs/specs/2026-12-10-overnight-brief.md). Default false, so a
+    /// job the Go tools start over `--host` keeps the event stream it reads;
+    /// the in-process `run`/`-e`/`-p`/compiled-program paths set it true.
+    #[serde(default)]
+    pub raw: bool,
 }
 
 #[derive(Debug, Deserialize)]

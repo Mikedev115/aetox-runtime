@@ -442,6 +442,28 @@ pub struct IoEvent {
     pub data: Vec<u8>,
 }
 
+/// One writer for both fds: a job's isolate thread and the process's own lines
+/// (a killed reason, an addon's parting message) can be written from different
+/// threads, and two interleaved `write` calls on one fd would tear a chunk in
+/// half. Bytes go out as they are: no line buffering, no re-encoding.
+pub static RAW_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn raw_write(fd: i32, bytes: &[u8]) {
+    use std::io::Write;
+    let _g = RAW_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if fd == 1 {
+        let out = std::io::stdout();
+        let mut lock = out.lock();
+        let _ = lock.write_all(bytes);
+        let _ = lock.flush();
+    } else {
+        let err = std::io::stderr();
+        let mut lock = err.lock();
+        let _ = lock.write_all(bytes);
+        let _ = lock.flush();
+    }
+}
+
 pub struct IoState {
     queue: Mutex<VecDeque<IoEvent>>,
     cv: Condvar,
@@ -594,6 +616,17 @@ pub struct Job {
     /// `cluster` sets this in a worker: every worker binds the same port and
     /// the process keeps one listening socket for it.
     pub shared_ports: Cell<bool>,
+    /// Raw output mode: the program's bytes go to fd 1/2 as they are written,
+    /// with no line splitting and no re-encoding, the way Node's own stdout
+    /// behaves (process.html "A note on process I/O"). False under `--json`
+    /// and in `--host` mode, where the event stream *is* the interface.
+    pub raw: bool,
+    /// The id the stdin reader thread pushes under; 0 until one is started.
+    pub stdin_id: Cell<u32>,
+    /// Whether reading stdin currently holds the loop open. Node's stdin is a
+    /// paused stream until `resume()`, and a paused one is not a reason to keep
+    /// a process alive.
+    pub stdin_ref: Cell<bool>,
 }
 
 // One job per thread. A worker (`worker.rs`) is a second isolate on a second
@@ -762,6 +795,9 @@ impl Job {
             workers: RefCell::new(HashMap::new()),
             self_worker: RefCell::new(None),
             shared_ports: Cell::new(false),
+            raw: spec.raw,
+            stdin_id: Cell::new(0),
+            stdin_ref: Cell::new(false),
         })
     }
 
@@ -923,16 +959,60 @@ impl Job {
         let line = serde_json::to_string(&with_runtime(v)).unwrap_or_else(|_| "{}".into());
         let _ = self.tx.send(Ev::Line(line));
     }
+    /// A program's stdout. In raw mode the bytes are the answer: they go to
+    /// fd 1 unchanged, exactly once per write, and nothing splits them.
     pub fn out_lines(&self, text: &str) {
+        if self.raw {
+            // `N.print` is a line, not a write: `console.log` builds its text
+            // without one and the event stream used to add it back per
+            // segment. So a line goes out as a line — one write, ending in
+            // the newline the program's `console.log` meant.
+            let t = text.strip_suffix('\n').unwrap_or(text);
+            let mut buf = Vec::with_capacity(text.len() + 2);
+            for seg in t.split('\n') {
+                buf.extend_from_slice(seg.as_bytes());
+                buf.push(b'\n');
+            }
+            raw_write(1, &buf);
+            return;
+        }
         let t = text.strip_suffix('\n').unwrap_or(text);
         for seg in t.split('\n') {
             self.send(json!({"v":0,"ev":"out","id":self.id,"text":seg}));
         }
     }
     pub fn err_lines(&self, text: &str) {
+        if self.raw {
+            let t = text.strip_suffix('\n').unwrap_or(text);
+            let mut buf = Vec::with_capacity(text.len() + 2);
+            for seg in t.split('\n') {
+                buf.extend_from_slice(seg.as_bytes());
+                buf.push(b'\n');
+            }
+            raw_write(2, &buf);
+            return;
+        }
         let t = text.strip_suffix('\n').unwrap_or(text);
         for seg in t.split('\n') {
             self.send(json!({"v":0,"ev":"err","id":self.id,"text":seg}));
+        }
+    }
+    /// A write whose bytes are already bytes: a Buffer from
+    /// `process.stdout.write`. Raw mode hands them to the fd; the event stream
+    /// has only text, so there they are decoded the way a JSON line can carry
+    /// them (lossily, which is why raw is the default).
+    pub fn out_bytes(&self, b: &[u8]) {
+        if self.raw {
+            raw_write(1, b);
+        } else {
+            self.out_lines(&String::from_utf8_lossy(b));
+        }
+    }
+    pub fn err_bytes(&self, b: &[u8]) {
+        if self.raw {
+            raw_write(2, b);
+        } else {
+            self.err_lines(&String::from_utf8_lossy(b));
         }
     }
     pub fn ms(&self) -> u64 {

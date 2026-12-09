@@ -79,6 +79,11 @@ fn main() {
         match argv.get(1).map(String::as_str) {
             Some("--make-snapshot") => {}
             Some("run") => run_cli(&argv[2..]),
+            // `aetox-rt <file>` — node's own spelling, and Bun's "naked
+            // command" (bun.com/docs/runtime: `bun index.tsx` behaves like
+            // `bun run index.tsx`). A verb named here still wins over a file of
+            // the same name; that is Bun's documented rule for the shorthand.
+            Some(other) if !is_verb(other) && entry_like(other) => run_cli(&argv[1..]),
             Some(other) => forward_tools(&argv[1..], other),
             None => {
                 eprintln!(
@@ -459,6 +464,76 @@ fn granted_env(names: &[String]) -> std::collections::BTreeMap<String, String> {
     out
 }
 
+/// Every grant at once, which is what `-A`/`--allow-all` means (Deno's own
+/// words for the flag: it "grants everything and turns the sandbox off
+/// entirely"). The grant check functions already answer `*`.
+fn allow_all() -> proto::Allow {
+    let all = || vec!["*".to_string()];
+    proto::Allow {
+        fs: all(),
+        net: all(),
+        env: all(),
+        run: all(),
+        native: all(),
+    }
+}
+
+/// A terminal event read the way a program's own stdout/stderr expects it.
+/// Raw mode has no event stream to print, so the three endings are written as
+/// Node writes them: an uncaught error on stderr with its location, the kill
+/// line with the reason and the time, and `process.exit(n)` as nothing at all —
+/// the status is the whole answer.
+fn raw_terminal(line: &str) -> Option<i32> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    match v.get("ev")?.as_str()? {
+        "job.result" => {
+            if !v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
+                return Some(1);
+            }
+            // `process.exitCode` is the status a process that ends by itself
+            // exits with, so a job that succeeded still may not be status 0.
+            let asked = crate::native::PROCESS_EXIT.load(Ordering::SeqCst);
+            Some(if asked > 0 { asked & 0xFF } else { 0 })
+        }
+        "job.error" => {
+            let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
+            let asked = crate::native::PROCESS_EXIT.load(Ordering::SeqCst);
+            if asked >= 0 && msg == format!("process.exit({})", asked) {
+                return Some(asked & 0xFF);
+            }
+            let mut text = String::new();
+            if let Some(loc) = v.get("loc") {
+                let file = loc.get("file").and_then(|f| f.as_str()).unwrap_or("");
+                let ln = loc.get("line").and_then(|n| n.as_u64()).unwrap_or(0);
+                let col = loc.get("col").and_then(|n| n.as_u64()).unwrap_or(0);
+                if !file.is_empty() {
+                    text.push_str(&format!("{}:{}\n", file, ln));
+                }
+                text.push_str(msg);
+                text.push('\n');
+                if !file.is_empty() && ln > 0 {
+                    text.push_str(&format!("\n    at {}:{}:{}\n", file, ln, col));
+                }
+            } else {
+                text.push_str(msg);
+                text.push('\n');
+            }
+            host::raw_write(2, text.as_bytes());
+            Some(if asked >= 0 { asked & 0xFF } else { 1 })
+        }
+        "job.killed" => {
+            let reason = v.get("reason").and_then(|r| r.as_str()).unwrap_or("killed");
+            let ms = v.get("ms").and_then(|m| m.as_u64()).unwrap_or(0);
+            host::raw_write(
+                2,
+                format!("aetox-rt: killed ({}) after {} ms\n", reason, ms).as_bytes(),
+            );
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
 fn terminal_code(line: &str) -> Option<i32> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     match v.get("ev")?.as_str()? {
@@ -476,19 +551,85 @@ fn terminal_code(line: &str) -> Option<i32> {
 /// terminal event printed and its exit code kept. The RSS cap is the one thing
 /// that stays in the tools binary — it watches from outside, and no process
 /// can watch itself after the fact.
+/// The extensions `aetox-rt <file>` recognises without asking the filesystem,
+/// plus the one case an extension cannot cover: a path that exists.
+fn entry_like(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx"]
+        .iter()
+        .any(|e| lower.ends_with(e))
+}
+
+/// The verbs this binary and the tools binary answer to. A verb takes
+/// precedence over a file of the same name (Bun's documented rule for the
+/// shorthand), so `aetox-rt test` is the test runner even if a file `test`
+/// sits in the directory.
+fn is_verb(s: &str) -> bool {
+    matches!(
+        s,
+        "run"
+            | "test"
+            | "build"
+            | "dev"
+            | "check"
+            | "fetch"
+            | "install"
+            | "compile"
+            | "version"
+            | "help"
+            | "serve"
+            | "mcp"
+            | "sandbox"
+            | "x"
+    ) || s.starts_with('-')
+}
+
+/// The nearest `package.json` from `dir` upwards and the line its `scripts`
+/// object gives for `name`: npm runs a script from the package's own directory
+/// with the nearest manifest's fields in the environment.
+fn find_script(dir: &std::path::Path, name: &str) -> Option<(std::path::PathBuf, String)> {
+    let mut at = dir.to_path_buf();
+    loop {
+        let pkg = at.join("package.json");
+        if let Ok(text) = std::fs::read_to_string(&pkg) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(cmd) = v.get("scripts").and_then(|s| s.get(name)) {
+                    if let Some(cmd) = cmd.as_str() {
+                        return Some((at, cmd.to_string()));
+                    }
+                }
+            }
+        }
+        if !at.pop() {
+            return None;
+        }
+    }
+}
+
 fn run_cli(args: &[String]) -> ! {
     let mut allow = proto::Allow::default();
+    // D1: the program's bytes on fd 1/2 by default, the event stream under
+    // `--json` (which is what every gate that parses a line gets).
+    let mut json_out = false;
     let mut timeout_ms = 30_000u64;
     let mut heap_mb = 64u64;
     let mut max_rss_mb = 0u64;
     let mut deterministic = false;
     let mut coverage: Option<String> = None;
+    let mut script_aetox = false;
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
         if a == "--" {
             i += 1;
             break;
+        }
+        // `-A` is Deno's spelling and node has no flag here, so it is matched
+        // before the long-flag scan rather than as one of them.
+        if a == "-A" {
+            allow = allow_all();
+            i += 1;
+            continue;
         }
         if !a.starts_with("--") {
             break;
@@ -499,6 +640,15 @@ fn run_cli(args: &[String]) -> ! {
         };
         match name {
             "--deterministic" => deterministic = true,
+            // D1: the JSON event stream, byte for byte what `run` printed
+            // before raw output became the default.
+            "--json" => json_out = true,
+            // Deno's `-A`: every grant at once (docs.deno.com security page:
+            // "-A (--allow-all) grants everything and turns the sandbox off
+            // entirely"). For `run <script>` it also decides which runtime a
+            // `node` in the script is, which is Bun's `--bun` inverted.
+            "--allow-all" => allow = allow_all(),
+            "--aetox" => script_aetox = true,
             // --coverage and --coverage=DIR both name a report directory, and
             // neither takes a separate argument: `run --coverage app.js` has
             // app.js as its entry, not as the report's home.
@@ -542,11 +692,40 @@ fn run_cli(args: &[String]) -> ! {
         }
         i += 1;
     }
-    let entry = match args.get(i) {
+    let first = match args.get(i) {
         Some(e) => e.clone(),
-        None => usage_exit("want a <file.ts|.js|.mjs>"),
+        None => usage_exit("want a <file.ts|.js|.mjs>, or a package.json script name"),
     };
     let argv_rest: Vec<String> = args[i + 1..].to_vec();
+    // `run <script>`: a first positional that is no file but a script of the
+    // nearest package.json is the project's own script — pre<name> then <name>
+    // then post<name>, npm's shell, npm's PATH — and the tools binary runs it.
+    // D5: `node` inside the script is real node unless `--aetox` says otherwise,
+    // which is Bun's documented default with `--bun` as the override.
+    if !entry_like(&first) && !std::path::Path::new(&first).is_file() {
+        let here = std::env::current_dir().unwrap_or_default();
+        match find_script(&here, &first) {
+            Some((dir, _cmd)) => {
+                let mut fwd: Vec<String> = vec![
+                    "run-script".to_string(),
+                    "--dir".to_string(),
+                    dir.display().to_string(),
+                ];
+                if script_aetox {
+                    fwd.push("--aetox".to_string());
+                }
+                fwd.push("--".to_string());
+                fwd.push(first.clone());
+                fwd.extend(argv_rest.iter().cloned());
+                forward_tools(&fwd, "run-script");
+            }
+            None => usage_exit(&format!(
+                "no file {:?}, and no script {:?} in the nearest package.json",
+                first, first
+            )),
+        }
+    }
+    let entry = first;
     if coverage.is_some() && inspector::configured().is_some() {
         // One V8 inspector per isolate: the profiler's session would take the
         // debug delegate from the debugger, and breakpoints would stop arriving
@@ -601,6 +780,7 @@ fn run_cli(args: &[String]) -> ! {
             clock_ms: 1_700_000_000_000.0,
             seed: 42,
         }),
+        raw: !json_out,
     };
 
     run_one(spec)
@@ -614,6 +794,9 @@ fn run_one(spec: proto::JobSpec) -> ! {
     v8::V8::initialize_platform(platform);
     v8::V8::initialize();
 
+    // Raw mode is a property of the job, and it is read before the spec moves
+    // into the job's thread: everything else in this loop follows from it.
+    let raw = spec.raw;
     let (tx, rx) = mpsc::channel::<Ev>();
     let cancel = Cancel::new();
     std::thread::spawn(move || host::run_job(spec, 1, cancel, tx));
@@ -621,10 +804,19 @@ fn run_one(spec: proto::JobSpec) -> ! {
     while let Ok(ev) = rx.recv() {
         match ev {
             Ev::Line(l) => {
-                println!("{}", l);
-                let _ = std::io::stdout().flush();
-                if let Some(c) = terminal_code(&l) {
-                    code = c;
+                if raw {
+                    // The program's own bytes already went to the fds from the
+                    // isolate's thread; the only lines left worth acting on are
+                    // the ones that end the job.
+                    if let Some(c) = raw_terminal(&l) {
+                        code = c;
+                    }
+                } else {
+                    println!("{}", l);
+                    let _ = std::io::stdout().flush();
+                    if let Some(c) = terminal_code(&l) {
+                        code = c;
+                    }
                 }
             }
             Ev::Done => break,

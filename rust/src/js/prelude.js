@@ -705,6 +705,13 @@
   BufferCtor.prototype.includesUnused = function (value, byteOffset, enc) {
     return this.indexOfUnused(value, byteOffset, enc) !== -1;
   };
+  // `buf.indexOf(string)` searches for the BYTES of a string; the inherited
+  // `%TypedArray%.prototype.indexOf` compares numbers, so a string needle is
+  // -1 however many times it appears. The MCP SDK's stdio reader is built on
+  // exactly that call (`Buffer.concat([...]).indexOf('\n')`), so without this
+  // a server never sees a message — the lane S MCP fixture (K14) hung on it.
+  BufferCtor.prototype.indexOf = BufferCtor.prototype.indexOfUnused;
+  BufferCtor.prototype.includes = BufferCtor.prototype.includesUnused;
   BufferCtor.prototype.toJSON = function () {
     return { type: 'Buffer', data: Array.prototype.slice.call(this) };
   };
@@ -855,22 +862,235 @@
     argvArr = null;
   };
 
-  var stdout = {
-    write: function (s) {
-      N.print(String(s));
+  // ------------------------------------------------------------------ stdio
+  //
+  // `process.stdout` and `process.stderr` are the program's own descriptors,
+  // not a log of what it printed. Node's own note on process I/O is the rule
+  // this follows: a write goes to the fd, and on Windows it is synchronous for
+  // a file, a pipe and a TTY alike, so `process.stdout.write(buf)` of 256
+  // arbitrary bytes comes back out as those 256 bytes and a write cannot be
+  // reordered behind the statement that followed it.
+  //
+  // The host has two ways to do that, and the job says which one is his: in raw
+  // mode (what `run`, `-e`/`-p` and a compiled program get) `N.writeFd` puts the
+  // bytes straight on fd 1/2; under `--json` the same call produces the event
+  // line the gates parse. Nothing above this line can tell the difference.
+  function stdWrite(fd, chunk, enc) {
+    if (typeof enc === 'function') enc = undefined;
+    var v = chunk;
+    if (typeof chunk === 'string' && enc && enc !== 'utf8' && enc !== 'utf-8' && G.Buffer) {
+      // Node encodes with the encoding the caller named; a Buffer is those bytes.
+      try {
+        v = G.Buffer.from(chunk, enc);
+      } catch (e) {
+        v = chunk;
+      }
+    }
+    if (N.writeFd) {
+      N.writeFd(fd, v);
       return true;
-    },
-    isTTY: false,
-    columns: 80,
-  };
-  var stderr = {
-    write: function (s) {
-      N.eprint(String(s));
-      return true;
-    },
-    isTTY: false,
-    columns: 80,
-  };
+    }
+    // A host without the native (an older snapshot) keeps the old path.
+    if (fd === 1) N.print(String(v));
+    else N.eprint(String(v));
+    return true;
+  }
+
+  // The event methods a package calls before it writes — `process.stdout.on(
+  // 'error', fn)`, `once('drain')`, `cork()` — exist so that adding one is not
+  // a TypeError on a stream that can never fail or fill.
+  function stdStream(fd, tty) {
+    var s = {
+      fd: fd,
+      writable: true,
+      readable: false,
+      destroyed: false,
+      writableEnded: false,
+      writableNeedDrain: false,
+      _isStdio: true,
+      // Node's isTTY is `undefined` when the descriptor is not a terminal, not
+      // `false` — `if (process.stdout.isTTY)` is the idiom.
+      isTTY: tty ? true : undefined,
+      columns: tty ? 80 : undefined,
+      rows: tty ? 24 : undefined,
+      write: function (chunk, enc, cb) {
+        if (typeof enc === 'function') {
+          cb = enc;
+          enc = undefined;
+        }
+        var ok = stdWrite(fd, chunk, enc);
+        if (typeof cb === 'function') queueMicrotask(cb);
+        return ok;
+      },
+      end: function (chunk, enc, cb) {
+        if (typeof chunk === 'function') {
+          cb = chunk;
+          chunk = undefined;
+        }
+        if (chunk !== undefined && chunk !== null) this.write(chunk, enc);
+        if (typeof cb === 'function') queueMicrotask(cb);
+        return this;
+      },
+      cork: function () {},
+      uncork: function () {},
+      destroy: function () {
+        this.destroyed = true;
+        return this;
+      },
+      on: function () {
+        return this;
+      },
+      once: function () {
+        return this;
+      },
+      off: function () {
+        return this;
+      },
+      addListener: function () {
+        return this;
+      },
+      removeListener: function () {
+        return this;
+      },
+      removeAllListeners: function () {
+        return this;
+      },
+      emit: function () {
+        return false;
+      },
+      listenerCount: function () {
+        return 0;
+      },
+      getColorDepth: function () {
+        return 1;
+      },
+      hasColors: function () {
+        return false;
+      },
+    };
+    return s;
+  }
+
+  var stdout = stdStream(1, N.ttyFd ? N.ttyFd(1) : false);
+  var stderr = stdStream(2, N.ttyFd ? N.ttyFd(2) : false);
+
+  // ------------------------------------------------------------------ stdin
+  //
+  // Node's stdin is a `Readable` connected to fd 0, and it is *paused* until a
+  // program asks for it (`process.html` #processstdin: "the stdin stream is
+  // paused by default, so one must call process.stdin.resume() to read from
+  // it"). Both halves of that matter: a program that never touches stdin must
+  // not have the loop held open by it, and a program that resumes it is waiting
+  // for input, which is the best reason there is to stay alive.
+  //
+  // One reader thread in the host pushes what it reads onto the job's io queue
+  // (`host.rs` IoState, delivered by `__aetoxIoEvent`); `__aetoxStdinEvent`
+  // below is the one id of that queue that is not a file operation.
+  var stdinStream = null;
+  var stdinId = 0;
+  // fd 0 is one stream: once it has ended, a second reader has nothing to read
+  // and must not be given a thread that would never come back.
+  var stdinEnded = false;
+
+  function stdinEvent(id, kind, data) {
+    if (!stdinStream || id !== stdinId) return false;
+    if (kind === 'data') {
+      var u8 = G.__aetoxToBytes ? G.__aetoxToBytes(data, 'latin1') : data;
+      stdinStream.push(G.__aetoxSetBuf ? G.__aetoxSetBuf(u8) : u8);
+    } else if (kind === 'end') {
+      stdinId = 0;
+      stdinEnded = true;
+      if (N.stdinRef) N.stdinRef(false);
+      stdinStream.push(null);
+    }
+    return true;
+  }
+  G.__aetoxStdinEvent = stdinEvent;
+
+  function stdinStart() {
+    if (stdinId || !stdinStream) return;
+    if (stdinEnded) {
+      stdinStream.push(null);
+      return;
+    }
+    var id = N.stdinStart ? N.stdinStart() : 0;
+    if (!id) {
+      // No fd 0 of this job's own (a `--host` job's stdin is the protocol
+      // channel): the stream ends at once, which is what it did before it was
+      // a stream at all.
+      stdinStream.push(null);
+      return;
+    }
+    stdinId = id;
+  }
+
+  function stdinKeep(on) {
+    if (on && stdinEnded) return;
+    if (N.stdinRef) N.stdinRef(on);
+  }
+
+  function makeStdin() {
+    var Readable =
+      G.__aetoxBuiltins && G.__aetoxBuiltins.stream
+        ? G.__aetoxBuiltins.stream.Readable
+        : null;
+    if (!Readable) {
+      // The stream module is built lazily and nothing builds it before the
+      // program runs; a fallback keeps a broken module graph from turning
+      // `process.stdin` into a TypeError instead of an empty stream.
+      return { isTTY: undefined, fd: 0, on: function () {}, resume: function () {}, pause: function () {} };
+    }
+    var s = new Readable({
+      read: function () {
+        stdinStart();
+      },
+    });
+    s.fd = 0;
+    s.isTTY = N.ttyFd ? (N.ttyFd(0) ? true : undefined) : undefined;
+    var baseOn = Readable.prototype.on;
+    s.on = function (name, fn) {
+      var r = baseOn.call(this, name, fn);
+      if (name === 'data' || name === 'readable') {
+        stdinStart();
+        stdinKeep(true);
+      }
+      return r;
+    };
+    s.once = function (name, fn) {
+      var self = this;
+      var wrapped = function () {
+        self.removeListener(name, wrapped);
+        return fn.apply(self, arguments);
+      };
+      return this.on(name, wrapped);
+    };
+    s.resume = function () {
+      var r = Readable.prototype.resume.call(this);
+      stdinStart();
+      stdinKeep(true);
+      return r;
+    };
+    s.pause = function () {
+      stdinKeep(false);
+      return Readable.prototype.pause.call(this);
+    };
+    s.unref = function () {
+      stdinKeep(false);
+      return this;
+    };
+    s.ref = function () {
+      if (this._readableState && this._readableState.flowing) stdinKeep(true);
+      return this;
+    };
+    s.destroy = function (err) {
+      stdinKeep(false);
+      return Readable.prototype.destroy.call(this, err);
+    };
+    return s;
+  }
+
+  // Created on first access, as Node creates it, and not before: a program that
+  // reads nothing from it pays for nothing.
 
   var processObj = {
     get argv() {
@@ -920,7 +1140,6 @@
     exitCode: 0,
     stdout: stdout,
     stderr: stderr,
-    stdin: { isTTY: false, on: function () {}, resume: function () {}, pause: function () {} },
     nextTick: function (fn) {
       var args = Array.prototype.slice.call(arguments, 1);
       queueMicrotask(function () {
@@ -998,6 +1217,21 @@
     },
     set: function (v) {
       exitCode = Number(v) | 0;
+      // The status a program that ends on its own exits with. Raw mode reads
+      // it at job end (`main.rs` `run_one`): `process.exitCode = 3` is status
+      // 3 without an exception, which is Node's answer.
+      if (N.setExitCode) N.setExitCode(exitCode);
+    },
+  });
+
+  // `process.stdin` is a getter: the stream is made the first time anyone
+  // looks at it, and the reader thread behind it starts only when it is read.
+  Object.defineProperty(processObj, 'stdin', {
+    configurable: true,
+    enumerable: true,
+    get: function () {
+      if (!stdinStream) stdinStream = makeStdin();
+      return stdinStream;
     },
   });
 
@@ -5289,6 +5523,10 @@
     }, 0);
   }
   function ioDispatch(id, kind, data) {
+    // stdin's reader thread shares this queue, and its id is answered first:
+    // it is one stream, not a table of file operations (`prelude.js`
+    // `__aetoxStdinEvent`, part two).
+    if (G.__aetoxStdinEvent && G.__aetoxStdinEvent(id, kind, data)) return;
     if (fetches[id]) {
       onFetchEvent(id, kind, data);
       // A request in flight keeps the loop alive on its own; only its last

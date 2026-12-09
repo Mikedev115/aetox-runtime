@@ -776,6 +776,8 @@ fn cb_worker_new(
             timeout_ms: 0,
         }),
         deterministic: None,
+        // A worker's output goes to its parent, not to fd 1: no raw mode.
+        raw: false,
     };
     parent.workers.borrow_mut().insert(id, handle.clone());
     spawn(Start {
