@@ -31,6 +31,8 @@ use std::sync::Arc;
 enum Cmd {
     Start(u64, Box<proto::JobSpec>),
     Cancel(u64),
+    /// `{"op":"prewarm","n":k}`: fill the isolate pool before the jobs come.
+    Prewarm(usize),
     Shutdown,
 }
 
@@ -90,6 +92,26 @@ fn main() {
                     "aetox-rt: run|test|build|dev|check|fetch|version (or --host for the protocol)"
                 );
                 std::process::exit(2);
+            }
+        }
+    }
+
+    // Host-line flags for the pool: `--max-pool=N` caps `prewarm`, and
+    // `--max-heap=MB` is the ceiling a prewarmed isolate is built for — a job
+    // is served from the pool only when its own ceiling is that same number,
+    // because V8's heap limits are fixed when the isolate is made. Read here and
+    // nowhere else; `run` parses its own `--max-heap` below.
+    for a in argv.iter().skip(1) {
+        if let Some(v) = a.strip_prefix("--max-pool=") {
+            match v.parse::<usize>() {
+                Ok(n) => host::set_max_pool(n),
+                Err(_) => usage_exit(&format!("--max-pool={}", v)),
+            }
+        }
+        if let Some(v) = a.strip_prefix("--max-heap=") {
+            match parse_size_mb(v) {
+                Some(mb) => host::set_pool_heap(mb),
+                None => usage_exit(&format!("--max-heap={}", v)),
             }
         }
     }
@@ -154,6 +176,11 @@ fn main() {
                         }
                         Ok(InMsg::JobCancel { id, .. }) => {
                             if ctx_tx.send(Cmd::Cancel(id)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(InMsg::Prewarm { n, .. }) => {
+                            if ctx_tx.send(Cmd::Prewarm(n)).is_err() {
                                 break;
                             }
                         }
@@ -235,6 +262,17 @@ fn main() {
                         pending = 1;
                         std::thread::spawn(move || host::run_job(*spec, id, cancel, tx));
                     }
+                }
+                Cmd::Prewarm(n) => {
+                    // The answer is a protocol line, not a log: the caller waits
+                    // for it to know the pool is ready before it sends a job.
+                    let k = host::prewarm(n);
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        serde_json::json!({"v":0,"ev":"prewarmed","n":k})
+                    );
+                    let _ = out.flush();
                 }
                 Cmd::Cancel(id) => {
                     if let Some((cur, c)) = &current {

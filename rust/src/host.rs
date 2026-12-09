@@ -1812,7 +1812,203 @@ pub fn timing(label: &str, t0: std::time::Instant) {
     }
 }
 
+// ---- the prewarm pool ----------------------------------------------------
+//
+// `{"op":"prewarm","n":k}` arms it. Until that line arrives nothing below
+// runs, and a one-file run pays exactly what it paid before — a pool that
+// warmed itself on start is the ~26 ms blob a `run <file>` must not buy.
+//
+// A slot is a thread that already holds an isolate restored from the prelude's
+// blob, parked on a channel. It has to be a thread: `v8::OwnedIsolate` is not
+// `Send` in crate 158 (the only `unsafe impl Send` in `isolate.rs` is
+// `IsolateHandleInner`, and `isolate_group.rs` has its own), so a
+// `Mutex<Vec<(usize, OwnedIsolate)>>` in a static does not compile. Letting the
+// thread make the isolate and keep it also keeps V8's own rule — an isolate is
+// used by one thread — rather than asserting it away.
+//
+// A slot is never put back after its job. The context, the global and every
+// table the script installed live inside that isolate; handing it to the next
+// job would leak one job's state — and one job's grants — into another. The
+// thread runs one job, drops the isolate with the job's teardown, and exits; the
+// replacement is built beside the running job, so the job pays nothing for it.
+
+/// One job handed to a slot thread that already holds an isolate.
+struct Queued {
+    spec: Box<JobSpec>,
+    id: u64,
+    cancel: Arc<Cancel>,
+    tx: mpsc::Sender<Ev>,
+}
+
+struct Slot {
+    /// The heap ceiling the isolate was built with. A job is served from the
+    /// pool only when its own ceiling is this exact number.
+    heap_max: usize,
+    tx: mpsc::Sender<Queued>,
+}
+
+static POOL: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
+/// Slots the pool keeps. 0 until the first `prewarm`, and every job takes the
+/// compile path while it is 0.
+static POOL_TARGET: AtomicUsize = AtomicUsize::new(0);
+/// `--max-pool`, the ceiling on one `prewarm` line (4).
+static POOL_CAP: AtomicUsize = AtomicUsize::new(4);
+/// The ceiling a prewarmed isolate is built for: the host's `--max-heap` when it
+/// was given one, else the protocol's own default (`Limits::default`).
+static POOL_HEAP: AtomicUsize = AtomicUsize::new(512 * 1024 * 1024);
+
+pub fn set_max_pool(n: usize) {
+    POOL_CAP.store(n.max(1), Ordering::SeqCst);
+}
+
+pub fn set_pool_heap(mb: u64) {
+    POOL_HEAP.store(
+        (mb as usize).saturating_mul(1024 * 1024).max(8 * 1024 * 1024),
+        Ordering::SeqCst,
+    );
+}
+
+/// The ceiling a job is held to, from its spec alone: `spec.limits.heap_mb`,
+/// never below the 8 MB floor `Job::heap_ceiling` applies. The pool needs it
+/// before a `Job` exists, and one copy is what keeps the two from drifting.
+pub fn heap_ceiling_for(spec: &JobSpec) -> usize {
+    let mb = spec.limits.clone().unwrap_or_default().heap_mb;
+    (mb as usize)
+        .saturating_mul(1024 * 1024)
+        .max(8 * 1024 * 1024)
+}
+
+fn pool_lock() -> std::sync::MutexGuard<'static, Vec<Slot>> {
+    // A panic in one job must not empty the pool for the rest of the process.
+    POOL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn pool_len() -> usize {
+    pool_lock().len()
+}
+
+/// A slot thread with its isolate already made. Blocks until the isolate exists,
+/// because the `prewarmed` answer is a promise the next job can lean on.
+fn make_slot(heap_max: usize) -> Option<Slot> {
+    let bytes = snapshot_bytes()?;
+    let heap_init = (heap_max / 8).max(1024 * 1024);
+    let (tx, rx) = mpsc::channel::<Queued>();
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let owned = crate::snapshot::isolate_bytes(
+            bytes,
+            crate::native::external_references(),
+            heap_init,
+            heap_max,
+        );
+        let _ = ready_tx.send(());
+        if let Ok(q) = rx.recv() {
+            if std::env::var_os("AETOX_TIMING").is_some() {
+                eprintln!("timing pool-serve job {}", q.id);
+            }
+            run_job_with(Some(owned), *q.spec, q.id, q.cancel, q.tx);
+        }
+    });
+    ready_rx.recv().ok()?;
+    Some(Slot { heap_max, tx })
+}
+
+/// Take one slot with this ceiling, if the pool has one.
+fn take_slot(heap_max: usize) -> Option<Slot> {
+    let mut g = pool_lock();
+    let i = g.iter().position(|s| s.heap_max == heap_max)?;
+    Some(g.remove(i))
+}
+
+/// Put one back beside the job that took it: the job does not wait for it.
+fn refill(heap_max: usize) {
+    if POOL_TARGET.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    std::thread::spawn(move || {
+        let target = POOL_TARGET.load(Ordering::SeqCst);
+        if target == 0 || pool_len() >= target {
+            return;
+        }
+        if let Some(s) = make_slot(heap_max) {
+            let mut g = pool_lock();
+            if g.len() < target {
+                g.push(s);
+            }
+        }
+    });
+}
+
+/// Fill the pool to `min(n, --max-pool)` and answer with what it holds.
+pub fn prewarm(n: usize) -> usize {
+    let target = n.min(POOL_CAP.load(Ordering::SeqCst).max(1));
+    POOL_TARGET.store(target, Ordering::SeqCst);
+    let heap_max = POOL_HEAP.load(Ordering::SeqCst);
+    {
+        // A smaller `prewarm` than the pool already holds drops the extras: a
+        // slot whose Sender goes away wakes with Err and takes its isolate with
+        // it, so the threads do not pile up across calls.
+        let mut g = pool_lock();
+        while g.len() > target {
+            g.pop();
+        }
+    }
+    let mut ready = pool_len();
+    while ready < target {
+        match make_slot(heap_max) {
+            Some(s) => {
+                pool_lock().push(s);
+                ready += 1;
+            }
+            // V8 refused the blob: there is no pool to have, and every job
+            // compiles the prelude itself, which is where it was before.
+            None => break,
+        }
+    }
+    pool_len().min(target)
+}
+
 pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>) {
+    if POOL_TARGET.load(Ordering::SeqCst) > 0 {
+        let heap_max = heap_ceiling_for(&spec);
+        if std::env::var_os("AETOX_TIMING").is_some() {
+            let held: Vec<usize> = pool_lock().iter().map(|s| s.heap_max).collect();
+            eprintln!(
+                "timing pool-look  job {} wants {} pool {:?} (target {})",
+                id,
+                heap_max,
+                held,
+                POOL_TARGET.load(Ordering::SeqCst)
+            );
+        }
+        if let Some(slot) = take_slot(heap_max) {
+            refill(heap_max);
+            let q = Queued {
+                spec: Box::new(spec),
+                id,
+                cancel,
+                tx,
+            };
+            match slot.tx.send(q) {
+                Ok(()) => return,
+                // The slot's thread went away between the take and the send.
+                // Nothing ran, so the job takes the ordinary path.
+                Err(mpsc::SendError(q)) => return run_job_with(None, *q.spec, q.id, q.cancel, q.tx),
+            }
+        }
+    }
+    run_job_with(None, spec, id, cancel, tx)
+}
+
+/// One job on one isolate. `owned` is a prewarmed isolate from the pool; `None`
+/// makes one here, which is the only path a process without `prewarm` takes.
+pub fn run_job_with(
+    owned_iso: Option<v8::OwnedIsolate>,
+    spec: JobSpec,
+    id: u64,
+    cancel: Arc<Cancel>,
+    tx: mpsc::Sender<Ev>,
+) {
     let t_job = std::time::Instant::now();
     crate::loader::clear_probes();
     crate::vm::clear();
@@ -1851,21 +2047,29 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
     } else {
         None
     };
-    let from_snapshot = blob.is_some();
+    let mut from_snapshot = blob.is_some();
     // Owned so the drop can be timed: `teardown` is the number the per-file
     // floor is made of, and a borrow would put it past the end of the function
     // where nothing can measure it.
-    let mut owned = match blob {
-        Some(bytes) => crate::snapshot::isolate_bytes(
-            bytes,
-            crate::native::external_references(),
-            heap_init,
-            heap_max,
-        ),
-        None => {
-            let params = v8::CreateParams::default().heap_limits(heap_init, heap_max);
-            v8::Isolate::new(params)
+    let mut owned = match owned_iso {
+        // A prewarmed isolate was restored from the same blob and carries the
+        // same context, so the job runs the path a second job already takes.
+        Some(iso) => {
+            from_snapshot = true;
+            iso
         }
+        None => match blob {
+            Some(bytes) => crate::snapshot::isolate_bytes(
+                bytes,
+                crate::native::external_references(),
+                heap_init,
+                heap_max,
+            ),
+            None => {
+                let params = v8::CreateParams::default().heap_limits(heap_init, heap_max);
+                v8::Isolate::new(params)
+            }
+        },
     };
     let isolate = &mut owned;
     timing("isolate", t_job);

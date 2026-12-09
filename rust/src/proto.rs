@@ -105,6 +105,17 @@ pub enum InMsg {
         v: u32,
         id: u64,
     },
+    /// Make `n` isolates ready before the first job asks for one. The reply is
+    /// `{"v":0,"ev":"prewarmed","n":<k>}` with the count the pool holds, which
+    /// is `n` capped by `--max-pool` and by whatever V8 agreed to build.
+    #[serde(rename = "prewarm")]
+    Prewarm {
+        #[serde(default)]
+        #[allow(dead_code)]
+        v: u32,
+        #[serde(default)]
+        n: usize,
+    },
     #[serde(rename = "shutdown")]
     Shutdown {
         #[serde(default)]
