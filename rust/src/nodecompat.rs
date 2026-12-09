@@ -91,5 +91,11 @@ pub const PRELUDE: &str = concat!(
     // (it reads `readline/promises`) and before `registrations-final.js`, whose
     // assignments only publish objects this one has already completed.
     include_str!("js/node/surface-gap.js"),
+    // The remainder of the same job: the names the fixed conformance metric
+    // still reported missing, each patched onto the module object it belongs to
+    // from outside that module's own file. It loads after `surface-gap.js`
+    // because it reads what that one publishes (`fs`, `url`, `buffer`) and
+    // before `registrations-final.js` for the same reason it does.
+    include_str!("js/node/surface-gap-2.js"),
     include_str!("js/node/registrations-final.js"),
 );
