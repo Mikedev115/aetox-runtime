@@ -20,6 +20,7 @@ import (
 	"github.com/aetox/aetox-runtime/internal/bundle"
 	"github.com/aetox/aetox-runtime/internal/dev"
 	"github.com/aetox/aetox-runtime/internal/npmfetch"
+	"github.com/aetox/aetox-runtime/internal/pkg"
 	"github.com/aetox/aetox-runtime/internal/protocol"
 	"github.com/aetox/aetox-runtime/internal/rtd"
 	"github.com/aetox/aetox-runtime/internal/runner"
@@ -53,6 +54,8 @@ func run(args []string) int {
 		return cmdCheck(args[1:])
 	case "fetch":
 		return cmdFetch(args[1:])
+	case "install":
+		return cmdInstall(args[1:])
 	case "version", "--version", "-V":
 		return cmdVersion()
 	case "help", "-h", "--help":
@@ -100,6 +103,11 @@ func usage(w io.Writer) {
   aetox-rt dev [--addr=127.0.0.1:0] [--out=<dir>/.aetox-rt/dev] <dir>
                 serve the project, rebuild on change, reload the page
   aetox-rt fetch [--lock=aetox.lock.json] [--refresh]
+  aetox-rt install [--frozen] [--lock=FILE] [--store=DIR] [--refresh] [--verbose]
+                [--ignore-scripts] [--script-timeout=300s]
+                install the dependencies package.json names, from the registry,
+                without npm; --frozen installs exactly what the lockfile records;
+                workspaces and file: directories are linked, not copied
   aetox-rt version
 
 Without an allow flag nothing is granted. The host is found via $AETOX_RTD, else
@@ -728,4 +736,235 @@ func protocolKilled(id int, reason string, ms int64) []byte {
 		return []byte(`{"v":0,"ev":"job.killed","id":0,"reason":"internal","ms":0}`)
 	}
 	return b
+}
+
+// installResult is the one line `install` always prints.
+type installResult struct {
+	V          int             `json:"v"`
+	Ev         string          `json:"ev"`
+	OK         bool            `json:"ok"`
+	Frozen     bool            `json:"frozen"`
+	Lock       string          `json:"lock,omitempty"`
+	Packages   int             `json:"packages"`
+	Skipped    int             `json:"skipped"`
+	Files      int             `json:"files"`
+	Dirs       int             `json:"dirs"`
+	Bins       int             `json:"bins"`
+	Links      int             `json:"hardlinks"`
+	Copies     int             `json:"copies"`
+	Linked     int             `json:"linked"`
+	Workspaces int             `json:"workspaces"`
+	Scripts    int             `json:"scripts"`
+	ScriptsErr int             `json:"scripts_failed"`
+	ScriptRuns []pkg.ScriptRun `json:"script_runs,omitempty"`
+	Bytes      int64           `json:"bytes"`
+	Tarballs   int             `json:"tarballs"`
+	Registry   int             `json:"registry_requests"`
+	Reval      int             `json:"revalidated"`
+	Cached     int             `json:"packuments_cached"`
+	MS         int64           `json:"ms"`
+	Error      string          `json:"error,omitempty"`
+	Runtime    string          `json:"runtime"`
+}
+
+// cmdInstall installs a project's dependencies the way `npm ci` does, without
+// npm: resolve package.json against the registry (or take the lockfile exactly
+// as written, with --frozen), fetch every tarball once into the store's content
+// directory, hardlink node_modules out of it, link the project's workspaces and
+// file: directories in place, and run the install scripts the packages ask for
+// unless --ignore-scripts says not to.
+func cmdInstall(args []string) int {
+	for _, a := range args {
+		if a == "--help" || a == "-h" {
+			usage(os.Stdout)
+			return 0
+		}
+	}
+	fs := newFlagSet("install")
+	frozen := fs.Bool("frozen", false, "install exactly what the lockfile records, and refuse a package.json it does not cover")
+	lockFile := fs.String("lock", "", "lockfile to install (default: aetox-packages.lock.json, else package-lock.json)")
+	store := fs.String("store", "", "project whose store holds the packages (default: this project)")
+	refresh := fs.Bool("refresh", false, "refetch packuments and tarballs even when the store has them")
+	verbose := fs.Bool("verbose", false, "also report each fetch and skip on stderr")
+	ignoreScripts := fs.Bool("ignore-scripts", false, "do not run preinstall/install/postinstall/prepare")
+	scriptTimeout := fs.String("script-timeout", "300s", "how long one lifecycle script may take before it is killed")
+	if err := fs.Parse(args); err != nil {
+		failf("install: %v", err)
+		return 2
+	}
+	scriptDeadline, err := units.Duration(*scriptTimeout)
+	if err != nil {
+		failf("install: --script-timeout: %v", err)
+		return 2
+	}
+	if fs.NArg() != 0 {
+		failf("install: unexpected argument %q", fs.Arg(0))
+		return 2
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		failf("install: %v", err)
+		return 2
+	}
+	start := time.Now()
+	manifest, err := pkg.ReadManifest(filepath.Join(cwd, "package.json"))
+	if err != nil {
+		failf("install: %v", err)
+		return 2
+	}
+	patterns, err := manifest.WorkspacePatterns()
+	if err != nil {
+		failf("install: %v", err)
+		return 2
+	}
+	workspaces, err := pkg.ExpandWorkspaces(cwd, patterns)
+	if err != nil {
+		failf("install: %v", err)
+		return 2
+	}
+	storeRoot := cwd
+	if *store != "" {
+		if storeRoot, err = filepath.Abs(*store); err != nil {
+			failf("install: %v", err)
+			return 2
+		}
+	}
+	st := npmfetch.OpenStore(storeRoot)
+	st.Refresh = *refresh
+	fetcher := &npmfetch.Fetcher{Store: st}
+	client := pkg.NewClient(st.Root, "")
+	client.Refresh = *refresh
+
+	lockPath, lf, err := installLock(cwd, *lockFile, *frozen, manifest, workspaces, client)
+	if err != nil {
+		failf("install: %v", err)
+		printInstall(installResult{V: protocolV, Ev: "install.result", Frozen: *frozen, Error: err.Error(), MS: time.Since(start).Milliseconds(), Runtime: runtimeTag()})
+		return 1
+	}
+	logf := func(format string, a ...any) {
+		if *verbose {
+			failf("install: "+format, a...)
+		}
+	}
+	res, err := pkg.Link(lf, fetcher, pkg.LinkOptions{
+		Root:     cwd,
+		Platform: pkg.CurrentPlatform(),
+		Log:      logf,
+	})
+	tarballs, _ := fetcher.Stats()
+	line := installResult{
+		V: protocolV, Ev: "install.result", OK: err == nil, Frozen: *frozen,
+		Lock:     filepath.ToSlash(lockPath),
+		Packages: res.Packages, Skipped: res.Skipped,
+		Files: res.Files, Dirs: res.Dirs, Bins: res.Bins,
+		Links: res.Hardlinks, Copies: res.Copies, Linked: res.Links,
+		Workspaces: len(workspaces), Bytes: res.Bytes,
+		Tarballs: tarballs, Registry: client.Requests,
+		Reval: client.Revalidated, Cached: client.Hits,
+		MS: time.Since(start).Milliseconds(), Runtime: runtimeTag(),
+	}
+	if err != nil {
+		line.Error = err.Error()
+		printInstall(line)
+		failf("install: %v", err)
+		return 1
+	}
+	runs, scriptErr := pkg.RunScripts(lf, pkg.ScriptOptions{
+		Root:    cwd,
+		Timeout: scriptDeadline,
+		Ignore:  *ignoreScripts,
+		Log:     logf,
+		Stderr:  os.Stderr,
+		Verbose: *verbose,
+	})
+	for _, run := range runs {
+		if !run.OK {
+			line.ScriptsErr++
+		}
+	}
+	line.Scripts = len(runs)
+	line.ScriptRuns = runs
+	if scriptErr != nil {
+		line.OK = false
+		line.Error = scriptErr.Error()
+		line.MS = time.Since(start).Milliseconds()
+		printInstall(line)
+		failf("install: %v", scriptErr)
+		return 1
+	}
+	line.MS = time.Since(start).Milliseconds()
+	printInstall(line)
+	fmt.Fprintf(os.Stderr, "aetox-rt install: %d packages, %d files linked from the store, %d linked directories, %d scripts in %dms (%d tarballs, %d registry requests)\n",
+		res.Packages, res.Files, res.Links, len(runs), line.MS, tarballs, client.Requests)
+	return 0
+}
+
+// installLock produces the lockfile install will link.
+//
+// A lockfile named on the command line is installed as written, provided it
+// still covers package.json — an out-of-sync lock is nobody's intent. --frozen
+// means the same and additionally requires that one exists. Without either, a
+// lockfile of ours that still covers package.json is reused rather than
+// resolved again, which is what `npm install` does with a satisfied lock; a
+// project with neither is resolved from the registry and written down.
+func installLock(cwd, flag string, frozen bool, m *pkg.Manifest, ws []pkg.Workspace, client *pkg.Client) (string, *pkg.Lockfile, error) {
+	if flag != "" {
+		lf, err := pkg.ReadLockfile(flag)
+		if err != nil {
+			return "", nil, err
+		}
+		if err := lf.CheckSync(m, ws...); err != nil {
+			return "", nil, err
+		}
+		return flag, lf, nil
+	}
+	if frozen {
+		path := ""
+		for _, name := range []string{pkg.LockFileName, pkg.NpmLockFileName} {
+			if _, err := os.Stat(filepath.Join(cwd, name)); err == nil {
+				path = filepath.Join(cwd, name)
+				break
+			}
+		}
+		if path == "" {
+			return "", nil, fmt.Errorf("--frozen wants a lockfile, and there is neither %s nor %s", pkg.LockFileName, pkg.NpmLockFileName)
+		}
+		lf, err := pkg.ReadLockfile(path)
+		if err != nil {
+			return "", nil, err
+		}
+		if err := lf.CheckSync(m, ws...); err != nil {
+			return "", nil, err
+		}
+		return path, lf, nil
+	}
+	own := filepath.Join(cwd, pkg.LockFileName)
+	if _, err := os.Stat(own); err == nil {
+		if lf, err := pkg.ReadLockfile(own); err == nil && lf.CheckSync(m, ws...) == nil {
+			return own, lf, nil
+		}
+	}
+	ov, err := pkg.ParseOverrides(m)
+	if err != nil {
+		return "", nil, err
+	}
+	tree := pkg.NewTree(m, pkg.NewResolver(client, ov))
+	tree.Root = cwd
+	if err := tree.Build(); err != nil {
+		return "", nil, err
+	}
+	lf := pkg.FromTree(tree)
+	if err := pkg.WriteLockfile(own, lf); err != nil {
+		return "", nil, err
+	}
+	return own, lf, nil
+}
+
+func printInstall(r installResult) {
+	b, err := json.Marshal(r)
+	if err != nil {
+		failf("install: %v", err)
+		return
+	}
+	fmt.Fprintln(os.Stdout, string(b))
 }
