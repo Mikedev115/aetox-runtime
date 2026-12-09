@@ -34,7 +34,9 @@
 
 - `aetox-rt run <file.ts|.js|.mjs>` — one job on a fresh V8 isolate: ES modules
   (static, re-export, dynamic import, cycles, top-level await, `import.meta.url`),
-  TypeScript strip-only with a named refusal per unsupported form, the Node/web
+  TypeScript transformed in full rather than type-stripped — enum, namespace,
+  constructor parameter properties, decorators and JSX/TSX all run, and an
+  error still names the `.ts` line the person wrote — the Node/web
   surface below, per-job `fs`/`net`/`env` permissions with named denials, a
   per-job heap cap, and a deterministic mode (fixed clock and PRNG seed).
 - `aetox-rt test [flags] <dir>` — many files, one host process, one fresh isolate
@@ -48,6 +50,28 @@
   `.aetox-rt/store/node_modules`, sha512 verified, idempotent. Proven with
   `magic-string` (F11) and the 19-package `svelte@5.60.2` tree (F13), including
   the CommonJS packages on the compiler's path (`aria-query`, `axobject-query`).
+- `aetox-rt install [--frozen] [--ignore-scripts]` — package.json →
+  `node_modules`, the job `npm ci` does, without npm: packuments from the
+  registry (`internal/pkg`), npm's semver selection and hoisting, a lockfile in
+  npm's own v3 shape, and every file a hardlink into the store's per-version
+  cache. Workspaces (`workspaces`, either spelling) and `file:`/local-path
+  dependencies are installed as links — a junction on Windows, a relative
+  symlink elsewhere — with their own dependencies hoisted into the same tree;
+  the lockfile records them as `"link": true` beside the directory entry, as
+  npm does.
+- Install scripts run by default, as in npm and Bun — `preinstall`, `install`
+  and `postinstall` for a registry package, `prepare` for a linked directory,
+  and all four for the project itself, each in its package, with an allowlisted
+  environment, a temporary directory of its own, a deadline (`--script-timeout`,
+  300s) and its whole process tree killed when it passes it; `--ignore-scripts`
+  turns them off, and a failure names the package and prints the end of what it
+  said. Deno blocks install scripts by default; we do not, because a package
+  such as esbuild or rollup installs its platform binary from one, and an
+  install that skips it produces a tree that cannot run. What is *not* yet
+  enforced is path- and network-level confinement of the child process: the
+  script gets its own working directory, environment and temp, but not an OS
+  sandbox (an AppContainer on Windows, a namespace on Linux) — that is the next
+  step, and until it lands a script can read what the user can read.
 - `aetox-rt build <dir>` — every `*.html` entry bundled with esbuild, Svelte and
   the loaders the harness uses; each page boots in a real browser showing the
   text it was built to produce (F14).
@@ -184,8 +208,11 @@ pays for type stripping; ours strips in the same pass as the load.
   `fork()` needs an IPC channel this runtime does not have.
 - The heap-kill path (`job.killed reason:"heap"`) is wired but no fixture
   exercises it yet; the process-level RSS kill is the tested boundary.
-- TypeScript is strip-only: no enum, namespace, parameter properties or
-  decorators — each refused with `unsupported-syntax:<what>` at file:line.
+- TypeScript is transformed in full, but decorators are lowered with the
+  `experimentalDecorators` rules whatever their flavour: oxc's transformer
+  implements no other lowering, and V8 parses no decorator syntax at all, so a
+  preserved stage-3 decorator could not run. `.cts` is not routed through the
+  transform yet: the CommonJS wrapper path takes the file first.
 - Windows reads its RSS cap from `GetProcessMemoryInfo` on the host process —
   the same watchdog, a different source; `verify/windows.ps1` runs F2–F9, F11
   and F13 there. F10 and F12 stay WSL lines, and `clippy` does not run on

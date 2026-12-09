@@ -23,8 +23,9 @@ Everything below is fixed before the seats start. A seat that needs a change to
 - One JSON-line protocol between them (§4), over stdio.
 - ES modules: static import, re-export, dynamic import of a relative path,
   cycles, top-level await, `import.meta.url`.
-- TypeScript type-stripping with strip-only semantics (no enum, no namespace,
-  no parameter properties, no decorators) and a named error for each refusal.
+- TypeScript transformed in full: enum, namespace, constructor parameter
+  properties, decorators and JSX/TSX all run, and a compile error still names
+  the `.ts` line the person wrote.
 - The Node/web surface listed in §5 — the seed of SPEC §4.2's named list.
 - Per-job permissions for `fs`, `net`, `env`, with named denials.
 - A per-job heap cap and a per-process RSS cap, with the mechanism actually
