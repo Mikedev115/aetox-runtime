@@ -130,11 +130,19 @@ type LinkOptions struct {
 }
 
 // defaultFetchWorkers is the size of the fetch pool: how many tarballs are in
-// flight at once. A registry round trip is almost all waiting, so this is the
-// number that decides whether the wire or the CPU is the limit; Bun runs 64
-// concurrent connections for the same reason (bun.com/blog/behind-the-scenes-of-bun-install),
-// and 8 was leaving the wire idle between packages.
-const defaultFetchWorkers = 16
+// flight at once. A registry round trip is almost all waiting, so the obvious
+// reading is "more is better" — Bun keeps 64 connections open for exactly that
+// reason (bun.com/blog/behind-the-scenes-of-bun-install).
+//
+// Measured on the audit's 7-dependency project (14,628 files, cold store) it is
+// not: the pool does not stop at the wire, it goes straight into extraction, and
+// extraction is 14,628 file creations, which Windows serialises behind its own
+// scan of each new file. 16 workers were 140.9 s, 64 workers 140.5 s with 745 s
+// of summed extract time against 396 s at 16 — the same wall spent in more
+// parallel waiting — and 8 workers, which is what this was, were 109.6 s. So the
+// pool stays at 8, and the environment variable below is the way to re-measure
+// rather than a knob to turn up.
+const defaultFetchWorkers = 8
 
 // AETOX_INSTALL_WORKERS overrides the pool size, which is how a run tries 16,
 // 32 and 64 against the same binary rather than trusting one guess.
