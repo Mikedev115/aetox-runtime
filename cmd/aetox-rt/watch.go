@@ -96,7 +96,7 @@ func watchRun(c common, cwd, rtdPath, entry string, argv []string) int {
 	}
 	stop := make(chan struct{})
 	run := func() int {
-		term := execJob(c, cwd, rtdPath, entry, argv)
+		term := execJob(c, cwd, rtdPath, entry, argv, "")
 		if stopped(stop) {
 			// Ctrl+C took the host down with it. That is how the watch was
 			// asked to end, not a run that failed, so nothing is reported.

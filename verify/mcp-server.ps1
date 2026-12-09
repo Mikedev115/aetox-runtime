@@ -197,9 +197,64 @@ Remove-Item Env:AETOX_MCP_CONFIG -ErrorAction SilentlyContinue
 $outB
 Case 'B.exit' ($rcB -eq 0) "exit=$rcB"
 
+# ---- C: replay, from the records an audited run wrote ---------------------
+Section 'C replay'
+function Texts($file) {
+  @(Get-Content $file | ForEach-Object {
+    if ($_ -match '"ev":"out","id":\d+,"text":"((?:[^"\\]|\\.)*)"') { $matches[1] }
+  })
+}
+function Terminal($file, $ev) {
+  (Get-Content $file | Where-Object { $_ -match ('"ev":"' + $ev + '"') } | Select-Object -First 1)
+}
+
+$rlog = Join-Path $work 'replay-det.jsonl'
+Remove-Item $rlog -ErrorAction SilentlyContinue
+$runOut = Join-Path $work 'det-run.out'
+$repOut = Join-Path $work 'det-replay.out'
+& $tool run --json --deterministic --audit=$rlog internal/testdata/replay/det.mjs x y > $runOut 2> $null
+$rc1 = $LASTEXITCODE
+& $tool replay "${rlog}:1" > $repOut 2> $null
+$rc2 = $LASTEXITCODE
+$t1 = Texts $runOut
+$t2 = Texts $repOut
+Case 'replay.stdout' (($t1 -join "`n") -eq ($t2 -join "`n") -and $t1.Count -eq 6) ("$($t1.Count) lines identical: " + ($t1 -join ' | '))
+Case 'replay.exit' ($rc1 -eq 0 -and $rc2 -eq 0) "run=$rc1 replay=$rc2"
+Case 'replay.record' ((Get-Content $rlog | Where-Object { $_ -match '"kind":"job"' }).Count -ge 1) 'the audit file holds a job record'
+
+$flog = Join-Path $work 'replay-fail.jsonl'
+Remove-Item $flog -ErrorAction SilentlyContinue
+$runErr = Join-Path $work 'fail-run.out'
+$repErr = Join-Path $work 'fail-replay.out'
+& $tool run --json --deterministic --audit=$flog internal/testdata/replay/throws.mjs > $runErr 2> $null
+$rc3 = $LASTEXITCODE
+& $tool replay "${flog}:1" > $repErr 2> $null
+$rc4 = $LASTEXITCODE
+$e1 = (Terminal $runErr 'job.error') -replace '"ms":\d+', '"ms":0'
+$e2 = (Terminal $repErr 'job.error') -replace '"ms":\d+', '"ms":0'
+Case 'replay.failure' ($e1 -eq $e2 -and $e1 -ne '' -and $rc3 -eq 1 -and $rc4 -eq 1) "exit run=$rc3 replay=$rc4 $e1"
+
+$glog = Join-Path $work 'replay-grants.jsonl'
+Remove-Item $glog -ErrorAction SilentlyContinue
+$granted = Join-Path $work 'granted'
+New-Item -ItemType Directory -Force $granted | Out-Null
+Set-Content (Join-Path $granted 'in.txt') 'hello audit'
+$gOut = Join-Path $work 'grants-run.out'
+$gRep = Join-Path $work 'grants-replay.out'
+$env:AETOX_AUDIT_SEED = '42'
+& $tool run --json --deterministic --audit=$glog --allow-fs=$granted --allow-env=AETOX_AUDIT_SEED fixtures/audit/grants.mjs $granted $outside > $gOut 2> $null
+$rc5 = $LASTEXITCODE
+& $tool replay "${glog}:1" > $gRep 2> $null
+$rc6 = $LASTEXITCODE
+Remove-Item Env:AETOX_AUDIT_SEED -ErrorAction SilentlyContinue
+$decisions = (Get-Content $glog | Where-Object { $_ -match '"decision":"(allow|deny)"' }).Count
+$allow = (Get-Content $glog | Where-Object { $_ -match '"decision":"allow"' }).Count
+$deny = (Get-Content $glog | Where-Object { $_ -match '"decision":"deny"' }).Count
+Case 'replay.grants.decisions' ($decisions -eq 5 -and $allow -eq 3 -and $deny -eq 2) "decisions=$decisions allow=$allow deny=$deny"
+$g1 = (Texts $gOut) -join "`n"
+$g2 = (Texts $gRep) -join "`n"
+Case 'replay.grants' ($rc5 -eq 0 -and $rc6 -eq 0 -and $g1 -eq $g2) "run=$rc5 replay=$rc6 stdout='" + $g1 + "'"
 
 '---'
-if ($fail -eq 0) { "MCP GREEN" } else { "MCP RED: $fail case(s) failed" }
-$code = 0
-if ($fail -ne 0) { $code = 1 }
-exit $code
+if ($fail -eq 0) { 'MCP GREEN' } else { "MCP RED: $fail case(s) failed" }
+exit $(if ($fail -eq 0) { 0 } else { 1 })

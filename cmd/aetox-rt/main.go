@@ -58,6 +58,8 @@ func run(args []string) int {
 		return cmdFetch(args[1:])
 	case "mcp":
 		return cmdMCP(args[1:])
+	case "replay":
+		return cmdReplay(args[1:])
 	case "install":
 		return cmdInstall(args[1:])
 	case "run-script":
@@ -126,7 +128,7 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `aetox-rt — run JavaScript and TypeScript on the Aetox runtime
 
   aetox-rt run  [--deterministic] [--timeout=30s] [--max-heap=64MB] [--watch]
-                [--coverage[=DIR]]
+                [--audit=FILE] [--coverage[=DIR]]
                 [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]... [--allow-env=NAME]...
                 [--allow-run=PROGRAM]... [--allow-native=PATH]... <entry> [args...]
                 --watch re-runs the entry when its directory tree changes,
@@ -159,6 +161,13 @@ func usage(w io.Writer) {
                 [--allow-net=HOST[:PORT]]... [--allow-env=NAME]...
                 serve run_js to an MCP client over stdio (JSON-RPC 2.0, one
                 JSON object per line); the result is docs/A1-TOOL-CONTRACT.md
+  aetox-rt replay <audit-file>:<job>
+                run one job again from the record aetox-rt run --audit or
+                aetox-rt mcp --audit wrote: same entry, argv, grants, limits and
+                clock/seed. crypto.randomBytes, randomUUID and Math.random come
+                from the job's seeded PRNG, so a deterministic job replays
+                identically; a job that reads the OS directly (files, network,
+                process.pid) may not
   aetox-rt fetch [--lock=aetox.lock.json] [--refresh]
   aetox-rt install [--frozen] [--lock=FILE] [--store=DIR] [--refresh] [--verbose]
                 [--ignore-scripts] [--script-timeout=300s]
@@ -290,6 +299,7 @@ func cmdRun(args []string) int {
 	var c common
 	c.bind(fs)
 	watch := fs.Bool("watch", false, "re-run when the entry's directory tree changes, until Ctrl+C")
+	auditPath := fs.String("audit", "", "write a replay record per job and the host's grant decisions to this JSONL file")
 	var cov covFlag
 	fs.Var(&cov, "coverage", "write V8 precise coverage as lcov.info into DIR (default ./coverage)")
 	if err := fs.Parse(args); err != nil {
@@ -329,7 +339,7 @@ func cmdRun(args []string) int {
 		failf("run: --coverage: %v", err)
 		return 2
 	}
-	term := execJob(c, cwd, rtdPath, entry, argv)
+	term := execJob(c, cwd, rtdPath, entry, argv, *auditPath)
 	printTerminal(term)
 	if err := cov.verify(); err != nil {
 		failf("run: %v", err)
@@ -343,7 +353,7 @@ func cmdRun(args []string) int {
 // it has always had; the terminal event is left to the caller, so -p can read
 // it before it is shown. `run`, `-e`/`-p` and `run --watch` all come through
 // here, which is what keeps their flags, grants and error lines one thing.
-func execJob(c common, cwd, rtdPath, entry string, argv []string) runner.Terminal {
+func execJob(c common, cwd, rtdPath, entry string, argv []string, auditPath string) runner.Terminal {
 	out := func(raw []byte) {
 		os.Stdout.Write(raw)
 		os.Stdout.Write([]byte("\n"))
@@ -360,6 +370,7 @@ func execJob(c common, cwd, rtdPath, entry string, argv []string) runner.Termina
 		AllowEnv:      c.allowEnv,
 		AllowRun:      c.allowRun,
 		AllowNative:   c.allowNative,
+		AuditPath:     auditPath,
 		Stdout:        os.Stdout,
 		Stderr:        os.Stderr,
 		OnEvent:       out,

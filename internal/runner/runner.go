@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aetox/aetox-runtime/internal/audit"
 	"github.com/aetox/aetox-runtime/internal/protocol"
 	"github.com/aetox/aetox-runtime/internal/rtd"
 )
@@ -40,8 +41,11 @@ type Options struct {
 	AllowRun      []string
 	AllowNative   []string
 	Workers       int
-	Stdout        io.Writer
-	Stderr        io.Writer
+	// AuditPath names the JSONL file the host writes grant decisions to and
+	// this runner writes one replay record to before each job.
+	AuditPath string
+	Stdout    io.Writer
+	Stderr    io.Writer
 	// OnEvent receives every host event line (verbatim) that is not the
 	// terminal event of the job being waited for.
 	OnEvent func(raw []byte)
@@ -240,9 +244,9 @@ func (r *Runner) spec(id int, entry string, argv []string) protocol.Job {
 		Argv:  argv,
 		Env:   env,
 		Allow: protocol.Allow{
-			FS:  nonNil(r.opts.AllowFS),
-			Net: nonNil(r.opts.AllowNet),
-			Env: nonNil(r.opts.AllowEnv),
+			FS:     nonNil(r.opts.AllowFS),
+			Net:    nonNil(r.opts.AllowNet),
+			Env:    nonNil(r.opts.AllowEnv),
 			Run:    nonNil(r.opts.AllowRun),
 			Native: nonNil(r.opts.AllowNative),
 		},
@@ -250,6 +254,7 @@ func (r *Runner) spec(id int, entry string, argv []string) protocol.Job {
 			HeapMB:    int(r.opts.HeapMB),
 			TimeoutMS: int(r.opts.Timeout / time.Millisecond),
 		},
+		Audit: r.opts.AuditPath,
 	}
 	if job.Argv == nil {
 		job.Argv = []string{}
@@ -293,6 +298,11 @@ func (r *Runner) Job(entry string, argv []string) Terminal {
 	h, samp := r.host, r.samp
 
 	op := protocol.StartOp{V: protocol.V, Op: "job.start", ID: id, Job: r.spec(id, entry, argv)}
+	if r.opts.AuditPath != "" {
+		if err := audit.WriteJob(r.opts.AuditPath, id, op.Job); err != nil {
+			fmt.Fprintf(r.opts.Stderr, "aetox-rt: audit record %s: %v\n", r.opts.AuditPath, err)
+		}
+	}
 	sent := time.Now()
 	if err := h.Send(op); err != nil {
 		return r.hostGone(id, time.Now(), err)
