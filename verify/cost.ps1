@@ -220,7 +220,7 @@ function Measure-F13 {
   $env:AETOX_TIMING = '1'
   Push-Location $Repo
   try {
-    & $Aetox run "--allow-fs=$Repo" --timeout=120s 'fixtures/svelte/compile.mjs' > $stdout 2> $stderr
+    & $Aetox run --json "--allow-fs=$Repo" --timeout=120s 'fixtures/svelte/compile.mjs' > $stdout 2> $stderr
   } finally { Pop-Location }
   if ($LASTEXITCODE -ne 0) { throw "F13 fixture exit $LASTEXITCODE (see $stdout)" }
   $jobs = @(Read-Timing $stderr)

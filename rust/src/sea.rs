@@ -156,5 +156,7 @@ pub fn run(p: Payload) -> ! {
         }),
         deterministic: None,
     };
-    crate::run_one(spec)
+    // Raw, like `run`: the executable a person ships prints what the program
+    // printed. `hi 1` is `hi 1`, not three event lines (`hello-c.exe` used to).
+    crate::run_one(spec, true)
 }

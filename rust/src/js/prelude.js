@@ -160,8 +160,12 @@
     return out;
   }
 
+  // `console.log` is a line. Under the event protocol the line boundary was
+  // the event itself; now that the bytes go straight to the descriptor it has
+  // to be a byte, or `console.log('hi')` and `write('hi')` become the same
+  // thing — and they are not.
   function emit(fn, text) {
-    fn(text);
+    fn(N.raw() ? text + '\n' : text);
   }
 
   var console_ = {
@@ -855,22 +859,172 @@
     argvArr = null;
   };
 
+  // ---- stdout / stderr -----------------------------------------------------
+  //
+  // A string is a line and goes through `print`, which is the event line under
+  // `--json` and the bytes themselves under `run`. Anything else — a Buffer, a
+  // Uint8Array, a view — is bytes: `writeFd` takes them across as latin1 (one
+  // character per byte, the convention every queue here uses) and the host puts
+  // them on the descriptor unchanged. `isTTY` is asked of the descriptor for the
+  // same reason `node -p "Boolean(process.stdout.isTTY)" | cat` answers false
+  // through a pipe and true in a terminal.
+  function stdWrite(fd, s) {
+    if (typeof s === 'string') {
+      if (fd === 2) N.eprint(s);
+      else N.print(s);
+      return true;
+    }
+    if (s && s.buffer instanceof ArrayBuffer) {
+      if (N.raw()) {
+        var view =
+          s instanceof Uint8Array
+            ? s
+            : new Uint8Array(s.buffer, s.byteOffset || 0, s.byteLength || 0);
+        N.writeFd(fd, latin1(view));
+        return true;
+      }
+      // Under `--json` the protocol is what it always was: the value, as text.
+      return stdWrite(fd, String(s));
+    }
+    return stdWrite(fd, String(s));
+  }
+
   var stdout = {
     write: function (s) {
-      N.print(String(s));
-      return true;
+      return stdWrite(1, s);
     },
-    isTTY: false,
+    get isTTY() {
+      return N.isTTY(1);
+    },
     columns: 80,
   };
   var stderr = {
     write: function (s) {
-      N.eprint(String(s));
-      return true;
+      return stdWrite(2, s);
     },
-    isTTY: false,
+    get isTTY() {
+      return N.isTTY(2);
+    },
     columns: 80,
   };
+
+  // ---- stdin ---------------------------------------------------------------
+  //
+  // `process.stdin` is a stream on fd 0, and it is a stream *when something
+  // asks for it*: it is paused by default and only `resume()`, a 'data' or
+  // 'readable' listener, `read()` or a pipe starts it
+  // (nodejs.org/api/process.html#processstdin — "the stdin stream is paused by
+  // default, so one must call process.stdin.resume() to read from it"). A
+  // program that never mentions stdin therefore owns no reader thread, which is
+  // also what keeps it out of the way of a job that has nothing to read.
+  //
+  // One reader per job: `N.stdinStart()` answers an io-queue id, and the chunks
+  // arrive through `__aetoxIoEvent` in the order they were written, on the
+  // isolate thread, followed by one final event whose kind is `stdin-end`.
+  var stdinStream = null;
+  var stdinId = -1;
+  // On `G`, not in this IIFE: `prelude.js` is three of them, and the io
+  // dispatcher that has to find this table lives in the third.
+  var stdins = G.__aetoxStdins || (G.__aetoxStdins = Object.create(null));
+  G.__aetoxStdinEvent = function (id, kind, data) {
+    if (!stdins[id]) return false;
+    onStdinEvent(id, kind, data);
+    return true;
+  };
+
+  function stdinReader() {
+    if (stdinId !== -1 || !stdinStream) return;
+    stdinId = N.stdinStart();
+    stdins[stdinId] = stdinStream;
+  }
+
+  function stdinChunk(text) {
+    // latin1 in, bytes out: one character per byte, so a 0x80–0xFF byte is
+    // not re-encoded as two.
+    var u8 = new Uint8Array(text.length);
+    for (var i = 0; i < text.length; i++) u8[i] = text.charCodeAt(i) & 0xff;
+    return G.Buffer && G.Buffer.from ? G.Buffer.from(u8) : u8;
+  }
+
+  function onStdinEvent(id, kind, data) {
+    var s = stdins[id];
+    if (!s) return;
+    if (kind === 'stdin-end') {
+      delete stdins[id];
+      s.push(null);
+      return;
+    }
+    s.push(stdinChunk(data));
+  }
+
+  function jobStdin() {
+    if (stdinStream) return stdinStream;
+    var builtins = G.__aetoxBuiltins || {};
+    var R = builtins.stream && builtins.stream.Readable;
+    var s;
+    if (typeof R === 'function') {
+      s = new R({
+        read: function () {
+          stdinReader();
+        },
+      });
+    } else {
+      // Nothing in this runtime reaches here — `node:stream` is in the
+      // prelude — and a shaped object keeps a startup that only *checks* for
+      // stdin from throwing in the middle of loading.
+      s = {
+        on: function () {},
+        once: function () {},
+        resume: function () {},
+        pause: function () {},
+        pipe: function () {
+          return this;
+        },
+      };
+    }
+    s.fd = 0;
+    Object.defineProperty(s, 'isTTY', {
+      configurable: true,
+      enumerable: true,
+      get: function () {
+        return N.isTTY(0);
+      },
+    });
+    // Flow is what starts the one reader: every route a program takes to the
+    // bytes goes through one of these two.
+    var baseOn = s.on;
+    if (typeof baseOn === 'function') {
+      s.on = function (name) {
+        if (name === 'data' || name === 'readable') stdinReader();
+        return baseOn.apply(s, arguments);
+      };
+    }
+    var baseResume = s.resume;
+    if (typeof baseResume === 'function') {
+      s.resume = function () {
+        stdinReader();
+        return baseResume.apply(s, arguments);
+      };
+    }
+    var baseRead = s.read;
+    if (typeof baseRead === 'function') {
+      s.read = function () {
+        stdinReader();
+        return baseRead.apply(s, arguments);
+      };
+    }
+    // `unref()` on a stdin nothing has started is already true: no reader, no
+    // reason for the loop to turn. One that is flowing is a live handle until
+    // EOF, the way a socket is.
+    s.unref = function () {
+      return s;
+    };
+    s.ref = function () {
+      return s;
+    };
+    stdinStream = s;
+    return s;
+  }
 
   var processObj = {
     get argv() {
@@ -920,7 +1074,9 @@
     exitCode: 0,
     stdout: stdout,
     stderr: stderr,
-    stdin: { isTTY: false, on: function () {}, resume: function () {}, pause: function () {} },
+    get stdin() {
+      return jobStdin();
+    },
     nextTick: function (fn) {
       var args = Array.prototype.slice.call(arguments, 1);
       queueMicrotask(function () {
@@ -5289,6 +5445,9 @@
     }, 0);
   }
   function ioDispatch(id, kind, data) {
+    // A stdin chunk belongs to the one stream that asked for the reader; its
+    // id never reaches `node/fs.js`'s table, which is keyed by its own ids.
+    if (G.__aetoxStdinEvent && G.__aetoxStdinEvent(id, kind, data)) return;
     if (fetches[id]) {
       onFetchEvent(id, kind, data);
       // A request in flight keeps the loop alive on its own; only its last

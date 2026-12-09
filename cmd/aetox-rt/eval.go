@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -33,6 +34,9 @@ func cmdEval(args []string) int {
 	pShort := fs.String("p", "", "run this expression and print its value")
 	pLong := fs.String("print", "", "run this expression and print its value")
 	watch := fs.Bool("watch", false, "re-run when a file changes")
+	// `--json` keeps the event lines `-e`/`-p` have always printed; without it
+	// the output is the program's own, so `-p 1+1` prints `2`.
+	jsonOut := fs.Bool("json", false, "print the event lines instead of the program's own output")
 	if err := fs.Parse(args); err != nil {
 		failf("eval: %v", err)
 		return 2
@@ -74,14 +78,116 @@ func cmdEval(args []string) int {
 	}
 	defer os.Remove(path)
 
-	term := execJob(c, cwd, rtdPath, path, fs.Args())
+	term := execEval(c, cwd, rtdPath, path, fs.Args(), !*jsonOut)
 	// process.exitCode travels back as a throw the CLI recognises and keeps to
 	// itself: node's own exit status, with no error line, because it is not one.
 	if code, ok := evalExitCode(term, nonce); ok {
 		return code
 	}
-	printTerminal(term)
+	// `process.exit(n)` is node's status too, and it carries it in the terminal
+	// event's message since the host stopped answering 1 for every exit.
+	if code, ok := processExitStatus(term); ok {
+		return code
+	}
+	if *jsonOut {
+		printTerminal(term)
+		return jobExit("eval", term)
+	}
+	printTerminalRaw(term)
 	return jobExit("eval", term)
+}
+
+// execEval is `execJob` with the output rendered as the program's own: in raw
+// mode an `out` event is its text and a newline (the exact inverse of the
+// host's line splitting), an `err` event goes to stderr, and the protocol's
+// other lines are not printed at all. `-p 1+1` therefore prints `2`.
+//
+// The one thing this cannot carry is a write with no newline in it: the host's
+// line events drop the distinction between "a\nb\n" and "a\nb", so two of them
+// land here as two lines. `run` does not go through this path — it is the Rust
+// front door, writing bytes — and `-e`/`-p` end every write they make with a
+// newline, so nothing a person types into them is affected.
+func execEval(c common, cwd, rtdPath, entry string, argv []string, raw bool) runner.Terminal {
+	out := func(line []byte) {
+		if !raw {
+			os.Stdout.Write(line)
+			os.Stdout.Write([]byte("\n"))
+			return
+		}
+		var ev struct {
+			Ev   string `json:"ev"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(line, &ev) != nil {
+			return
+		}
+		switch ev.Ev {
+		case "out":
+			os.Stdout.WriteString(ev.Text + "\n")
+		case "err":
+			os.Stderr.WriteString(ev.Text + "\n")
+		}
+	}
+	rn := runner.New(runner.Options{
+		RtdPath:       rtdPath,
+		Cwd:           cwd,
+		Timeout:       c.timeout,
+		HeapMB:        c.heapMB,
+		MaxRSSMB:      c.maxRSSMB,
+		Deterministic: c.deterministic,
+		AllowFS:       c.allowFS,
+		AllowNet:      c.allowNet,
+		AllowEnv:      c.allowEnv,
+		AllowRun:      c.allowRun,
+		AllowNative:   c.allowNative,
+		Stdout:        os.Stdout,
+		Stderr:        os.Stderr,
+		OnEvent:       out,
+	})
+	term := rn.Job(entry, argv)
+	rn.Close()
+	return term
+}
+
+// printTerminalRaw says how a job ended when the event lines are not printed,
+// in node's words: where it threw, what it said, and the kill line the runtime
+// documents. A job that simply ended says nothing.
+func printTerminalRaw(term runner.Terminal) {
+	switch term.Ev {
+	case "job.error":
+		if _, ok := processExitStatus(term); ok {
+			return
+		}
+		if term.Loc != nil && term.Loc.File != "" {
+			fmt.Fprintf(os.Stderr, "%s:%d\n", term.Loc.File, term.Loc.Line)
+		}
+		fmt.Fprintln(os.Stderr, term.Message)
+	case "job.killed":
+		fmt.Fprintf(os.Stderr, "aetox-rt: killed (%s) after %d ms\n", term.Reason, term.MS)
+	}
+}
+
+// processExitStatus reads `process.exit(n)` off a terminal event: the host puts
+// the status in the message, because the throw that carries it is also what
+// stops the program.
+func processExitStatus(term runner.Terminal) (int, bool) {
+	if term.Ev != "job.error" {
+		return 0, false
+	}
+	i := strings.LastIndex(term.Message, "process.exit(")
+	if i < 0 {
+		return 0, false
+	}
+	rest := term.Message[i+len("process.exit("):]
+	j := strings.Index(rest, ")")
+	if j < 0 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(rest[:j]))
+	if err != nil {
+		return 0, false
+	}
+	return n & 0xFF, true
 }
 
 // evalCode picks the one piece of code the flags gave and says whether its

@@ -68,6 +68,34 @@ pub enum Ev {
     Done,
 }
 
+// ---- the program's own fds ------------------------------------------------
+//
+// In raw mode a program's output is the process's output: bytes on fd 1/2, in
+// order, with nothing added and nothing between them. `std::io::stdout()` is
+// already one shared, locked buffer for the whole process, so the lock is the
+// write order and a write is finished when this returns — which is what Node
+// documents for a pipe on Windows and for a file anywhere, and the reason
+// `process.exit()` cannot drop a line (nodejs.org/api/process.html#a-note-on-
+// process-io). Flushed on every call: a loop that prints and then blocks on
+// stdin must have printed.
+pub fn write_fd(fd: i32, bytes: &[u8]) {
+    use std::io::Write;
+    if bytes.is_empty() {
+        return;
+    }
+    if fd == 2 {
+        let e = std::io::stderr();
+        let mut l = e.lock();
+        let _ = l.write_all(bytes);
+        let _ = l.flush();
+    } else {
+        let o = std::io::stdout();
+        let mut l = o.lock();
+        let _ = l.write_all(bytes);
+        let _ = l.flush();
+    }
+}
+
 pub struct Cancel {
     pub cancelled: AtomicBool,
     pub timed_out: AtomicBool,
@@ -594,6 +622,13 @@ pub struct Job {
     /// `cluster` sets this in a worker: every worker binds the same port and
     /// the process keeps one listening socket for it.
     pub shared_ports: Cell<bool>,
+    /// The program's stdout and stderr are the process's fds, not event lines
+    /// (`run`, `-e`/`-p`, a compiled program). `--json` turns it off and the
+    /// host answers with the protocol it always has.
+    pub raw: bool,
+    /// The stdin reader thread, started at most once per job: the id its
+    /// chunks arrive on, or `None` before anything asked to read.
+    pub stdin_reader: Cell<Option<u32>>,
 }
 
 // One job per thread. A worker (`worker.rs`) is a second isolate on a second
@@ -602,6 +637,23 @@ pub struct Job {
 // on its own, and neither can see the other's.
 thread_local! {
     static JOB: Cell<*mut Job> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+// ---- the job's output mode ------------------------------------------------
+//
+// One process, one job for `run`: the mode is set on the thread that starts the
+// job and read once, when the job is built. `--host` never sets it, so the
+// protocol keeps the shape it always had.
+thread_local! {
+    static RAW: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn set_raw_mode(v: bool) {
+    RAW.with(|r| r.set(v));
+}
+
+pub fn raw_mode() -> bool {
+    RAW.with(|r| r.get())
 }
 
 pub fn job() -> &'static Job {
@@ -762,6 +814,8 @@ impl Job {
             workers: RefCell::new(HashMap::new()),
             self_worker: RefCell::new(None),
             shared_ports: Cell::new(false),
+            raw: raw_mode(),
+            stdin_reader: Cell::new(None),
         })
     }
 
@@ -892,7 +946,9 @@ impl Job {
         p
     }
     pub fn allow_host(&self, host: &str) -> bool {
-        self.allow_net.iter().any(|g| g == host)
+        // `*` is the grant `-A` hands out: every host, the way `allow_run`
+        // already reads its own wildcard.
+        self.allow_net.iter().any(|g| g == "*" || g == host)
     }
     /// A grant names a program, not a path: `node`, `git`, or `*`. The base
     /// name is compared without its extension, so `--allow-run=node` covers
@@ -924,16 +980,29 @@ impl Job {
         let _ = self.tx.send(Ev::Line(line));
     }
     pub fn out_lines(&self, text: &str) {
+        if self.raw {
+            write_fd(1, text.as_bytes());
+            return;
+        }
         let t = text.strip_suffix('\n').unwrap_or(text);
         for seg in t.split('\n') {
             self.send(json!({"v":0,"ev":"out","id":self.id,"text":seg}));
         }
     }
     pub fn err_lines(&self, text: &str) {
+        if self.raw {
+            write_fd(2, text.as_bytes());
+            return;
+        }
         let t = text.strip_suffix('\n').unwrap_or(text);
         for seg in t.split('\n') {
             self.send(json!({"v":0,"ev":"err","id":self.id,"text":seg}));
         }
+    }
+    /// One byte-for-byte write on a standard fd, whichever mode the job is in.
+    /// `out_lines` is the line-shaped caller; this is the one a Buffer takes.
+    pub fn write_std(&self, fd: i32, bytes: &[u8]) {
+        write_fd(fd, bytes);
     }
     pub fn ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64

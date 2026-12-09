@@ -44,6 +44,12 @@ func run(args []string) int {
 	switch args[0] {
 	case "run":
 		return cmdRun(args[1:])
+	// `run-script` is what the front door forwards to when `run <name>` is a
+	// package.json script and not a file; `x` is `bunx`'s noun.
+	case "run-script":
+		return cmdRunScript(args[1:])
+	case "x", "bunx", "npx":
+		return cmdX(args[1:])
 	case "test":
 		return cmdTest(args[1:])
 	case "compile":
@@ -117,9 +123,23 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `aetox-rt — run JavaScript and TypeScript on the Aetox runtime
 
   aetox-rt run  [--deterministic] [--timeout=30s] [--max-heap=64MB] [--watch]
-                [--coverage[=DIR]]
+                [--coverage[=DIR]] [--json] [-A|--allow-all]
                 [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]... [--allow-env=NAME]...
                 [--allow-run=PROGRAM]... [--allow-native=PATH]... <entry> [args...]
+                a program's stdout is its own: raw bytes, like node. --json prints
+                the event lines instead, byte for byte as they always were
+  aetox-rt [-A] <entry> [args...]
+                the same run without the verb, the way node and bun take a file
+  aetox-rt run <script> [-- args...]
+                a script from the nearest package.json, with npm's order
+                (pre<script>, <script>, post<script>), npm's environment and every
+                node_modules/.bin on the PATH. --aetox runs node inside it with
+                this runtime (bun's --bun)
+  aetox-rt x <bin> [args...] [--aetox] [--no-install] [-p PKG]
+                a bin from node_modules/.bin (bunx's rule: the local one first),
+                else its package installed into a cache project and run from there
+  aetox-rt -A, --allow-all
+                every grant, unscoped: fs, net, env, run and native = *
                 --watch re-runs the entry when its directory tree changes,
                 until Ctrl+C; a run that fails does not stop it
                 --coverage writes V8 precise coverage as lcov.info into DIR
@@ -155,8 +175,8 @@ func usage(w io.Writer) {
   aetox-rt version
 
 Without an allow flag nothing is granted. The host is found via $AETOX_RTD, else
-beside aetox-rt, else in target/release. stdout is JSON lines only; human output
-is stderr.
+beside aetox-rt, else in target/release. A program's stdout is raw bytes; --json
+makes run, -e and -p print the event lines instead. Human output is stderr.
 A bare --allow-net=HOST covers every port on that host; HOST:PORT covers one.
 A host name is refused when it resolves only to a loopback, private or
 link-local address unless the grant itself names such an address.

@@ -49,7 +49,7 @@ foreach ($f in $files) {
   # the line the fixture printed. Both sides are read the same way.
   $nodeOut = & node $f.FullName 2>$null
   $nodeLines = Get-Lines $nodeOut
-  $rtdOut = & $Rtd run --allow-fs=D:\Aetox --allow-env=* $f.FullName 2>$null
+  $rtdOut = & $Rtd run --json --allow-fs=D:\Aetox --allow-env=* $f.FullName 2>$null
   $rtdLines = Get-Lines $rtdOut
 
   $nodeText = ($nodeLines -join "`n")

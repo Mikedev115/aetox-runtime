@@ -79,7 +79,17 @@ fn main() {
         match argv.get(1).map(String::as_str) {
             Some("--make-snapshot") => {}
             Some("run") => run_cli(&argv[2..]),
-            Some(other) => forward_tools(&argv[1..], other),
+            Some(other) => {
+                // `aetox-rt app.ts` is `run app.ts`, the way `node app.ts` is
+                // node and `bun app.ts` is bun: a file where a verb would stand
+                // is a file, not a command nobody has. A leading grant flag
+                // (`aetox-rt -A app.ts`) is the same sentence and has to reach
+                // the same place, or `-A` becomes a command called "-A".
+                if is_script(other) || is_run_flag(other) {
+                    run_cli(&argv[1..])
+                }
+                forward_tools(&argv[1..], other)
+            }
             None => {
                 eprintln!(
                     "aetox-rt: run|test|build|dev|check|fetch|version (or --host for the protocol)"
@@ -307,6 +317,35 @@ fn main() {
 
 /// The tools binary that carries the subcommands this one does not: build,
 /// dev, check, fetch and the test runner's driver.
+/// A name the front door should treat as a script: an existing file, or a name
+/// that ends in an extension this runtime compiles. The extension alone is
+/// enough — a missing `app.ts` belongs to the loader, which names the file it
+/// looked for, not to a verb list that has never heard of it.
+fn is_script(s: &str) -> bool {
+    if s.is_empty() || s.starts_with('-') {
+        return false;
+    }
+    if std::path::Path::new(s).is_file() {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx"]
+        .iter()
+        .any(|e| lower.ends_with(e))
+}
+
+/// The flags `run` owns, which may stand in front of the entry with no verb
+/// beside them. `-e`/`-p` are deliberately absent: those are the eval verb and
+/// live in the tools binary.
+fn is_run_flag(s: &str) -> bool {
+    matches!(s, "-A" | "--allow-all" | "--json" | "--deterministic" | "--watch")
+        || s.starts_with("--allow-")
+        || s.starts_with("--timeout")
+        || s.starts_with("--max-heap")
+        || s.starts_with("--max-rss")
+        || s.starts_with("--coverage")
+}
+
 fn tools_path() -> std::path::PathBuf {
     if let Some(p) = std::env::var_os("AETOX_RT_TOOLS") {
         return p.into();
@@ -459,6 +498,17 @@ fn granted_env(names: &[String]) -> std::collections::BTreeMap<String, String> {
     out
 }
 
+/// The status a `process.exit(n)` line carries. `cb_exit` throws the status in
+/// the message (`native.rs`), because the throw is what stops the program, and
+/// every other reader of the event would otherwise see a bare error: node's
+/// status is the whole content of that line.
+fn exit_status(msg: &str) -> Option<i32> {
+    let rest = msg.strip_prefix("process.exit(")?;
+    let n = rest.strip_suffix(')')?.parse::<i32>().ok()?;
+    // Node's own masking: `process.exit(256)` is 0 and `-1` is 255.
+    Some(n & 0xFF)
+}
+
 fn terminal_code(line: &str) -> Option<i32> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     match v.get("ev")?.as_str()? {
@@ -467,8 +517,94 @@ fn terminal_code(line: &str) -> Option<i32> {
         } else {
             1
         }),
-        "job.error" | "job.killed" => Some(1),
+        "job.error" => {
+            let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
+            Some(exit_status(msg).unwrap_or(1))
+        }
+        "job.killed" => Some(1),
         _ => None,
+    }
+}
+
+/// A terminal event in raw mode, where the protocol's own line is not printed:
+/// the program's status, and node's words for the ways a program ends badly.
+/// `Some(n)` is the status to exit with; `None` means the line asked for
+/// nothing.
+fn raw_terminal(line: &str) -> Option<i32> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    match v.get("ev")?.as_str()? {
+        "job.start" => None,
+        // Nothing in raw mode produces these two — the bytes went straight to
+        // the fd — and if something did they are still the program's output.
+        "out" => {
+            let t = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
+            println!("{}", t);
+            let _ = std::io::stdout().flush();
+            None
+        }
+        "err" => {
+            let t = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
+            eprintln!("{}", t);
+            None
+        }
+        "job.result" => Some(if v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
+            0
+        } else {
+            1
+        }),
+        "job.error" => {
+            let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
+            if let Some(n) = exit_status(msg) {
+                return Some(n);
+            }
+            let code = v.get("code").and_then(|c| c.as_str()).unwrap_or("");
+            // Node's first line is where the throw happened; the event carries
+            // the file and line, so that is the line it prints. The stack is
+            // not in the event and is not invented here.
+            if let Some(loc) = v.get("loc").filter(|l| !l.is_null()) {
+                let f = loc.get("file").and_then(|f| f.as_str()).unwrap_or("");
+                let ln = loc.get("line").and_then(|l| l.as_u64()).unwrap_or(0);
+                if !f.is_empty() {
+                    eprintln!("{}:{}", f, ln);
+                }
+            }
+            eprintln!("{}", msg);
+            if !code.is_empty() && code != "error" {
+                eprintln!("code: {}", code);
+            }
+            Some(1)
+        }
+        "job.killed" => {
+            let reason = v.get("reason").and_then(|r| r.as_str()).unwrap_or("killed");
+            let ms = v.get("ms").and_then(|m| m.as_u64()).unwrap_or(0);
+            eprintln!("aetox-rt: killed ({}) after {} ms", reason, ms);
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+/// The script `name` names in the nearest package.json, walking up from the
+/// working directory the way every package manager resolves one. `None` when
+/// the name is a path, or nothing above defines it — then the loader gets it
+/// and says the file is missing, which is what node says too.
+fn package_script(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.starts_with('.') {
+        return None;
+    }
+    let mut dir = std::env::current_dir().ok()?;
+    loop {
+        let manifest = dir.join("package.json");
+        if let Ok(text) = std::fs::read_to_string(&manifest) {
+            let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+            if v.get("scripts")?.get(name)?.as_str().is_some() {
+                return Some(name.to_string());
+            }
+            return None;
+        }
+        if !dir.pop() {
+            return None;
+        }
     }
 }
 
@@ -482,6 +618,7 @@ fn run_cli(args: &[String]) -> ! {
     let mut heap_mb = 64u64;
     let mut max_rss_mb = 0u64;
     let mut deterministic = false;
+    let mut json = false;
     let mut coverage: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
@@ -489,6 +626,18 @@ fn run_cli(args: &[String]) -> ! {
         if a == "--" {
             i += 1;
             break;
+        }
+        // Deno's one token for every grant (`-A` / `--allow-all`), and the
+        // only short flag `run` takes: it is checked before the `--` guard
+        // below, which would otherwise read it as the entry.
+        if a == "-A" || a == "--allow-all" {
+            allow.fs = vec!["*".to_string()];
+            allow.net = vec!["*".to_string()];
+            allow.env = vec!["*".to_string()];
+            allow.run = vec!["*".to_string()];
+            allow.native = vec!["*".to_string()];
+            i += 1;
+            continue;
         }
         if !a.starts_with("--") {
             break;
@@ -499,6 +648,10 @@ fn run_cli(args: &[String]) -> ! {
         };
         match name {
             "--deterministic" => deterministic = true,
+            // The protocol this verb has always spoken, byte for byte, for the
+            // gates and fixtures that parse it (overnight brief D1). Off by
+            // default now that a program's stdout is its own.
+            "--json" => json = true,
             // --coverage and --coverage=DIR both name a report directory, and
             // neither takes a separate argument: `run --coverage app.js` has
             // app.js as its entry, not as the report's home.
@@ -547,6 +700,16 @@ fn run_cli(args: &[String]) -> ! {
         None => usage_exit("want a <file.ts|.js|.mjs>"),
     };
     let argv_rest: Vec<String> = args[i + 1..].to_vec();
+    // `aetox-rt run build`, where "build" is a script in the nearest
+    // package.json (S5). A bare name with no path in it that the manifest
+    // defines is the script and not a file: the Go side owns the order, the
+    // environment and the shell npm documents, so this forwards rather than
+    // growing a second implementation of them here.
+    if let Some(script) = package_script(&entry) {
+        let mut full: Vec<String> = vec!["run-script".to_string(), script];
+        full.extend(argv_rest.iter().cloned());
+        forward_tools(&full, "run-script");
+    }
     if coverage.is_some() && inspector::configured().is_some() {
         // One V8 inspector per isolate: the profiler's session would take the
         // debug delegate from the debugger, and breakpoints would stop arriving
@@ -603,27 +766,38 @@ fn run_cli(args: &[String]) -> ! {
         }),
     };
 
-    run_one(spec)
+    run_one(spec, !json)
 }
 
 /// One job, one process, the terminal event's exit status: the tail `run` and a
 /// compiled program share, so `app.exe` and `aetox-rt run app.mjs` cannot drift
 /// apart in how a job is started or how its status is read.
-fn run_one(spec: proto::JobSpec) -> ! {
+fn run_one(spec: proto::JobSpec, raw: bool) -> ! {
     let platform = v8::new_default_platform(0, false).make_shared();
     v8::V8::initialize_platform(platform);
     v8::V8::initialize();
 
     let (tx, rx) = mpsc::channel::<Ev>();
     let cancel = Cancel::new();
-    std::thread::spawn(move || host::run_job(spec, 1, cancel, tx));
+    std::thread::spawn(move || {
+        // The mode is the job's, and the job is built on that thread.
+        host::set_raw_mode(raw);
+        host::run_job(spec, 1, cancel, tx)
+    });
     let mut code = 2;
     while let Ok(ev) = rx.recv() {
         match ev {
             Ev::Line(l) => {
-                println!("{}", l);
-                let _ = std::io::stdout().flush();
-                if let Some(c) = terminal_code(&l) {
+                let c = if raw {
+                    // The program's output has already gone to the fd; what is
+                    // left is how it ended.
+                    raw_terminal(&l)
+                } else {
+                    println!("{}", l);
+                    let _ = std::io::stdout().flush();
+                    terminal_code(&l)
+                };
+                if let Some(c) = c {
                     code = c;
                 }
             }

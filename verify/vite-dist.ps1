@@ -52,7 +52,7 @@ if (-not $SkipBuild) {
   Clear-Dist
   Push-Location $Frontend
   try {
-    & $Rtd run --allow-fs=D:\Aetox --allow-env=* --allow-run=* `
+    & $Rtd run --json --allow-fs=D:\Aetox --allow-env=* --allow-run=* `
       --allow-native="$Frontend\node_modules" --max-heap=4096 --timeout=900s $vite build |
       Out-Null
   } finally { Pop-Location }

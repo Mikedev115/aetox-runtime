@@ -24,8 +24,8 @@ function JsonLines($text) {
 function Report($events) { $events | Where-Object { $_.ev -eq 'report' } | Select-Object -Last 1 }
 
 # ------------------------------------------------------------------ F2
-$hello = & $AETOX run fixtures\ts\hello.ts 2>&1 | Out-String
-$throws = & $AETOX run fixtures\ts\throws.ts 2>&1 | Out-String
+$hello = & $AETOX run --json fixtures\ts\hello.ts 2>&1 | Out-String
+$throws = & $AETOX run --json fixtures\ts\throws.ts 2>&1 | Out-String
 $h = JsonLines $hello | Where-Object { $_.ev -eq 'job.result' }
 $t = JsonLines $throws | Where-Object { $_.ev -eq 'job.error' }
 Record 'F2' ($h.ok -and $t.loc.file -like '*throws.ts' -and $t.loc.line -eq 3) `
@@ -98,7 +98,7 @@ if (-not (Test-Path .aetox-rt\node-svelte)) {
   $root = $PWD
   Push-Location .aetox-rt\node-svelte
   try {
-    $raw = & $AETOX run --allow-fs=$root --timeout=180s $root\fixtures\svelte\compile.mjs 2>&1 | Out-String
+    $raw = & $AETOX run --json --allow-fs=$root --timeout=180s $root\fixtures\svelte\compile.mjs 2>&1 | Out-String
   } finally {
     Pop-Location
   }
@@ -118,7 +118,7 @@ if ($LASTEXITCODE -ne 0) { Write-Output $tlsOut }
 # ------------------------------------------------------------------ F24
 # child_process: stdio, exit codes, and the run grant refusing what it did not
 # name. The grant list is the one the fixture documents.
-$childOut = & $AETOX run --allow-run=node --allow-run=cmd --allow-run=aetox-no-such-program `
+$childOut = & $AETOX run --json --allow-run=node --allow-run=cmd --allow-run=aetox-no-such-program `
   --allow-fs=. --timeout=60s fixtures\child\spawn.mjs 2>&1 | Out-String
 $childText = (JsonLines $childOut | Where-Object { $_.ev -eq 'out' } | ForEach-Object { $_.text }) -join "`n"
 $childSummary = ($childText -split "`r?`n" | Where-Object { $_ -match '^child-spawn ' })

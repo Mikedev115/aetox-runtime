@@ -28,6 +28,13 @@ pub(crate) fn raw_bytes(scope: &v8::PinScope, v: v8::Local<v8::Value>) -> Vec<u8
         .to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
+    // A payload that is already ASCII is its own bytes: one copy instead of a
+    // decode per character. 50 MB of `a` written through `process.stdout.write`
+    // is the case this is for — the per-character walk cost 2.8x node's wall
+    // time on it, and this is the same answer without the walk.
+    if s.is_ascii() {
+        return s.into_bytes();
+    }
     s.chars().map(|c| c as u32 as u8).collect()
 }
 
@@ -188,7 +195,12 @@ fn cb_exit(
 ) {
     let code: i32 = js_str(scope, a.get(0)).parse().unwrap_or(0);
     job().exit_code.set(Some(code));
-    throw_code(scope, "internal", "process.exit");
+    // The status travels in the one field a terminal event already carries, so
+    // `process.exit(7)` is 7 wherever it was called from — the throw that stops
+    // the program here, and the exit-code branch the loop takes when a callback
+    // got there first — and the front door reads it off the event instead of
+    // guessing (docs/reports/2026-12-09-cli.md: it used to be 1 either way).
+    throw_code(scope, "error", &format!("process.exit({})", code));
 }
 
 fn cb_argv(
@@ -6580,6 +6592,13 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "h2Trailers", cb_h2_trailers);
     put!(scope, obj, "h2SessionClose", cb_h2_session_close);
     crate::worker::install(scope, obj);
+    // The standard fds themselves: a byte write that is not a line, the isTTY
+    // question, and the stdin reader (all three appended at the end of this
+    // file, with their reference entries in the same order).
+    put!(scope, obj, "writeFd", cb_write_fd);
+    put!(scope, obj, "isTTY", cb_is_tty);
+    put!(scope, obj, "stdinStart", cb_stdin_start);
+    put!(scope, obj, "raw", cb_raw);
     let _ = global.set(scope, v8::String::new(scope, "__aetox").unwrap().into(), obj.into());
 }
 
@@ -6728,6 +6747,11 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_h2_session_close.map_fn_to() },
     ]);
     refs.extend(crate::worker::external_references());
+    // Appended in `install_bridge`'s order, after everything above.
+    refs.push(v8::ExternalReference { function: cb_write_fd.map_fn_to() });
+    refs.push(v8::ExternalReference { function: cb_is_tty.map_fn_to() });
+    refs.push(v8::ExternalReference { function: cb_stdin_start.map_fn_to() });
+    refs.push(v8::ExternalReference { function: cb_raw.map_fn_to() });
     refs
 }
 
@@ -6777,4 +6801,102 @@ fn cb_make_require(
 #[allow(dead_code)]
 fn _unused(j: &Job) {
     let _ = j.cwd.clone();
+}
+
+// ---- the standard file descriptors ----------------------------------------
+//
+// `print` and `eprint` take a line and the job decides what a line becomes.
+// These three take the fd itself, because a program's stdout is not a line: it
+// is bytes in the order the program wrote them (nodejs.org/api/process.html
+// #a-note-on-process-io). Appended here rather than beside `cb_print` so the
+// two lists that have to stay in step — `install_bridge` and
+// `external_references` — grow in one place at a time.
+
+/// `process.stdout.write(buf)` / `fs.writeSync(1, bytes)`: the bytes a JS
+/// string already carries, one character per byte (`raw_bytes`, the same latin1
+/// convention the socket and io queues use), straight onto the descriptor.
+fn cb_write_fd(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let fd = a.get(0).int32_value(scope).unwrap_or(1);
+    let bytes = raw_bytes(scope, a.get(1));
+    job().write_std(fd, &bytes);
+}
+
+/// `process.stdin.isTTY` and its two siblings: the question is about the
+/// descriptor, so it is asked of the descriptor. Node answers `false` for a
+/// pipe and `true` in a terminal, and `node -p "Boolean(process.stdin.isTTY)"`
+/// prints one or the other depending on exactly this.
+fn cb_is_tty(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    use std::io::IsTerminal;
+    let fd = a.get(0).int32_value(scope).unwrap_or(0);
+    let yes = match fd {
+        0 => std::io::stdin().is_terminal(),
+        1 => std::io::stdout().is_terminal(),
+        2 => std::io::stderr().is_terminal(),
+        _ => false,
+    };
+    rv.set(v8::Boolean::new(scope, yes).into());
+}
+
+/// Start the job's one stdin reader and answer the io-queue id its chunks
+/// arrive on; a second call answers the same id and starts nothing.
+///
+/// One thread, because `read(0)` blocks and the isolate must not. Its chunks
+/// ride the queue `fs` already uses (`__aetoxIoEvent`), so they reach JS in the
+/// loop, in order, on the thread that runs it. The op counts as live from here
+/// until EOF, which is what makes a flowing stdin a reason for the loop to keep
+/// turning — and EOF posts one last event, so a program waiting for `'end'` is
+/// woken by it rather than by a poll.
+fn cb_stdin_start(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    if let Some(id) = j.stdin_reader.get() {
+        rv.set(v8::Number::new(scope, id as f64).into());
+        return;
+    }
+    let id = j.io.new_id();
+    j.stdin_reader.set(Some(id));
+    j.io.opened();
+    let io = j.io.clone();
+    std::thread::spawn(move || {
+        // 64 KiB: one pipe buffer, and large enough that a 50 MB stream is 800
+        // queue crossings rather than 50,000.
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut stdin = std::io::stdin();
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => io.push(id, "stdin", buf[..n].to_vec()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                // A read that failed is the end of the stream, the way Node
+                // reports a pipe that broke: `'end'`, not a thrown error from
+                // a reader nobody is waiting on.
+                Err(_) => break,
+            }
+        }
+        io.push(id, "stdin-end", Vec::new());
+        io.closed();
+    });
+    rv.set(v8::Number::new(scope, id as f64).into());
+}
+
+/// Whether this job's stdout and stderr are the program's own fds. The prelude
+/// asks once when it builds `process.stdout`, so a Buffer write knows whether
+/// it is bytes on the terminal or the text half of an event line.
+fn cb_raw(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    rv.set(v8::Boolean::new(scope, crate::host::raw_mode()).into());
 }

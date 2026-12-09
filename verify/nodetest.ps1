@@ -44,7 +44,7 @@ try {
     $nodeCode = $LASTEXITCODE
     $nodeCounts = Get-Counts $nodeOut '#\s*pass\s+(\d+)' '#\s*fail\s+(\d+)'
 
-    $rtOut = @(& $rt run --allow-fs=. $file 2>&1)
+    $rtOut = @(& $rt run --json --allow-fs=. $file 2>&1)
     $rtCode = $LASTEXITCODE
     $rtCounts = Get-Counts $rtOut 'pass\s+(\d+)' 'fail\s+(\d+)'
 
