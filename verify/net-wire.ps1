@@ -88,7 +88,7 @@ $np = Start-Process -FilePath node -ArgumentList @($srv) `
 $nport = Wait-Port $nout $np
 Expect 'node server port' ($nport -gt 0) 'True'
 if ($nport -gt 0) {
-  $ours = & $Aetox run --allow-net=127.0.0.1 'fixtures/net/client.mjs' $nport
+  $ours = & $Aetox run --json --allow-net=127.0.0.1 'fixtures/net/client.mjs' $nport
   $body = @($ours | Where-Object { $_ -match '"text":"BODY ' }) -replace '.*"text":"BODY ', '' -replace '".*', ''
   $status = @($ours | Where-Object { $_ -match '"text":"STATUS ' }) -replace '.*"text":"STATUS ', '' -replace '".*', ''
   Expect '(b) aetox client <- node server status' $status '200'

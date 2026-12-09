@@ -556,6 +556,10 @@ pub struct Job {
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub allow_fs: Vec<PathBuf>,
+    /// `--allow-fs=*` (and so `-A`): every path, with no root to compare
+    /// against. Kept beside the roots rather than as one, because a root of
+    /// `/` or of a drive letter is not the same statement on Windows.
+    pub allow_fs_any: bool,
     pub allow_net: Vec<String>,
     pub allow_env: Vec<String>,
     pub allow_run: Vec<String>,
@@ -684,10 +688,12 @@ impl Job {
             _ => std::env::current_dir().unwrap_or_default(),
         };
         let cwd = norm(&cwd);
+        let allow_fs_any = spec.allow.fs.iter().any(|g| g == "*");
         let allow_fs = spec
             .allow
             .fs
             .iter()
+            .filter(|g| g.as_str() != "*")
             .map(|p| {
                 let p = PathBuf::from(p);
                 let p = if p.is_absolute() {
@@ -758,6 +764,7 @@ impl Job {
                     cached_real(&p).unwrap_or(p)
                 })
                 .collect(),
+            allow_fs_any,
             allow_native_any: spec.allow.native.iter().any(|g| g == "*"),
             heap_max: (limits.heap_mb as usize).saturating_mul(1024 * 1024),
             clock_base: Cell::new(clock_base),
@@ -857,14 +864,20 @@ impl Job {
         }
     }
     pub fn allow_real(&self, rp: &Path) -> bool {
-        self.allow_fs.iter().any(|a| rp == a || rp.starts_with(a))
+        self.allow_fs_any || self.allow_fs.iter().any(|a| rp == a || rp.starts_with(a))
     }
     /// The refusal a job gets when it reaches outside its grants. The path alone
     /// does not say which grant is missing, so the roots it was given are
     /// appended: that is the line the caller has to change.
     pub fn denied(&self, kind: &str, what: &str) -> String {
         let allowed: Vec<String> = match kind {
-            "fs" => self.allow_fs.iter().map(|p| p.display().to_string()).collect(),
+            "fs" => {
+                if self.allow_fs_any {
+                    vec!["* (every path)".to_string()]
+                } else {
+                    self.allow_fs.iter().map(|p| p.display().to_string()).collect()
+                }
+            }
             "net" => self.allow_net.clone(),
             "run" => self.allow_run.clone(),
             "native" => {
@@ -928,7 +941,10 @@ impl Job {
         p
     }
     pub fn allow_host(&self, host: &str) -> bool {
-        self.allow_net.iter().any(|g| g == host)
+        // `*` is the grant `-A` makes; `HOST` and `HOST:PORT` are the scoped
+        // ones, and both arrive here as the host alone (the port is checked by
+        // the caller that has one).
+        self.allow_net.iter().any(|g| g == "*" || g == host)
     }
     /// A grant names a program, not a path: `node`, `git`, or `*`. The base
     /// name is compared without its extension, so `--allow-run=node` covers
