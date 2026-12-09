@@ -35,6 +35,7 @@ func usage() {
   aetox-nodesuite run      --runtime=R --suite=DIR --out=DIR [flags]
   aetox-nodesuite baseline --suite=DIR --out=DIR [flags]
   aetox-nodesuite report   --dir=DIR [--suite-version=v22.23.2]
+  aetox-nodesuite floor    --dir=DIR [--runtime=aetox] [--remove=NAME=REASON ...]
 
 run flags:
   --only=GLOB           only tests whose name matches
@@ -184,17 +185,23 @@ func readNameList(path string) ([]string, error) {
 }
 
 // Floor is verify/node-suite-floor.json.
+//
+// Floor is what the gate enforces: the passing set with every removal taken
+// out. Removals is the only way a name leaves it — test name to reason — so the
+// file always says why it is smaller than the run it came from, and Passed keeps
+// the run's own count beside it so the two cannot be confused.
 type Floor struct {
-	Schema      int               `json:"schema"`
-	Suite       string            `json:"suite"`
-	Runtime     string            `json:"runtime"`
-	Generated   string            `json:"generated"`
-	Binary      string            `json:"binary,omitempty"`
-	BinarySHA   string            `json:"binary_sha256,omitempty"`
-	Included    int               `json:"included"`
-	Passing     int               `json:"passing"`
-	Removals    map[string]string `json:"removals,omitempty"`
-	Floor       []string          `json:"floor"`
+	Schema    int               `json:"schema"`
+	Suite     string            `json:"suite"`
+	Runtime   string            `json:"runtime"`
+	Generated string            `json:"generated"`
+	Binary    string            `json:"binary,omitempty"`
+	BinarySHA string            `json:"binary_sha256,omitempty"`
+	Included  int               `json:"included"`
+	Passing   int               `json:"passing"`
+	Passed    int               `json:"passed,omitempty"`
+	Removals  map[string]string `json:"removals,omitempty"`
+	Floor     []string          `json:"floor"`
 }
 
 // --- discover --------------------------------------------------------------
@@ -464,20 +471,22 @@ func writeFloor(path string, spec nodesuite.Spec, rows []nodesuite.Row, tot node
 			passing = append(passing, r.Test)
 		}
 	}
-	sort.Strings(passing)
-	sha, _ := fileSHA256(spec.Bin)
-	fl := Floor{
-		Schema: 1, Suite: suiteVersion, Runtime: spec.Name,
-		Generated: time.Now().UTC().Format(time.RFC3339),
-		Binary:    spec.Bin, BinarySHA: sha,
-		Included: tot.Total, Passing: len(passing),
-		Floor: passing,
+	// A fresh floor inherits the removals already recorded in the file it is
+	// about to replace. Without this, one `baseline --emit-floor` would quietly
+	// put a test back that a reviewer deliberately took out.
+	removals := map[string]string{}
+	if prev, err := readFloorFile(path); err == nil && prev != nil {
+		for name, reason := range prev.Removals {
+			removals[name] = reason
+		}
 	}
-	data, err := json.MarshalIndent(fl, "", "  ")
+	fl, err := emitFloor(path, spec.Name, spec.Bin, passing, tot.Total, removals)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o644)
+	fmt.Printf("\nfloor: %d of %d pass, %d in the floor after %d removal(s) -> %s\n",
+		fl.Passed, fl.Included, fl.Passing, len(removals), path)
+	return nil
 }
 
 var suiteVersion = "v22.23.2"

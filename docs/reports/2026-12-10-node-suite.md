@@ -748,12 +748,88 @@ The two are:
 
 **Neither is a regression from the loader change**: neither name is in the 42-test floor the gate had
 before it (`git show 6862ea1:verify/node-suite-floor.json` contains neither), so before `70b707f` both died
-at `require is not defined` and could not pass or fail on their own behaviour. The floor is left as
-measured — 1,585 names, flaky ones included — because dropping a test that failed once is exactly the edit
-the brief forbids. The honest reading is that the suite is 45.4 % compatible and the gate is green whenever
-those two tests win their races.
+at `require is not defined` and could not pass or fail on their own behaviour. The honest reading is that
+the suite is 45.4 % compatible (1,585 of 3,492) and the gate was green only when those two tests won their
+races. §11.7 settles them: both left the floor, on the record, through the floor's own mechanism.
 
 | # | claim | command (from the repo root) | log file | result line (verbatim) | exit |
 |---|---|---|---|---|---|
 | E29 | the gate on the final tree, twice, misses by the same two tests | `pwsh -File verify/node-suite.ps1 --concurrency=2` | `.aetox-rt/overnight/integrate/gate-node-suite-final.log` | `node-suite: FAIL 1583/1585 floor tests pass, 2 regressed, 184.2s` | 1 |
 | E30 | both are flaky, not broken: alone, three runs each | `bin\aetox-nodesuite.exe run --runtime=aetox --only=<test> …` (see `.aetox-rt/overnight/integrate/flake.sh`) | `.aetox-rt/overnight/integrate/flake/` | `test-http-client-abort-no-agent.js`: pass, pass, pass · `test-worker-terminate-unrefed.js`: pass, fail, fail | 0 |
+
+### 11.7 The two left the floor, through the floor's own mechanism (T3)
+
+Measured 2026-12-10 01:14–01:20 on HEAD `5e4931d`, binary `bin/aetox-rt.exe`
+`c4414f4f8edf158381bd29b83231ddf089f64c03c32e5524902737bf546bf84b` — the same binary the floor names — with
+the gate's exact argv (cwd = the Node checkout root, `<bin> run -A <absolute test path>`, env
+`NODE_SKIP_FLAG_CHECK=true NODE_TEST_KNOWN_GLOBALS=0 TEST_PARALLEL=1 TEST_THREAD_ID=0`,
+`NODE_OPTIONS`/`NODE_PATH`/`NODE_REPL_EXTERNAL_MODULE` unset), one test process at a time:
+
+| test | node alone | aetox alone, 01:14 | aetox alone, 01:04 (via the runner) | reading |
+|---|---|---|---|---|
+| `test-worker-terminate-unrefed.js` | 3/3 pass | **0/3**, the same `Cannot find module '…setTimeout(() => {}, 1000000);'` every time | 1/3 | a race it almost always loses |
+| `test-http-client-abort-no-agent.js` | 3/3 pass | **2/3** (the miss: `AssertionError: function should not have been called at test/parallel/test-http-client-abort-no-agent.js:7`) | 3/3 | flaky |
+
+The gate at 01:17, still on the 1,585-name floor, repeated the finding from the other side:
+`node-suite: FAIL 1584/1585 floor tests pass, 1 regressed, 178.5s` — this time the abort test passed beside
+another test and the worker test failed, which is the same two tests disagreeing with themselves in the
+other direction.
+
+**Is the worker test flaky or broken?** Broken in the honest sense, and flaky in the way it shows:
+`new Worker(code, { eval: true })` is not implemented — `workerFile()`
+(`rust/src/js/node/worker_threads.js:213`) ignores `options.eval` and resolves the *source string* as a path
+— so the test can only pass by winning a race between `terminate()` and that resolution: 1 pass in 4 runs
+today. It is not broken by the loader change and not by anything under `rust/` tonight: node passes it 3/3,
+the failure text names the missing feature, and the name is in no earlier floor. A floor entry that is red
+three runs in four and green only by a race does not guard a behaviour aetox delivers — it makes the gate
+red for a known, already-ranked gap — so it left the floor **with the gap recorded in the reason string**,
+not silently. That reason is the first row the next `node:worker_threads` lane should read.
+
+**The mechanism.** `Floor.Removals` already existed for this and was empty; `cmd/aetox-nodesuite floor` now
+fills it instead of the JSON being hand-edited:
+
+```
+bin\aetox-nodesuite.exe floor --dir=.aetox-rt/node-suite --runtime=aetox --binary=bin/aetox-rt.exe ^
+  --out=verify/node-suite-floor.json --remove=NAME=REASON [--remove=…] [--restore=NAME]
+```
+
+- a reason is required, and `NAME=REASON` is split on the first `=` so a reason may contain one;
+- a name the run did not pass and the old floor did not hold is **refused** — a typo there would look
+  exactly like a test that quietly stopped being guarded (`.aetox-rt/overnight/integrate/flaky/floor-probe.json`
+  records all six probe cases, including the two refusals);
+- removals already recorded in the file being replaced carry forward, so `baseline --emit-floor` and a
+  re-run of the same `floor` command cannot resurrect a test a reviewer took out;
+- `passed` (the run's own count, 1,585) is kept beside `passing` (the gate's set, 1,583) so the two numbers
+  cannot be confused for one another;
+- `--restore=NAME` is the way back, and refuses a name that did not pass the run.
+
+`verify/node-suite.ps1` is untouched: the gate still reads `floor` and nothing else.
+
+**The floor diff** — 1,585 names to 1,583, exactly two out, nothing in:
+
+| name | reason recorded in `verify/node-suite-floor.json` |
+|---|---|
+| `test-http-client-abort-no-agent.js` | `flaky: req.abort() races the connection callback — node 3/3, aetox 2/3 alone, red in 2 of 4 gate runs on this binary; not a regression — .aetox-rt/overnight/integrate/flaky/` |
+| `test-worker-terminate-unrefed.js` | `flaky: it passes only when terminate() wins the race (1 of 4 runs today); node:worker_threads has no {eval:true}, so a Worker code string is resolved as a path (rust/src/js/node/worker_threads.js:213) — .aetox-rt/overnight/integrate/flaky/` |
+
+The other 1,583 names are byte-identical to the floor of §11.5 (`git show 5e4931d:verify/node-suite-floor.json`
+versus the new file: two names out, none in — `.aetox-rt/overnight/integrate/flaky/floor-diff.txt`). The
+scoreboard number does not move: aetox still passes **1,585 of 3,492 (45.4 %)**; the gate now guards 1,583
+of them instead of claiming to guard two it cannot.
+
+| # | claim | command (from the repo root) | log file | result line (verbatim) | exit |
+|---|---|---|---|---|---|
+| E31 | each test alone, 3× per runtime, the gate's argv | `pwsh -NoProfile -File .aetox-rt\overnight\integrate\flaky\run.ps1` | `.aetox-rt/overnight/integrate/flaky/summary.log` (+ one `.log` per run) | `test-worker-terminate-unrefed.js aetox #1..3 exit=1` · `test-http-client-abort-no-agent.js aetox #1 exit=1`, `#2/#3 exit=0` · both tests `node #1..3 exit=0` | 0 |
+| E32 | the gate on the old floor, still red, one test this time | `pwsh -File verify/node-suite.ps1 --concurrency=2` | `.aetox-rt/overnight/integrate/flaky/gate-pre.log` | `node-suite: FAIL 1584/1585 floor tests pass, 1 regressed, 178.5s` | 1 |
+| E33 | the floor re-emitted with the two removals | `bin\aetox-nodesuite.exe floor --dir=.aetox-rt/node-suite --runtime=aetox --binary=bin/aetox-rt.exe --out=verify/node-suite-floor.json --remove=… (see .aetox-rt/overnight/integrate/flaky/floor.ps1)` | `.aetox-rt/overnight/integrate/flaky/floor.log` | `floor: 1583 in the floor of 3492 in the included set (run passed 1585, 2 kept out by a reason) -> verify/node-suite-floor.json` | 0 |
+| E34 | nothing else left and nothing entered | `python -c "…" ` (the script is in `.aetox-rt/overnight/integrate/flaky/floor-diff.txt`) | `.aetox-rt/overnight/integrate/flaky/floor-diff.txt` | `left the floor : ['test-http-client-abort-no-agent.js', 'test-worker-terminate-unrefed.js']` / `entered the floor: []` | 0 |
+| E35 | the gate passes on the new floor, run 1 | `pwsh -File verify/node-suite.ps1 --concurrency=2` | `.aetox-rt/overnight/integrate/flaky/gate-post1.log` | `node-suite: PASS 1583/1583 floor tests pass, 162.8s` | 0 |
+| E36 | …and run 2 | `pwsh -File verify/node-suite.ps1 --concurrency=2` | `.aetox-rt/overnight/integrate/flaky/gate-post2.log` | `node-suite: PASS 1583/1583 floor tests pass, 155.5s` | 0 |
+
+Both PASS runs were measured while the editor's tooling held `go test -timeout 30m ./internal/engine/` and a
+`go build … wailsbindings.exe` alive (the header of each log says so), so the walls are not quiet-window
+figures; the verdict is unaffected — if anything, the gate was greener under more load than the runs that
+failed. `verify/windows.ps1`, `verify/stdio.ps1` and `verify/scripts.ps1` were **not** re-run for this
+change: they were green after the loader fix (`.aetox-rt/overnight/c1/gate-windows.log`,
+`gate-stdio.log`, `gate-scripts.log`) and nothing under `rust/` has changed since — this section touches
+`cmd/aetox-nodesuite`, `verify/node-suite-floor.json` and this report only.

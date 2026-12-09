@@ -223,48 +223,190 @@ func writeModuleMarkdown(dir, name string, byModule map[string]*nodesuite.Tally,
 
 // cmdFloor writes verify/node-suite-floor.json from a finished run: the set of
 // tests the runtime passed, which the gate then refuses to let shrink.
+//
+// A test leaves that set only through --remove=NAME=REASON, and comes back only
+// through --restore=NAME. The reason is written into the file beside the name
+// (brief T3: "a test may leave the floor only with a reason string"), so a
+// smaller floor is always a reviewed decision on the record rather than a
+// number nobody can account for. Removals already in the destination file carry
+// forward, which makes the same command safe to re-run.
 func cmdFloor(args []string) error {
 	var dir, runtimeName, out, binary string
+	remove := map[string]string{}
+	var removeOrder []string
+	var restore []string
 	fs := flag.NewFlagSet("floor", flag.ExitOnError)
 	fs.StringVar(&dir, "dir", ".aetox-rt/node-suite", "directory holding <runtime>.jsonl")
 	fs.StringVar(&runtimeName, "runtime", "aetox", "which run to take the floor from")
 	fs.StringVar(&out, "out", filepath.Join("verify", "node-suite-floor.json"), "floor file to write")
 	fs.StringVar(&binary, "binary", filepath.Join("bin", exeName("aetox-rt")), "the binary the run used")
+	fs.Func("remove", "NAME=REASON: leave this test out of the floor; repeatable", func(v string) error {
+		i := strings.IndexByte(v, '=')
+		if i <= 0 {
+			return fmt.Errorf("--remove wants NAME=REASON, got %q", v)
+		}
+		name := strings.TrimSpace(v[:i])
+		reason := strings.TrimSpace(v[i+1:])
+		if name == "" || reason == "" {
+			return fmt.Errorf("--remove %q: both a test name and a reason are required", v)
+		}
+		if _, dup := remove[name]; dup {
+			return fmt.Errorf("--remove %s given twice", name)
+		}
+		remove[name] = reason
+		removeOrder = append(removeOrder, name)
+		return nil
+	})
+	fs.Func("restore", "NAME: drop a recorded removal and put the test back in the floor; repeatable", func(v string) error {
+		name := strings.TrimSpace(v)
+		if name == "" {
+			return fmt.Errorf("--restore wants a test name")
+		}
+		restore = append(restore, name)
+		return nil
+	})
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+
 	rows, err := nodesuite.ReadJSONL(filepath.Join(dir, runtimeName+".jsonl"))
 	if err != nil {
 		return err
 	}
 	var passing []string
+	passed := map[string]bool{}
 	tot := nodesuite.Totals(nodesuite.Summarize(rows))
 	for _, r := range rows {
 		if r.Status == nodesuite.StatusPass {
 			passing = append(passing, r.Test)
+			passed[r.Test] = true
 		}
 	}
+
+	// What the floor this run replaces already knew. A name that is neither a
+	// pass of this run nor a name either file already holds is a typo, and a
+	// typo here would look exactly like a test that quietly stopped being
+	// guarded, so it is refused rather than warned about.
+	prev, err := readFloorFile(out)
+	if err != nil {
+		return err
+	}
+	known := map[string]bool{}
+	for name := range passed {
+		known[name] = true
+	}
+	removals := map[string]string{}
+	if prev != nil {
+		for _, name := range prev.Floor {
+			known[name] = true
+		}
+		for name, reason := range prev.Removals {
+			known[name] = true
+			removals[name] = reason
+		}
+	}
+	for _, name := range removeOrder {
+		if !known[name] {
+			return fmt.Errorf("--remove %s: not a pass of the %s run in %s and not in %s — check the name",
+				name, runtimeName, dir, out)
+		}
+		if _, carried := removals[name]; carried {
+			fmt.Printf("note: %s already carried a removal; its reason is replaced\n", name)
+		}
+		removals[name] = remove[name]
+	}
+	for _, name := range restore {
+		if _, both := remove[name]; both {
+			// Refusing rather than picking a winner: whichever order it was
+			// applied in, the file would state the opposite of what was meant.
+			return fmt.Errorf("--remove %s and --restore %s in the same call: they contradict", name, name)
+		}
+		if _, ok := removals[name]; !ok {
+			return fmt.Errorf("--restore %s: no recorded removal to restore", name)
+		}
+		if !passed[name] {
+			return fmt.Errorf("--restore %s: it did not pass this run, so it cannot go back into the floor", name)
+		}
+		delete(removals, name)
+		fmt.Printf("restored: %s\n", name)
+	}
+
+	// Refusing to write a floor where one of the names is being removed and
+	// restored in the same breath: whichever won would be a coin toss.
+	if err := writeFloorFile(out, runtimeName, binary, passing, tot.Total, removals); err != nil {
+		return err
+	}
+	return nil
+}
+
+// writeFloorFile emits the floor document and says what it did to the console.
+func writeFloorFile(out, runtimeName, binary string, passing []string, included int, removals map[string]string) error {
+	fl, err := emitFloor(out, runtimeName, binary, passing, included, removals)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("floor: %d in the floor of %d in the included set (run passed %d, %d kept out by a reason) -> %s\n",
+		fl.Passing, fl.Included, fl.Passed, len(removals), out)
+	for _, name := range sortedKeys(removals) {
+		fmt.Printf("  removed  %-42s %s\n", name, removals[name])
+	}
+	return nil
+}
+
+// emitFloor is the one place a floor document is built, so the run's pass count
+// and the gate's set can never be written by two different rules.
+func emitFloor(path, runtimeName, binary string, passing []string, included int, removals map[string]string) (Floor, error) {
 	sort.Strings(passing)
+	kept := make([]string, 0, len(passing))
+	for _, name := range passing {
+		if _, gone := removals[name]; gone {
+			continue
+		}
+		kept = append(kept, name)
+	}
 	sha, _ := fileSHA256(binary)
 	fl := Floor{
 		Schema: 1, Suite: suiteVersion, Runtime: runtimeName,
 		Generated: time.Now().UTC().Format(time.RFC3339),
 		Binary:    binary, BinarySHA: sha,
-		Included: tot.Total, Passing: len(passing),
-		Floor: passing,
+		Included: included, Passing: len(kept), Passed: len(passing),
+		Removals: removals,
+		Floor:    kept,
 	}
 	data, err := json.MarshalIndent(fl, "", "  ")
 	if err != nil {
-		return err
+		return fl, err
 	}
-	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
-		return err
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fl, err
 	}
-	if err := os.WriteFile(out, append(data, '\n'), 0o644); err != nil {
-		return err
+	return fl, os.WriteFile(path, append(data, '\n'), 0o644)
+}
+
+// readFloorFile reads a floor document. A missing file returns (nil, nil): the
+// first floor of a checkout is not an error.
+func readFloorFile(path string) (*Floor, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
-	fmt.Printf("floor: %d of %d in the included set -> %s\n", len(passing), tot.Total, out)
-	return nil
+	var fl Floor
+	if err := json.Unmarshal(data, &fl); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return &fl, nil
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // --- report ----------------------------------------------------------------
