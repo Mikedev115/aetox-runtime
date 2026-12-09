@@ -73,9 +73,19 @@ foreach ($name in ($nodeMap.Keys | Sort-Object)) {
 }
 
 $rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
-$totalHave = ($rows | Measure-Object -Property Have -Sum).Sum
+# Matched is a Node name this runtime answers; `Have` alone is not that, because
+# a module may export names Node does not (http2 Have 18 vs Node 11). So the
+# score is Σ(Node − Gap) over modules, and the surplus over each module's Node
+# count is reported separately as `extra`.
 $totalNode = ($rows | Measure-Object -Property Node -Sum).Sum
-Write-Host ("surface: {0}/{1} names across {2} modules, {3} missing" -f $totalHave, $totalNode, $rows.Count, ($totalNode - $totalHave))
+$totalMissing = ($rows | Measure-Object -Property Gap -Sum).Sum
+$totalExtra = 0
+foreach ($row in $rows) {
+  $extra = $row.Have - ($row.Node - $row.Gap)
+  if ($extra -gt 0) { $totalExtra += $extra }
+}
+$totalMatched = $totalNode - $totalMissing
+Write-Host ("surface: {0}/{1} names across {2} modules, {3} missing, {4} extra" -f $totalMatched, $totalNode, $rows.Count, $totalMissing, $totalExtra)
 
 New-Item -ItemType Directory -Force $confDir | Out-Null
 if ($WriteBaseline) {
