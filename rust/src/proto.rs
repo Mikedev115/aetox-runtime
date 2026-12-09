@@ -79,6 +79,11 @@ pub struct JobSpec {
     pub limits: Option<Limits>,
     #[serde(default)]
     pub deterministic: Option<Deterministic>,
+    /// Where the host writes its grant audit: JSONL, one line per decision
+    /// (`--audit=<path>`). Opened once per process and held; a job cannot write
+    /// the file even when its fs grant covers the path.
+    #[serde(default)]
+    pub audit: Option<String>,
     /// The program's own bytes on fd 1/2 instead of one JSON event per line
     /// (D1 of docs/specs/2026-12-10-overnight-brief.md). Default false, so a
     /// job the Go tools start over `--host` keeps the event stream it reads;

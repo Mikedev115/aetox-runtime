@@ -115,6 +115,11 @@ fn main() {
                 None => usage_exit(&format!("--max-heap={}", v)),
             }
         }
+        // The audit log is opened here, before the first `ready`: one fd for
+        // the process, and a job that names another path cannot move it.
+        if let Some(v) = a.strip_prefix("--audit=") {
+            host::audit_configure(v);
+        }
     }
 
     let t_main = std::time::Instant::now();
@@ -654,6 +659,7 @@ fn run_cli(args: &[String]) -> ! {
     let mut heap_mb = 64u64;
     let mut max_rss_mb = 0u64;
     let mut deterministic = false;
+    let mut audit: Option<String> = None;
     let mut coverage: Option<String> = None;
     let mut script_aetox = false;
     let mut i = 0usize;
@@ -688,6 +694,9 @@ fn run_cli(args: &[String]) -> ! {
             // `node` in the script is, which is Bun's `--bun` inverted.
             "--allow-all" => allow = allow_all(),
             "--aetox" => script_aetox = true,
+            // The grant audit: one JSONL line per decision, in a file the host
+            // opens and holds. It is not a grant and grants nothing.
+            "--audit" => audit = Some(flag_value(args, &mut i, inline).unwrap_or_default()),
             // --coverage and --coverage=DIR both name a report directory, and
             // neither takes a separate argument: `run --coverage app.js` has
             // app.js as its entry, not as the report's home.
@@ -819,6 +828,7 @@ fn run_cli(args: &[String]) -> ! {
             clock_ms: 1_700_000_000_000.0,
             seed: 42,
         }),
+        audit,
         raw: !json_out,
     };
 

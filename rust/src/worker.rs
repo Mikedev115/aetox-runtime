@@ -776,6 +776,9 @@ fn cb_worker_new(
             timeout_ms: 0,
         }),
         deterministic: None,
+        // A worker's decisions land in the same log — the file is the process's,
+        // opened once, so there is no path to carry.
+        audit: None,
         // A worker's output goes to its parent, not to fd 1: no raw mode.
         raw: false,
     };

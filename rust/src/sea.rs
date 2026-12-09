@@ -155,6 +155,9 @@ pub fn run(p: Payload) -> ! {
             timeout_ms: 30_000,
         }),
         deterministic: None,
+        // A compiled program carries no audit log: its grants are the ones it
+        // was built with, and `aetox-rt compile` is where they are named.
+        audit: None,
         // A compiled program *is* a program: its stdout is its own bytes, the
         // same as `aetox-rt run` gives the source it was built from.
         raw: true,

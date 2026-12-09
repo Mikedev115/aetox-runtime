@@ -2,6 +2,7 @@
 
 use crate::proto::{Deterministic, JobSpec};
 use serde_json::json;
+use std::io::Write;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
@@ -854,17 +855,54 @@ impl Job {
     }
 
     // ---- permissions -----------------------------------------------------
+    /// One audit line per decision: the job, what was asked for, and which
+    /// grant answered. No file, no work — the check is one OnceLock read.
+    pub fn audit(&self, kind: &str, target: &str, allowed: bool, rule: &str) {
+        if !audit_open() {
+            return;
+        }
+        let ts = self.clock.get().round() as i64;
+        let line = json!({
+            "ts_ms": ts,
+            "job": self.id,
+            "kind": kind,
+            "target": target,
+            "decision": if allowed { "allow" } else { "deny" },
+            "rule": rule,
+        });
+        audit_write(&line.to_string());
+    }
+    /// The fs grant that covers `rp`, or none. `*` answers `*`. The audit log's
+    /// own file is never covered: a job that could rewrite the log would be
+    /// rewriting the evidence about itself.
+    fn fs_grant(&self, rp: &Path) -> Option<&Path> {
+        if audit_real().is_some_and(|a| a == rp) {
+            return None;
+        }
+        if self.allow_fs_any {
+            return Some(Path::new("*"));
+        }
+        self.allow_fs
+            .iter()
+            .find(|a| rp == *a || rp.starts_with(a))
+            .map(|p| p.as_path())
+    }
+    fn audit_fs(&self, p: &Path, hit: Option<&Path>) {
+        let rule = hit.map(|h| h.display().to_string()).unwrap_or_default();
+        self.audit("fs", &p.display().to_string(), hit.is_some(), &rule);
+    }
     /// Allowed when the path's real form sits under a granted root. The typed
     /// path is not enough: a link inside a granted tree reaches anything the
     /// process can read, which is the hole every such gate has had.
     pub fn allow_path(&self, p: &Path) -> bool {
-        match real_path_cached(p) {
-            Some(rp) => self.allow_real(&rp),
-            None => false,
-        }
+        let hit = real_path_cached(p).and_then(|rp| self.fs_grant(&rp));
+        self.audit_fs(p, hit);
+        hit.is_some()
     }
     pub fn allow_real(&self, rp: &Path) -> bool {
-        self.allow_fs_any || self.allow_fs.iter().any(|a| rp == a || rp.starts_with(a))
+        let hit = self.fs_grant(rp);
+        self.audit_fs(rp, hit);
+        hit.is_some()
     }
     /// The refusal a job gets when it reaches outside its grants. The path alone
     /// does not say which grant is missing, so the roots it was given are
@@ -904,7 +942,7 @@ impl Job {
         match real_path_cached(p) {
             Some(rp) => {
                 rp.starts_with(&self.cwd_real)
-                    || self.allow_real(&rp)
+                    || self.fs_grant(&rp).is_some()
                     || self
                         .entry_dir
                         .as_ref()
@@ -917,15 +955,19 @@ impl Job {
     /// it. The comparison is on the real path, so a grant for a directory
     /// covers the addons inside it and nothing a link points at outside.
     pub fn allow_native(&self, p: &Path) -> bool {
-        if self.allow_native_any {
-            return true;
-        }
-        let Some(rp) = real_path_cached(p) else {
-            return false;
+        let hit = if self.allow_native_any {
+            Some(Path::new("*"))
+        } else {
+            real_path_cached(p).and_then(|rp| {
+                self.allow_native
+                    .iter()
+                    .find(|a| rp == **a || rp.starts_with(*a))
+                    .map(|a| a.as_path())
+            })
         };
-        self.allow_native
-            .iter()
-            .any(|a| rp == *a || rp.starts_with(a))
+        let rule = hit.map(|h| h.display().to_string()).unwrap_or_default();
+        self.audit("native", &p.display().to_string(), hit.is_some(), &rule);
+        hit.is_some()
     }
     pub fn resolve_path(&self, s: &str) -> PathBuf {
         let p = PathBuf::from(s);
@@ -940,11 +982,30 @@ impl Job {
         }
         p
     }
+    /// One connect checks two spellings — `host` and `host:port` — and that is
+    /// one decision: two `allow_host` calls wrote two audit lines for it.
+    pub fn allow_connect(&self, host: &str, hostport: &str) -> bool {
+        let hit = self.allow_net.iter().find(|g| {
+            g.as_str() == "*" || g.as_str() == host || g.as_str() == hostport
+        });
+        self.audit(
+            "net",
+            hostport,
+            hit.is_some(),
+            hit.map(|s| s.as_str()).unwrap_or(""),
+        );
+        hit.is_some()
+    }
     pub fn allow_host(&self, host: &str) -> bool {
         // `*` is the grant `-A` makes; `HOST` and `HOST:PORT` are the scoped
         // ones, and both arrive here as the host alone (the port is checked by
         // the caller that has one).
-        self.allow_net.iter().any(|g| g == "*" || g == host)
+        let hit = self
+            .allow_net
+            .iter()
+            .find(|g| g.as_str() == "*" || g.as_str() == host);
+        self.audit("net", host, hit.is_some(), hit.map(|s| s.as_str()).unwrap_or(""));
+        hit.is_some()
     }
     /// A grant names a program, not a path: `node`, `git`, or `*`. The base
     /// name is compared without its extension, so `--allow-run=node` covers
@@ -954,20 +1015,27 @@ impl Job {
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| exe.to_string());
-        self.allow_run.iter().any(|g| {
-            g == "*"
+        let hit = self.allow_run.iter().find(|g| {
+            g.as_str() == "*"
                 || if cfg!(windows) {
                     g.eq_ignore_ascii_case(&base)
                 } else {
-                    g == &base
+                    g.as_str() == base
                 }
-        })
+        });
+        self.audit("run", exe, hit.is_some(), hit.map(|s| s.as_str()).unwrap_or(""));
+        hit.is_some()
     }
     pub fn allow_env_key(&self, k: &str) -> bool {
         // "*" is the grant a test runner asks for: a project's own tests read
         // whatever name they like, the way they do under vitest, and the spec
         // still says so in one token.
-        self.allow_env.iter().any(|e| e == k || e == "*")
+        let hit = self
+            .allow_env
+            .iter()
+            .find(|e| e.as_str() == k || e.as_str() == "*");
+        self.audit("env", k, hit.is_some(), hit.map(|s| s.as_str()).unwrap_or(""));
+        hit.is_some()
     }
 
     // ---- events ----------------------------------------------------------
@@ -1812,6 +1880,98 @@ pub fn timing(label: &str, t0: std::time::Instant) {
     }
 }
 
+// ---- the audit log -------------------------------------------------------
+//
+// One JSONL line per grant decision, in the order they were made, in a file the
+// host opens once and holds for the life of the process:
+//
+//   {"ts_ms":1700000000000,"job":1,"kind":"fs","target":"…","decision":"allow","rule":"…"}
+//
+// `rule` is the grant that matched, and "" when the answer was no. `--audit=`
+// on the host line, or the `audit` field of a job spec, names the file; the
+// first one wins, so a job cannot point the log somewhere else mid-run.
+//
+// The fd is the host's and a job cannot write it even with a grant that covers
+// the path (`fs_grant` refuses it): a log a job can rewrite is not evidence.
+
+struct AuditFile {
+    path: PathBuf,
+    real: PathBuf,
+    file: Mutex<std::fs::File>,
+}
+
+static AUDIT: std::sync::OnceLock<Option<AuditFile>> = std::sync::OnceLock::new();
+
+/// Open the audit file, once. A path that cannot be opened is a stderr line and
+/// no log — a job does not fail because a log path is wrong.
+pub fn audit_configure(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let p = PathBuf::from(path);
+    let p = if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir().unwrap_or_default().join(&p)
+    };
+    let slot = AUDIT.get_or_init(|| {
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&p)
+        {
+            Ok(f) => {
+                let real = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                Some(AuditFile {
+                    path: p.clone(),
+                    real,
+                    file: Mutex::new(f),
+                })
+            }
+            Err(e) => {
+                eprintln!("aetox-rtd: audit {}: {}", p.display(), e);
+                None
+            }
+        }
+    });
+    match slot {
+        Some(a) => {
+            if a.path != p {
+                eprintln!(
+                    "aetox-rtd: audit already open at {}; {} ignored",
+                    a.path.display(),
+                    p.display()
+                );
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// The file a job may not write, if a log is open.
+fn audit_real() -> Option<&'static Path> {
+    AUDIT.get()
+        .and_then(|o| o.as_ref())
+        .map(|a| a.real.as_path())
+}
+
+fn audit_open() -> bool {
+    matches!(AUDIT.get(), Some(Some(_)))
+}
+
+fn audit_write(line: &str) {
+    if let Some(Some(a)) = AUDIT.get() {
+        if let Ok(mut f) = a.file.lock() {
+            // Append and flush per line: a run that is killed still leaves the
+            // decisions it made, which is the whole point of the file.
+            let _ = f.write_all(line.as_bytes());
+            let _ = f.write_all(b"\n");
+            let _ = f.flush();
+        }
+    }
+}
+
 // ---- the prewarm pool ----------------------------------------------------
 //
 // `{"op":"prewarm","n":k}` arms it. Until that line arrives nothing below
@@ -2010,6 +2170,11 @@ pub fn run_job_with(
     tx: mpsc::Sender<Ev>,
 ) {
     let t_job = std::time::Instant::now();
+    // The audit log a spec names is opened before anything in the job can make
+    // a decision; the host line's `--audit=` has usually opened it already.
+    if let Some(p) = &spec.audit {
+        audit_configure(p);
+    }
     crate::loader::clear_probes();
     crate::vm::clear();
     crate::module::clear_rejects();

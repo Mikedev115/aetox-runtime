@@ -4129,7 +4129,9 @@ fn cb_fetch(
     };
     let j = job();
     // permission first — no socket work before this
-    if !(j.allow_host(&host) || j.allow_host(&hostport)) {
+    // One decision for one connect, not two: `host` and `host:port` are the
+    // same grant checked twice (`host::allow_connect`).
+    if !j.allow_connect(&host, &hostport) {
         let msg = j.denied("net", &host);
         throw_code(scope, &msg, &msg);
         return;
@@ -4471,7 +4473,9 @@ fn cb_fetch_start(
         throw_code(scope, "error", &format!("Invalid URL: {}", url));
         return;
     };
-    if !(j.allow_host(&host) || j.allow_host(&hostport)) {
+    // One decision for one connect, not two: `host` and `host:port` are the
+    // same grant checked twice (`host::allow_connect`).
+    if !j.allow_connect(&host, &hostport) {
         let msg = j.denied("net", &host);
         throw_code(scope, &msg, &msg);
         return;
