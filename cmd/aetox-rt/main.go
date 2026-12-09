@@ -58,6 +58,13 @@ func run(args []string) int {
 		return cmdFetch(args[1:])
 	case "install":
 		return cmdInstall(args[1:])
+	case "run-script":
+		// `aetox-rt run <script>` forwards here once the front door has found
+		// the name in the nearest package.json; so does `x`'s shim check.
+		return cmdRunScript(args[1:])
+	case "x", "bunx":
+		// npx/bunx's own name for it, and the one the brief asks for.
+		return cmdX(args[1:])
 	case "version", "--version", "-V":
 		return cmdVersion()
 	case "help", "-h", "--help":
@@ -189,6 +196,11 @@ type common struct {
 	allowEnv      stringList
 	allowRun      stringList
 	allowNative   stringList
+	// D1: `--json` asks for the host's event lines; without it the run paths
+	// print the program's own bytes. `-A`/`--allow-all` is Deno's single flag
+	// for every grant at once.
+	jsonOut  bool
+	allowAll bool
 }
 
 func (c *common) bind(fs *flag.FlagSet) {
@@ -202,6 +214,9 @@ func (c *common) bind(fs *flag.FlagSet) {
 	fs.Var(&c.allowEnv, "allow-env", "grant reading env NAME (repeatable)")
 	fs.Var(&c.allowRun, "allow-run", "grant child_process access to PROGRAM (repeatable, * for any)")
 	fs.Var(&c.allowNative, "allow-native", "grant loading a .node addon at PATH (repeatable, * for any)")
+	fs.BoolVar(&c.jsonOut, "json", false, "print the host's JSON event lines instead of the program's own output")
+	fs.BoolVar(&c.allowAll, "allow-all", false, "grant everything: fs, net, env, run and native (Deno's -A)")
+	fs.BoolVar(&c.allowAll, "A", false, "grant everything (shorthand for --allow-all)")
 }
 
 // finish parses the duration and size flags that bind() left as strings.
@@ -223,6 +238,39 @@ func (c *common) finish(fs *flag.FlagSet) error {
 	}
 	c.maxRSSMB = m
 	return nil
+}
+
+// runArgs is the flag list the in-process `run` front door takes, built from
+// what this binary parsed: one spelling of a grant, so `-A` and five
+// `--allow-*` flags cannot mean two different things depending on the verb.
+func (c common) runArgs() []string {
+	out := []string{"--timeout=" + c.timeout.String(), "--max-heap=" + fmt.Sprintf("%dMB", c.heapMB)}
+	if c.deterministic {
+		out = append(out, "--deterministic")
+	}
+	if c.jsonOut {
+		out = append(out, "--json")
+	}
+	if c.allowAll {
+		out = append(out, "--allow-all")
+		return out
+	}
+	for _, g := range c.allowFS {
+		out = append(out, "--allow-fs="+g)
+	}
+	for _, g := range c.allowNet {
+		out = append(out, "--allow-net="+g)
+	}
+	for _, g := range c.allowEnv {
+		out = append(out, "--allow-env="+g)
+	}
+	for _, g := range c.allowRun {
+		out = append(out, "--allow-run="+g)
+	}
+	for _, g := range c.allowNative {
+		out = append(out, "--allow-native="+g)
+	}
+	return out
 }
 
 func newFlagSet(name string) *flag.FlagSet {

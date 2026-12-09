@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -66,22 +67,54 @@ func cmdEval(args []string) int {
 		failf("%v", err)
 		return 2
 	}
-	nonce := evalNonce()
-	path, err := writeEvalFile(cwd, evalSource(code, printing, nonce))
+	path, err := writeEvalFile(cwd, evalSourceForRun(code, printing))
 	if err != nil {
 		failf("eval: %v", err)
 		return 2
 	}
 	defer os.Remove(path)
 
-	term := execJob(c, cwd, rtdPath, path, fs.Args())
-	// process.exitCode travels back as a throw the CLI recognises and keeps to
-	// itself: node's own exit status, with no error line, because it is not one.
-	if code, ok := evalExitCode(term, nonce); ok {
-		return code
+	// The code runs through the same in-process front door a file does, so
+	// `-e`/`-p` print the program's own bytes and read the real stdin exactly
+	// as `run` does (D1). It also means the exit status is the runtime's own
+	// answer: `process.exitCode` reaches it as the process's status, with no
+	// marker error for the CLI to take back out of the output.
+	argv := append([]string{"run"}, c.runArgs()...)
+	argv = append(argv, "--", path)
+	argv = append(argv, fs.Args()...)
+	cmd := exec.Command(rtdPath, argv...)
+	cmd.Dir = cwd
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			if code := ee.ExitCode(); code > 0 {
+				return code
+			}
+			return 1
+		}
+		failf("eval: %v", err)
+		return 2
 	}
-	printTerminal(term)
-	return jobExit("eval", term)
+	return 0
+}
+
+// evalSourceForRun is the file `-e`/`-p` run when the program's own bytes and
+// status are the answer: the code as typed, and for -p the one line that
+// prints the value the way node prints it. No exit-status marker is appended —
+// the runtime reports the status itself now, so a marker would be an error line
+// a program never threw.
+func evalSourceForRun(code string, printing bool) string {
+	b := &strings.Builder{}
+	if printing {
+		b.WriteString(`const __aetoxUtil=require("node:util"),__aetoxValue=(`)
+		b.WriteString(code)
+		b.WriteString(");\n")
+		b.WriteString(`process.stdout.write((typeof __aetoxValue==="string"?__aetoxValue:__aetoxUtil.inspect(__aetoxValue,{colors:false,depth:2}))+"\n");` + "\n")
+		return b.String()
+	}
+	b.WriteString(code)
+	b.WriteString("\n")
+	return b.String()
 }
 
 // evalCode picks the one piece of code the flags gave and says whether its
