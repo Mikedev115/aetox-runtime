@@ -184,14 +184,19 @@ until it exists no number can be honest:
    passes today, which is 1.2 % of the suite; a green K1 gate tonight means "the
    42 still pass", not "compatibility improved". The count row is the one that
    moves.
-4. **The working tree is not clean and is not mine.** At this step ~150 tracked
-   files show as modified with equal added/removed line counts (CRLF written
-   into `.js`/`.mjs`/`.md` files by something outside this step), `rust/src/`
-   `loader.rs` carries a real uncommitted change (the `ESM_FILE_FORMAT` fix,
-   mtime 22:42 — after `HEAD`), and an empty file named `{}` is untracked. Both
-   commits made here are path-scoped (`verify/bench/install.ps1`,
-   `docs/reports/2026-12-10-overnight.md`); none of it was staged. Step 9 must
-   keep committing path-scoped or that tree lands in one commit by accident.
+4. **The working tree is not clean, and most of it is not this step's.** ~150
+   tracked files show as modified with equal added/removed line counts (CRLF
+   written into `.js`/`.mjs`/`.md` files by something outside this step) and an
+   empty file named `{}` is untracked. Another lane is committing in this same
+   checkout: `rust/src/loader.rs` (the `ESM_FILE_FORMAT` fix) went in as
+   `70b707f` while this report was being written, so `HEAD` moved under this
+   step. My three commits are path-scoped — `487fa38` (the bench), `a8dfe8d` and
+   `0a1df42` (this report) — and none of the CRLF set was staged. One mid-work
+   `git commit --amend` picked that lane's staged `loader.rs` into my commit and
+   replaced its message; it was undone (`git reset --soft 70b707f`) and
+   `70b707f` stands unchanged, its own message and trailers intact. Step 9
+   should keep committing path-scoped (`git commit -o -F <msg> --
+   <path>`) and read `git log -1` before any `--amend` in this checkout.
 5. **The Windows gate's two SKIPs are not passes.** F26 (startup) and F27
    (ai-smoke) refused to measure because a build was alive. Tonight's K5 and K8
    rows in the quiet window are what turn them into PASS lines.
