@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -188,7 +189,7 @@ func runOne(parent context.Context, cfg RunConfig, t *Test, slot int) Row {
 func fillOutput(row *Row, stderr, stdout string) {
 	row.Stderr = firstLine(stderr)
 	row.Stdout = firstLine(stdout)
-	row.Detail = row.Stderr
+	row.Detail = firstErrorLine(stderr)
 	if row.Detail == "" {
 		row.Detail = eventError(stdout)
 	}
@@ -196,6 +197,30 @@ func fillOutput(row *Row, stderr, stdout string) {
 		row.Detail = row.Stdout
 	}
 	row.Code = errorCode(row.Detail, stderr, stdout)
+}
+
+// errorLineRe matches the line a failure is named on. A runtime that prints a
+// code frame before the error (Bun does) would otherwise cluster by a fragment
+// of the test's own source -- "360 |   }", 2,443 times.
+var errorLineRe = regexp.MustCompile(`(?i)^\s*(?:uncaught\s+)?(?:[a-z_.$0-9]*(?:error|exception)|error)\b`)
+
+// firstErrorLine is the first line that names a failure, falling back to the
+// first non-empty line when the output names none.
+func firstErrorLine(s string) string {
+	fallback := ""
+	for _, line := range strings.Split(s, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		if fallback == "" {
+			fallback = truncate(t, 400)
+		}
+		if errorLineRe.MatchString(line) {
+			return truncate(t, 400)
+		}
+	}
+	return fallback
 }
 
 func firstLine(s string) string {
@@ -234,6 +259,13 @@ func cleanEnv(extra []string, slot int) []string {
 		env = append(env, kv)
 	}
 	env = append(env, "NODE_SKIP_FLAG_CHECK=true")
+	// NODE_TEST_KNOWN_GLOBALS=0 switches off test/common/index.js's leakedGlobals()
+	// check, which fires at exit when globalThis holds anything Node's snapshot did
+	// not. Every alternative runtime adds globals of its own, so with the check on
+	// the whole suite fails for a reason that has nothing to do with the API being
+	// tested. Deno's compat runner sets exactly this (tests/node_compat/mod.rs,
+	// debugging_command_text: "NODE_TEST_KNOWN_GLOBALS=0 NODE_SKIP_FLAG_CHECK=1").
+	env = append(env, "NODE_TEST_KNOWN_GLOBALS=0")
 	// TEST_PARALLEL=1 is what tools/test.py:608 passes for the parallel section;
 	// it makes common.PORT throw instead of handing two concurrent tests the
 	// same fixed port (test/common/index.js:995).

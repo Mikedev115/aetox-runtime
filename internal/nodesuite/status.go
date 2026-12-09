@@ -27,9 +27,18 @@ type statusFile struct {
 }
 
 // Platform is the $system/$arch pair Node's status conditions are written
-// against. tools/test.py's ARCH_GUESS uses x64 for amd64, not go's amd64.
+// against. It is not GOOS/GOARCH: Node's own tools/utils.py GuessOS maps
+// 'Windows' to win32 and 'Darwin' to macos, and every condition in
+// parallel.status is written in those words ([$system==win32], [$system==linux]).
+// tools/test.py's ARCH_GUESS uses x64 for amd64, not go's amd64.
 func Platform() (system, arch string) {
 	system = runtime.GOOS
+	switch system {
+	case "windows":
+		system = "win32"
+	case "darwin":
+		system = "macos"
+	}
 	switch runtime.GOARCH {
 	case "amd64":
 		arch = "x64"
@@ -74,15 +83,23 @@ func LoadStatus(root string) (*statusFile, error) {
 			continue
 		}
 		st := sf.entries[name]
+		changes := false
 		for _, o := range strings.Split(outcomes, ",") {
 			switch strings.ToUpper(strings.TrimSpace(o)) {
 			case "SKIP":
 				st.Skip = true
+				changes = true
 			case "FAIL":
 				st.ExpectFail = true
+				changes = true
 			}
 		}
-		st.Reason = strings.TrimSpace(line)
+		// Only a rule that decided something is quoted as the reason; a
+		// later "PASS, FLAKY" line must not overwrite the SKIP that did the
+		// work. Outcomes are unioned across sections, as in test.py.
+		if changes {
+			st.Reason = strings.TrimSpace(line)
+		}
 		sf.entries[name] = st
 	}
 	return sf, nil
@@ -205,9 +222,18 @@ func (p *condParser) parseOr() map[string]struct{} {
 			return left
 		}
 		p.pos++
-		for k := range p.parseAnd() {
-			left[k] = struct{}{}
+		right := p.parseAnd()
+		// A fresh map, never in place: left can be the shared condTrue set
+		// (parseAtomic returns it for "true"), and adding a word to it would
+		// make every later "true" section match that word too.
+		merged := make(map[string]struct{}, len(left)+len(right))
+		for k := range left {
+			merged[k] = struct{}{}
 		}
+		for k := range right {
+			merged[k] = struct{}{}
+		}
+		left = merged
 	}
 }
 
