@@ -52,6 +52,7 @@
 
 > Aetox Runtime is a separate, open-source project.
 > The Aetox harness is not open source, and nothing in this repository changes that.
+> The runtime and its toolchain are the only things this repository holds.
 
 > **Known gap, stated first.** An install script runs with its own working directory,
 > environment and temp, and its whole tree is killed at the deadline — but not inside an
