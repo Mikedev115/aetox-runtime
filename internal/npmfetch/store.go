@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aetox/aetox-runtime/internal/pkg/report"
 )
 
 // Fetcher fills the content store, and counts what it cost so a run can report
@@ -148,9 +150,11 @@ func (f *Fetcher) install(name, version, wantSHA512, dest string) (string, int, 
 		return "", 0, err
 	}
 	defer os.RemoveAll(tmp)
+	extractStart := time.Now()
 	if err := extractTgz(data, tmp); err != nil {
 		return "", 0, err
 	}
+	report.AddExtract(time.Since(extractStart))
 	claimed, err := packageVersion(tmp)
 	if err != nil {
 		return "", 0, fmt.Errorf("%s: %v", name, err)

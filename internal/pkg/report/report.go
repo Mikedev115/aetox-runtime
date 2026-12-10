@@ -1,0 +1,148 @@
+// Package report carries the numbers one install cost, from the parts that
+// spend them to the one line that prints them.
+//
+// An install has four phases that can each be slow for a different reason — the
+// registry round trips that pick versions, the tarball downloads, the inflate
+// and extract, and the hardlink pass that builds node_modules — and they happen
+// in two different packages. Without one place that adds them up, "the install
+// takes 98 seconds" says nothing about which of the four to work on, so this is
+// that place: every phase adds its own share, and the end of the link pass
+// prints the total as one line.
+//
+// It is off unless AETOX_INSTALL_REPORT is set in the environment, so an
+// ordinary install costs one getenv and prints nothing new.
+package report
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"sync"
+	"time"
+)
+
+// Report is what one install spent, in the phases the brief splits it into.
+// Every duration is milliseconds and every byte count is of what came over the
+// wire, so a report can be read beside a network capture.
+type Report struct {
+	ResolveMS      int64 `json:"resolve_ms"`
+	Packuments     int   `json:"packuments"`
+	PackumentBytes int64 `json:"packument_bytes"`
+	FetchMS        int64 `json:"fetch_ms"`
+	Tarballs       int   `json:"tarballs"`
+	TarballBytes   int64 `json:"tarball_bytes"`
+	ExtractMS      int64 `json:"extract_ms"`
+	LinkMS         int64 `json:"link_ms"`
+	Files          int   `json:"files"`
+	Hardlinks      int   `json:"hardlinks"`
+	// Protocol is the HTTP version the registry answered on ("HTTP/2.0"), so a
+	// claim that the client negotiated h2 is checkable from the same line.
+	Protocol string `json:"protocol,omitempty"`
+}
+
+var (
+	mu  sync.Mutex
+	cur Report
+)
+
+// Enabled reports whether this run should carry and print numbers.
+func Enabled() bool { return os.Getenv("AETOX_INSTALL_REPORT") != "" }
+
+// AddResolve records how long resolution took.
+func AddResolve(d time.Duration) {
+	if d <= 0 || !Enabled() {
+		return
+	}
+	mu.Lock()
+	cur.ResolveMS += d.Milliseconds()
+	mu.Unlock()
+}
+
+// AddPackument records one registry install document and its size.
+func AddPackument(n int) {
+	if !Enabled() {
+		return
+	}
+	mu.Lock()
+	cur.Packuments++
+	cur.PackumentBytes += int64(n)
+	mu.Unlock()
+}
+
+// AddFetch records the download part of one tarball: the bytes off the wire,
+// not the inflate that follows.
+func AddFetch(d time.Duration, n int) {
+	if !Enabled() {
+		return
+	}
+	mu.Lock()
+	cur.FetchMS += d.Milliseconds()
+	cur.Tarballs++
+	cur.TarballBytes += int64(n)
+	mu.Unlock()
+}
+
+// AddExtract records how long one tarball took to inflate and write out.
+func AddExtract(d time.Duration) {
+	if !Enabled() {
+		return
+	}
+	mu.Lock()
+	cur.ExtractMS += d.Milliseconds()
+	mu.Unlock()
+}
+
+// SetLink records the hardlink pass: its wall time and what it placed.
+func SetLink(d time.Duration, files, hardlinks int) {
+	if !Enabled() {
+		return
+	}
+	mu.Lock()
+	cur.LinkMS = d.Milliseconds()
+	cur.Files = files
+	cur.Hardlinks = hardlinks
+	mu.Unlock()
+}
+
+// SetProtocol records the HTTP version the registry answered on.
+func SetProtocol(proto string) {
+	if proto == "" || !Enabled() {
+		return
+	}
+	mu.Lock()
+	if cur.Protocol == "" { // the first answer speaks for the connection reuse that follows
+		cur.Protocol = proto
+	}
+	mu.Unlock()
+}
+
+// Snapshot returns the numbers so far.
+func Snapshot() Report {
+	mu.Lock()
+	defer mu.Unlock()
+	return cur
+}
+
+// Write prints the report as the one line an install ends with:
+//
+//	install.report {"resolve_ms":812,...}
+//
+// The prefix is there to be grepped for; what follows it is one JSON object.
+func Write(w io.Writer) error {
+	r := Snapshot()
+	b, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "install.report %s\n", b)
+	return err
+}
+
+// WriteIfEnabled prints the line when this run asked for it, and does nothing
+// otherwise.
+func WriteIfEnabled(w io.Writer) {
+	if Enabled() {
+		_ = Write(w)
+	}
+}

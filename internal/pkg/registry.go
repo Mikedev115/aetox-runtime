@@ -22,7 +22,11 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/aetox/aetox-runtime/internal/pkg/httpx"
+	"github.com/aetox/aetox-runtime/internal/pkg/report"
 )
 
 const (
@@ -143,8 +147,35 @@ type Client struct {
 	Revalidated int
 	Hits        int
 
-	packs map[string]*Packument
+	// mu guards packs, inflight and the three counters, because a prefetch
+	// reads and writes them on pool goroutines while the resolver does the
+	// same on its own.
+	mu       sync.Mutex
+	packs    map[string]*Packument
+	inflight map[string]*call
+
+	// pool carries prefetch jobs. It is started on first use and drained by
+	// Wait, so a run leaves no goroutine behind and its counters are final
+	// before anyone reads them.
+	pool     chan string
+	poolOnce sync.Once
+	poolWG   sync.WaitGroup
+	closed   bool
 }
+
+// call is one packument request in flight: whoever wants the same document
+// while it is on the wire waits for this rather than asking again.
+type call struct {
+	done chan struct{}
+	p    *Packument
+	err  error
+}
+
+// prefetchWorkers bounds how many packuments a prefetch keeps in flight. Deno
+// fans out over every pending node at once (denoland/deno #32416); a fixed pool
+// keeps the registry from being asked for a hundred documents at the same
+// instant while still hiding the round trip behind the resolver's own work.
+const prefetchWorkers = 32
 
 // NewClient returns a client reading from registry and caching under
 // storeRoot/registry. An empty registry means AETOX_NPM_REGISTRY, else npm's
@@ -159,11 +190,12 @@ func NewClient(storeRoot, registry string) *Client {
 	return &Client{
 		URL:      strings.TrimSuffix(registry, "/"),
 		CacheDir: filepath.Join(storeRoot, "registry"),
-		HTTP:     &http.Client{Timeout: 120 * time.Second},
+		HTTP:     &http.Client{Timeout: 120 * time.Second, Transport: httpx.Transport()},
 		Now:      time.Now,
 		TTL:      5 * time.Minute,
 		Sleep:    time.Sleep,
 		packs:    map[string]*Packument{},
+		inflight: map[string]*call{},
 	}
 }
 
@@ -179,15 +211,102 @@ type cacheEntry struct {
 // Packument returns one package's metadata, from the cache when it is fresh
 // enough and by revalidating it when it is not.
 func (c *Client) Packument(name string) (*Packument, error) {
+	c.mu.Lock()
 	if p, ok := c.packs[name]; ok {
+		c.mu.Unlock()
 		return p, nil
 	}
+	if in, ok := c.inflight[name]; ok {
+		c.mu.Unlock()
+		<-in.done
+		return in.p, in.err
+	}
+	in := &call{done: make(chan struct{})}
+	c.inflight[name] = in
+	c.mu.Unlock()
+
 	p, err := c.packument(name)
+
+	c.mu.Lock()
+	delete(c.inflight, name)
+	if err == nil {
+		c.packs[name] = p
+	}
+	in.p, in.err = p, err
+	c.mu.Unlock()
+	close(in.done)
 	if err != nil {
 		return nil, err
 	}
-	c.packs[name] = p
 	return p, nil
+}
+
+// Prefetch asks for these package names ahead of the edge that will need them.
+//
+// The resolver is a walk: it picks one edge at a time, and each pick that is
+// not already cached costs a registry round trip, so a cold install sits idle
+// for the length of one round trip per package. A version that has just been
+// picked names its own dependencies, and those are exactly the edges the walk
+// is about to reach, so asking for them now lets the answer arrive while the
+// walk is still opening the previous packages (denoland/deno #32416 does the
+// same fan-out in Deno's resolver).
+//
+// This only ever warms: a name already answered or already asked for is
+// skipped, a failure is not remembered, and nothing here decides a version. The
+// walk still runs edge by edge and still reads its answers from Packument, so
+// the tree and the lockfile it produces do not depend on prefetching at all.
+func (c *Client) Prefetch(names []string) {
+	for _, name := range names {
+		if !nameRE.MatchString(name) {
+			continue // not a package name: the walk will refuse it by name
+		}
+		c.mu.Lock()
+		_, have := c.packs[name]
+		_, asking := c.inflight[name]
+		closed := c.closed
+		c.mu.Unlock()
+		if have || asking || closed {
+			continue
+		}
+		c.startPool()
+		c.poolWG.Add(1)
+		select {
+		case c.pool <- name:
+		default:
+			// The pool is full: this edge is left to the walk, which will ask
+			// for it in its turn and wait for it then. Dropping work is the
+			// right failure here — a prefetch that blocks resolution has
+			// stopped being a prefetch.
+			c.poolWG.Done()
+		}
+	}
+}
+
+func (c *Client) startPool() {
+	c.poolOnce.Do(func() {
+		c.pool = make(chan string, prefetchWorkers)
+		for i := 0; i < prefetchWorkers; i++ {
+			go func() {
+				for name := range c.pool {
+					_, _ = c.Packument(name) // a failure is the walk's to report
+					c.poolWG.Done()
+				}
+			}()
+		}
+	})
+}
+
+// Wait drains the prefetch pool, so the counters are final and no goroutine
+// outlives the resolution that started it.
+func (c *Client) Wait() {
+	c.poolWG.Wait()
+	c.mu.Lock()
+	closed := c.closed
+	c.closed = true
+	c.mu.Unlock()
+	if p := c.pool; p != nil && !closed {
+		close(p)
+	}
 }
 
 func (c *Client) packument(name string) (*Packument, error) {
@@ -199,7 +318,9 @@ func (c *Client) packument(name string) (*Packument, error) {
 	if entry != nil && !c.Refresh && c.Now().Sub(entry.Fetched) < c.TTL {
 		p, err := parsePackument(name, entry.Body)
 		if err == nil {
+			c.mu.Lock()
 			c.Hits++
+			c.mu.Unlock()
 			return p, nil
 		}
 		entry = nil // a corrupt cache file is refetched, not reported
@@ -214,7 +335,9 @@ func (c *Client) packument(name string) (*Packument, error) {
 		return nil, err
 	}
 	if body == nil { // 304: the cached document is current
+		c.mu.Lock()
 		c.Revalidated++
+		c.mu.Unlock()
 		entry.Fetched = c.Now()
 		writeCache(cachePath, entry)
 		return parsePackument(name, entry.Body)
@@ -250,7 +373,9 @@ func (c *Client) get(reqURL, etag, name string) ([]byte, string, error) {
 		if etag != "" {
 			req.Header.Set("If-None-Match", etag)
 		}
+		c.mu.Lock()
 		c.Requests++
+		c.mu.Unlock()
 		resp, err := c.HTTP.Do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("GET %s: %v", reqURL, err)
@@ -271,6 +396,8 @@ func (c *Client) get(reqURL, etag, name string) ([]byte, string, error) {
 			if len(b) > maxPackument {
 				return nil, "", fmt.Errorf("GET %s: larger than %d MB", reqURL, maxPackument>>20)
 			}
+			report.AddPackument(len(b))
+			report.SetProtocol(resp.Proto)
 			return b, etag, nil
 		case resp.StatusCode == http.StatusNotFound:
 			drain(resp)

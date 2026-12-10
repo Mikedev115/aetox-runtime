@@ -21,9 +21,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aetox/aetox-runtime/internal/pkg/report"
 )
 
 // Fetcher is the content store as link uses it: hand me name@version's
@@ -126,10 +129,30 @@ type LinkOptions struct {
 	Log func(format string, a ...any)
 }
 
-// defaultFetchWorkers is the size of the fetch pool: enough connections to keep
-// the wire busy without opening a socket per package, in the same range npm
-// uses.
+// defaultFetchWorkers is the size of the fetch pool: how many tarballs are in
+// flight at once. A registry round trip is almost all waiting, so the obvious
+// reading is "more is better" — Bun keeps 64 connections open for exactly that
+// reason (bun.com/blog/behind-the-scenes-of-bun-install).
+//
+// Measured on the audit's 7-dependency project (14,628 files, cold store) it is
+// not: the pool does not stop at the wire, it goes straight into extraction, and
+// extraction is 14,628 file creations, which Windows serialises behind its own
+// scan of each new file. 16 workers were 140.9 s, 64 workers 140.5 s with 745 s
+// of summed extract time against 396 s at 16 — the same wall spent in more
+// parallel waiting — and 8 workers, which is what this was, were 109.6 s. So the
+// pool stays at 8, and the environment variable below is the way to re-measure
+// rather than a knob to turn up.
 const defaultFetchWorkers = 8
+
+// AETOX_INSTALL_WORKERS overrides the pool size, which is how a run tries 16,
+// 32 and 64 against the same binary rather than trusting one guess.
+func envWorkers() int {
+	n, err := strconv.Atoi(os.Getenv("AETOX_INSTALL_WORKERS"))
+	if err != nil || n < 1 || n > 256 {
+		return 0
+	}
+	return n
+}
 
 // LinkStats is what a run did, in the numbers the report carries.
 type LinkStats struct {
@@ -198,6 +221,9 @@ func (o LinkOptions) workers() int {
 	if o.Workers > 0 {
 		return o.Workers
 	}
+	if n := envWorkers(); n > 0 {
+		return n
+	}
 	return defaultFetchWorkers
 }
 
@@ -226,6 +252,10 @@ func Link(lf *Lockfile, f Fetcher, opt LinkOptions) (LinkStats, error) {
 	placed := map[string]bool{}
 	bins := map[string]bool{} // bin dir + "/" + name, so the first package wins as in npm
 	warm(lf, f, opt.Platform, opt.workers(), opt.logf)
+	// The link pass is measured from here, once the wire is done: what is left
+	// is the syscalls that build node_modules, which is the number a change to
+	// the write path has to move.
+	linkStart := time.Now()
 	for _, p := range lf.Paths() {
 		pkg := lf.Packages[p]
 		if !installPath(p) {
@@ -300,6 +330,8 @@ func Link(lf *Lockfile, f Fetcher, opt LinkOptions) (LinkStats, error) {
 	}
 	st.Files, st.Dirs = files, dirs
 	st.MS = time.Since(start).Milliseconds()
+	report.SetLink(time.Since(linkStart), st.Files, st.Hardlinks)
+	report.WriteIfEnabled(os.Stdout)
 	return st, nil
 }
 

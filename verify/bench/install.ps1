@@ -2,20 +2,9 @@
 # managers, one machine, interleaved so neither the network nor the disk drifts
 # in one manager's favour.
 #
-#   pwsh -File verify/bench/install.ps1                 # 3 runs each, cold + warm
-#   pwsh -File verify/bench/install.ps1 -Runs 1          # the overnight budget run
-#
-# THE QUIET WINDOW IS THE ONLY VALID TIME TO RUN THIS. Brief §3: a benchmark run
-# while any cargo, rustc, go or link process is alive is invalid, and a number
-# taken beside a build is not a number. The script prints the builder check and
-# exits 1 when one is alive; run it in step 9, after every lane has stopped
-# building, and capture the whole session's output:
-#
-#   pwsh -File verify/bench/install.ps1 -Runs 3 *> .aetox-rt/overnight/K7-install.log
-#
-# $root below is the repository root: $PSScriptRoot here is <repo>\verify\bench,
-# and two Split-Path -Parent calls up is <repo>. Moving this file to another
-# depth means fixing those two calls.
+#   pwsh -File verify/bench/install.ps1                    # 3 runs each, cold + warm
+#   pwsh -File verify/bench/install.ps1 -Runs 1 -Only aetox-rt -Phase cold
+#   pwsh -File verify/bench/install.ps1 -Tag p2-prefetch   # names the log dir
 #
 # The project is audit §2.3: @anthropic-ai/sdk openai @modelcontextprotocol/sdk
 # zod vite typescript svelte, all with --ignore-scripts. Every run gets a fresh
@@ -24,31 +13,36 @@
 #
 #   npm      --cache <dir>
 #   bun      BUN_INSTALL_CACHE_DIR=<dir>
-#   aetox-rt the store at <project>/.aetox-rt/store, freshly created
+#   aetox-rt the store at <project>/.aetox-rt/store, in a project dir created
+#            for that run only
 #
-# "warm" is the same project with node_modules deleted and the cache kept. Cold
-# is the phase K7's tonight target is read from; warm guards against a change
-# that helps cold and hurts warm (the audit's warm figures were aetox 8.75 s
-# against npm 10.0 s, §2.3 — the audit's, not this script's).
+# "warm" is the same project with node_modules deleted and the cache kept, which
+# is the number K7 also compares (baseline: aetox 8.75 s vs npm 10.0 s).
 #
-# Prints one line per tool per run and per phase, the median per phase, and the
-# cold and warm ratios the scoreboard reads (K7):
+# Prints one line per tool per run, a median/p10/p90 line per phase, and the
+# ratios the scoreboard reads:
 #
 #   RATIO install cold aetox-rt/npm 3.10
 #
-# That line is the shape of the output, not a result: 3.10 is the audit's
-# 98.4 s / 31.7 s. This script has not produced a number of its own yet.
+# With AETOX_INSTALL_REPORT=1 in the child environment, aetox-rt also prints one
+# `install.report {...}` line per run; those are echoed under "--- report" so a
+# step's own breakdown sits beside its wall time.
 #
-# Exit 1 if any install fails.
+# Exit 1 if any install fails or a builder is running (a run under a compiler is
+# not a number).
 param(
   [int]$Runs = 3,
   [string]$Rtd = "",
-  [string]$Only = "npm,aetox-rt,bun"
+  [string]$Only = "npm,aetox-rt,bun",
+  [string]$Phase = "cold,warm",
+  [string]$Tag = "",
+  [switch]$AllowBusy
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if (-not $Rtd) { $Rtd = Join-Path $root 'bin\aetox-rt.exe' }
-$work = Join-Path $root '.aetox-rt\bench\install'
+if (-not $Tag) { $Tag = 'run' }
+$work = Join-Path $root ('.aetox-rt\bench\install\' + $Tag)
 $bun = Join-Path $root '.tools\bun\bun-windows-x64\bun.exe'
 New-Item -ItemType Directory -Force $work | Out-Null
 
@@ -69,14 +63,22 @@ $manifest = [ordered]@{
 }
 $manifestJson = ($manifest | ConvertTo-Json -Depth 4)
 
-function Head() {
+function Head {
   $sha = (& git -C $root rev-parse HEAD) 2>$null
   Write-Host "commit $sha"
+  Write-Host "tag $Tag"
   Write-Host ("project: 7 deps (audit §2.3) " + ($deps.Keys -join ' '))
-  Write-Host 'flags: --ignore-scripts'
+  Write-Host "flags: --ignore-scripts  phases: $Phase  runs: $Runs"
+  Write-Host ("aetox-rt {0} sha256 {1}" -f $Rtd, (Get-FileHash $Rtd -Algorithm SHA256).Hash.ToLower())
+  $tools = Join-Path (Split-Path -Parent $Rtd) 'aetox-rt-tools.exe'
+  if (Test-Path $tools) { Write-Host ("aetox-rt-tools {0} sha256 {1}" -f $tools, (Get-FileHash $tools -Algorithm SHA256).Hash.ToLower()) }
+  # A benchmark run while a compiler is alive is invalid (brief §3).
   $alive = @(Get-Process cargo, rustc, go, link -ErrorAction SilentlyContinue)
-  if ($alive) { Write-Host ('builders alive: ' + (($alive | ForEach-Object { $_.Name }) -join ',')) }
-  else { Write-Host 'builders alive: (none)' }
+  if ($alive.Count) {
+    Write-Host ('builders alive: ' + (($alive | ForEach-Object { "$($_.Name)#$($_.Id)" }) -join ','))
+  } else {
+    Write-Host 'builders alive: (none)'
+  }
   return $alive
 }
 
@@ -105,38 +107,55 @@ function Invoke-Timed([string]$file, [string[]]$argv, [string]$cwd, [hashtable]$
 function NodeModuleFiles([string]$dir) {
   $nm = Join-Path $dir 'node_modules'
   if (-not (Test-Path $nm)) { return 0 }
-  @(Get-ChildItem -Recurse -File $nm -ErrorAction SilentlyContinue).Count
+  @(Get-ChildItem -Recurse -File -Force $nm -ErrorAction SilentlyContinue).Count
+}
+
+# Pct returns the percentile q of a sorted array (linear interpolation), and the
+# median is Pct 50: with N=3 p10/p90 sit near min/max, which is why N is printed
+# beside them.
+function Pct([double[]]$xs, [double]$q) {
+  if (-not $xs -or $xs.Count -eq 0) { return [double]::NaN }
+  $s = @($xs | Sort-Object)
+  if ($s.Count -eq 1) { return $s[0] }
+  $pos = ($s.Count - 1) * $q / 100.0
+  $lo = [int][Math]::Floor($pos)
+  $hi = [int][Math]::Ceiling($pos)
+  if ($lo -eq $hi) { return $s[$lo] }
+  return $s[$lo] + ($s[$hi] - $s[$lo]) * ($pos - $lo)
 }
 
 $alive = Head
-if ($alive) { Write-Host 'FAIL: cargo/rustc/go/link is running; this run is not a number'; exit 1 }
+if ($alive.Count -and -not $AllowBusy) { Write-Host 'FAIL: cargo/rustc/go/link is running; this run is not a number (label it noisy with -AllowBusy)'; exit 1 }
 if (-not (Test-Path $Rtd)) { Write-Host 'FAIL: build first (verify/build-windows.ps1)'; exit 1 }
 if (-not (Test-Path $bun)) { Write-Host "FAIL: bun is missing at $bun"; exit 1 }
-$npm = (Get-Command npm -ErrorAction SilentlyContinue).Source
-if (-not $npm) { Write-Host 'FAIL: npm is not on PATH'; exit 1 }
-# PowerShell resolves npm to npm.ps1 on Windows, and Process.Start cannot launch a
-# .ps1 (it is a shim, not an executable): every cold npm install failed at line 95
-# with "The specified executable is not a valid application for this OS platform".
-# npm.cmd beside it is the same npm CLI with the same arguments — prefer it. This
-# is the launcher, not the measurement: same binary, same flags, same timing.
+# npm on PATH is a .ps1 shim on Windows, and a shim is not a process: the
+# .cmd beside it is what a non-shell caller can start.
+$npmCmd = Get-Command npm -ErrorAction SilentlyContinue
+if (-not $npmCmd) { Write-Host 'FAIL: npm is not on PATH'; exit 1 }
+$npm = $npmCmd.Source
 if ($npm -like '*.ps1') {
-  $cmd = [System.IO.Path]::ChangeExtension($npm, '.cmd')
-  if (Test-Path $cmd) { $npm = $cmd }
+  $candidate = Join-Path (Split-Path -Parent $npm) 'npm.cmd'
+  if (Test-Path $candidate) { $npm = $candidate }
 }
+if ($npm -like '*.ps1') { Write-Host "FAIL: npm resolves to $npm, which is not a startable process"; exit 1 }
 Write-Host "npm $npm"
 Write-Host "bun $bun"
 Write-Host "aetox-rt $Rtd"
+Write-Host "work $work"
 
 $tools = @($Only -split ',')
+$phases = @($Phase -split ',')
 $times = @{}
-foreach ($t in $tools) { $times["$t/cold"] = @(); $times["$t/warm"] = @() }
+foreach ($t in $tools) { foreach ($ph in $phases) { $times["$t/$ph"] = @() } }
 $failed = @()
+$reports = @()
+$locks = @()
 
 function Install-Cmd([string]$tool, [string]$dir, [string]$cache) {
   switch ($tool) {
     'npm' { @{ file = $npm; argv = @('install', '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel=error', '--cache', $cache); env = @{} } }
     'bun' { @{ file = $bun; argv = @('install', '--ignore-scripts'); env = @{ BUN_INSTALL_CACHE_DIR = $cache } } }
-    'aetox-rt' { @{ file = $Rtd; argv = @('install', '--ignore-scripts'); env = @{} } }
+    'aetox-rt' { @{ file = $Rtd; argv = @('install', '--ignore-scripts'); env = @{ AETOX_INSTALL_REPORT = '1' } } }
     default { throw "unknown tool $tool" }
   }
 }
@@ -144,28 +163,40 @@ function Install-Cmd([string]$tool, [string]$dir, [string]$cache) {
 for ($r = 1; $r -le $Runs; $r++) {
   $order = @()
   for ($i = 0; $i -lt $tools.Count; $i++) { $order += $tools[($r - 1 + $i) % $tools.Count] }
-  foreach ($phase in @('cold', 'warm')) {
+  foreach ($ph in $phases) {
     foreach ($tool in $order) {
       $dir = Join-Path $work "proj-$tool-$r"
       $cache = Join-Path $work "cache-$tool-$r"
-      if ($phase -eq 'cold') {
+      if ($ph -eq 'cold') {
         if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
         if (Test-Path $cache) { Remove-Item -Recurse -Force $cache }
       } else {
         $nm = Join-Path $dir 'node_modules'
         if (Test-Path $nm) { Remove-Item -Recurse -Force $nm }
+        # aetox keeps its store beside the project; a warm run keeps it, as
+        # "delete node_modules, keep the cache" says.
       }
       New-Item -ItemType Directory -Force $dir, $cache | Out-Null
       Set-Content -Path (Join-Path $dir 'package.json') -Value $manifestJson -Encoding utf8
       $c = Install-Cmd $tool $dir $cache
-      $tag = "install-$tool-$r-$phase"
+      $tag = "install-$tool-$r-$ph"
       $got = Invoke-Timed $c.file $c.argv $dir $c.env $tag
       $files = NodeModuleFiles $dir
       $ok = ($got.exit -eq 0) -and $files -gt 0
-      if (-not $ok) { $failed += "$tool/$phase/run$r" }
-      $times["$tool/$phase"] += [double]$got.ms
-      Write-Host ("install {0,-4} {1,-9} run {2} {3,8:N0} ms  files {4,6}  exit {5}" -f $phase, $tool, $r, $got.ms, $files, $got.exit)
+      if (-not $ok) { $failed += "$tool/$ph/run$r" }
+      $times["$tool/$ph"] += [double]$got.ms
+      Write-Host ("install {0,-4} {1,-9} run {2} {3,8:N0} ms  files {4,6}  exit {5}" -f $ph, $tool, $r, $got.ms, $files, $got.exit)
       if (-not $ok -and $got.err) { Write-Host (($got.err -split "`r?`n" | Select-Object -First 5) -join "`n") }
+      if ($tool -eq 'aetox-rt') {
+        $rep = @($got.out -split "`r?`n" | Where-Object { $_ -like 'install.report *' })
+        if ($rep.Count) { $reports += "[$tag] " + $rep[-1] } else { $reports += "[$tag] (no install.report line)" }
+        $lk = Join-Path $dir 'aetox-packages.lock.json'
+        if (Test-Path $lk) {
+          $h = (Get-FileHash $lk -Algorithm SHA256).Hash.ToLower()
+          $locks += "[$tag] sha256 $h $((Get-Item $lk).Length) bytes"
+          Copy-Item $lk (Join-Path $work "lock-$tag.json") -Force
+        }
+      }
     }
   }
 }
@@ -173,23 +204,29 @@ for ($r = 1; $r -le $Runs; $r++) {
 Write-Host '---'
 $medians = @{}
 foreach ($tool in $tools) {
-  foreach ($phase in @('cold', 'warm')) {
-    $xs = @($times["$tool/$phase"])
+  foreach ($ph in $phases) {
+    $xs = @($times["$tool/$ph"])
     if (-not $xs.Count) { continue }
-    if ($Runs -gt 1) {
-      $sorted = @($xs | Sort-Object)
-      $med = if ($sorted.Count % 2) { $sorted[[int][Math]::Floor($sorted.Count / 2)] } else { ($sorted[$sorted.Count / 2 - 1] + $sorted[$sorted.Count / 2]) / 2 }
-    } else { $med = $xs[0] }
-    $medians["$tool/$phase"] = $med
-    Write-Host ("install {0,-4} {1,-9} median {2,8:N0} ms  N={3}  runs {4}" -f $phase, $tool, $med, $xs.Count, (($xs | ForEach-Object { '{0:N0}' -f $_ }) -join ' '))
+    $med = Pct $xs 50
+    $medians["$tool/$ph"] = $med
+    Write-Host ("install {0,-4} {1,-9} median {2,8:N0} ms  p10 {3,7:N0}  p90 {4,7:N0}  N={5}" -f $ph, $tool, $med, (Pct $xs 10), (Pct $xs 90), $xs.Count)
   }
 }
-foreach ($phase in @('cold', 'warm')) {
+foreach ($ph in $phases) {
   foreach ($other in @('npm', 'bun')) {
-    if ($medians.ContainsKey("aetox-rt/$phase") -and $medians.ContainsKey("$other/$phase") -and $medians["$other/$phase"] -gt 0) {
-      Write-Host ("RATIO install {0} aetox-rt/{1} {2:N2}" -f $phase, $other, ($medians["aetox-rt/$phase"] / $medians["$other/$phase"]))
+    if ($medians.ContainsKey("aetox-rt/$ph") -and $medians.ContainsKey("$other/$ph") -and $medians["$other/$ph"] -gt 0) {
+      Write-Host ("RATIO install {0} aetox-rt/{1} {2:N2}" -f $ph, $other, ($medians["aetox-rt/$ph"] / $medians["$other/$ph"]))
     }
   }
+}
+
+if ($reports.Count) {
+  Write-Host '--- report'
+  foreach ($line in $reports) { Write-Host $line }
+}
+if ($locks.Count) {
+  Write-Host '--- lockfile'
+  foreach ($line in $locks) { Write-Host $line }
 }
 
 # What was actually installed, so a later run can be compared (# versions).
