@@ -4,6 +4,9 @@
 //
 //   node fixtures/inspector/cdp.mjs
 //
+// The runtime's JSON event lines are read with `--json` (decision D1: a
+// program's stdout is raw bytes unless the flag asks for the event stream).
+//
 // CDP_PORT selects the port (default 9229), CDP_HOLD_MS keeps the program
 // stopped at the breakpoint that long before resuming — long enough to curl
 // /json/list while it is paused.
@@ -292,7 +295,7 @@ function waitExit(proc, ms) {
 }
 
 async function withoutInspect() {
-  const proc = spawn(BIN, ["run", TARGET_REL], { cwd: ROOT });
+  const proc = spawn(BIN, ["run", "--json", TARGET_REL], { cwd: ROOT });
   let out = "";
   proc.stdout.setEncoding("utf8");
   proc.stdout.on("data", (d) => (out += d));
@@ -307,7 +310,7 @@ async function withoutInspect() {
 }
 
 async function inspected() {
-  const proc = spawn(BIN, [`--inspect-brk=127.0.0.1:${PORT}`, "run", TARGET_REL], {
+  const proc = spawn(BIN, [`--inspect-brk=127.0.0.1:${PORT}`, "run", "--json", TARGET_REL], {
     cwd: ROOT,
   });
   let out = "";
