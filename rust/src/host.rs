@@ -743,7 +743,13 @@ impl Job {
         let entry_dir = {
             let e = PathBuf::from(&spec.entry);
             let e = if e.is_absolute() { e } else { cwd.join(e) };
-            real_path(&e).and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            // The entry's directory is a grant root, like the cwd and the fs
+            // grants below it, and it is memoised the same way: a session asks
+            // for the same entry fifty times and `canonicalize` opens the file
+            // on Windows (~100 µs measured here). A file that is *opened* is
+            // still proved against its path at the open, which is what keeps a
+            // swapped link refused.
+            cached_real(&e).and_then(|p| p.parent().map(|d| d.to_path_buf()))
         };
         Box::new(Job {
             id,
