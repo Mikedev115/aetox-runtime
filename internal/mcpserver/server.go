@@ -33,6 +33,10 @@ type Options struct {
 	AllowFS  []string
 	AllowNet []string
 	AllowEnv []string
+	// Stateful is what every job.start carries: true keeps one realm for the
+	// session, false builds an isolate per call. Nil sends nothing, which is
+	// what the one-job commands want.
+	Stateful *bool
 	// Log receives human lines; stdout belongs to JSON-RPC. Defaults to stderr.
 	Log io.Writer
 }
@@ -51,10 +55,11 @@ func New(opts Options) *Server {
 	}
 	s := &Server{opts: opts}
 	s.sess = &Session{
-		RtdPath: opts.RtdPath,
-		Cwd:     opts.Cwd,
-		Audit:   opts.Audit,
-		Allow:   allowOf(opts.AllowFS, opts.AllowNet, opts.AllowEnv),
+		RtdPath:  opts.RtdPath,
+		Cwd:      opts.Cwd,
+		Audit:    opts.Audit,
+		Allow:    allowOf(opts.AllowFS, opts.AllowNet, opts.AllowEnv),
+		Stateful: opts.Stateful,
 		Log: func(format string, a ...any) {
 			fmt.Fprintf(opts.Log, format+"\n", a...)
 		},

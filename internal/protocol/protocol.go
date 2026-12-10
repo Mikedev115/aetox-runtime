@@ -50,6 +50,11 @@ type Job struct {
 	// Raw asks the host for the program's own bytes on fd 1/2 instead of one
 	// event per line. The MCP tool and the JSON-line callers leave it false.
 	Raw bool `json:"raw"`
+	// Stateful asks the host to keep this job's realm — isolate, context and
+	// module table — for the next job of the session. The MCP server sends it
+	// on every job.start; `run`, `test` and `eval` leave it nil, which is how
+	// "absent" stays absent on the wire and the host's own default decides.
+	Stateful *bool `json:"stateful,omitempty"`
 }
 
 // StartOp starts one job.

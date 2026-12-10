@@ -37,7 +37,11 @@ type Session struct {
 	Cwd     string
 	Audit   string
 	Allow   protocol.Allow
-	Log     func(format string, a ...any)
+	// Stateful rides on every job.start this session sends: true keeps the
+	// realm between calls, false is the isolate-per-call runtime `run` has.
+	// Nil sends no field at all and leaves the host's own default in charge.
+	Stateful *bool
+	Log      func(format string, a ...any)
 
 	host   *rtd.Host
 	nextID int
@@ -180,6 +184,10 @@ func (s *Session) Run(c Call) (*Result, error) {
 		Limits: protocol.Limits{HeapMB: c.MaxHeapMB, TimeoutMS: c.TimeoutMS},
 		Audit:  s.Audit,
 		Raw:    false,
+		// Named on every call, never left to the environment: a host shared
+		// with a stricter or looser default still runs this session the way
+		// the session asked.
+		Stateful: s.Stateful,
 	}
 	// A record next to the host's decisions is what `replay` reads back. It is
 	// written before job.start so a host that dies still leaves the job named.
