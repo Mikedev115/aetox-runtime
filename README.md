@@ -10,12 +10,32 @@
 </p>
 
 <p align="center">
-  <a href="verify/check.sh"><img alt="verify F1–F17, F19–F21 PASS; F18 open" src="https://img.shields.io/badge/verify-F1--F17%20%C2%B7%20F19--F21%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
-  <a href="docs/reports/2026-12-07-f18-harness-svelte.md"><img alt="F18 284/285" src="https://img.shields.io/badge/F18-284%2F285-d29922?style=flat-square&labelColor=16212b"></a>
+  Node and Bun run the application. This runs what the agent asks the application to do.
+  Not a replacement — the layer their runtime leaves out: a call that can be killed at a
+  limit, a memory bill per session, a refusal that names itself, and a record that replays.
+</p>
+
+<p align="center">
+  <img alt="fresh isolate per job" src="https://img.shields.io/badge/isolate-per%20job-3fb950?style=flat-square&labelColor=16212b">
+  <img alt="permissions by name" src="https://img.shields.io/badge/permissions-fs%20%C2%B7%20net%20%C2%B7%20env-3fb950?style=flat-square&labelColor=16212b">
+  <img alt="RSS cap per job" src="https://img.shields.io/badge/RSS%20cap-per%20job-3fb950?style=flat-square&labelColor=16212b">
+  <img alt="deterministic mode" src="https://img.shields.io/badge/deterministic-clock%20%2B%20seed-3fb950?style=flat-square&labelColor=16212b">
+</p>
+
+<p align="center">
   <img alt="protocol v0" src="https://img.shields.io/badge/protocol-v0-4cc4f7?style=flat-square&labelColor=16212b">
   <img alt="CLI Go" src="https://img.shields.io/badge/CLI-Go-00ADD8?style=flat-square&labelColor=16212b">
   <img alt="host Rust + V8" src="https://img.shields.io/badge/host-Rust%20%2B%20V8-b7410e?style=flat-square&labelColor=16212b">
   <img alt="license MIT" src="https://img.shields.io/badge/license-MIT-4cc4f7?style=flat-square&labelColor=16212b">
+  <a href="verify/check.sh"><img alt="verify F1–F17, F19–F21 PASS; F18 open" src="https://img.shields.io/badge/verify-F1--F17%20%C2%B7%20F19--F21%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
+  <a href="docs/reports/2026-12-07-f18-harness-svelte.md"><img alt="F18 284/285" src="https://img.shields.io/badge/F18-284%2F285-d29922?style=flat-square&labelColor=16212b"></a>
+</p>
+
+<p align="center">
+  <b>Not a Node replacement.</b> The one job Node and Bun were not built for is code a model
+  wrote, arriving on someone else's machine: a fresh isolate per job, <code>fs</code>/<code>net</code>/<code>env</code>
+  granted by name, a memory cap that kills the one job and lets the rest finish, and a
+  deterministic mode that replays a failure exactly.
 </p>
 
 <p align="center">
@@ -29,6 +49,12 @@
 
 > Aetox Runtime is a separate, open-source project.
 > The Aetox harness is not open source, and nothing in this repository changes that.
+
+> **Known gap, stated first.** An install script runs with its own working directory,
+> environment and temp, and its whole tree is killed at the deadline — but not inside an
+> OS sandbox yet (an AppContainer on Windows, a namespace on Linux), so a script can read
+> what the user can read. That is the next step. Everything else claimed below is enforced
+> by the runtime itself.
 
 ## What runs today
 
@@ -46,6 +72,18 @@
   nine pass; `--workers=N` drives N host processes at once, and the report says
   `"hosts":N`, `"execution":"parallel"` — the peak it prints is the sum over
   those hosts, so it scales with N.
+- `aetox-rt mcp` — the agent's door, MCP over stdio: one tool, `run_js`, and a session
+  that keeps its realm — isolate, context and module graph — across calls, so a file the
+  agent already ran is not run again (`--stateful`, on by default); `--clean` asks for a
+  fresh isolate per call instead, and pays for it. `--audit=FILE` writes one JSONL line
+  per grant decision, and `aetox-rt replay <audit>:<job>` plays a record back to the same
+  stdout, exit code and failure. `aetox-mcp.json` runs several MCP servers inside one
+  budget, killing and restarting the one that crosses it while the rest keep answering.
+  A grant is a guardrail, not a boundary: there is no OS sandbox yet (no AppContainer, no
+  namespace), so an allowed job can read what the process can read, and `cwd` is where a
+  job runs — not a wall (`docs/A1-TOOL-CONTRACT.md` §5.1).
+  The contract is `docs/A1-TOOL-CONTRACT.md` §5, the measurements are
+  `docs/reports/2026-12-10-agent-runtime.md`, and the scoreboard is `docs/ARENA.md`.
 - `aetox-rt fetch` — lockfile → store: npm tarballs into
   `.aetox-rt/store/node_modules`, sha512 verified, idempotent. Proven with
   `magic-string` (F11) and the 19-package `svelte@5.60.2` tree (F13), including
@@ -72,15 +110,6 @@
   script gets its own working directory, environment and temp, but not an OS
   sandbox (an AppContainer on Windows, a namespace on Linux) — that is the next
   step, and until it lands a script can read what the user can read.
-- `aetox-rt build <dir>` — every `*.html` entry bundled with esbuild, Svelte and
-  the loaders the harness uses; each page boots in a real browser showing the
-  text it was built to produce (F14).
-- `aetox-rt dev <dir>` — serves that build, rebuilds on change and reloads the
-  page (F21). Full reload, not HMR.
-- `aetox-rt check <dir>` — the project's own TypeScript compiler, run as a job.
-- `aetox-rt test --dom=auto` — a file that imports `@testing-library/svelte`
-  runs inside a real headless browser page and its result comes back over CDP
-  (F19); three of the harness's own tests run there unchanged (F20).
 - The surface: `process`, `console`, `Buffer`, `fs`, `path`, `URL`/`url`,
   timers, `crypto`, `TextEncoder`/`TextDecoder`, `structuredClone`, `atob`/`btoa`,
   `fetch` behind the `net` grant (HTTP/1.1 over `http:` and `https:`), and the
@@ -90,6 +119,63 @@
   `fixtures/nodecompat/`, `fixtures/net/`, `fixtures/tls/` and
   `fixtures/child/` are their tests; the surface fixture is byte-identical to
   Node, ESM and CJS. Anything outside it fails with a named error.
+
+## Where this competes
+
+Against a resident node MCP server — the SDK's own client, the same fixture and the same
+machine, three rounds of `verify/arena.ps1` on 10 Dec 2026 (node v22.23.2,
+`@modelcontextprotocol/sdk` 1.32.2; commit `b34defc`). Node's better engine is the
+opponent, aetox runs its default `--stateful` session, and a row inside 5% would be a draw.
+
+| row | aetox | opponent (best) | result |
+|---|---|---|---|
+| one call in a session vs one process per call | 0.33–0.35 ms | 18.9–19.5 ms (a fresh process each) | 54–59× faster |
+| a small call, p50 of 200 in one session | **0.30 ms** | 0.54 ms (node-import) | 1.80× faster (node-vm 0.91 ms) |
+| a call that imports zod, p50 (calls 2–50 the same) | **0.35 ms** | 0.96 ms (node-import) | 2.75× faster (node-vm 38.93 ms) |
+| peak RSS, one session · ten sessions at once | **6.70 MB · 66.50 MB** | 65.60 MB · 615.40 MB | 9.79× · 9.25× smaller |
+| cold start, spawn → initialize | **36.42 ms** | 190.14 ms | 5.22× faster (node-vm 192.93 ms) |
+| replay of a recorded call | identical 3/3 | — | nothing to compare |
+| MCP servers under one budget | 168 MB peak; the hog killed in 16 ms, restarted | one uncapped process each | capped |
+
+with `--clean`, 3.40 ms/call — isolation per call, and node takes the row back (0.54 ms).
+The first call of a stateful session pays for its module graph once (101.3 ms on the zod
+fixture); every call after it is the row above. `docs/ARENA.md` §2 is the same table with
+its evidence column.
+
+## What it does not compete on
+
+Six rows from `docs/ARENA.md` §3, each with the number that keeps it out:
+
+- **a call that will not stop at 500 ms** — aetox stops it at 579 ms and answers the next
+  call in 4.9 ms; node's `vm` server stops it at 516 ms and answers in 2.0 ms, so this is
+  a draw, not a win, and node's `import()` server never stops it at all (the client gave up
+  at 3,004 ms). `job.killed` still carries no source frame — `M7` is red until protocol v0
+  gives it one.
+- **`node:http` throughput** — 0.77× node, 0.61× bun (11,702 vs 15,224 vs 19,224 req/s).
+  A server is Node's job.
+- **`vite build`** — node 90.62 s, aetox 111.17 s (+22.7%), median of 3; the 375 output
+  files are identical.
+- **Node's own test suite** — 1,585 of 3,492 (45.4%) against bun's 76.4% (2,668 of 3,493).
+  Compatibility is a floor here, not a race.
+- **standalone process startup** — 43.0 ms against bun's 32.6 ms = 1.32×. Every call here
+  runs inside a session.
+- **the AI SDK smoke wall clock** — 385 ms against bun's 221 ms = 1.74× (node 447 ms). It
+  prints the same five lines; the race is not the product.
+
+## Also in the box
+
+These are a build and a dev loop, not the reason the runtime exists — each runs one
+job at a time, and each is measured against the cost gates before it stays.
+
+- `aetox-rt build <dir>` — every `*.html` entry bundled with esbuild, Svelte and
+  the loaders the harness uses; each page boots in a real browser showing the
+  text it was built to produce (F14).
+- `aetox-rt dev <dir>` — serves that build, rebuilds on change and reloads the
+  page (F21). Full reload, not HMR.
+- `aetox-rt check <dir>` — the project's own TypeScript compiler, run as a job.
+- `aetox-rt test --dom=auto` — a file that imports `@testing-library/svelte`
+  runs inside a real headless browser page and its result comes back over CDP
+  (F19); three of the harness's own tests run there unchanged (F20).
 
 ## Download and run
 
@@ -154,14 +240,18 @@ git-ignored: `.tools/clippy/bin` (distro clippy 0.1.93 — this machine has no
 rustup) and `.tools/node/bin/node` (official v22.22.1 — the distro Node is built
 without amaro, so `--experimental-strip-types` is unavailable in it).
 
-## The witnesses — `verify/check.sh`, 6 Dec 2026
+## History — the F-line witnesses
+
+These are the F lines as they were measured, kept for the record: **6–7 Dec 2026**, on the
+binaries of that day. Later work does not re-date them; a line that moves gets a new row
+and this one stays.
 
 | # | Line | What the command showed |
 |---|---|---|
 | F1 | clean build | `cargo build --release`, `cargo clippy --release -- -D warnings`, `go build ./...`, `go vet ./...` — all exit 0, no warning lines |
 | F2 | a job runs | `run fixtures/ts/hello.ts` → `job.result ok:true` ms 68, exit 0; `throws.ts` → exit 1, `job.error` `loc` `throws.ts:3` |
 | F3 | ES modules | `test fixtures/esm/` → passed 10/10: static, re-export, dynamic, cycle, TLA, `import.meta.url` |
-| F4 | TS strip | `test fixtures/strip/` → 12/12 accepted forms pass; 4/4 refused named — `enum@r01:1`, `namespace@r02:1`, `parameter-property@r03:2`, `decorator@r04:2` |
+| F4 | TypeScript | `test fixtures/strip/` → 16/16 accepted forms pass, 0 refused — `enum`, `namespace`, parameter properties and decorators transform (re-run 9 Dec 2026, `docs/reports/2026-12-09-gap-gates.md`) |
 | F5 | the surface | `test fixtures/api/` → passed 12/12; stdout vs Node 12/12 identical |
 | F6 | permissions | `test fixtures/perm/` → 3 denials named (`denied: env AETOX_SECRET_TOKEN`, `denied: fs /etc/hostname`, `denied: net example.com`), 9–73 ms each, no hang |
 | F7 | budget | `test --max-rss=256MB fixtures/budget/` → 9 pass, `zz-rss-hog` `killed reason:rss`, mechanism `watchdog`, whole-tree peak RSS 272 MB (limit 400) |
@@ -230,7 +320,7 @@ pays for type stripping; ours strips in the same pass as the load.
 
     cmd/aetox-rt/       Go CLI: run | test | build | dev | check | fetch
     internal/           protocol client, runner, RSS watchdog, store
-    rust/src/           V8 host: loader, TS strip, Node surface, permissions
+    rust/src/           V8 host: loader, TS transform, Node surface, permissions
     fixtures/           the corpus each F-line runs (owned by the judge)
     verify/             check.sh, probe.py, numbers.sh, README
     docs/               SPEC.md (source of truth), RUN-01.md (this run)

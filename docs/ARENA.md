@@ -1,0 +1,84 @@
+# The arena — what this runtime competes on, and what it refuses to
+
+date: 2026-12-10 · branch `overnight/integration` · numbers measured on MIKEDEV (Windows 11, 16 cores) unless marked otherwise.
+
+## 1. Why the arena is narrow
+
+Node and Bun run the application — the build, the server, the package scripts — and this project recommends them for it. This runtime covers what they leave out when the caller is an AI agent that runs code fifty times an hour: a call that can be stopped, a bill per session, a refusal that names itself, and a record that replays.
+
+A row is a promise. It enters §2 only when it beats the opponent's best design, measured with the same client on this machine, three runs, and two consecutive gate runs within 20% of each other. A row that loses moves to §3 with its number; it is never dropped quietly.
+
+## 2. Enter — rows that must win
+
+Three rounds of `verify/arena.ps1`, 10 Dec 2026, MIKEDEV (Windows 11, 16 logical cores), commit `b34defc`, `aetox-rt.exe` sha256 `7F7B1D412B8C258C…`, node v22.23.2 · `@modelcontextprotocol/sdk` 1.32.2 · zod 4.6.7. Every aetox number is the **default, `--stateful`** session; the rows are medians of the three rounds, and the opponent is node's better engine wherever node is the opponent (A1's is a fresh process per call). A row inside 5% is a draw, and none of these is.
+
+| # | row | aetox | opponent (best) | result | evidence |
+|---|---|---|---|---|---|
+| A1 | one call in a session vs one process per call | 0.33–0.35 ms | 18.9–19.5 ms (a fresh process each) | 54–59× faster | `verify/mcp-agent.ps1` M1 |
+| A2 | a small call, p50 of 200 in one session | **0.30 ms** | 0.54 ms (node-import) | 1.80× faster (node-vm 0.91 ms) | `verify/arena.ps1` T1 |
+| A3 | a call that imports zod, p50 (calls 2–50 the same) | **0.35 ms** | 0.96 ms (node-import) | 2.75× faster (node-vm 38.93 ms) | `verify/arena.ps1` T2, T6 |
+| A4 | peak RSS, one session · ten sessions at once | **6.70 MB · 66.50 MB** | 65.60 MB · 615.40 MB | 9.79× · 9.25× smaller | `verify/arena.ps1` T3a, T3b |
+| A5 | cold start, spawn → initialize | **36.42 ms** | 190.14 ms | 5.22× faster (node-vm 192.93 ms) | `verify/arena.ps1` T4 |
+| A6 | replay of a recorded call | identical 3/3 | — | nothing to compare | `verify/mcp-agent.ps1` M6, `verify/mcp-server.ps1` C |
+| A7 | MCP servers under one budget | 168 MB peak; the hog killed in 16 ms, restarted | one uncapped process each | capped | `verify/mcp-server.ps1` B |
+
+The two rows the stateful session build had to move — a call against a resident node server, and a call that imports a package — are measured now, and the `pending` they carried is gone. A stateful session pays for its module graph once, on the first call: 101.3 ms on the zod fixture in T2 and 120–135 ms in M2, against 0.35 ms for every call after it. The p50 above is the steady state; the first call is not hidden.
+
+The old kill row (a call that will not stop at a 500 ms limit, session kept) did not win and moved to §3 with its number; a tie is not an entry.
+
+## 3. Do not enter — with the number that says why
+
+| row | number | command | why |
+|---|---|---|---|
+| a call that will not stop, at a 500 ms limit, session kept (T5) | aetox stopped at 579 ms (job 515 ms), next call 4.9 ms · node-vm 516 ms (job 512 ms), next call 2.0 ms · node-import never stopped — the client gave up at 3,004 ms and killed the server | `verify/arena.ps1` T5 | a DRAW against node-vm, not a win: both stop the job and keep serving. node-vm pays for that isolation on every other row (38.93 ms per zod call), and node-import cannot stop one at all — but a tie is not an entry |
+| `--clean` — a fresh isolate per call | 3.40 ms/call against 0.35 ms stateful (p50 of 200 calls × 3 rounds) | arena's client with `mcp --clean` (§5) | it buys isolation per call and loses the race: 6.3× slower than node-import's 0.54 ms, 9.7× slower than its own stateful default. The arena's numbers are the stateful default for this reason |
+| `node:http` throughput | 0.77× node, 0.61× bun (aetox 11,702 · node 15,224 · bun 19,224 req/s) | `pwsh -File verify/bench/http.ps1` | a server is Node's job; this runtime is the caller's side |
+| `vite build` | node 90.62 s · aetox 111.17 s = +22.7% (median of 3) | `docs/reports/2026-12-09-vite-parity.md` | a build is Bun's and Node's job; the 375/375 identical files are the part that matters |
+| Node test-suite pass rate | 1,585 of 3,492 = 45.4% against bun's 76.4% (2,668 of 3,493) | `bin\aetox-nodesuite.exe run --runtime=aetox` (`docs/reports/2026-12-10-node-suite.md` §11) | compatibility is a floor here (1,585 tests held), not a race |
+| standalone process startup | 43.0 ms vs bun's 32.6 ms = 1.32× (`.ts` 1.28×) | `python -I verify/bench/startup.py 30` | every call here runs inside a session; a lone process is not the workload |
+| AI SDK smoke wall time | 385 ms vs bun's 221 ms = 1.74× (node 447 ms) | `verify/arena.ps1` T9 | the SDK stack runs and prints the same five lines; the race is not the product |
+
+The kill row owes one thing and says so: **M7 is red**. `job.killed` carries `{"code":"killed","reason":"timeout"}` and no source frame — killed at 528 ms and 527 ms in two rounds, the frame appearing only on the server's stderr (`./spin.mjs:3:1`), because protocol v0 (`docs/RUN-01.md` §4) has no `loc` on `job.killed`. That is a contract decision, not a measurement; until it changes, this row cannot name the line the person wrote.
+
+## 4. No competitor — feature rows, not a race
+
+- one audit line per grant decision, allow and deny, with the rule that matched (`--audit`)
+- per-job `fs`/`net`/`env`/`run` grants, refused with a named error: `denied: fs <path> (allowed: nothing — no fs grant)`
+- `aetox-rt replay <audit>:<job>`, fixed clock and seed
+- a supervisor that runs several MCP servers inside one budget (`aetox-mcp.json`)
+
+What these are not: there is no OS sandbox — no AppContainer on Windows, no namespace on
+Linux — so a grant is a **guardrail, not a boundary**, and an allowed job can read what the
+process can read. `cwd` is where a job runs, not a wall: measured 10 Dec 2026, `cwd` may be
+`C:/Windows` and the call is accepted, and an `fs` grant does not cover the module loader —
+with `--allow-fs` naming one directory, a job whose `cwd` sits outside it still imports from
+there while `fs.readFileSync` on the same file is refused (`docs/A1-TOOL-CONTRACT.md` §5.1).
+
+## 5. The commands
+
+```powershell
+pwsh -File verify/mcp-agent.ps1     # M1–M7, two rounds, exit 1 on any FAIL
+pwsh -File verify/arena.ps1         # T1–T6, T5 and T9 against node, both node designs
+pwsh -File verify/mcp-server.ps1    # the MCP surface and the supervisor
+```
+
+The §2 and §3 numbers are `verify/arena.ps1`'s three rounds of 10 Dec 2026 on MIKEDEV, plus one two-round run of `mcp-agent.ps1` and one run of `mcp-server.ps1` the same day on the same binary (`aetox-rt.exe`, sha256 `7F7B1D412B8C258C…`, commit `b34defc`). A number without a command does not belong in this file.
+
+`--clean` is not a row `arena.ps1` prints: it is the same client, the same fixture and the same 200 calls with the server's arguments changed. After one run of `arena.ps1` has populated `.arena-run/` and the binary copy, write this config and run the client three times:
+
+```json
+{ "command": "D:/Aetox/aetox-runtime/.aetox-rt/tmp/arena/bin/aetox-rt.exe",
+  "args": ["mcp", "--clean", "--cwd", "D:/Aetox/aetox-runtime/.aetox-rt/ai-proj"],
+  "cwd": "D:/Aetox/aetox-runtime/.aetox-rt/ai-proj", "mode": "session",
+  "entry": ".arena-run/hello.mjs", "calls": 200, "holdMs": 0,
+  "pidFile": "D:/Aetox/aetox-runtime/.aetox-rt/tmp/arena/work/pid-clean.json",
+  "resultFile": "D:/Aetox/aetox-runtime/.aetox-rt/tmp/arena/work/res-clean.json" }
+```
+
+```
+node .aetox-rt/ai-proj/.arena-run/client.mjs --config <that file>
+```
+
+The row is the median of the three round p50s. The stateful control is the same config with `["mcp", "--cwd", …]`: it reads 0.35 ms (rounds 0.29, 0.35, 0.35), where T1 — the same measurement inside `arena.ps1` — reads 0.30 ms. A 0.3 ms row moves by that much between runs; the ratio to node's 0.54 ms does not cross 1.5× in either.
+
+README §"Where this competes" and `verify/arena.ps1` must agree with §2 of this file.

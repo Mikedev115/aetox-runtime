@@ -23,6 +23,7 @@ per failure.
 | script | what it does |
 |---|---|
 | `check.sh` | the gate: builds, serves, then F1–F18 |
+| `arena.ps1` | the arena: one MCP client, the same fixture and the same machine, aetox-rt against a resident node server (both node engines) — rows T1–T6 and T9; `-Rounds 3` is the default, `-AllowNoisy` measures during a build; the client and the node server are in `arena/` |
 | `numbers.sh` | F10: Node beside aetox-rt, same inputs, same machine → `verify/numbers.txt` |
 | `node-golden.sh` | prints / `--write`s / `--check`s `fixtures/golden/` from real Node |
 | `serve.sh start\|stop\|probe` | the one HTTP server (`fixtures/api/httproot` on 127.0.0.1:8787); kills only the PID it owns |
