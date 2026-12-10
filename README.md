@@ -54,11 +54,15 @@
 > The Aetox harness is not open source, and nothing in this repository changes that.
 > The runtime and its toolchain are the only things this repository holds.
 
-> **Known gap, stated first.** An install script runs with its own working directory,
-> environment and temp, and its whole tree is killed at the deadline — but not inside an
-> OS sandbox yet (an AppContainer on Windows, a namespace on Linux), so a script can read
-> what the user can read. That is the next step. Everything else claimed below is enforced
-> by the runtime itself.
+> **Known gap, stated first.** A job has no OS sandbox around it: a grant is a guardrail,
+> not a boundary, and an allowed job can read what the process can read. An install
+> lifecycle script runs with its own working directory, environment and temp, and its
+> whole tree is killed at the deadline; on Linux with bubblewrap it also runs in a
+> rebuilt root where a host path it was not granted is absent rather than refused. The
+> Windows AppContainer is a reachable route that nothing calls yet, and Windows, and a
+> Linux without bubblewrap, run scripts unconfined — one line names what the machine
+> lacked. Measured in `docs/ARENA.md` §4 and `docs/notes/2026-12-11-S3-appcontainer.md`.
+> Everything else claimed below is enforced by the runtime itself.
 
 ## What runs today
 
@@ -111,11 +115,13 @@
   turns them off, and a failure names the package and prints the end of what it
   said. Deno blocks install scripts by default; we do not, because a package
   such as esbuild or rollup installs its platform binary from one, and an
-  install that skips it produces a tree that cannot run. What is *not* yet
-  enforced is path- and network-level confinement of the child process: the
-  script gets its own working directory, environment and temp, but not an OS
-  sandbox (an AppContainer on Windows, a namespace on Linux) — that is the next
-  step, and until it lands a script can read what the user can read.
+  install that skips it produces a tree that cannot run. On Linux with bubblewrap
+  the child is confined to a rebuilt root, where a host path it was not granted is
+  absent rather than refused; the script gets its own working directory,
+  environment and temp either way. Windows, and a Linux without bubblewrap, run
+  scripts unconfined and say so in one line naming what the machine lacked, and the
+  Windows AppContainer is a reachable route nothing calls yet (`docs/ARENA.md` §4,
+  `docs/notes/2026-12-11-S3-appcontainer.md`).
 - The surface: `process`, `console`, `Buffer`, `fs`, `path`, `URL`/`url`,
   timers, `crypto`, `TextEncoder`/`TextDecoder`, `structuredClone`, `atob`/`btoa`,
   `fetch` behind the `net` grant (HTTP/1.1 over `http:` and `https:`), and the

@@ -1,14 +1,16 @@
-// Package sandbox is the Linux boundary this runtime can honestly offer: a job
-// runs in a mount namespace whose root is rebuilt from nothing, so it sees the
-// system directories, the paths it was granted, and nothing else.
+// Package sandbox is the Linux boundary this runtime can honestly offer to an
+// install lifecycle script: it runs in a mount namespace whose root is rebuilt
+// from nothing, so it sees the system directories, the paths it was granted, and
+// nothing else.
 //
 // Why it exists. Inside this runtime a grant is a guardrail: docs/ARENA.md §4
-// says in as many words that there is no OS sandbox here, that a grant is "a
-// guardrail, not a boundary", and that an allowed job can read what the process
-// can read. That is a statement about the in-process permission model, not a
-// law of the machine. This package is the other half of it. Under bubblewrap
-// the read is refused by the kernel, because the path is not in the sandbox's
-// root, or the mount is read-only.
+// says in as many words that for a job there is no OS sandbox, that a grant is
+// "a guardrail, not a boundary", and that an allowed job can read what the
+// process can read — and names this package as the boundary that does exist for
+// an install lifecycle script. That is a statement about the in-process
+// permission model, not a law of the machine. This package is the other half of
+// it. Under bubblewrap the read is refused by the kernel, because the path is
+// not in the sandbox's root, or the mount is read-only.
 //
 // What a rebuilt root hides.
 //
@@ -68,7 +70,7 @@ const (
 	Bwrap Backend = "bwrap"
 	// Unshare is util-linux's unshare: namespaces without a rebuilt root, so
 	// the network and the process table can be taken away but the filesystem
-	// cannot. A job under it still reads every file the caller can read.
+	// cannot. A script under it still reads every file the caller can read.
 	Unshare Backend = "unshare"
 	// None is no backend at all: nothing here can prove a boundary.
 	None Backend = "none"
