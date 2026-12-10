@@ -2491,6 +2491,10 @@ fn open_job(
     jp
 }
 
+// Eight inputs from four layers — the isolate, the realm, the job's spec, and
+// the channel/timing it answers on — and a struct would rename them without
+// removing one.
+#[allow(clippy::too_many_arguments)]
 /// One job on an isolate that already exists. `iso` is the job's own when
 /// `realm` is `None`, and a session's when it is `Some`: the realm's tables
 /// seed this job's module table, and what the job adds goes back to them.
@@ -2641,7 +2645,7 @@ fn run_in(
         // an isolate nobody drains.
         crate::worker::kill_all(j);
         j.pending.borrow_mut().clear();
-        if let Some(t) = tables.as_deref_mut() {
+        if let Some(t) = tables {
             // What the job added is the realm's from here: the modules it
             // loaded, the ids their scripts got, the display name a stack
             // trace in the next call will need.

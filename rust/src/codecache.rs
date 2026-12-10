@@ -234,7 +234,7 @@ fn evict(dir: &std::path::Path) {
     if total <= CEILING {
         return;
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.sort_by_key(|a| a.0);
     for (_, len, path) in files {
         if total <= CEILING {
             break;

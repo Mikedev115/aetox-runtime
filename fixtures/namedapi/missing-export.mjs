@@ -1,6 +1,6 @@
-// `fs` is implemented, `openAsBlob` is not. V8 refuses the named import at link
-// time and names the export; the runtime adds the way out. Node runs the same
-// file, so the alternative is testable.
-import { openAsBlob } from 'node:fs';
+// `v8` is implemented, `Serializer` is not. The loader refuses the named import
+// at link time and names the export; the runtime adds the way out. Node runs the
+// same file, so the alternative is testable.
+import { Serializer } from 'node:v8';
 
-console.log('fs.openAsBlob:', typeof openAsBlob);
+console.log('v8.Serializer:', typeof Serializer);

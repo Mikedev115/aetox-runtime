@@ -426,7 +426,7 @@ f15_works() { # $1=file $2=the line both runtimes must print
     f15_seen="$f15_seen $1($2, node ok)"
   fi
 }
-f15_one missing-export.mjs "openAsBlob" "unimplemented:export:node:fs#openAsBlob"
+f15_one missing-export.mjs "Serializer" "unimplemented:export:node:v8#Serializer"
 f15_works worker.mjs "worker_threads: online"
 f15_works require-worker.cjs "worker_threads: online"
 if [ -z "$f15_bad" ]; then
