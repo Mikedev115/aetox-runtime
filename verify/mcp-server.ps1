@@ -11,9 +11,10 @@
 #    "timeout". A second session, rooted at the repository with --allow-fs on it,
 #    runs run_tests three ways — fixtures/esm ("10 passed, 0 failed (1 host, N
 #    ms)" with a non-zero rss_peak), fixtures/isolation at timeout_ms 1000 ("19
-#    passed, 1 failed", the failure reading `killed (timeout)`) and a failing
-#    directory under .aetox-rt/compete/V2/fail (the first failure in full, five
-#    real source lines around it, the second failure on one line) — then builds
+#    passed, 1 failed", the failure reading `killed (timeout)`) and the failing
+#    project in verify/fixtures/runtests-fail, copied to .aetox-rt/tmp/mcp (the
+#    first failure in full, five real source lines around it, the second failure
+#    on one line) — then builds
 #    fixtures/bundle/two ("2 pages built": index.html and office.html named in
 #    the digest and both on disk) and fixtures/bundle/svelte ("1 pages built",
 #    index.html) through run_build, whose digest must name an absolute out path
@@ -21,8 +22,9 @@
 #    runs hello.mjs through run_node (stdout "2", lane "node"), and puts the
 #    node lane under its own limits: spin.mjs with timeout_ms 500 dies inside
 #    700 ms for timeout, hog.mjs is killed for rss past 256 MB with the peak it
-#    reached, and a detached grandchild's pid is gone after the call (fixtures
-#    in .aetox-rt/compete/N1).
+#    reached, and a detached grandchild's pid is gone after the call (the node
+#    fixtures in verify/fixtures/node, copied to .aetox-rt/tmp/mcp/node so the
+#    checkout stays clean: orphan.mjs writes a pidfile into its cwd).
 # B. The supervisor (`aetox-rt mcp --config aetox-mcp.json`) with three fixture
 #    servers, one of them a hog: the hog is killed for RSS and restarted, the
 #    other two keep answering, the summed peak is printed and must be <= 300 MB.
@@ -39,6 +41,10 @@ $root = $PWD.Path
 $bin = Join-Path $root 'bin\aetox-rt.exe'
 $tool = Join-Path $root 'bin\aetox-rt-tools.exe'
 $work = Join-Path $root '.aetox-rt\tmp\mcp'
+# Every case runs a copy of these committed fixtures, never the checkout itself,
+# so a clean clone passes and no run writes back into the repository.
+$nodeFixture = Join-Path $root 'verify\fixtures\node'
+$failFixture = Join-Path $root 'verify\fixtures\runtests-fail'
 $fail = 0
 
 function Section($t) { "--- $t" }
@@ -61,6 +67,15 @@ if (-not $node) {
 }
 
 New-Item -ItemType Directory -Force $work | Out-Null
+
+# The node lane's fixtures, copied fresh each run: orphan.mjs writes a pidfile
+# into its cwd, and the detached child it spawns has to sit beside it.
+$nodeWork = Join-Path $work 'node'
+Remove-Item $nodeWork -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path (Join-Path $nodeFixture '*')) {
+  New-Item -ItemType Directory -Force $nodeWork | Out-Null
+  Copy-Item (Join-Path $nodeFixture '*') $nodeWork -Recurse -Force
+}
 
 # ---- A: run_js through the MCP SDK client --------------------------------
 Section 'A run_js (MCP SDK client)'
@@ -128,12 +143,17 @@ try {
     'lane=' + nd.lane + ' digest=' + JSON.stringify(nd.digest));
   // §6's node lane under its own limits: a wall clock whose kill lands inside
   // 700 ms, a resident set that is actually enforced, and a detached grandchild
-  // that does not outlive the call. The fixtures are .aetox-rt/compete/N1.
+  // that does not outlive the call. The fixtures are verify/fixtures/node, copied
+  // to .aetox-rt/tmp/mcp/node; a missing one is a FAIL that names the file.
   const N1 = process.env.AETOX_N1 || '';
+  const nodeFixture = process.env.AETOX_N1_FIXTURE || 'verify/fixtures/node';
   const pidfile = N1 + '/orphan-child.pid';
-  if (!N1 || !fs.existsSync(N1 + '/spin.mjs')) {
-    Case('runnode.fixtures', false, 'no fixtures under ' + JSON.stringify(N1) + ' (.aetox-rt/compete/N1)');
+  const gone = ['spin.mjs', 'hog.mjs', 'orphan.mjs', 'orphan-child.mjs']
+    .filter((f) => !fs.existsSync(nodeFixture + '/' + f) || !N1 || !fs.existsSync(N1 + '/' + f));
+  if (gone.length) {
+    Case('runnode.fixtures', false, 'missing ' + gone.map((f) => nodeFixture + '/' + f).join(', ') + ' copy=' + N1);
   } else {
+    Case('runnode.fixtures', true, nodeFixture + ' -> ' + N1);
     const spin = parse(await client.callTool({ name: 'run_node', arguments: { entry: 'spin.mjs', cwd: N1, timeout_ms: 500 } }));
     Case('runnode.timeout', !spin.ok && spin.failure && spin.failure.code === 'killed' &&
       spin.failure.reason === 'timeout' && spin.ms <= 700,
@@ -161,50 +181,44 @@ process.exit(fail ? 1 : 0);
 
   $env:AETOX_RT = $bin
   $env:AETOX_PROJECT = $work
-  $env:AETOX_N1 = Join-Path $root '.aetox-rt\compete\N1'
+  $env:AETOX_N1 = $nodeWork
+  $env:AETOX_N1_FIXTURE = $nodeFixture
   $outA = & $node $clientA 2>&1 | Out-String
   $rcA = $LASTEXITCODE
   Remove-Item Env:AETOX_RT -ErrorAction SilentlyContinue
   Remove-Item Env:AETOX_PROJECT -ErrorAction SilentlyContinue
   Remove-Item Env:AETOX_N1 -ErrorAction SilentlyContinue
+  Remove-Item Env:AETOX_N1_FIXTURE -ErrorAction SilentlyContinue
   $outA
   Case 'A.exit' ($rcA -eq 0) "exit=$rcA"
 
   # ---- A2: run_tests and run_build, one session rooted at the repository ----
   Section 'A2 run_tests / run_build (session rooted at the repository)'
-  # A failing directory the digest has to place, under .aetox-rt and never under
-  # fixtures/: one file that does not compile (the compiler's message carries
-  # file:line, so the five source lines the digest prints are the file's real
-  # ones) and one that fails an assertion (named in full).
-  $failDir = Join-Path $root '.aetox-rt\compete\V2\fail'
+  # A failing directory the digest has to place, copied out of the committed
+  # verify/fixtures/runtests-fail and run under .aetox-rt: one file that does not
+  # compile (the compiler's message carries file:line, so the five source lines
+  # the digest prints are the file's real ones) and one that fails an assertion
+  # (named in full). A missing fixture is a FAIL that names it.
+  $failDir = Join-Path $work 'runtests-fail'
   $failFile = Join-Path $failDir '01-compile.test.ts'
-  New-Item -ItemType Directory -Force $failDir | Out-Null
-  Set-Content $failFile @'
-import { describe, it, expect } from 'vitest'
-
-describe('V2 window', () => {
-  it('cannot compile', () => {
-    const x = ;
-    expect(x).toBe(1)
-  })
-})
-'@ -Encoding utf8
-  Set-Content (Join-Path $failDir '02-assert.test.ts') @'
-import { describe, it, expect } from 'vitest'
-
-describe('V2 assert', () => {
-  it('adds up', () => {
-    expect(1 + 1).toBe(3)
-  })
-})
-'@ -Encoding utf8
+  Remove-Item $failDir -Recurse -Force -ErrorAction SilentlyContinue
+  if (Test-Path (Join-Path $failFixture '*')) {
+    New-Item -ItemType Directory -Force $failDir | Out-Null
+    Copy-Item (Join-Path $failFixture '*') $failDir -Recurse -Force
+  }
+  # The window case compares the digest to the file byte for byte, so the copy is
+  # LF whatever a checkout's core.autocrlf wrote into the fixture.
+  Get-ChildItem $failDir -Filter *.ts -ErrorAction SilentlyContinue | ForEach-Object {
+    $lf = ([IO.File]::ReadAllText($_.FullName)) -replace "`r`n", "`n"
+    [IO.File]::WriteAllText($_.FullName, $lf, (New-Object System.Text.UTF8Encoding $false))
+  }
   $outDir = (Join-Path $work 'dist-svelte') -replace '\\', '/'
   $outTwo = (Join-Path $work 'dist-two') -replace '\\', '/'
   $clientT = Join-Path $proj 'aetox-mcp-tools-client.mjs'
   Set-Content $clientT @'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 const bin = process.env.AETOX_RT;
 const root = process.env.AETOX_ROOT;
@@ -244,20 +258,30 @@ try {
   Case('runtests.timeout', /^19 passed, 1 failed \(1 host, \d+ ms\)$/.test(isoHead) && endless.includes('killed (timeout)'),
     'digest[0]=' + JSON.stringify(isoHead) + ' failure=' + JSON.stringify(endless));
   // (c) a failing directory: the first failure in full with five real source
-  // lines around it, read back off the disk, then the rest one line each.
-  const bad = parse(await client.callTool({ name: 'run_tests', arguments: { dir: failDir } }));
-  const got = String(bad.digest || '').split('\n');
-  const src = readFileSync(failFile, 'utf8').replace(/^\uFEFF/, '').split('\n');
-  const at = /^.*?01-compile\.test\.ts:(\d+)/.exec(got[1] || '') || [];
-  const n = Number(at[1]);
-  const win = got.slice(2, 7);
-  const winOk = n > 2 && win.length === 5 && win.every((l, i) => {
-    const m = /^(?:.*[\\/])?01-compile\.test\.ts:(\d+): (.*)$/.exec(l);
-    return m !== null && Number(m[1]) === n - 2 + i && m[2] === String(src[n - 3 + i] || '').replace(/\r$/, '');
-  });
-  const namedBoth = (got[1] || '').includes('Unexpected') && (got[7] || '').includes('V2 assert > adds up: expected 2 to be 3');
-  Case('runtests.window', bad.ok === false && /^0 passed, 2 failed \(1 host, \d+ ms\)$/.test(got[0]) && winOk && namedBoth,
-    'digest[0]=' + JSON.stringify(got[0]) + ' window=' + JSON.stringify(win) + ' rest=' + JSON.stringify(got[7]));
+  // lines around it, read back off the disk, then the rest one line each. The
+  // fixture is verify/fixtures/runtests-fail, copied to .aetox-rt/tmp/mcp; a
+  // missing one is a FAIL that names the file, never a case quietly skipped.
+  const failFixture = process.env.AETOX_FAIL_FIXTURE || 'verify/fixtures/runtests-fail';
+  const failNeed = ['01-compile.test.ts', '02-assert.test.ts'].map((f) => failFixture + '/' + f);
+  const failGone = failNeed.filter((p) => !existsSync(p));
+  if (failGone.length) {
+    Case('runtests.fixtures', false, 'missing ' + failGone.join(', ') + ' copy=' + failDir);
+  } else {
+    Case('runtests.fixtures', true, failFixture + ' -> ' + failDir);
+    const bad = parse(await client.callTool({ name: 'run_tests', arguments: { dir: failDir } }));
+    const got = String(bad.digest || '').split('\n');
+    const src = readFileSync(failFile, 'utf8').replace(/^\uFEFF/, '').split('\n');
+    const at = /^.*?01-compile\.test\.ts:(\d+)/.exec(got[1] || '') || [];
+    const n = Number(at[1]);
+    const win = got.slice(2, 7);
+    const winOk = n > 2 && win.length === 5 && win.every((l, i) => {
+      const m = /^(?:.*[\\/])?01-compile\.test\.ts:(\d+): (.*)$/.exec(l);
+      return m !== null && Number(m[1]) === n - 2 + i && m[2] === String(src[n - 3 + i] || '').replace(/\r$/, '');
+    });
+    const namedBoth = (got[1] || '').includes('Unexpected') && (got[7] || '').includes('V2 assert > adds up: expected 2 to be 3');
+    Case('runtests.window', bad.ok === false && /^0 passed, 2 failed \(1 host, \d+ ms\)$/.test(got[0]) && winOk && namedBoth,
+      'digest[0]=' + JSON.stringify(got[0]) + ' window=' + JSON.stringify(win) + ' rest=' + JSON.stringify(got[7]));
+  }
   // fixtures/bundle/two is two pages. Its hashed bundles and the copied public/
   // files are files on the second line and never pages, and each page the build
   // wrote is named one per line, relative to out.
@@ -291,10 +315,12 @@ process.exit(fail ? 1 : 0);
   $env:AETOX_ROOT = $root
   $env:AETOX_OUT = $outDir
   $env:AETOX_OUT2 = $outTwo
-  # Relative to the session's root, the way run_tests resolves dir; the file is
-  # absolute, because the test reads it back to check the window against it.
-  $env:AETOX_FAIL = '.aetox-rt/compete/V2/fail'
+  # Relative to the session's root, the way run_tests resolves dir, and the copy
+  # the case runs; the file is absolute, because the test reads it back to check
+  # the window's source lines against it.
+  $env:AETOX_FAIL = '.aetox-rt/tmp/mcp/runtests-fail'
   $env:AETOX_FAIL_FILE = $failFile
+  $env:AETOX_FAIL_FIXTURE = $failFixture
   $outT = & $node $clientT 2>&1 | Out-String
   $rcT = $LASTEXITCODE
   Remove-Item Env:AETOX_RT -ErrorAction SilentlyContinue
@@ -303,6 +329,7 @@ process.exit(fail ? 1 : 0);
   Remove-Item Env:AETOX_OUT2 -ErrorAction SilentlyContinue
   Remove-Item Env:AETOX_FAIL -ErrorAction SilentlyContinue
   Remove-Item Env:AETOX_FAIL_FILE -ErrorAction SilentlyContinue
+  Remove-Item Env:AETOX_FAIL_FIXTURE -ErrorAction SilentlyContinue
   $outT
   Case 'A2.exit' ($rcT -eq 0) "exit=$rcT"
   # The digest says what the build wrote; the disk is what proves it did. The
