@@ -174,7 +174,10 @@ fn main() {
                     if t.is_empty() {
                         continue;
                     }
-                    match serde_json::from_str::<InMsg>(t) {
+                    let t_parse = std::time::Instant::now();
+                    let parsed = serde_json::from_str::<InMsg>(t);
+                    host::timing("json-in", t_parse);
+                    match parsed {
                         Ok(InMsg::JobStart { id, job, .. }) => {
                             if ctx_tx.send(Cmd::Start(id, job)).is_err() {
                                 break;
@@ -226,7 +229,9 @@ fn main() {
             let tx = ev_tx.clone();
             current = Some((id, cancel.clone()));
             pending = 1;
+            let t_spawn = std::time::Instant::now();
             std::thread::spawn(move || host::run_job(*spec, id, cancel, tx));
+            host::timing("dispatch", t_spawn);
         }
 
         // Wait on the channel that can move: a running job's events, or, with
@@ -266,7 +271,9 @@ fn main() {
                         let tx = ev_tx.clone();
                         current = Some((id, cancel.clone()));
                         pending = 1;
+                        let t_spawn = std::time::Instant::now();
                         std::thread::spawn(move || host::run_job(*spec, id, cancel, tx));
+                        host::timing("dispatch", t_spawn);
                     }
                 }
                 Cmd::Prewarm(n) => {

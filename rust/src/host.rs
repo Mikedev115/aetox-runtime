@@ -1870,14 +1870,31 @@ pub fn with_runtime(mut v: serde_json::Value) -> serde_json::Value {
     v
 }
 
+thread_local! {
+    /// The instant the last `timing` line on this thread was taken. A stage's
+    /// own cost is the gap since the one before it, which is the number that
+    /// says where a call's milliseconds are; the cumulative figure alone makes
+    /// every stage look like the sum of everything before it.
+    static TIMING_LAST: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
 pub fn timing(label: &str, t0: std::time::Instant) {
     if std::env::var_os("AETOX_TIMING").is_some() {
+        let now = std::time::Instant::now();
+        let prev = TIMING_LAST.with(|c| c.replace(Some(now))).unwrap_or(t0);
         eprintln!(
-            "timing {:<12} {:7.2} ms",
+            "timing {:<12} {:7.2} ms  (+{:6.2})",
             label,
-            t0.elapsed().as_secs_f64() * 1000.0
+            t0.elapsed().as_secs_f64() * 1000.0,
+            now.duration_since(prev).as_secs_f64() * 1000.0
         );
     }
+}
+
+/// Start a job's timeline: the first `timing` of the job then reports its own
+/// cost rather than the gap since the previous job's last stage.
+pub fn timing_mark(t: std::time::Instant) {
+    TIMING_LAST.with(|c| c.set(Some(t)));
 }
 
 // ---- the audit log -------------------------------------------------------
@@ -2170,6 +2187,7 @@ pub fn run_job_with(
     tx: mpsc::Sender<Ev>,
 ) {
     let t_job = std::time::Instant::now();
+    timing_mark(t_job);
     // The audit log a spec names is opened before anything in the job can make
     // a decision; the host line's `--audit=` has usually opened it already.
     if let Some(p) = &spec.audit {
@@ -2195,6 +2213,7 @@ pub fn run_job_with(
         json!({"v":0,"ev":"job.start","id":id}).to_string(),
     ))
     .ok();
+    timing("job.start", t_job);
 
     let limits = spec.limits.clone().unwrap_or_default();
     let heap_max = unsafe { &*jp }.heap_ceiling();
@@ -2353,17 +2372,21 @@ pub fn run_job_with(
         j.modules.borrow_mut().clear();
     }
     clear_job();
+    timing("job-end", t_job);
     unsafe {
         drop(Box::from_raw(jp));
     }
+    let t_resp = std::time::Instant::now();
     if let Some(ev) = outcome {
         tx.send(Ev::Line(with_runtime(ev).to_string())).ok();
     }
     tx.send(Ev::Done).ok();
+    timing("respond", t_resp);
     JOBTOTAL_NS.fetch_add(t_job.elapsed().as_nanos() as u64, Ordering::SeqCst);
     let t_teardown = std::time::Instant::now();
     drop(owned);
     TEARDOWN_NS.fetch_add(t_teardown.elapsed().as_nanos() as u64, Ordering::SeqCst);
+    timing("drop-iso", t_teardown);
 }
 
 pub fn run(
