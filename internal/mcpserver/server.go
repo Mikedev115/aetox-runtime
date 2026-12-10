@@ -1,6 +1,6 @@
 // Package mcpserver serves the Model Context Protocol over stdio: newline-
-// delimited JSON-RPC 2.0, one tool named run_js whose parameters and result are
-// docs/A1-TOOL-CONTRACT.md §1.
+// delimited JSON-RPC 2.0, four tools — run_js (parameters and result are
+// docs/A1-TOOL-CONTRACT.md §1) and run_tests, run_build and run_node (§6).
 //
 // One aetox-rtd host is started per session, by the first tool call: a session
 // pays V8's startup once, and a job that leaves the host unhealthy is replaced
@@ -145,7 +145,7 @@ func (s *Server) handle(line []byte) {
 	case "ping":
 		s.reply(in.ID, map[string]any{})
 	case "tools/list":
-		s.reply(in.ID, map[string]any{"tools": []any{tool()}})
+		s.reply(in.ID, map[string]any{"tools": toolsList()})
 	case "tools/call":
 		if notification {
 			return
@@ -191,7 +191,11 @@ func (s *Server) toolsCall(id *json.RawMessage, params json.RawMessage) {
 		return
 	}
 	if p.Name != toolName {
-		s.replyErr(id, -32602, "unknown tool: "+p.Name)
+		if !knownTool(p.Name) {
+			s.replyErr(id, -32602, "unknown tool: "+p.Name)
+			return
+		}
+		s.toolsCallOther(id, p)
 		return
 	}
 	var a struct {
@@ -235,6 +239,71 @@ func (s *Server) toolsCall(id *json.RawMessage, params json.RawMessage) {
 	})
 }
 
+// toolsCallOther runs one of §6's tools: the arguments are decoded into the
+// tool's own struct, the result is a ToolResult, and only a broken server is a
+// protocol error — a call that went wrong is ok:false with a failure.
+func (s *Server) toolsCallOther(id *json.RawMessage, p toolCallParams) {
+	var run func() (*ToolResult, error)
+	switch p.Name {
+	case runTestsName:
+		var a runTestsArgs
+		if err := decodeArgs(p.Arguments, &a); err != nil {
+			s.replyErr(id, -32602, "invalid arguments: "+err.Error())
+			return
+		}
+		run = func() (*ToolResult, error) { return s.runTests(a) }
+	case runBuildName:
+		var a runBuildArgs
+		if err := decodeArgs(p.Arguments, &a); err != nil {
+			s.replyErr(id, -32602, "invalid arguments: "+err.Error())
+			return
+		}
+		run = func() (*ToolResult, error) { return s.runBuild(a) }
+	case runNodeName:
+		var a runNodeArgs
+		if err := decodeArgs(p.Arguments, &a); err != nil {
+			s.replyErr(id, -32602, "invalid arguments: "+err.Error())
+			return
+		}
+		run = func() (*ToolResult, error) { return s.runNode(a) }
+	default:
+		s.replyErr(id, -32602, "unknown tool: "+p.Name)
+		return
+	}
+
+	res, err := run()
+	isError := false
+	if err != nil {
+		isError = true
+		code, msg := "internal", err.Error()
+		var re *RuntimeError
+		if asRuntimeError(err, &re) {
+			code, msg = re.Code, re.Message
+		}
+		res = &ToolResult{Lane: laneIsolate, Failure: &Failure{Code: code, Message: msg}}
+	}
+	text, merr := json.Marshal(res)
+	if merr != nil {
+		s.replyErr(id, -32603, "encode result: "+merr.Error())
+		return
+	}
+	s.reply(id, map[string]any{
+		"content": []any{map[string]any{"type": "text", "text": string(text)}},
+		"isError": isError,
+	})
+}
+
+// decodeArgs reads a tool's arguments; no arguments at all is an empty struct,
+// and a field the schema does not have is refused rather than ignored.
+func decodeArgs(raw json.RawMessage, v any) error {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	return dec.Decode(v)
+}
+
 // asRuntimeError is errors.As without the import in every caller.
 func asRuntimeError(err error, out **RuntimeError) bool {
 	for err != nil {
@@ -252,7 +321,7 @@ func asRuntimeError(err error, out **RuntimeError) bool {
 }
 
 // Describe is the one-line human summary `aetox-rt mcp --help`-style callers
-// print; it names the tool and the transport.
+// print; it names the tools and the transport.
 func Describe() string {
-	return strings.TrimSpace("mcp: run_js over stdio (" + ProtocolVersion + ")")
+	return strings.TrimSpace("mcp: run_js, run_tests, run_build, run_node over stdio (" + ProtocolVersion + ")")
 }

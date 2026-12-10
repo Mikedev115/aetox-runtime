@@ -83,10 +83,11 @@ and how many runs may be in flight at once.
 
 ## 5. The MCP surface
 
-`aetox-rt mcp` puts `run_js` behind MCP over stdio: JSON-RPC 2.0, one JSON object
-per line, the same framing as RUN-01 §4 and the same process the CLI runs. A
-session serves one client until stdin closes. Its flags are the session's
-defaults:
+`aetox-rt mcp` puts four tools behind MCP over stdio: `run_js`, which is §1's and
+unchanged, and the three §6 adds — `run_tests`, `run_build`, `run_node`. JSON-RPC
+2.0, one JSON object per line, the same framing as RUN-01 §4 and the same process
+the CLI runs. A session serves one client until stdin closes. Its flags are the
+session's defaults:
 
     aetox-rt mcp [--cwd=DIR] [--audit=FILE]
                  [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]... [--allow-env=NAME]...
@@ -126,7 +127,9 @@ that plus ~1.5 ms of transport (measured: host 3 ms, client 4.5 ms on a
 
 A failed job is **not** a protocol error: the result carries `failure` and
 `isError` stays `false`, so a screen branches on `failure.code` — the codes in §3
-— and never on `isError`.
+— and never on `isError`. `run_js`'s result did not move when §6's tools arrived:
+`Result` is still exactly `{ok, ms, runtime, stdout, stderr, failure}`, and the
+three new tools answer with their own object instead.
 
 A session serves **one job at a time**. Measured: a call that runs into its
 500 ms timeout takes 923 ms end to end, and two calls sent at once take 1415 ms —
@@ -175,3 +178,110 @@ through the MCP surface's own record.
 So "replay reproduces a job" means: everything the job *did* with what the
 record holds. A job whose output depends on the world outside that list is
 reproducible only while the world is.
+
+## 6. The session's other tools
+
+Three tools join `run_js` so a session can do the rest of a project's work in one
+call each, and each answers **one object a model can act on** rather than a wall
+of stdout: `run_tests` (a whole test directory, lane `isolate`), `run_build` (a
+web project, lane `isolate`) and `run_node` (a job on the system Node, lane
+`node`). `run_js` is §1's and did not change.
+
+Grants: the session's `--allow-*` are a **ceiling**. A call may narrow one for its
+own job; nothing in a call adds one. `run_tests` and `run_build` take `fs` from
+that ceiling only, and a call whose directory the ceiling does not cover is
+refused with `denied: fs <dir> (allowed: …)` — the §3 code, unchanged. `run_node`
+has no grants of its own: node runs with the machine's permissions, which is
+what makes it the escape hatch §3's button uses.
+
+### 6.1 `run_tests`
+
+| parameter | type | default | what it is |
+|---|---|---|---|
+| `dir` | string, required | — | the test directory, resolved against the session's project root |
+| `include` | string | — | only files whose basename matches this glob, e.g. `*.test.ts` |
+| `timeout_ms` | number | 120000 | wall limit for one test file |
+| `allow_fs` | string[] | `[]` | narrows the session's `--allow-fs` for this call |
+| `allow_net` | string[] | `[]` | narrows `--allow-net` |
+| `allow_env` | string[] | `[]` | narrows `--allow-env` |
+
+Every `.ts/.mts/.js/.mjs` file under `dir` is discovered the way `aetox-rt test`
+discovers them (dot-directories and `node_modules` skipped, sorted by path) and
+run through **one** suite — one host for the whole call, each file in its own
+isolate. A file that imports `vitest` reports its tests; a plain module that runs
+and does not throw counts as one pass, so `fixtures/esm`'s ten modules answer
+`10 passed, 0 failed`.
+
+### 6.2 `run_build`
+
+| parameter | type | default | what it is |
+|---|---|---|---|
+| `dir` | string, required | — | the project root holding the `*.html` entries, resolved against the session's |
+| `out` | string | `"dist"` | output directory, relative to the project |
+| `minify` | boolean | `false` | minify the output |
+
+The build is `aetox-rt build`'s: every `*.html` at the project root is an entry,
+the modules those pages name are bundled (TypeScript, `.svelte`, CSS, asset
+imports) and hashed into `out/assets`. It runs in-process, so there is no Node
+process and no host job; a build that cannot run answers `ok:false` with
+`failure.code` `build`, or `denied: fs …` for a directory the session did not
+grant.
+
+### 6.3 `run_node`
+
+| parameter | type | default | what it is |
+|---|---|---|---|
+| `entry` | string, required | — | the file to run, resolved against `cwd` |
+| `args` | string[] | `[]` | `process.argv.slice(2)`, exactly as node |
+| `timeout_ms` | number | 30000 | wall limit; past it the process is killed |
+| `max_rss_mb` | number | 256 | resident-set limit; past it the process is killed |
+| `cwd` | string | the session's project root | the job's working directory |
+
+`entry` is started as `node <entry> <args…>` and the process tree is killed when
+either limit is passed: a Windows child leads its own process group and
+`taskkill /T /F /PID` sweeps what it started, a Unix child leads its own group
+and the group is signalled. A timeout answers `failure` `{code:"killed",
+reason:"timeout"}`, a memory kill `{code:"killed", reason:"rss"}`, and a non-zero
+exit `{code:"exit", message:"node exited with code N"}`. A build of the runtime
+that cannot find node answers `{code:"no-node"}` rather than failing the session.
+
+### 6.4 The result, and the digest
+
+The three tools answer with **one** object, the same shape for all of them:
+
+```json
+{"ok":true,"lane":"isolate","ms":768,"rss_peak":0,"digest":"10 passed, 0 failed","failure":null}
+```
+
+| field | what it is |
+|---|---|
+| `ok` | the work ran and passed; a failed run is `ok:false` with `failure`, never a protocol error |
+| `lane` | `isolate` — the runtime's own host ran it; `node` — the system Node did |
+| `ms` | the whole call as the session measured it |
+| `rss_peak` | peak resident set in MB where the session can read it (a `node` job's own sampler; `0` when it cannot — `run_tests` and `run_build` report what `aetox-rt test`/`build` report in their own `peak_rss_mb`) |
+| `digest` | the text to read — below |
+| `failure` | §1's object, `code`/`message`/`loc`/`reason` filled as the failure needs |
+
+`digest` is SPEC §3.3 ("first failure in full, the rest one line each") extended
+to every tool, in this order and nowhere else:
+
+1. **counts**, on the first line: `<P> passed, <F> failed` for `run_tests`, `<N>
+   pages built, <F> failed` for `run_build`, `<P> passed, <F> failed (node exit
+   <code>)` for `run_node`. A file with no test in it counts as one pass.
+2. **the first failure in full**: its name, its message, and `file:line:col` when
+   the failure names a place;
+3. **the source around it** — exactly five lines either side of that point (`±2`),
+   each as `path:line: text`, read from disk. A file that cannot be read leaves
+   the block out; the digest never invents a line;
+4. **every remaining failure** on one line as `name: message`, and a count of the
+   ones past the fortieth, so a broken directory cannot become a wall of text.
+
+`run_node`'s digest carries the program's own output between the counts and the
+failure (stdout, then `--- stderr` and its lines; the last 200 lines of a long
+output, with how many were dropped) because for an escape-hatch run the output
+*is* the answer.
+
+A refusal has no counts of its own: `0 passed, 0 failed`, then the failure line —
+`denied: fs <dir> (allowed: …)`, `no-tests`, `not-found`, `no-node`. The codes
+stay in the same family §3 lists, so a screen that branches on the prefix
+`denied: fs ` needs no new case.

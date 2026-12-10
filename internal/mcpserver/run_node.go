@@ -1,0 +1,162 @@
+package mcpserver
+
+// run_node: the escape hatch §3's "run with node" button and §6 name. It runs a
+// file on the system Node, bounded by a wall clock and a memory figure, and it
+// never hangs: past either limit the process tree is killed and the call
+// answers. Ticket N1 replaces the sampler with a Job Object; this one has to
+// work today.
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+// runNodeArgs is §6's run_node.
+type runNodeArgs struct {
+	Entry     string   `json:"entry"`
+	Args      []string `json:"args"`
+	TimeoutMS int      `json:"timeout_ms"`
+	MaxRSSMB  int      `json:"max_rss_mb"`
+	Cwd       string   `json:"cwd"`
+}
+
+// rssPoll is how often a node job's resident set is sampled. Fine enough to
+// catch a runaway, coarse enough to cost nothing.
+const rssPoll = 50 * time.Millisecond
+
+// runNode runs one file on the system node and folds the process into a result.
+func (s *Server) runNode(a runNodeArgs) (*ToolResult, error) {
+	start := time.Now()
+	if a.TimeoutMS <= 0 {
+		a.TimeoutMS = 30000
+	}
+	if a.MaxRSSMB <= 0 {
+		a.MaxRSSMB = 256
+	}
+	root := s.projectRoot()
+	cwd := root
+	if a.Cwd != "" {
+		cwd = resolvePath(root, a.Cwd)
+	}
+	entry := resolvePath(cwd, a.Entry)
+	res := &ToolResult{Lane: laneNode}
+
+	if a.Entry == "" {
+		return s.refused(res, start, cwd, &Failure{Code: "invalid-arguments", Message: "entry is required"}), nil
+	}
+	if st, err := os.Stat(entry); err != nil || st.IsDir() {
+		return s.refused(res, start, cwd, &Failure{
+			Code:    "not-found",
+			Message: "no file at " + entry,
+		}), nil
+	}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		return s.refused(res, start, cwd, &Failure{
+			Code:    "no-node",
+			Message: "node is not on PATH; the runtime's own tools do not need it, this one does",
+		}), nil
+	}
+
+	cmd := exec.Command(node, append([]string{entry}, a.Args...)...)
+	cmd.Dir = cwd
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	cmd.SysProcAttr = procAttr()
+	if err := cmd.Start(); err != nil {
+		return s.refused(res, start, cwd, &Failure{Code: "spawn", Message: err.Error()}), nil
+	}
+
+	// The sampler answers the memory side: it keeps the peak and kills the tree
+	// the first time the job is past its limit. Operating systems that cannot
+	// read another process's set return 0 and the limit is simply not enforced.
+	pid := cmd.Process.Pid
+	stop := make(chan struct{})
+	peakCh := make(chan int64, 1)
+	var overRSS int32
+	go func() {
+		var peak int64
+		tick := time.NewTicker(rssPoll)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				peakCh <- peak
+				return
+			case <-tick.C:
+			}
+			mb := peakRSSMB(pid)
+			if mb > peak {
+				peak = mb
+			}
+			if mb > int64(a.MaxRSSMB) {
+				atomic.StoreInt32(&overRSS, 1)
+				_ = killTree(cmd.Process, pid)
+				peakCh <- peak
+				return
+			}
+		}
+	}()
+
+	wait := make(chan error, 1)
+	go func() { wait <- cmd.Wait() }()
+	timer := time.NewTimer(time.Duration(a.TimeoutMS) * time.Millisecond)
+	timedOut := false
+	var werr error
+	select {
+	case werr = <-wait:
+	case <-timer.C:
+		timedOut = true
+		_ = killTree(cmd.Process, pid)
+		werr = <-wait
+	}
+	timer.Stop()
+	close(stop)
+	res.RSSPeak = <-peakCh
+
+	code := 0
+	if ee, ok := werr.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	}
+	rssKilled := atomic.LoadInt32(&overRSS) == 1
+	res.OK = werr == nil && !timedOut && !rssKilled
+	res.MS = time.Since(start).Milliseconds()
+
+	outLines := splitLines(stdout.String())
+	errLines := splitLines(stderr.String())
+	output := outLines
+	if len(errLines) > 0 {
+		output = append(append(output, "--- stderr"), errLines...)
+	}
+
+	var summary string
+	var fails []digestFailure
+	switch {
+	case timedOut:
+		summary = fmt.Sprintf("0 passed, 1 failed (killed: timeout after %d ms)", a.TimeoutMS)
+		res.Failure = &Failure{Code: "killed", Message: "killed: timeout", Reason: "timeout"}
+	case rssKilled:
+		summary = fmt.Sprintf("0 passed, 1 failed (killed: rss above %d MB)", a.MaxRSSMB)
+		res.Failure = &Failure{Code: "killed", Message: "killed: rss", Reason: "rss"}
+	case werr != nil:
+		summary = fmt.Sprintf("0 passed, 1 failed (node exit %d)", code)
+		res.Failure = &Failure{Code: "exit", Message: fmt.Sprintf("node exited with code %d", code)}
+	default:
+		summary = "1 passed, 0 failed (node exit 0)"
+	}
+	if res.Failure != nil {
+		where := stderr.String() + "\n" + stdout.String()
+		fails = []digestFailure{{
+			Name:    relTo(root, entry),
+			Message: res.Failure.Message,
+			Loc:     locIn(where, cwd),
+		}}
+	}
+	res.Digest = buildDigest(digestSpec{Summary: summary, Output: output, Failures: fails, Base: cwd})
+	return res, nil
+}

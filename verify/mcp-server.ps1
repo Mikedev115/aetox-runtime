@@ -4,9 +4,14 @@
 #
 # A. `aetox-rt mcp` driven by the MCP SDK's own client (the SDK comes from
 #    .aetox-rt/ai-proj/node_modules; fill it with verify/ai-smoke.ps1 -InstallOnly):
-#    tools/list names run_js; `console.log(1+1)` answers stdout "2"; a read
-#    outside the grant answers failure.code "denied: fs ..."; `while(true){}`
-#    with timeout_ms 500 is killed with reason "timeout".
+#    tools/list names run_js, run_tests, run_build and run_node, and each of §6's
+#    three carries its required fields and property names; `console.log(1+1)`
+#    answers stdout "2"; a read outside the grant answers failure.code
+#    "denied: fs ..."; `while(true){}` with timeout_ms 500 is killed with reason
+#    "timeout". A second session, rooted at the repository with --allow-fs on it,
+#    runs fixtures/esm through run_tests ("10 passed, 0 failed"), builds
+#    fixtures/bundle/svelte through run_build (its pages and the out path) and
+#    runs hello.mjs through run_node (stdout "2", lane "node").
 # B. The supervisor (`aetox-rt mcp --config aetox-mcp.json`) with three fixture
 #    servers, one of them a hog: the hog is killed for RSS and restarted, the
 #    other two keep answering, the summed peak is printed and must be <= 300 MB.
@@ -77,13 +82,38 @@ try {
   await client.connect(transport);
   const tools = await client.listTools();
   const names = (tools.tools || []).map((t) => t.name);
+  console.log('TOOLS ' + names.join(','));
   Case('runjs.list', names.includes('run_js'), names.join(','));
+  // §6: each of the three tools the session adds, with its required fields and
+  // its property names exactly as docs/A1-TOOL-CONTRACT.md §6 writes them.
+  const byName = new Map((tools.tools || []).map((t) => [t.name, t]));
+  const want = {
+    run_tests: { required: ['dir'], props: ['allow_env', 'allow_fs', 'allow_net', 'dir', 'include', 'timeout_ms'] },
+    run_build: { required: ['dir'], props: ['dir', 'minify', 'out'] },
+    run_node: { required: ['entry'], props: ['args', 'cwd', 'entry', 'max_rss_mb', 'timeout_ms'] },
+  };
+  for (const [n, w] of Object.entries(want)) {
+    const t = byName.get(n);
+    const s = (t && t.inputSchema) || {};
+    const req = JSON.stringify(s.required || []);
+    const props = Object.keys(s.properties || {}).sort();
+    const ok = !!t && req === JSON.stringify(w.required) &&
+      JSON.stringify(props) === JSON.stringify([...w.props].sort()) &&
+      s.additionalProperties === false;
+    Case('tools.schema.' + n, ok, 'required=' + req + ' properties=' + props.join(',') +
+      ' additionalProperties=' + s.additionalProperties);
+  }
   const good = parse(await client.callTool({ name: 'run_js', arguments: { entry: 'hello.mjs' } }));
   Case('runjs.stdout', good.ok === true && good.stdout.trim() === '2', JSON.stringify(good));
   const denied = parse(await client.callTool({ name: 'run_js', arguments: { entry: 'read-outside.mjs' } }));
   Case('runjs.denied', !denied.ok && denied.failure && String(denied.failure.code).startsWith('denied: fs'), denied.failure && denied.failure.code);
   const killed = parse(await client.callTool({ name: 'run_js', arguments: { entry: 'spin.mjs', timeout_ms: 500 } }));
   Case('runjs.timeout', !killed.ok && killed.failure && killed.failure.code === 'killed' && killed.failure.reason === 'timeout' && killed.ms >= 450, JSON.stringify(killed.failure) + ' ms=' + killed.ms);
+  // §6's escape hatch: a node job's own stdout is in the digest, and the lane says so.
+  const nd = parse(await client.callTool({ name: 'run_node', arguments: { entry: 'hello.mjs' } }));
+  const ndLines = String(nd.digest || '').split('\n');
+  Case('runnode.hello', nd.ok === true && nd.lane === 'node' && ndLines.includes('2'),
+    'lane=' + nd.lane + ' digest=' + JSON.stringify(nd.digest));
 } catch (e) {
   Case('runjs.client', false, String(e && e.stack ? e.stack.split('\n')[0] : e));
 }
@@ -98,6 +128,54 @@ process.exit(fail ? 1 : 0);
   Remove-Item Env:AETOX_PROJECT -ErrorAction SilentlyContinue
   $outA
   Case 'A.exit' ($rcA -eq 0) "exit=$rcA"
+
+  # ---- A2: run_tests and run_build, one session rooted at the repository ----
+  Section 'A2 run_tests / run_build (session rooted at the repository)'
+  $outDir = (Join-Path $work 'dist-svelte') -replace '\\', '/'
+  $clientT = Join-Path $proj 'aetox-mcp-tools-client.mjs'
+  Set-Content $clientT @'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+const bin = process.env.AETOX_RT;
+const root = process.env.AETOX_ROOT;
+const outDir = process.env.AETOX_OUT;
+let fail = 0;
+const Case = (n, ok, detail) => { console.log((ok ? 'PASS ' : 'FAIL ') + n + ' ' + detail); if (!ok) fail++; };
+const parse = (res) => JSON.parse((res.content || []).map((c) => c.text || '').join(''));
+const first = (s) => String(s || '').split('\n')[0];
+
+// The session's --allow-fs is the ceiling for run_tests and run_build: the
+// repository is granted, and the tools take their fs from it and nowhere else.
+const transport = new StdioClientTransport({ command: bin, args: ['mcp', '--cwd', root, '--allow-fs', root], cwd: root, stderr: 'inherit' });
+const client = new Client({ name: 'aetox-mcp-tools-check', version: '1.0.0' }, { capabilities: {} });
+try {
+  await client.connect(transport);
+  const t = parse(await client.callTool({ name: 'run_tests', arguments: { dir: 'fixtures/esm' } }));
+  Case('runtests.esm', t.ok === true && t.lane === 'isolate' && first(t.digest) === '10 passed, 0 failed',
+    'lane=' + t.lane + ' digest[0]=' + JSON.stringify(first(t.digest)));
+  const b = parse(await client.callTool({ name: 'run_build', arguments: { dir: 'fixtures/bundle/svelte', out: outDir } }));
+  const named = String(b.digest || '').includes(outDir);
+  Case('runbuild.svelte', b.ok === true && b.lane === 'isolate' && first(b.digest) === '1 pages built, 0 failed' && named,
+    'lane=' + b.lane + ' digest=' + JSON.stringify(b.digest));
+} catch (e) {
+  Case('tools.client', false, String(e && e.stack ? e.stack.split('\n')[0] : e));
+}
+process.exit(fail ? 1 : 0);
+'@ -Encoding utf8
+
+  $env:AETOX_RT = $bin
+  $env:AETOX_ROOT = $root
+  $env:AETOX_OUT = $outDir
+  $outT = & $node $clientT 2>&1 | Out-String
+  $rcT = $LASTEXITCODE
+  Remove-Item Env:AETOX_RT -ErrorAction SilentlyContinue
+  Remove-Item Env:AETOX_ROOT -ErrorAction SilentlyContinue
+  Remove-Item Env:AETOX_OUT -ErrorAction SilentlyContinue
+  $outT
+  Case 'A2.exit' ($rcT -eq 0) "exit=$rcT"
+  # The digest says what the build wrote; the disk is what proves it did.
+  Case 'runbuild.wrote' (Test-Path (Join-Path $work 'dist-svelte\index.html')) "$work\dist-svelte\index.html"
 }
 
 # ---- B: the supervisor, three servers, one hog ---------------------------
