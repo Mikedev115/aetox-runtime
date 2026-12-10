@@ -158,6 +158,8 @@ pub fn run(p: Payload) -> ! {
         // A compiled program carries no audit log: its grants are the ones it
         // was built with, and `aetox-rt compile` is where they are named.
         audit: None,
+        // One program, one process: there is no second call to keep a realm for.
+        stateful: Some(false),
         // A compiled program *is* a program: its stdout is its own bytes, the
         // same as `aetox-rt run` gives the source it was built from.
         raw: true,

@@ -115,6 +115,31 @@ pub fn execute(
         },
     };
 
+    // A realm keeps the module it ran. The same entry in the same realm answers
+    // with what is already there instead of running its top level again, which
+    // is node's module cache: a second `import()` of one specifier in one
+    // process executes the file once. `console.log` of a cached entry therefore
+    // prints once per realm and not once per call — that is the behaviour being
+    // followed, not a print that went missing.
+    //
+    // A module that is in the table but never finished — `Errored`, or still
+    // `Instantiated` because a job was stopped while it evaluated — is not a
+    // hit: the call below retries it, which is what node does with a module
+    // whose top level threw.
+    let cached_entry = j.modules.borrow().get(&entry_abs).cloned();
+    if let Some(g) = cached_entry {
+        let m = v8::Local::new(scope, &g);
+        if m.get_status() == v8::ModuleStatus::Evaluated {
+            crate::host::timing("cached", t_exec);
+            j.sample_heap(scope);
+            if j.cancel.timed_out.load(std::sync::atomic::Ordering::SeqCst) {
+                return Some(json!({"v":0,"ev":"job.killed","id":j.id,"reason":"timeout","ms":j.ms()}));
+            }
+            return Some(json!({"v":0,"ev":"job.result","id":j.id,"ok":true,
+                "ms":j.ms(),"peak_heap_mb":j.peak_mb()}));
+        }
+    }
+
     let module = match load_one_checked(scope, &entry_abs, Some(&spec.entry)) {
         Ok(m) => m,
         Err(c) => return Some(j.error_event(c)),

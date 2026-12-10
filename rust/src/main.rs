@@ -120,6 +120,40 @@ fn main() {
         if let Some(v) = a.strip_prefix("--audit=") {
             host::audit_configure(v);
         }
+        // A session's default: every job that does not say otherwise keeps its
+        // realm (docs/RUN-01.md §4). A job that sends `stateful: false` still
+        // gets a fresh isolate, so the flag sets a default and not a policy.
+        if a == "--stateful" {
+            host::set_stateful_default(true);
+        }
+        if a == "--no-stateful" {
+            host::set_stateful_default(false);
+        }
+        if let Some(v) = a.strip_prefix("--max-realms=") {
+            match v.parse::<usize>() {
+                Ok(n) => host::set_realm_cap(n),
+                Err(_) => usage_exit(&format!("--max-realms={}", v)),
+            }
+        }
+        if let Some(v) = a.strip_prefix("--stateful=") {
+            match v {
+                "0" | "false" | "off" | "no" => host::set_stateful_default(false),
+                "1" | "true" | "on" | "yes" => host::set_stateful_default(true),
+                other => usage_exit(&format!("--stateful={}", other)),
+            }
+        }
+    }
+    // `AETOX_STATEFUL` is how a CLI that cannot pass host flags — the tools
+    // binary spawns the host with no arguments — orders a session. The flag
+    // above wins over it because it is the more specific statement.
+    if let Some(v) = std::env::var_os("AETOX_STATEFUL") {
+        if argv.iter().skip(1).all(|a| !a.starts_with("--stateful") && a != "--no-stateful") {
+            match v.to_str().unwrap_or("").trim() {
+                "0" | "false" | "off" | "no" => host::set_stateful_default(false),
+                "" => {}
+                _ => host::set_stateful_default(true),
+            }
+        }
     }
 
     let t_main = std::time::Instant::now();
@@ -230,7 +264,7 @@ fn main() {
             current = Some((id, cancel.clone()));
             pending = 1;
             let t_spawn = std::time::Instant::now();
-            std::thread::spawn(move || host::run_job(*spec, id, cancel, tx));
+            host::start_job(id, *spec, cancel, tx);
             host::timing("dispatch", t_spawn);
         }
 
@@ -272,7 +306,7 @@ fn main() {
                         current = Some((id, cancel.clone()));
                         pending = 1;
                         let t_spawn = std::time::Instant::now();
-                        std::thread::spawn(move || host::run_job(*spec, id, cancel, tx));
+                        host::start_job(id, *spec, cancel, tx);
                         host::timing("dispatch", t_spawn);
                     }
                 }
@@ -351,10 +385,13 @@ fn main() {
         eprintln!("aetox-rt: {}", e);
     }
     if std::env::var_os("AETOX_TIMING").is_some() {
-        let jobs = host::JOBS.load(Ordering::SeqCst);
+        // `jobs` is what ran; `isolates` is what was built for them. A session
+        // is one isolate serving many jobs, and a summary that printed only the
+        // first number would read as a session that never ran anything.
         eprintln!(
-            "timing host-summary jobs={} job-total={:.2} ms teardown={:.2} ms",
-            jobs,
+            "timing host-summary jobs={} isolates={} job-total={:.2} ms teardown={:.2} ms",
+            host::JOBRUNS.load(Ordering::SeqCst),
+            host::JOBS.load(Ordering::SeqCst),
             host::JOBTOTAL_NS.load(Ordering::SeqCst) as f64 / 1e6,
             host::TEARDOWN_NS.load(Ordering::SeqCst) as f64 / 1e6,
         );
@@ -380,13 +417,38 @@ fn tools_path() -> std::path::PathBuf {
 }
 
 fn forward_tools(args: &[String], sub: &str) -> ! {
+    // `--stateful` / `--no-stateful` are the front door's, not the tools': they
+    // are the host's session default, and the tools binary's flag parser has
+    // never seen them. Taken out of the line here so `aetox-rt mcp --stateful`
+    // and `aetox-rt mcp --no-stateful` mean something without the Go side
+    // learning the word first; the host reads `AETOX_STATEFUL`.
+    let mut rest: Vec<String> = Vec::with_capacity(args.len());
+    let mut stateful: Option<&str> = None;
+    for a in args {
+        match a.as_str() {
+            "--stateful" => stateful = Some("1"),
+            "--no-stateful" => stateful = Some("0"),
+            _ => rest.push(a.clone()),
+        }
+    }
     let tools = tools_path();
-    let status = std::process::Command::new(&tools)
-        .args(args)
+    let mut cmd = std::process::Command::new(&tools);
+    cmd.args(&rest)
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .status();
+        .stderr(std::process::Stdio::inherit());
+    // A session is the workload this flag is for: `mcp` is a server that answers
+    // one call after another in one process, which is where a kept realm is
+    // worth anything. A one-file `run` never takes this path, and `AETOX_STATEFUL`
+    // set by the caller is the caller's answer, not ours to override.
+    if std::env::var_os("AETOX_STATEFUL").is_none() {
+        if let Some(v) = stateful {
+            cmd.env("AETOX_STATEFUL", v);
+        } else if sub == "mcp" {
+            cmd.env("AETOX_STATEFUL", "1");
+        }
+    }
+    let status = cmd.status();
     match status {
         Ok(s) => std::process::exit(s.code().unwrap_or(2)),
         Err(e) => {
@@ -837,6 +899,10 @@ fn run_cli(args: &[String]) -> ! {
         }),
         audit,
         raw: !json_out,
+        // `run` is one file in one process, which is the case a realm has
+        // nothing to offer: no second call, and a kept isolate at exit is
+        // memory nobody gets back.
+        stateful: Some(false),
     };
 
     run_one(spec)

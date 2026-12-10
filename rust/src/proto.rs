@@ -90,6 +90,14 @@ pub struct JobSpec {
     /// the in-process `run`/`-e`/`-p`/compiled-program paths set it true.
     #[serde(default)]
     pub raw: bool,
+    /// Keep this job's isolate, context and module table for the next job with
+    /// the same `(cwd, allow, heap_max)` — the realm a session runs in.
+    /// `None` (the field not sent) means "the host line decides", which is what
+    /// keeps a caller that knows nothing about realms on today's behaviour: the
+    /// host's default is off unless `--stateful` or `AETOX_STATEFUL` turns it
+    /// on. `Some(false)` is a caller saying "a fresh isolate for this one".
+    #[serde(default)]
+    pub stateful: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

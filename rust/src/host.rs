@@ -25,6 +25,9 @@ pub static JOBS: AtomicU32 = AtomicU32::new(0);
 /// that follows it. Both print once at exit under AETOX_TIMING.
 pub static JOBTOTAL_NS: AtomicU64 = AtomicU64::new(0);
 pub static TEARDOWN_NS: AtomicU64 = AtomicU64::new(0);
+/// Jobs this process has run, a realm's second job included: `JOBS` counts the
+/// isolates that were made, and a session makes one for many jobs.
+pub static JOBRUNS: AtomicU64 = AtomicU64::new(0);
 
 /// The prelude's context as a startup blob, built once and shared by every job.
 /// `None` is a real answer — V8 can refuse — and a job then runs on the compile
@@ -670,6 +673,24 @@ pub fn current_isolate() -> *mut v8::Isolate {
 }
 
 
+/// The directory a job runs in: its own `cwd` when it names one, else the
+/// host's, normalised once. The realm key and the `Job` both read it from
+/// here, so a job cannot be filed under one directory and run in another.
+fn job_cwd(spec: &JobSpec) -> PathBuf {
+    let cwd = match &spec.cwd {
+        Some(c) if !c.is_empty() => {
+            let p = PathBuf::from(c);
+            if p.is_absolute() {
+                p
+            } else {
+                std::env::current_dir().unwrap_or_default().join(p)
+            }
+        }
+        _ => std::env::current_dir().unwrap_or_default(),
+    };
+    norm(&cwd)
+}
+
 impl Job {
     pub(crate) fn new(
         spec: &JobSpec,
@@ -677,18 +698,7 @@ impl Job {
         cancel: Arc<Cancel>,
         tx: mpsc::Sender<Ev>,
     ) -> Box<Job> {
-        let cwd = match &spec.cwd {
-            Some(c) if !c.is_empty() => {
-                let p = PathBuf::from(c);
-                if p.is_absolute() {
-                    p
-                } else {
-                    std::env::current_dir().unwrap_or_default().join(p)
-                }
-            }
-            _ => std::env::current_dir().unwrap_or_default(),
-        };
-        let cwd = norm(&cwd);
+        let cwd = job_cwd(spec);
         let allow_fs_any = spec.allow.fs.iter().any(|g| g == "*");
         let allow_fs = spec
             .allow
@@ -1897,6 +1907,8 @@ pub fn timing_mark(t: std::time::Instant) {
     TIMING_LAST.with(|c| c.set(Some(t)));
 }
 
+
+
 // ---- the audit log -------------------------------------------------------
 //
 // One JSONL line per grant decision, in the order they were made, in a file the
@@ -2177,17 +2189,274 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
     run_job_with(None, spec, id, cancel, tx)
 }
 
-/// One job on one isolate. `owned` is a prewarmed isolate from the pool; `None`
-/// makes one here, which is the only path a process without `prewarm` takes.
-pub fn run_job_with(
-    owned_iso: Option<v8::OwnedIsolate>,
-    spec: JobSpec,
+// ---- the realm: one isolate kept across the jobs of a session -------------
+//
+// A one-file run and a session ask different questions of this runtime. A run
+// wants one isolate, one job, and the memory back afterwards; a session asks
+// the same file fifty times an hour and, without a realm, pays for V8's
+// startup, the prelude and the module graph on every call. `stateful` on a job
+// says which question it is — the host line's `--stateful` (or `AETOX_STATEFUL`)
+// is the default a CLI sets for a session, and the field itself wins over it.
+//
+// A realm is kept under the key `(cwd, allow, heap_max)`: the directory the
+// graph resolves against, what its code may touch, and the ceiling V8 fixes
+// when the isolate is made. A job whose key differs gets a realm of its own;
+// the process keeps two and retires the one used longest ago.
+//
+// What a kept realm promises, and what it does not:
+//
+//   * an entry that already ran in the realm is not run again: the call answers
+//     with the module namespace that is already there. That is node's module
+//     cache — a second `import()` of the same specifier in one process does not
+//     re-execute the file — and it is why `console.log` of an entry prints once
+//     per realm and not once per call;
+//   * a dependency that is already instantiated is not loaded again;
+//   * a new entry runs at once, with the cached modules behind it;
+//   * a job stopped by its timeout is stopped with `TerminateExecution`, which
+//     V8 cannot undo: the realm goes with it and the next call builds a new one
+//     with an empty module graph. That is the same loss a killed `vm` context
+//     has in node, and it is not claimed otherwise;
+//   * the ceiling is the realm's, fixed when it was built. A stateful job's
+//     `max_heap_mb` is therefore the session's peak, not a per-call one, and a
+//     second ceiling is a second realm;
+//   * everything that is a descriptor stays per job and is torn down as it
+//     always was: sockets, files, children, workers, timers. A realm keeps
+//     code, never a handle.
+
+/// The module tables a realm keeps between jobs. Every map here holds V8
+/// globals, so all of them are dropped before the isolate they point into.
+#[derive(Default)]
+pub struct RealmTables {
+    modules: HashMap<PathBuf, v8::Global<v8::Module>>,
+    cjs: HashMap<PathBuf, v8::Global<v8::Object>>,
+    cjs_by_sid: HashMap<u32, v8::Global<v8::Value>>,
+    /// Script id to file: a stack trace from a cached module in a later call
+    /// still names the line the person wrote.
+    mod_ids: HashMap<i32, PathBuf>,
+    abs_by_display: HashMap<String, PathBuf>,
+    /// A job's script ids start at 1; a realm's table carries the ids it has
+    /// already used, so the counter has to carry on or two scripts would share
+    /// an id and a trace would point at the wrong file.
+    next_sid: i32,
+}
+
+/// One realm, whole. The field order is the drop order and it is load-bearing:
+/// the tables and the context are V8 globals and must go before the isolate.
+pub struct Realm {
+    tables: RealmTables,
+    ctx: v8::Global<v8::Context>,
+    iso: v8::OwnedIsolate,
+}
+
+/// The three things that make a realm legal for a job. Two jobs that differ in
+/// any of them are two realms: the cwd is what the graph resolves against, the
+/// grants are what its code may touch, and the ceiling is fixed at isolate
+/// creation.
+#[derive(Clone, PartialEq, Eq)]
+struct RealmKey {
+    cwd: String,
+    allow: String,
+    heap_max: usize,
+}
+
+fn realm_key(spec: &JobSpec) -> RealmKey {
+    let a = &spec.allow;
+    let one = |v: &Vec<String>| v.join("\u{1f}");
+    RealmKey {
+        cwd: job_cwd(spec).display().to_string(),
+        allow: format!(
+            "{}\u{1e}{}\u{1e}{}\u{1e}{}\u{1e}{}",
+            one(&a.fs),
+            one(&a.net),
+            one(&a.env),
+            one(&a.run),
+            one(&a.native)
+        ),
+        heap_max: heap_ceiling_for(spec),
+    }
+}
+
+/// A realm's thread and when it was last asked for. The isolate lives on that
+/// thread — V8 is used by one thread at a time — so the registry holds a
+/// channel and never an isolate, which is also why a retired realm is a
+/// dropped Sender and not a value somebody has to go and free.
+struct RealmSlot {
+    key: RealmKey,
+    tx: mpsc::Sender<Queued>,
+    used: u64,
+}
+
+static REALMS: Mutex<Vec<RealmSlot>> = Mutex::new(Vec::new());
+/// How many realms a process keeps, `--max-realms`: two, so a session that
+/// alternates between two projects does not rebuild V8 per call, and a third
+/// costs the least recently used one.
+static REALM_CAP: AtomicUsize = AtomicUsize::new(2);
+/// The order realms were last used in.
+static REALM_USE: AtomicU64 = AtomicU64::new(0);
+/// The host line's default for "is this job a session job"; a job's own field
+/// wins, so one host can serve both kinds.
+static STATE_DEFAULT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_realm_cap(n: usize) {
+    REALM_CAP.store(n.max(1), Ordering::SeqCst);
+}
+
+pub fn set_stateful_default(on: bool) {
+    STATE_DEFAULT.store(on, Ordering::SeqCst);
+}
+
+pub fn stateful_default() -> bool {
+    STATE_DEFAULT.load(Ordering::SeqCst)
+}
+
+/// Whether this job keeps its realm. A field the caller sent decides; a job
+/// that says nothing takes the host line's default.
+fn stateful(spec: &JobSpec) -> bool {
+    spec.stateful.unwrap_or_else(stateful_default)
+}
+
+fn realms_lock() -> std::sync::MutexGuard<'static, Vec<RealmSlot>> {
+    REALMS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The sender of the realm this key names: the one already kept, else a new
+/// thread, with the least recently used realm retired to make room.
+fn realm_for(key: RealmKey) -> mpsc::Sender<Queued> {
+    let mut g = realms_lock();
+    let stamp = REALM_USE.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some(i) = g.iter().position(|s| s.key == key) {
+        g[i].used = stamp;
+        return g[i].tx.clone();
+    }
+    let cap = REALM_CAP.load(Ordering::SeqCst).max(1);
+    while g.len() >= cap {
+        let Some(i) = g
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| s.used)
+            .map(|(i, _)| i)
+        else {
+            break;
+        };
+        // Dropping the Sender ends that realm's thread: its `recv` answers
+        // Err, the loop exits, and `Realm`'s field order takes the globals
+        // down before the isolate.
+        g.remove(i);
+    }
+    let heap_max = key.heap_max;
+    let (tx, rx) = mpsc::channel::<Queued>();
+    std::thread::spawn(move || realm_thread(rx, heap_max));
+    g.push(RealmSlot {
+        key,
+        tx: tx.clone(),
+        used: stamp,
+    });
+    tx
+}
+
+/// Forget a realm whose thread is gone: the next job for its key builds one.
+fn forget_realm(key: &RealmKey) {
+    realms_lock().retain(|s| &s.key != key);
+}
+
+/// One realm's whole life: build the isolate, then serve jobs on this thread
+/// until the sender goes away or a job leaves V8 terminated.
+fn realm_thread(rx: mpsc::Receiver<Queued>, heap_max: usize) {
+    let Some(bytes) = snapshot_bytes() else {
+        return;
+    };
+    let heap_init = (heap_max / 8).max(1024 * 1024);
+    let mut iso = crate::snapshot::isolate_bytes(
+        bytes,
+        crate::native::external_references(),
+        heap_init,
+        heap_max,
+    );
+    // Per isolate, once: the callbacks a module reaches through, and the two
+    // profilers, which belong to an isolate and would be detached by the next
+    // job's teardown.
+    iso.add_near_heap_limit_callback(near_limit, std::ptr::null_mut());
+    iso.set_host_initialize_import_meta_object_callback(crate::module::import_meta_cb);
+    iso.set_host_import_module_dynamically_callback(crate::module::dyn_import_cb);
+    iso.set_promise_reject_callback(crate::module::promise_reject_cb);
+    crate::inspector::attach(&mut iso);
+    crate::coverage::attach(&mut iso);
+    let ctx = {
+        let scope = std::pin::pin!(v8::HandleScope::new(&mut iso));
+        let scope = &mut scope.init();
+        let context = v8::Context::new(scope, Default::default());
+        v8::Global::new(scope, context)
+    };
+    let mut realm = Realm {
+        tables: RealmTables::default(),
+        ctx,
+        iso,
+    };
+    while let Ok(q) = rx.recv() {
+        let t_job = Instant::now();
+        timing_mark(t_job);
+        let keep = run_in(
+            &mut realm.iso,
+            Some((&realm.ctx, &mut realm.tables)),
+            *q.spec,
+            q.id,
+            q.cancel,
+            q.tx,
+            true,
+            t_job,
+        );
+        if !keep {
+            break;
+        }
+    }
+}
+
+/// Hand a job to the realm its key names. A realm whose thread is gone (it was
+/// retired, or it died with a terminated job) is replaced; if even a fresh one
+/// cannot take the job, it runs the way it would without a session — slower,
+/// never skipped.
+fn run_job_realm(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>) {
+    let key = realm_key(&spec);
+    let first = realm_for(key.clone());
+    let q = Queued {
+        spec: Box::new(spec),
+        id,
+        cancel,
+        tx,
+    };
+    match first.send(q) {
+        Ok(()) => {}
+        Err(mpsc::SendError(q)) => {
+            forget_realm(&key);
+            match realm_for(key).send(q) {
+                Ok(()) => {}
+                Err(mpsc::SendError(q)) => run_job_with(None, *q.spec, q.id, q.cancel, q.tx),
+            }
+        }
+    }
+}
+
+/// Start one job: a session job goes to its realm's thread and this thread is
+/// free again at once; every other job gets a thread of its own, which is what
+/// a one-file run has always done.
+pub fn start_job(id: u64, spec: JobSpec, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>) {
+    if stateful(&spec) {
+        run_job_realm(spec, id, cancel, tx);
+        return;
+    }
+    std::thread::spawn(move || run_job(spec, id, cancel, tx));
+}
+
+/// Everything a job owes before a line of its code runs: the audit file, the
+/// per-job tables, the `Job` itself and the `job.start` event the caller waits
+/// for. Answers the pointer this thread's job is installed under.
+fn open_job(
+    spec: &JobSpec,
     id: u64,
     cancel: Arc<Cancel>,
     tx: mpsc::Sender<Ev>,
-) {
-    let t_job = std::time::Instant::now();
-    timing_mark(t_job);
+    t_job: Instant,
+) -> *mut Job {
     // The audit log a spec names is opened before anything in the job can make
     // a decision; the host line's `--audit=` has usually opened it already.
     if let Some(p) = &spec.audit {
@@ -2196,7 +2465,7 @@ pub fn run_job_with(
     crate::loader::clear_probes();
     crate::vm::clear();
     crate::module::clear_rejects();
-    let boxed = Job::new(&spec, id, cancel.clone(), tx.clone());
+    let boxed = Job::new(spec, id, cancel, tx.clone());
     timing("job-new", t_job);
     if spec.deterministic.is_none() {
         let now = std::time::SystemTime::now()
@@ -2208,15 +2477,213 @@ pub fn run_job_with(
     }
     let jp: *mut Job = Box::into_raw(boxed);
     install_job(jp);
-
     tx.send(Ev::Line(
         json!({"v":0,"ev":"job.start","id":id}).to_string(),
     ))
     .ok();
     timing("job.start", t_job);
+    jp
+}
 
+/// One job on an isolate that already exists. `iso` is the job's own when
+/// `realm` is `None`, and a session's when it is `Some`: the realm's tables
+/// seed this job's module table, and what the job adds goes back to them.
+///
+/// Answers whether the isolate can take another job. A terminated isolate
+/// cannot: `TerminateExecution` leaves every script in it dead, so the caller
+/// drops the realm and the next call builds a new one.
+fn run_in(
+    iso: &mut v8::OwnedIsolate,
+    realm: Option<(&v8::Global<v8::Context>, &mut RealmTables)>,
+    spec: JobSpec,
+    id: u64,
+    cancel: Arc<Cancel>,
+    tx: mpsc::Sender<Ev>,
+    from_snapshot: bool,
+    t_job: Instant,
+) -> bool {
+    JOBRUNS.fetch_add(1, Ordering::SeqCst);
+    let jp = open_job(&spec, id, cancel.clone(), tx.clone(), t_job);
     let limits = spec.limits.clone().unwrap_or_default();
     let heap_max = unsafe { &*jp }.heap_ceiling();
+    let (ctx_global, mut tables) = match realm {
+        Some((c, t)) => (Some(c), Some(t)),
+        None => (None, None),
+    };
+    // The realm's tables become this job's: a global is one reference more and
+    // not a copy of the module, and the job's own tables are what the realm is
+    // set back from at the end.
+    if let Some(t) = tables.as_deref_mut() {
+        let j = unsafe { &*jp };
+        *j.modules.borrow_mut() = t.modules.clone();
+        *j.cjs.borrow_mut() = t.cjs.clone();
+        *j.cjs_by_sid.borrow_mut() = t.cjs_by_sid.clone();
+        *j.mod_ids.borrow_mut() = t.mod_ids.clone();
+        *j.abs_by_display.borrow_mut() = t.abs_by_display.clone();
+        j.next_sid.set(t.next_sid);
+        timing("seed", t_job);
+    }
+
+    let iso_ptr: *mut v8::Isolate = &mut **iso;
+    unsafe { &*jp }.isolate.set(iso_ptr);
+    let handle = iso.thread_safe_handle();
+    if let Ok(mut g) = cancel.handle.lock() {
+        *g = Some(handle.clone());
+    }
+    GUARD.with(|g| {
+        *g.borrow_mut() = Some(HeapGuard {
+            handle: handle.clone(),
+            cancel: cancel.clone(),
+            ceiling: heap_max,
+            ctx: None,
+        })
+    });
+    crate::napi::async_work::install(unsafe { &*jp }.napi.clone());
+
+    // watchdog: the host's own time limit, enforced off the isolate thread
+    let (dtx, drx) = mpsc::channel::<()>();
+    let c2 = cancel.clone();
+    let h2 = handle.clone();
+    let timeout_ms = limits.timeout_ms;
+    let watchdog = std::thread::spawn(move || {
+        if timeout_ms == 0 {
+            return;
+        }
+        if let Err(mpsc::RecvTimeoutError::Timeout) =
+            drx.recv_timeout(Duration::from_millis(timeout_ms))
+        {
+            c2.timed_out.store(true, Ordering::SeqCst);
+            // The stack has to be taken before the termination lands, and an
+            // interrupt callback is the only code that runs on the isolate's
+            // own thread while that thread is busy: a limit that stops a job
+            // and says nothing leaves the next person with a log that ends
+            // mid-line, which is what a 45 s Vite build left us.
+            let _ = h2.request_interrupt(stack_then_stop, std::ptr::null_mut());
+        }
+    });
+
+    let outcome: Option<serde_json::Value>;
+    {
+        let scope = std::pin::pin!(v8::HandleScope::new(iso));
+        let scope = &mut scope.init();
+        let context = match ctx_global {
+            // The realm's context, re-entered: the prelude and every module
+            // in the table are already in it.
+            Some(g) => v8::Local::new(scope, g),
+            None => v8::Context::new(scope, Default::default()),
+        };
+        GUARD.with(|g| {
+            if let Some(gg) = g.borrow_mut().as_mut() {
+                gg.ctx = Some(v8::Global::new(scope, context));
+            }
+        });
+        timing("context", t_job);
+        crate::inspector::context_created(scope, context);
+        crate::coverage::context_created(scope, context);
+        crate::coverage::start();
+        let scope = &mut v8::ContextScope::new(scope, context);
+        // `--inspect-brk` holds the program here, before the entry module is
+        // even compiled, so the debugger that attaches sees the first line.
+        crate::inspector::wait_for_debugger(scope, limits.timeout_ms);
+        outcome = run(scope, &spec, id, from_snapshot);
+        // The numbers are taken while the scope the program ran in is still
+        // open: after this block the isolate is on its way out.
+        crate::coverage::finish(scope);
+        timing("execute", t_job);
+    }
+
+    // A profiler that was attached once for the realm must not be detached by
+    // one job in the middle of it; a job's own isolate detaches as it always
+    // has, before it is dropped.
+    if ctx_global.is_none() {
+        crate::inspector::detach();
+        crate::coverage::detach();
+    }
+    drop(dtx);
+    let _ = watchdog.join();
+    if let Ok(mut g) = cancel.handle.lock() {
+        *g = None;
+    }
+    GUARD.with(|g| *g.borrow_mut() = None);
+    {
+        let j = unsafe { &*jp };
+        // Every socket this job opened is closed here, after the loop has
+        // stopped draining: a job that ends with a server still listening must
+        // not leave a thread (or a bound port) behind for the next job.
+        j.net.close_all();
+        // File operations in flight finish before the isolate goes: one that
+        // outlived it would push at a queue with no reader, and one holding an
+        // fd keeps a handle open for the next job in this process.
+        j.io.close_all();
+        crate::native::close_job_fds(j.id);
+        // A codec a job opened and never finished holds its dictionaries; the
+        // ids are process-wide, so one process running many jobs would keep one
+        // per forgotten stream.
+        crate::zlib::free_all();
+        // Nothing an addon owns outlives its isolate: pending async work is
+        // cancelled (its worker stops calling back in), then every env runs its
+        // cleanup hooks and finalizers while V8 is still alive.
+        let left = crate::napi::job_end();
+        if left > 0 {
+            j.err_lines(&format!(
+                "aetox-rt: native: async work still pending at job end ({} cancelled)",
+                left
+            ));
+        }
+        crate::native::kill_children();
+        // A worker thread of this job would otherwise outlive it, spinning in
+        // an isolate nobody drains.
+        crate::worker::kill_all(j);
+        j.pending.borrow_mut().clear();
+        if let Some(t) = tables.as_deref_mut() {
+            // What the job added is the realm's from here: the modules it
+            // loaded, the ids their scripts got, the display name a stack
+            // trace in the next call will need.
+            t.modules = std::mem::take(&mut *j.modules.borrow_mut());
+            t.cjs = std::mem::take(&mut *j.cjs.borrow_mut());
+            t.cjs_by_sid = std::mem::take(&mut *j.cjs_by_sid.borrow_mut());
+            t.mod_ids = std::mem::take(&mut *j.mod_ids.borrow_mut());
+            t.abs_by_display = std::mem::take(&mut *j.abs_by_display.borrow_mut());
+            t.next_sid = j.next_sid.get();
+        } else {
+            j.modules.borrow_mut().clear();
+        }
+    }
+    clear_job();
+    timing("job-end", t_job);
+    unsafe {
+        drop(Box::from_raw(jp));
+    }
+    let t_resp = std::time::Instant::now();
+    if let Some(ev) = outcome {
+        tx.send(Ev::Line(with_runtime(ev).to_string())).ok();
+    }
+    tx.send(Ev::Done).ok();
+    timing("respond", t_resp);
+    JOBTOTAL_NS.fetch_add(t_job.elapsed().as_nanos() as u64, Ordering::SeqCst);
+
+    // A terminated job takes its realm with it. Both flags are set by the code
+    // that asks V8 to stop, so neither can be a job that simply ended: a job
+    // that timed out or was cancelled, and a job the heap guard stopped, left
+    // scripts in the isolate that can never run again.
+    !(cancel.timed_out.load(Ordering::SeqCst)
+        || cancel.heap_out.load(Ordering::SeqCst)
+        || cancel.cancelled.load(Ordering::SeqCst))
+}
+
+/// One job on one isolate of its own. `owned` is a prewarmed isolate from the
+/// pool; `None` makes one here, which is the only path a process without
+/// `prewarm` takes.
+pub fn run_job_with(
+    owned_iso: Option<v8::OwnedIsolate>,
+    spec: JobSpec,
+    id: u64,
+    cancel: Arc<Cancel>,
+    tx: mpsc::Sender<Ev>,
+) {
+    let t_job = std::time::Instant::now();
+    timing_mark(t_job);
+    let heap_max = heap_ceiling_for(&spec);
     let heap_init = (heap_max / 8).max(1024 * 1024);
 
     // The prelude's context is the same in every job, so once one job has paid
@@ -2255,134 +2722,29 @@ pub fn run_job_with(
             }
         },
     };
-    let isolate = &mut owned;
-    timing("isolate", t_job);
-    let iso_ptr: *mut v8::Isolate = &mut **isolate;
-    unsafe { &*jp }.isolate.set(iso_ptr);
     // `--inspect`: the session lives on this thread, because every V8 call the
     // inspector makes has to be made from here. Nothing happens when the flag
     // was not given.
-    crate::inspector::attach(isolate);
+    crate::inspector::attach(&mut owned);
     // `--coverage`: the profiler's session, made here because the isolate is
     // here, and started before any script of the job compiles.
-    crate::coverage::attach(isolate);
-    crate::napi::async_work::install(unsafe { &*jp }.napi.clone());
-    let handle = isolate.thread_safe_handle();
-    if let Ok(mut g) = cancel.handle.lock() {
-        *g = Some(handle.clone());
-    }
-    GUARD.with(|g| {
-        *g.borrow_mut() = Some(HeapGuard {
-            handle: handle.clone(),
-            cancel: cancel.clone(),
-            ceiling: heap_max,
-            ctx: None,
-        })
-    });
-    isolate.add_near_heap_limit_callback(near_limit, std::ptr::null_mut());
-    isolate.set_host_initialize_import_meta_object_callback(crate::module::import_meta_cb);
-    isolate.set_host_import_module_dynamically_callback(crate::module::dyn_import_cb);
-    isolate.set_promise_reject_callback(crate::module::promise_reject_cb);
+    crate::coverage::attach(&mut owned);
+    owned.add_near_heap_limit_callback(near_limit, std::ptr::null_mut());
+    owned.set_host_initialize_import_meta_object_callback(crate::module::import_meta_cb);
+    owned.set_host_import_module_dynamically_callback(crate::module::dyn_import_cb);
+    owned.set_promise_reject_callback(crate::module::promise_reject_cb);
+    timing("isolate", t_job);
 
-    // watchdog: the host's own time limit, enforced off the isolate thread
-    let (dtx, drx) = mpsc::channel::<()>();
-    let c2 = cancel.clone();
-    let h2 = handle.clone();
-    let timeout_ms = limits.timeout_ms;
-    let watchdog = std::thread::spawn(move || {
-        if timeout_ms == 0 {
-            return;
-        }
-        if let Err(mpsc::RecvTimeoutError::Timeout) =
-            drx.recv_timeout(Duration::from_millis(timeout_ms))
-        {
-            c2.timed_out.store(true, Ordering::SeqCst);
-            // The stack has to be taken before the termination lands, and an
-            // interrupt callback is the only code that runs on the isolate's
-            // own thread while that thread is busy: a limit that stops a job
-            // and says nothing leaves the next person with a log that ends
-            // mid-line, which is what a 45 s Vite build left us.
-            let _ = h2.request_interrupt(stack_then_stop, std::ptr::null_mut());
-        }
-    });
-
-    let outcome: Option<serde_json::Value>;
-    {
-        let scope = std::pin::pin!(v8::HandleScope::new(isolate));
-        let scope = &mut scope.init();
-        let context = v8::Context::new(scope, Default::default());
-        GUARD.with(|g| {
-            if let Some(gg) = g.borrow_mut().as_mut() {
-                gg.ctx = Some(v8::Global::new(scope, context));
-            }
-        });
-        timing("context", t_job);
-        crate::inspector::context_created(scope, context);
-        crate::coverage::context_created(scope, context);
-        crate::coverage::start();
-        let scope = &mut v8::ContextScope::new(scope, context);
-        // `--inspect-brk` holds the program here, before the entry module is
-        // even compiled, so the debugger that attaches sees the first line.
-        crate::inspector::wait_for_debugger(scope, limits.timeout_ms);
-        outcome = run(scope, &spec, id, from_snapshot);
-        // The numbers are taken while the scope the program ran in is still
-        // open: after this block the isolate is on its way out.
-        crate::coverage::finish(scope);
-        timing("execute", t_job);
-    }
-
-    crate::inspector::detach();
-    crate::coverage::detach();
-    drop(dtx);
-    let _ = watchdog.join();
-    if let Ok(mut g) = cancel.handle.lock() {
-        *g = None;
-    }
-    GUARD.with(|g| *g.borrow_mut() = None);
-    {
-        let j = unsafe { &*jp };
-        // Every socket this job opened is closed here, after the loop has
-        // stopped draining: a job that ends with a server still listening must
-        // not leave a thread (or a bound port) behind for the next job.
-        j.net.close_all();
-        // File operations in flight finish before the isolate goes: one that
-        // outlived it would push at a queue with no reader, and one holding an
-        // fd keeps a handle open for the next job in this process.
-        j.io.close_all();
-        crate::native::close_job_fds(j.id);
-        // A codec a job opened and never finished holds its dictionaries; the
-        // ids are process-wide, so one process running many jobs would keep one
-        // per forgotten stream.
-        crate::zlib::free_all();
-        // Nothing an addon owns outlives its isolate: pending async work is
-        // cancelled (its worker stops calling back in), then every env runs its
-        // cleanup hooks and finalizers while V8 is still alive.
-        let left = crate::napi::job_end();
-        if left > 0 {
-            j.err_lines(&format!(
-                "aetox-rt: native: async work still pending at job end ({} cancelled)",
-                left
-            ));
-        }
-        crate::native::kill_children();
-        // A worker thread of this job would otherwise outlive it, spinning in
-        // an isolate nobody drains.
-        crate::worker::kill_all(j);
-        j.pending.borrow_mut().clear();
-        j.modules.borrow_mut().clear();
-    }
-    clear_job();
-    timing("job-end", t_job);
-    unsafe {
-        drop(Box::from_raw(jp));
-    }
-    let t_resp = std::time::Instant::now();
-    if let Some(ev) = outcome {
-        tx.send(Ev::Line(with_runtime(ev).to_string())).ok();
-    }
-    tx.send(Ev::Done).ok();
-    timing("respond", t_resp);
-    JOBTOTAL_NS.fetch_add(t_job.elapsed().as_nanos() as u64, Ordering::SeqCst);
+    run_in(
+        &mut owned,
+        None,
+        spec,
+        id,
+        cancel,
+        tx,
+        from_snapshot,
+        t_job,
+    );
     let t_teardown = std::time::Instant::now();
     drop(owned);
     TEARDOWN_NS.fetch_add(t_teardown.elapsed().as_nanos() as u64, Ordering::SeqCst);
