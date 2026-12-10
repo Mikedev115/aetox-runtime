@@ -18,10 +18,10 @@
 #
 # M4's target is derived, not invented: M3's budget is one gigabyte for ten
 # sessions, so a session that cannot stay under a tenth of it cannot be one of
-# those ten. M7's requirement (a source frame inside `failure`) is step 6's; the
-# frozen protocol (docs/RUN-01.md §4) has no `loc` on job.killed, so if the
-# runtime answers without one this line is red and the report says so — the
-# contract is the head's to change, not this script's.
+# those ten. M7's requirement (a source frame inside `failure`) is step 6's, and
+# the line is red when the failure carries no source frame: `job.killed` gained
+# an optional `loc` in 4284de2 and docs/RUN-01.md §4 documents it — optional
+# because a kill between statements has no frame to name.
 #
 # How the numbers are taken, so they can be argued with:
 #   * every MCP number comes from the SDK's own client (mode "session" in
@@ -460,7 +460,7 @@ function Invoke-Round {
   $m7got = '{0} {1} ms, frame in failure: {2}' -f $(if ($k) { 'killed' } else { 'no result' }), (& $F2 $kms), $(if ($hasLoc) { 'yes' } else { 'no' })
   $failJson = if ($f) { $f | ConvertTo-Json -Compress -Depth 5 } else { 'missing' }
   $frameNote = if (-not $hasLoc -and $frame) { "; the only frame is on the server's stderr: $frame" } else { '' }
-  $m7detail = 'failure {0}{1} — docs/RUN-01.md §4 has no loc on job.killed' -f $failJson, $frameNote
+  $m7detail = 'failure {0}{1} — loc on job.killed is optional (docs/RUN-01.md §4): a kill between statements has none' -f $failJson, $frameNote
   Row 'M7' $m7ok 'killed+timeout+frame' $m7got $m7detail $d7.Cmd
   $res['M7'] = [pscustomobject]@{ got = $m7got; target = 'killed+timeout+frame'; ok = $m7ok; num = $kms; aux = $null; unit = 'ms' }
 

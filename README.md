@@ -83,9 +83,11 @@
   per grant decision, and `aetox-rt replay <audit>:<job>` plays a record back to the same
   stdout, exit code and failure. `aetox-mcp.json` runs several MCP servers inside one
   budget, killing and restarting the one that crosses it while the rest keep answering.
-  A grant is a guardrail, not a boundary: there is no OS sandbox yet (no AppContainer, no
-  namespace), so an allowed job can read what the process can read, and `cwd` is where a
-  job runs — not a wall (`docs/A1-TOOL-CONTRACT.md` §5.1).
+  A grant is a guardrail, not a boundary: a job has no OS sandbox around it, so an allowed
+  job can read what the process can read, and `cwd` is where a job runs — not a wall
+  (`docs/A1-TOOL-CONTRACT.md` §5.1). Install scripts are the exception: bubblewrap on Linux,
+  and the Windows AppContainer a reachable route nothing calls yet (`docs/ARENA.md` §4,
+  `docs/notes/2026-12-11-S3-appcontainer.md`).
   The contract is `docs/A1-TOOL-CONTRACT.md` §5, the measurements are
   `docs/reports/2026-12-10-agent-runtime.md`, and the scoreboard is `docs/ARENA.md`.
 - `aetox-rt fetch` — lockfile → store: npm tarballs into

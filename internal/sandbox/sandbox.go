@@ -91,7 +91,11 @@ func (b Backend) String() string { return string(b) }
 // so; callers that need the filesystem refused must treat it as no backend.
 func Available() (Backend, error) {
 	if runtime.GOOS != "linux" {
-		return None, fmt.Errorf("no OS sandbox on %s: a grant is a guardrail, not a boundary (docs/ARENA.md §4)", runtime.GOOS)
+		// §4 states this sentence for a job and qualifies it for install lifecycle
+		// scripts, so the citation names the half that holds. The scripts run under
+		// bubblewrap on Linux; the Windows AppContainer is a reachable route nothing
+		// in this runtime calls yet (docs/notes/2026-12-11-S3-appcontainer.md).
+		return None, fmt.Errorf("no OS sandbox on %s: a grant is a guardrail, not a boundary (docs/ARENA.md §4, \"for a job\")", runtime.GOOS)
 	}
 	var why []string
 
