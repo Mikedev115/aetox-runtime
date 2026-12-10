@@ -328,6 +328,7 @@ func runScript(dir, pkgName, name, body string, opt ScriptOptions) (ScriptRun, e
 		cmd.Stdout = io.MultiWriter(out, opt.Stderr)
 		cmd.Stderr = cmd.Stdout
 	}
+	ownProcessGroup(cmd)
 	timer := time.AfterFunc(opt.Timeout, func() { killTree(cmd) })
 	err := cmd.Run()
 	timer.Stop()

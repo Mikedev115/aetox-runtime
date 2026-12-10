@@ -12,6 +12,11 @@ import (
 	"strconv"
 )
 
+// ownProcessGroup leaves cmd as it is: nothing here signals a process group. A
+// Windows script is ended by taskkill walking the parent links, which needs no
+// group of its own and would not use one.
+func ownProcessGroup(cmd *exec.Cmd) {}
+
 // killTree ends cmd and everything it started.
 func killTree(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
