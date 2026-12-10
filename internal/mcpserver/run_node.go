@@ -1,10 +1,11 @@
 package mcpserver
 
 // run_node: the escape hatch §3's "run with node" button and §6 name. It runs a
-// file on the system Node, bounded by a wall clock and a memory figure, and it
-// never hangs: past either limit the process tree is killed and the call
-// answers. Ticket N1 replaces the sampler with a Job Object; this one has to
-// work today.
+// file on the system Node, bounded by a wall clock and a resident-set figure,
+// and it neither hangs nor leaves anything behind: the child is put under the
+// OS's own handle on a process tree — a Job Object on Windows, its own process
+// group elsewhere — so past either limit the whole tree dies and the call
+// answers.
 
 import (
 	"fmt"
@@ -24,9 +25,14 @@ type runNodeArgs struct {
 	Cwd       string   `json:"cwd"`
 }
 
-// rssPoll is how often a node job's resident set is sampled. Fine enough to
-// catch a runaway, coarse enough to cost nothing.
-const rssPoll = 50 * time.Millisecond
+// rssPoll is how often a node job's resident set is sampled: fine enough that a
+// runaway is caught within a few tens of MB of the cap, coarse enough to cost
+// the job nothing measurable.
+const rssPoll = 15 * time.Millisecond
+
+// killGrace is how long the call waits for a killed job to be reaped before it
+// answers anyway. A tree the OS will not release must not become a hang.
+const killGrace = 2 * time.Second
 
 // runNode runs one file on the system node and folds the process into a result.
 func (s *Server) runNode(a runNodeArgs) (*ToolResult, error) {
@@ -68,14 +74,22 @@ func (s *Server) runNode(a runNodeArgs) (*ToolResult, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	cmd.SysProcAttr = procAttr()
+
+	// The tree is made before the process so the child enters it as it starts;
+	// releasing it is the last sweep, and it takes anything still running with
+	// it (a Job Object closes with every process in it, KILL_ON_JOB_CLOSE).
+	tree := newChildTree()
+	defer tree.release()
 	if err := cmd.Start(); err != nil {
 		return s.refused(res, start, cwd, &Failure{Code: "spawn", Message: err.Error()}), nil
 	}
-
-	// The sampler answers the memory side: it keeps the peak and kills the tree
-	// the first time the job is past its limit. Operating systems that cannot
-	// read another process's set return 0 and the limit is simply not enforced.
+	tree.attach(cmd.Process)
 	pid := cmd.Process.Pid
+
+	// The sampler answers the memory side: it keeps the peak actually seen and
+	// kills the tree the first time the job is past its limit. A process that is
+	// gone, or not ours to look at, samples as unreadable and the limit is then
+	// what the OS's own tree kill enforces.
 	stop := make(chan struct{})
 	peakCh := make(chan int64, 1)
 	var overRSS int32
@@ -90,13 +104,19 @@ func (s *Server) runNode(a runNodeArgs) (*ToolResult, error) {
 				return
 			case <-tick.C:
 			}
-			mb := peakRSSMB(pid)
-			if mb > peak {
-				peak = mb
+			cur, seen, ok := rssSampleMB(pid)
+			if !ok {
+				continue
 			}
-			if mb > int64(a.MaxRSSMB) {
+			if seen > peak {
+				peak = seen
+			}
+			if cur > peak {
+				peak = cur
+			}
+			if peak > int64(a.MaxRSSMB) {
 				atomic.StoreInt32(&overRSS, 1)
-				_ = killTree(cmd.Process, pid)
+				_ = tree.kill()
 				peakCh <- peak
 				return
 			}
@@ -112,8 +132,12 @@ func (s *Server) runNode(a runNodeArgs) (*ToolResult, error) {
 	case werr = <-wait:
 	case <-timer.C:
 		timedOut = true
-		_ = killTree(cmd.Process, pid)
-		werr = <-wait
+		_ = tree.kill()
+		select {
+		case werr = <-wait:
+		case <-time.After(killGrace):
+			// The tree did not come back inside the grace: the call still answers.
+		}
 	}
 	timer.Stop()
 	close(stop)

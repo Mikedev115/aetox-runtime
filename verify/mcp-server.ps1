@@ -14,7 +14,11 @@
 #    the digest and both on disk) and fixtures/bundle/svelte ("1 pages built",
 #    index.html) through run_build, whose digest must name an absolute out path
 #    and carry a non-zero rss_peak, and
-#    runs hello.mjs through run_node (stdout "2", lane "node").
+#    runs hello.mjs through run_node (stdout "2", lane "node"), and puts the
+#    node lane under its own limits: spin.mjs with timeout_ms 500 dies inside
+#    700 ms for timeout, hog.mjs is killed for rss past 256 MB with the peak it
+#    reached, and a detached grandchild's pid is gone after the call (fixtures
+#    in .aetox-rt/compete/N1).
 # B. The supervisor (`aetox-rt mcp --config aetox-mcp.json`) with three fixture
 #    servers, one of them a hog: the hog is killed for RSS and restarted, the
 #    other two keep answering, the summed peak is printed and must be <= 300 MB.
@@ -72,6 +76,7 @@ if (-not (Test-Path $sdk)) {
   Set-Content $clientA @'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import fs from 'node:fs';
 
 const bin = process.env.AETOX_RT;
 const cwd = process.env.AETOX_PROJECT;
@@ -117,6 +122,33 @@ try {
   const ndLines = String(nd.digest || '').split('\n');
   Case('runnode.hello', nd.ok === true && nd.lane === 'node' && ndLines.includes('2'),
     'lane=' + nd.lane + ' digest=' + JSON.stringify(nd.digest));
+  // §6's node lane under its own limits: a wall clock whose kill lands inside
+  // 700 ms, a resident set that is actually enforced, and a detached grandchild
+  // that does not outlive the call. The fixtures are .aetox-rt/compete/N1.
+  const N1 = process.env.AETOX_N1 || '';
+  const pidfile = N1 + '/orphan-child.pid';
+  if (!N1 || !fs.existsSync(N1 + '/spin.mjs')) {
+    Case('runnode.fixtures', false, 'no fixtures under ' + JSON.stringify(N1) + ' (.aetox-rt/compete/N1)');
+  } else {
+    const spin = parse(await client.callTool({ name: 'run_node', arguments: { entry: 'spin.mjs', cwd: N1, timeout_ms: 500 } }));
+    Case('runnode.timeout', !spin.ok && spin.failure && spin.failure.code === 'killed' &&
+      spin.failure.reason === 'timeout' && spin.ms <= 700,
+      JSON.stringify(spin.failure) + ' ms=' + spin.ms + ' rss_peak=' + spin.rss_peak);
+
+    const hog = parse(await client.callTool({ name: 'run_node', arguments: { entry: 'hog.mjs', cwd: N1, timeout_ms: 30000, max_rss_mb: 256 } }));
+    Case('runnode.rss', !hog.ok && hog.failure && hog.failure.code === 'killed' &&
+      hog.failure.reason === 'rss' && hog.rss_peak > 256 && hog.rss_peak < 600,
+      JSON.stringify(hog.failure) + ' rss_peak=' + hog.rss_peak + ' ms=' + hog.ms);
+
+    try { fs.unlinkSync(pidfile); } catch {}
+    const orphan = parse(await client.callTool({ name: 'run_node', arguments: { entry: 'orphan.mjs', cwd: N1, args: ['orphan-child.pid'], timeout_ms: 2000 } }));
+    let childPid = 0;
+    try { childPid = Number(String(fs.readFileSync(pidfile, 'utf8')).trim()); } catch {}
+    let alive = false;
+    if (childPid > 0) { try { process.kill(childPid, 0); alive = true; } catch {} }
+    Case('runnode.orphan', !orphan.ok && orphan.failure && orphan.failure.reason === 'timeout' && childPid > 0 && !alive,
+      'detached pid=' + childPid + ' alive=' + alive + ' parent=' + JSON.stringify(orphan.failure) + ' ms=' + orphan.ms);
+  }
 } catch (e) {
   Case('runjs.client', false, String(e && e.stack ? e.stack.split('\n')[0] : e));
 }
@@ -125,10 +157,12 @@ process.exit(fail ? 1 : 0);
 
   $env:AETOX_RT = $bin
   $env:AETOX_PROJECT = $work
+  $env:AETOX_N1 = Join-Path $root '.aetox-rt\compete\N1'
   $outA = & $node $clientA 2>&1 | Out-String
   $rcA = $LASTEXITCODE
   Remove-Item Env:AETOX_RT -ErrorAction SilentlyContinue
   Remove-Item Env:AETOX_PROJECT -ErrorAction SilentlyContinue
+  Remove-Item Env:AETOX_N1 -ErrorAction SilentlyContinue
   $outA
   Case 'A.exit' ($rcA -eq 0) "exit=$rcA"
 

@@ -253,13 +253,19 @@ process, so the figure is what the build cost the session that made the call.
 | `max_rss_mb` | number | 256 | resident-set limit; past it the process is killed |
 | `cwd` | string | the session's project root | the job's working directory |
 
-`entry` is started as `node <entry> <args…>` and the process tree is killed when
-either limit is passed: a Windows child leads its own process group and
-`taskkill /T /F /PID` sweeps what it started, a Unix child leads its own group
-and the group is signalled. A timeout answers `failure` `{code:"killed",
-reason:"timeout"}`, a memory kill `{code:"killed", reason:"rss"}`, and a non-zero
-exit `{code:"exit", message:"node exited with code N"}`. A build of the runtime
-that cannot find node answers `{code:"no-node"}` rather than failing the session.
+The lane runs **the system `node`** — the one on `PATH`, with the machine's own
+permissions — as `node <entry> <args…>`, and two limits govern it: `timeout_ms`
+on the wall clock and `max_rss_mb` on the resident set, sampled every 15 ms.
+Past either one the whole **process tree** is killed, not just the one process:
+on Windows the child is put in a Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`,
+terminated on the limit) and on Unix it leads its own process group, which is
+signalled with `SIGKILL`; nothing the job started outlives the call. A timeout
+answers `failure` `{code:"killed", reason:"timeout"}`, a memory kill
+`{code:"killed", reason:"rss"}`, and a non-zero exit `{code:"exit",
+message:"node exited with code N"}`. `rss_peak` is the peak the sampler actually
+saw, in MB — reported whether the job finished or was killed, so a kill for
+`rss` always shows a figure above `max_rss_mb`. A build of the runtime that
+cannot find node answers `{code:"no-node"}` rather than failing the session.
 
 ### 6.4 The result, and the digest
 
