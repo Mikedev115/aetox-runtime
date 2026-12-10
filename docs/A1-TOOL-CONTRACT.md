@@ -167,7 +167,26 @@ from `fixtures/audit/grants.mjs`, in the order they happened).
 grants, same limits, same clock and seed. Measured: a UUID, `Math.random()` and
 `Date.now()` all come back identical, a throwing job's `job.error` comes back
 identical but for `ms`, and a job recorded by `aetox-rt mcp --audit` replays
-through the MCP surface's own record.
+through the MCP surface's own record. A record with no `lane` is a host job and
+replays exactly as it always has.
+
+A job in the **node lane** is audited the same way and answers the same
+question. With `--audit`, `run_node` writes one `"kind":"job"` record before
+node is spawned — `"lane":"node"`, the resolved `entry` and `cwd`, the `argv`,
+`limits.timeout_ms` as the job actually ran under it, and `max_rss_mb` — and
+nothing else, because node makes no grant decision for the host to write:
+measured, two `run_node` calls give two records and zero decision lines.
+`aetox-rt replay <audit>:<n>` on such a record runs **the system node** with the
+recorded entry, argv, directory and wall limit in the host's place, and emits
+what a replay of an aetox job emits: one `out` event per line of stdout, `err`
+per line of stderr, then one terminal `job.result` or `job.killed` whose `ok` and
+`ms` are that run's own. It exits 0 when the job exited 0, 1 when it did not, and
+2 when the replay could not start it at all. **What a node-lane replay does not
+promise** is node's own determinism, which nothing pins: same file, same argv,
+same directory, same limit, and whatever the world gives that run —
+`Math.random()`, `Date.now()` and a `fetch` come back as they come back. The
+recorded `max_rss_mb` is kept for the record and not re-applied: a replay is
+stopped by the wall clock, and on Windows the process tree goes with the kill.
 
 **What replay does not promise** is the part the record never held:
 
@@ -287,6 +306,9 @@ message:"node exited with code N"}`. `rss_peak` is the peak the sampler actually
 saw, in MB — reported whether the job finished or was killed, so a kill for
 `rss` always shows a figure above `max_rss_mb`. A build of the runtime that
 cannot find node answers `{code:"no-node"}` rather than failing the session.
+When the session was started with `--audit=FILE`, each call writes one
+`"kind":"job"` record with `"lane":"node"` before node is spawned — no decision
+line, and `aetox-rt replay` re-runs it from that record (§5.4).
 
 ### 6.4 The result, and the digest
 

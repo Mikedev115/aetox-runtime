@@ -14,6 +14,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/aetox/aetox-runtime/internal/audit"
+	"github.com/aetox/aetox-runtime/internal/protocol"
 )
 
 // runNodeArgs is §6's run_node.
@@ -67,6 +70,11 @@ func (s *Server) runNode(a runNodeArgs) (*ToolResult, error) {
 			Message: "node is not on PATH; the runtime's own tools do not need it, this one does",
 		}), nil
 	}
+
+	// The record is written before node starts, because this lane leaves nothing
+	// else behind: no host ran the job, so there is no grant decision to write,
+	// and this one line is the whole account of what was run (A1 §5.4).
+	s.auditNode(a, entry, cwd)
 
 	cmd := exec.Command(node, append([]string{entry}, a.Args...)...)
 	cmd.Dir = cwd
@@ -183,4 +191,26 @@ func (s *Server) runNode(a runNodeArgs) (*ToolResult, error) {
 	}
 	res.Digest = buildDigest(digestSpec{Summary: summary, Output: output, Failures: fails, Base: cwd})
 	return res, nil
+}
+
+// auditNode writes this call's replay record when the session was started with
+// --audit. The entry and the directory are recorded resolved, so a replay from
+// anywhere runs the same file in the same place, and the limits are recorded
+// after the defaults are filled in — what the job ran under, not what the call
+// typed. A record that cannot be written is logged and the job runs anyway,
+// which is what run_js does.
+func (s *Server) auditNode(a runNodeArgs, entry, cwd string) {
+	if s.sess == nil || s.sess.Audit == "" {
+		return
+	}
+	s.sess.nextID++
+	spec := protocol.Job{
+		Entry:  entry,
+		Cwd:    cwd,
+		Argv:   nonNil(a.Args),
+		Limits: protocol.Limits{TimeoutMS: a.TimeoutMS},
+	}
+	if err := audit.WriteJobLane(s.sess.Audit, s.sess.nextID, spec, audit.LaneNode, a.MaxRSSMB); err != nil {
+		s.sess.logf("aetox-rt: audit record %s: %v", s.sess.Audit, err)
+	}
 }

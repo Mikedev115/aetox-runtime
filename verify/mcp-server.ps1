@@ -31,6 +31,11 @@
 # C. `aetox-rt replay`: a deterministic run with --audit replays to the same
 #    stdout, exit code and failure; fixtures/audit/grants.mjs ties it to the
 #    rt-core audit fixture.
+# D. The node lane is audited too: `run_node` in a session started with --audit
+#    writes one "kind":"job" record with "lane":"node" and no decision line,
+#    and `aetox-rt replay` on that record re-runs the system node — the same
+#    stdout text and the same exit for a job that prints its argv and exits 3,
+#    and for one that exits 0 (text and exit only, never ms).
 #
 # Build first: go build -o bin/aetox-rt-tools.exe ./cmd/aetox-rt
 # Prints PASS/FAIL per case and exits 1 on any FAIL.
@@ -497,6 +502,122 @@ Case 'replay.grants.decisions' ($decisions -eq 5 -and $allow -eq 3 -and $deny -e
 $g1 = (Texts $gOut) -join "`n"
 $g2 = (Texts $gRep) -join "`n"
 Case 'replay.grants' ($rc5 -eq 0 -and $rc6 -eq 0 -and $g1 -eq $g2) "run=$rc5 replay=$rc6 stdout='" + $g1 + "'"
+
+# ---- D: the node lane's record, and replaying it -------------------------
+Section 'D node lane audited and replayed'
+if (-not (Test-Path $sdk)) {
+  Case 'D.sdk' $false "the MCP SDK is not installed in .aetox-rt\ai-proj (run: pwsh -File verify/ai-smoke.ps1 -InstallOnly)"
+} else {
+  # The two fixtures the case replays: each prints its argv, one exits 3 and one
+  # exits 0 — so the record has an argv to bring back and the exit is the thing
+  # compared. Both raise a process.exit that node makes non-zero, which is the
+  # side of the record a host does not see.
+  $auditDir = Join-Path $work 'node-audit'
+  Remove-Item $auditDir -Recurse -Force -ErrorAction SilentlyContinue
+  New-Item -ItemType Directory -Force $auditDir | Out-Null
+  Set-Content (Join-Path $auditDir 'argv-exit3.mjs') @'
+console.log('FIX argv ' + process.argv.slice(2).join(' '));
+console.log('FIX exit 3');
+process.exit(3);
+'@ -Encoding utf8
+  Set-Content (Join-Path $auditDir 'argv-exit0.mjs') @'
+console.log('FIX argv ' + process.argv.slice(2).join(' '));
+console.log('FIX exit 0');
+'@ -Encoding utf8
+  $nodeAudit = Join-Path $auditDir 'audit.jsonl'
+  $nodeJson = Join-Path $auditDir 'result.json'
+  $clientN = Join-Path $proj 'aetox-mcp-node-audit-client.mjs'
+  Set-Content $clientN @'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { writeFileSync } from 'node:fs';
+
+const bin = process.env.AETOX_RT;
+const cwd = process.env.AETOX_NODE_CWD;
+const audit = process.env.AETOX_NODE_AUDIT;
+const out = process.env.AETOX_NODE_RESULT;
+let fail = 0;
+const Case = (n, ok, detail) => { console.log((ok ? 'PASS ' : 'FAIL ') + n + ' ' + detail); if (!ok) fail++; };
+const parse = (res) => JSON.parse((res.content || []).map((c) => c.text || '').join(''));
+
+// One session with --audit, calling run_node twice: the record this writes is
+// the only account of a node job, because node makes no grant decision for a
+// host to log.
+const transport = new StdioClientTransport({ command: bin, args: ['mcp', '--cwd', cwd, '--audit=' + audit], cwd, stderr: 'inherit' });
+const client = new Client({ name: 'aetox-mcp-node-audit-check', version: '1.0.0' }, { capabilities: {} });
+try {
+  await client.connect(transport);
+  const three = parse(await client.callTool({ name: 'run_node', arguments: { entry: 'argv-exit3.mjs', args: ['alpha', 'beta'] } }));
+  const zero = parse(await client.callTool({ name: 'run_node', arguments: { entry: 'argv-exit0.mjs', args: ['gamma'] } }));
+  Case('nodeaudit.exit3', three.ok === false && three.lane === 'node' && three.failure && three.failure.code === 'exit',
+    'lane=' + three.lane + ' failure=' + JSON.stringify(three.failure) + ' digest=' + JSON.stringify(three.digest));
+  Case('nodeaudit.exit0', zero.ok === true && zero.lane === 'node' && String(zero.digest || '').startsWith('1 passed, 0 failed (node exit 0)'),
+    'lane=' + zero.lane + ' digest=' + JSON.stringify(zero.digest));
+  writeFileSync(out, JSON.stringify({ three, zero }, null, 1));
+  await client.close();
+} catch (e) {
+  Case('nodeaudit.client', false, String(e && e.stack ? e.stack.split('\n')[0] : e));
+}
+process.exit(fail ? 1 : 0);
+'@ -Encoding utf8
+
+  $env:AETOX_RT = $bin
+  $env:AETOX_NODE_CWD = $auditDir
+  $env:AETOX_NODE_AUDIT = $nodeAudit
+  $env:AETOX_NODE_RESULT = $nodeJson
+  $outD = & $node $clientN 2>&1 | Out-String
+  $rcD = $LASTEXITCODE
+  foreach ($v in 'AETOX_RT', 'AETOX_NODE_CWD', 'AETOX_NODE_AUDIT', 'AETOX_NODE_RESULT') {
+    Remove-Item ('Env:' + $v) -ErrorAction SilentlyContinue
+  }
+  $outD
+  Case 'D.exit' ($rcD -eq 0) "exit=$rcD"
+
+  # (b) what the audit file holds: two job records, both in the node lane, and
+  # not one decision line — node decides nothing the host could log.
+  $dlines = @(Get-Content $nodeAudit -ErrorAction SilentlyContinue)
+  $drecs = @($dlines | Where-Object { $_ -match '"kind":"job"' })
+  $dlanes = @($drecs | Where-Object { $_ -match '"lane":"node"' })
+  $ddecisions = @($dlines | Where-Object { $_ -match '"decision":"(allow|deny)"' })
+  Case 'nodeaudit.record' ($drecs.Count -eq 2 -and $dlanes.Count -eq 2) "job records=$($drecs.Count) lane=node=$($dlanes.Count) lines=$($dlines.Count)"
+  Case 'nodeaudit.nodecision' ($ddecisions.Count -eq 0) "decision lines=$($ddecisions.Count)"
+  $drec3 = @($dlanes | Where-Object { $_ -match '"argv":\["alpha","beta"\]' })
+  Case 'nodeaudit.record.spec' ($drec3.Count -eq 1 -and $drec3[0] -match '"timeout_ms":30000' -and $drec3[0] -match '"max_rss_mb":256' -and $drec3[0] -match '"cwd":"') "$($drec3 -join ' ')"
+
+  # (c) the replay: same stdout text, same exit. The record's own job number is
+  # what replay is pointed at, so the case does not assume how the session
+  # counted.
+  $n3 = 0
+  if ($drec3.Count -eq 1 -and $drec3[0] -match '"job":(\d+)') { $n3 = [int]$Matches[1] }
+  $drec0 = @($dlanes | Where-Object { $_ -match '"argv":\["gamma"\]' })
+  $n0 = 0
+  if ($drec0.Count -eq 1 -and $drec0[0] -match '"job":(\d+)') { $n0 = [int]$Matches[1] }
+  if ($n3 -gt 0 -and $n0 -gt 0) {
+    $rep3 = Join-Path $auditDir 'replay-exit3.out'
+    $rep0 = Join-Path $auditDir 'replay-exit0.out'
+    & $tool replay "${nodeAudit}:$n3" > $rep3 2> $null
+    $rcN3 = $LASTEXITCODE
+    & $tool replay "${nodeAudit}:$n0" > $rep0 2> $null
+    $rcN0 = $LASTEXITCODE
+    $dres = $null
+    if (Test-Path $nodeJson) { $dres = Get-Content $nodeJson -Raw | ConvertFrom-Json }
+    # The program's own lines from both sides: what run_node put in the digest,
+    # and what the replay emitted as out events. Never ms.
+    $want3 = @()
+    $want0 = @()
+    if ($dres) {
+      $want3 = @([string]$dres.three.digest -split "`n" | Where-Object { $_ -like 'FIX *' })
+      $want0 = @([string]$dres.zero.digest -split "`n" | Where-Object { $_ -like 'FIX *' })
+    }
+    $got3 = Texts $rep3
+    $got0 = Texts $rep0
+    Case 'nodeaudit.replay.stdout' ($want3.Count -gt 0 -and (($want3 -join "`n") -eq ($got3 -join "`n"))) ("run=" + ($want3 -join ' | ') + " replay=" + ($got3 -join ' | '))
+    Case 'nodeaudit.replay.exit' ($rcN3 -eq 1 -and ((Terminal $rep3 'job.result') -match '"ok":false')) "exit=$rcN3 $(Terminal $rep3 'job.result')"
+    Case 'nodeaudit.replay.zero' ($rcN0 -eq 0 -and $want0.Count -gt 0 -and (($want0 -join "`n") -eq ($got0 -join "`n")) -and ((Terminal $rep0 'job.result') -match '"ok":true')) ("exit=$rcN0 " + (Terminal $rep0 'job.result') + ' text=' + ($got0 -join ' | '))
+  } else {
+    Case 'nodeaudit.replay' $false "no node-lane record with argv found in $nodeAudit (n3=$n3 n0=$n0)"
+  }
+}
 
 '---'
 if ($fail -eq 0) { 'MCP GREEN' } else { "MCP RED: $fail case(s) failed" }

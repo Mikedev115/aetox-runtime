@@ -1,9 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
+	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aetox/aetox-runtime/internal/audit"
@@ -33,6 +38,11 @@ func cmdReplay(args []string) int {
 	if err != nil {
 		failf("replay: %v", err)
 		return 2
+	}
+	// A node-lane record names no host job: there is nothing to start, and the
+	// system Node is run in the host's place (docs/A1-TOOL-CONTRACT.md §5.4).
+	if rec.Lane == audit.LaneNode {
+		return replayNode(rec, job)
 	}
 	spec := rec.Spec
 	if spec.Entry == "" {
@@ -112,6 +122,158 @@ func cmdReplay(args []string) int {
 			return 2
 		}
 	}
+}
+
+// replayKillGrace is how long a replay waits for a timed-out node to be reaped
+// before it answers anyway: a process the OS will not release is not a hang.
+const replayKillGrace = 2 * time.Second
+
+// replayNode re-runs one node-lane record on the system Node. It emits the lines
+// a replay of an aetox job emits — one out event per line, err for stderr, then
+// one terminal job.result or job.killed — so a reader of either lane reads one
+// shape. It promises the file, the argv, the directory and the wall limit the
+// record holds, and nothing about determinism, which node does not have of its
+// own (§5.4). Exit 0 is the job's own exit 0, 1 is anything else, 2 is a replay
+// that could not start the job at all.
+func replayNode(rec *audit.Record, id int) int {
+	if rec.Spec.Entry == "" {
+		failf("replay: the record for job %d has no entry", id)
+		return 2
+	}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		failf("replay: node is not on PATH; a node-lane record is re-run on the system node")
+		return 2
+	}
+	timeout := time.Duration(rec.Spec.Limits.TimeoutMS) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	cmd := exec.Command(node, append([]string{rec.Spec.Entry}, rec.Spec.Argv...)...)
+	if rec.Spec.Cwd != "" {
+		cmd.Dir = rec.Spec.Cwd
+	}
+	// One lock for both streams: the two copies run at once, and a line is whole
+	// or it is not written.
+	var mu sync.Mutex
+	stdout := &lineSink{mu: &mu, ev: "out", id: id}
+	stderr := &lineSink{mu: &mu, ev: "err", id: id}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
+	start := time.Now()
+	if err := cmd.Start(); err != nil {
+		failf("replay: %v", err)
+		return 2
+	}
+	wait := make(chan error, 1)
+	go func() { wait <- cmd.Wait() }()
+	timer := time.NewTimer(timeout)
+	var werr error
+	got, killed := false, false
+	select {
+	case werr = <-wait:
+		got = true
+	case <-timer.C:
+		killed = true
+		killReplayTree(cmd.Process)
+		select {
+		case werr = <-wait:
+			got = true
+		case <-time.After(replayKillGrace):
+			// The tree did not come back inside the grace: the replay still answers.
+		}
+	}
+	timer.Stop()
+	ms := time.Since(start).Milliseconds()
+	if got {
+		stdout.flush()
+		stderr.flush()
+	}
+	if killed {
+		writeLine(protocol.KilledLine(id, "timeout", ms))
+		return 1
+	}
+	ok := werr == nil
+	line, err := json.Marshal(struct {
+		V  int    `json:"v"`
+		Ev string `json:"ev"`
+		ID int    `json:"id"`
+		OK bool   `json:"ok"`
+		MS int64  `json:"ms"`
+	}{protocol.V, "job.result", id, ok, ms})
+	if err != nil {
+		failf("replay: %v", err)
+		return 2
+	}
+	writeLine(line)
+	if ok {
+		return 0
+	}
+	return 1
+}
+
+// killReplayTree stops the process the replay started. On Windows node's own
+// children go with it, the way the node lane's Job Object takes them; elsewhere
+// the direct child is killed and §5.4 says so.
+func killReplayTree(p *os.Process) {
+	if p == nil {
+		return
+	}
+	if runtime.GOOS == "windows" {
+		_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(p.Pid)).Run()
+	}
+	_ = p.Kill()
+}
+
+// lineSink turns a child's bytes into one event line per line of output, the
+// shape the host's own stdout lines have: a trailing newline ends a line and is
+// not one, and a CR before it is dropped.
+func (s *lineSink) Write(p []byte) (int, error) {
+	n := len(p)
+	s.buf = append(s.buf, p...)
+	for {
+		i := bytes.IndexByte(s.buf, '\n')
+		if i < 0 {
+			break
+		}
+		s.emit(string(bytes.TrimSuffix(s.buf[:i], []byte{'\r'})))
+		s.buf = s.buf[i+1:]
+	}
+	return n, nil
+}
+
+// flush emits the last line of output when the child did not end it with one.
+// It runs after cmd.Wait, which waits for these writes, so nothing is racing it.
+func (s *lineSink) flush() {
+	if len(s.buf) == 0 {
+		return
+	}
+	s.emit(string(bytes.TrimSuffix(s.buf, []byte{'\r'})))
+	s.buf = nil
+}
+
+func (s *lineSink) emit(text string) {
+	line, err := json.Marshal(struct {
+		V    int    `json:"v"`
+		Ev   string `json:"ev"`
+		ID   int    `json:"id"`
+		Text string `json:"text"`
+	}{protocol.V, s.ev, s.id, text})
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	writeLine(line)
+	s.mu.Unlock()
+}
+
+// lineSink is one stream of a replayed node job, as event lines.
+type lineSink struct {
+	mu  *sync.Mutex
+	ev  string
+	id  int
+	buf []byte
 }
 
 // splitAuditRef splits "<file>:<job>" at the last colon, so a Windows drive
