@@ -37,6 +37,28 @@ enum Cmd {
     Shutdown,
 }
 
+/// V8's own settings for this process, fixed before the platform starts
+/// because V8 reads them once.
+///
+/// `--max-semi-space-size=1` caps the young generation at 1 MB per semi-space
+/// instead of the 8 MB default. The young generation is space V8 commits
+/// whether or not a job fills it, and this runtime's jobs are one file's top
+/// level: the module graph is compiled into the old generation, the young one
+/// only holds the objects the top level makes on the way. A host serves those
+/// jobs one isolate after another (`test` makes 227 for corpus A), so the
+/// difference is paid 227 times, against one process ceiling.
+///
+/// Measured on corpus A (verify/cost.ps1's corpus, 2 ms sampler, three runs
+/// each): host peak 40-41 MB before, 38 MB after; the heaviest single file
+/// (`index.js`, 250 modules, ~180 ms) 39 -> 36 MB; per-file median unchanged
+/// at 4 ms and wall 3.3 s -> 2.1 s. The session rows did not regress
+/// (verify/arena.ps1: T1 0.32 -> 0.31 ms, T2 0.37 -> 0.34 ms, T3a 6.60 MB,
+/// T3b 66.30 MB, all unchanged), which is what says the cap costs no
+/// throughput a caller waits on.
+fn v8_configure() {
+    v8::V8::set_flags_from_string("--max-semi-space-size=1");
+}
+
 fn main() {
     // --print-module <name> prints the source the host answers for a bare
     // specifier and exits before V8 is set up: the browser test page serves the
@@ -157,6 +179,7 @@ fn main() {
     }
 
     let t_main = std::time::Instant::now();
+    v8_configure();
     let platform = v8::new_default_platform(0, false).make_shared();
     v8::V8::initialize_platform(platform);
     v8::V8::initialize();
@@ -912,6 +935,7 @@ fn run_cli(args: &[String]) -> ! {
 /// compiled program share, so `app.exe` and `aetox-rt run app.mjs` cannot drift
 /// apart in how a job is started or how its status is read.
 fn run_one(spec: proto::JobSpec) -> ! {
+    v8_configure();
     let platform = v8::new_default_platform(0, false).make_shared();
     v8::V8::initialize_platform(platform);
     v8::V8::initialize();
