@@ -34,8 +34,16 @@
   };
 
   var wtBuilt = null;
+  // The prelude is snapshotted once, in an isolate that is not a worker, so the
+  // module it builds there has `parentPort = null` for good. A worker asks after
+  // `install_worker_globals` has set `__aetoxWorkerInfo`, and must get its own.
+  var wtBuiltFor;
   function workerThreadsModule() {
-    if (wtBuilt === null) wtBuilt = makeWorkerThreads();
+    var info = G.__aetoxWorkerInfo || null;
+    if (wtBuilt === null || wtBuiltFor !== info) {
+      wtBuilt = makeWorkerThreads();
+      wtBuiltFor = info;
+    }
     return wtBuilt;
   }
   function makeWorkerThreads() {
@@ -293,6 +301,10 @@
     return {
       isMainThread: isMain,
       threadId: isMain ? 0 : info.threadId,
+      // Node's thread name for the main thread is the empty string, and a
+      // worker of this runtime is never an internal one.
+      threadName: '',
+      isInternalThread: false,
       workerData: isMain ? undefined : G.__aetoxWorkerData,
       parentPort: parentPort,
       resourceLimits: {},

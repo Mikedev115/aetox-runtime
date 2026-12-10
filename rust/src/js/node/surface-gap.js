@@ -776,11 +776,8 @@
     perf_hooks.PerformanceResourceTiming = PerformanceResourceTiming;
 
     // ---- worker_threads ---------------------------------------------------
-    // Node's thread name for the main thread is the empty string, and a worker
-    // started by this runtime is never an internal one.
-    var workerMod = workerThreadsModule();
-    if (workerMod.threadName === undefined) workerMod.threadName = '';
-    workerMod.isInternalThread = false;
+    // No patch here: these names live in worker_threads.js, because this file
+    // runs inside the snapshot, where a worker's info does not exist yet.
 
     // ---- os ---------------------------------------------------------------
     // What Node answers on Windows: the priority class is not exposed, so
