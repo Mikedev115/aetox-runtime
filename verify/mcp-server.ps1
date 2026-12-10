@@ -9,7 +9,11 @@
 #    answers stdout "2"; a read outside the grant answers failure.code
 #    "denied: fs ..."; `while(true){}` with timeout_ms 500 is killed with reason
 #    "timeout". A second session, rooted at the repository with --allow-fs on it,
-#    runs fixtures/esm through run_tests ("10 passed, 0 failed"), builds
+#    runs run_tests three ways — fixtures/esm ("10 passed, 0 failed (1 host, N
+#    ms)" with a non-zero rss_peak), fixtures/isolation at timeout_ms 1000 ("19
+#    passed, 1 failed", the failure reading `killed (timeout)`) and a failing
+#    directory under .aetox-rt/compete/V2/fail (the first failure in full, five
+#    real source lines around it, the second failure on one line) — then builds
 #    fixtures/bundle/two ("2 pages built": index.html and office.html named in
 #    the digest and both on disk) and fixtures/bundle/svelte ("1 pages built",
 #    index.html) through run_build, whose digest must name an absolute out path
@@ -168,17 +172,46 @@ process.exit(fail ? 1 : 0);
 
   # ---- A2: run_tests and run_build, one session rooted at the repository ----
   Section 'A2 run_tests / run_build (session rooted at the repository)'
+  # A failing directory the digest has to place, under .aetox-rt and never under
+  # fixtures/: one file that does not compile (the compiler's message carries
+  # file:line, so the five source lines the digest prints are the file's real
+  # ones) and one that fails an assertion (named in full).
+  $failDir = Join-Path $root '.aetox-rt\compete\V2\fail'
+  $failFile = Join-Path $failDir '01-compile.test.ts'
+  New-Item -ItemType Directory -Force $failDir | Out-Null
+  Set-Content $failFile @'
+import { describe, it, expect } from 'vitest'
+
+describe('V2 window', () => {
+  it('cannot compile', () => {
+    const x = ;
+    expect(x).toBe(1)
+  })
+})
+'@ -Encoding utf8
+  Set-Content (Join-Path $failDir '02-assert.test.ts') @'
+import { describe, it, expect } from 'vitest'
+
+describe('V2 assert', () => {
+  it('adds up', () => {
+    expect(1 + 1).toBe(3)
+  })
+})
+'@ -Encoding utf8
   $outDir = (Join-Path $work 'dist-svelte') -replace '\\', '/'
   $outTwo = (Join-Path $work 'dist-two') -replace '\\', '/'
   $clientT = Join-Path $proj 'aetox-mcp-tools-client.mjs'
   Set-Content $clientT @'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { readFileSync } from 'node:fs';
 
 const bin = process.env.AETOX_RT;
 const root = process.env.AETOX_ROOT;
 const outDir = process.env.AETOX_OUT;
 const outTwo = process.env.AETOX_OUT2;
+const failDir = process.env.AETOX_FAIL;
+const failFile = process.env.AETOX_FAIL_FILE;
 let fail = 0;
 const Case = (n, ok, detail) => { console.log((ok ? 'PASS ' : 'FAIL ') + n + ' ' + detail); if (!ok) fail++; };
 const parse = (res) => JSON.parse((res.content || []).map((c) => c.text || '').join(''));
@@ -198,9 +231,33 @@ const transport = new StdioClientTransport({ command: bin, args: ['mcp', '--cwd'
 const client = new Client({ name: 'aetox-mcp-tools-check', version: '1.0.0' }, { capabilities: {} });
 try {
   await client.connect(transport);
+  // (a) the verdict a model acts on: counts, then what the call cost — one host
+  // and its milliseconds — and the memory that host reached.
   const t = parse(await client.callTool({ name: 'run_tests', arguments: { dir: 'fixtures/esm' } }));
-  Case('runtests.esm', t.ok === true && t.lane === 'isolate' && first(t.digest) === '10 passed, 0 failed',
-    'lane=' + t.lane + ' digest[0]=' + JSON.stringify(first(t.digest)));
+  Case('runtests.esm', t.ok === true && t.lane === 'isolate' && /^10 passed, 0 failed \(1 host, \d+ ms\)$/.test(first(t.digest)) && t.rss_peak >= 1,
+    'lane=' + t.lane + ' digest[0]=' + JSON.stringify(first(t.digest)) + ' rss_peak=' + t.rss_peak);
+  // (b) timeout_ms is per file: the endless one is one failure that names the
+  // reason, and the other nineteen still ran.
+  const iso = parse(await client.callTool({ name: 'run_tests', arguments: { dir: 'fixtures/isolation', timeout_ms: 1000 } }));
+  const isoHead = first(iso.digest);
+  const endless = String(iso.digest || '').split('\n').find((l) => l.includes('zz-endless')) || '';
+  Case('runtests.timeout', /^19 passed, 1 failed \(1 host, \d+ ms\)$/.test(isoHead) && endless.includes('killed (timeout)'),
+    'digest[0]=' + JSON.stringify(isoHead) + ' failure=' + JSON.stringify(endless));
+  // (c) a failing directory: the first failure in full with five real source
+  // lines around it, read back off the disk, then the rest one line each.
+  const bad = parse(await client.callTool({ name: 'run_tests', arguments: { dir: failDir } }));
+  const got = String(bad.digest || '').split('\n');
+  const src = readFileSync(failFile, 'utf8').replace(/^\uFEFF/, '').split('\n');
+  const at = /^.*?01-compile\.test\.ts:(\d+)/.exec(got[1] || '') || [];
+  const n = Number(at[1]);
+  const win = got.slice(2, 7);
+  const winOk = n > 2 && win.length === 5 && win.every((l, i) => {
+    const m = /^(?:.*[\\/])?01-compile\.test\.ts:(\d+): (.*)$/.exec(l);
+    return m !== null && Number(m[1]) === n - 2 + i && m[2] === String(src[n - 3 + i] || '').replace(/\r$/, '');
+  });
+  const namedBoth = (got[1] || '').includes('Unexpected') && (got[7] || '').includes('V2 assert > adds up: expected 2 to be 3');
+  Case('runtests.window', bad.ok === false && /^0 passed, 2 failed \(1 host, \d+ ms\)$/.test(got[0]) && winOk && namedBoth,
+    'digest[0]=' + JSON.stringify(got[0]) + ' window=' + JSON.stringify(win) + ' rest=' + JSON.stringify(got[7]));
   // fixtures/bundle/two is two pages. Its hashed bundles and the copied public/
   // files are files on the second line and never pages, and each page the build
   // wrote is named one per line, relative to out.
@@ -234,12 +291,18 @@ process.exit(fail ? 1 : 0);
   $env:AETOX_ROOT = $root
   $env:AETOX_OUT = $outDir
   $env:AETOX_OUT2 = $outTwo
+  # Relative to the session's root, the way run_tests resolves dir; the file is
+  # absolute, because the test reads it back to check the window against it.
+  $env:AETOX_FAIL = '.aetox-rt/compete/V2/fail'
+  $env:AETOX_FAIL_FILE = $failFile
   $outT = & $node $clientT 2>&1 | Out-String
   $rcT = $LASTEXITCODE
   Remove-Item Env:AETOX_RT -ErrorAction SilentlyContinue
   Remove-Item Env:AETOX_ROOT -ErrorAction SilentlyContinue
   Remove-Item Env:AETOX_OUT -ErrorAction SilentlyContinue
   Remove-Item Env:AETOX_OUT2 -ErrorAction SilentlyContinue
+  Remove-Item Env:AETOX_FAIL -ErrorAction SilentlyContinue
+  Remove-Item Env:AETOX_FAIL_FILE -ErrorAction SilentlyContinue
   $outT
   Case 'A2.exit' ($rcT -eq 0) "exit=$rcT"
   # The digest says what the build wrote; the disk is what proves it did. The

@@ -93,6 +93,9 @@ func (s *Server) runTests(a runTestsArgs) (*ToolResult, error) {
 	}
 	suite.Close()
 	restoreRealm()
+	// Read after Close: that is where the host's last RSS sample is folded in.
+	hosts := suite.Hosts()
+	res.RSSPeak = suite.PeakRSSMB()
 
 	passed, failed := 0, 0
 	var fails []digestFailure
@@ -103,12 +106,15 @@ func (s *Server) runTests(a runTestsArgs) (*ToolResult, error) {
 			failed++
 			fails = append(fails, digestFailure{Name: name, Message: o.err.Error(), Loc: locIn(o.err.Error(), dir)})
 		case o.rep.LoadError != "":
+			// A file that could not load, or that the host killed for running
+			// long, is one failure: the message says which ("killed (timeout)"),
+			// and the next file still runs.
 			failed++
 			fails = append(fails, digestFailure{Name: name, Message: o.rep.LoadError, Loc: locIn(o.rep.LoadError, dir)})
 		case o.rep.Failed > 0:
 			failed += o.rep.Failed
 			for _, tf := range o.rep.Failures {
-				fails = append(fails, digestFailure{Name: name + ": " + tf.Name, Message: tf.Message})
+				fails = append(fails, digestFailure{Name: name + ": " + tf.Name, Message: tf.Message, Loc: failureLoc(dir, tf)})
 			}
 		case o.rep.Passed > 0:
 			passed += o.rep.Passed
@@ -129,11 +135,45 @@ func (s *Server) runTests(a runTestsArgs) (*ToolResult, error) {
 		}
 	}
 	res.Digest = buildDigest(digestSpec{
-		Summary:  fmt.Sprintf("%d passed, %d failed", passed, failed),
+		Summary:  fmt.Sprintf("%d passed, %d failed (%s, %d ms)", passed, failed, hostCount(hosts), res.MS),
 		Failures: fails,
 		Base:     dir,
 	})
 	return res, nil
+}
+
+// hostCount is "1 host" / "3 hosts": the header says how many host processes
+// the call paid for, so a model can tell one host from a restart.
+func hostCount(n int) string {
+	if n == 1 {
+		return "1 host"
+	}
+	return fmt.Sprintf("%d hosts", n)
+}
+
+// failureLoc is where a failing test threw, when the shim named it. The path a
+// stack carries is resolved the way the digest reads it — under the test
+// directory first, then as the process wrote it — and a place that is not on
+// disk is no place: nil, so the digest shows no window rather than a wrong one.
+func failureLoc(dir string, f tests.Failure) *protocol.Loc {
+	if f.Line <= 0 || f.File == "" {
+		return nil
+	}
+	if filepath.IsAbs(f.File) {
+		if st, err := os.Stat(f.File); err == nil && !st.IsDir() {
+			return &protocol.Loc{File: f.File, Line: f.Line}
+		}
+		return nil
+	}
+	if st, err := os.Stat(filepath.Join(dir, f.File)); err == nil && !st.IsDir() {
+		return &protocol.Loc{File: f.File, Line: f.Line}
+	}
+	if st, err := os.Stat(f.File); err == nil && !st.IsDir() {
+		if abs, aerr := filepath.Abs(f.File); aerr == nil {
+			return &protocol.Loc{File: abs, Line: f.Line}
+		}
+	}
+	return nil
 }
 
 // refused answers a call that could not run at all: the counts are zero and the

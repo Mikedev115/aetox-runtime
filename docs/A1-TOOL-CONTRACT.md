@@ -204,7 +204,7 @@ what makes it the escape hatch §3's button uses.
 |---|---|---|---|
 | `dir` | string, required | — | the test directory, resolved against the session's project root |
 | `include` | string | — | only files whose basename matches this glob, e.g. `*.test.ts` |
-| `timeout_ms` | number | 120000 | wall limit for one test file |
+| `timeout_ms` | number | 120000 | wall limit for **one test file**: past it the host stops that file and the run goes on |
 | `allow_fs` | string[] | `[]` | narrows the session's `--allow-fs` for this call |
 | `allow_net` | string[] | `[]` | narrows `--allow-net` |
 | `allow_env` | string[] | `[]` | narrows `--allow-env` |
@@ -214,7 +214,28 @@ discovers them (dot-directories and `node_modules` skipped, sorted by path) and
 run through **one** suite — one host for the whole call, each file in its own
 isolate. A file that imports `vitest` reports its tests; a plain module that runs
 and does not throw counts as one pass, so `fixtures/esm`'s ten modules answer
-`10 passed, 0 failed`.
+`10 passed, 0 failed (1 host, 193 ms)`.
+
+The first line is the verdict a model acts on: **counts, then what the call
+cost** — `<P> passed, <F> failed (<N> host[s], <ms> ms)`. `N` is how many host
+processes the call paid for (`1` for an ordinary run; more only when a host died
+and was replaced), and `ms` is the whole call — the same number the result's own
+`ms` carries.
+`timeout_ms` is per file, not per call: a file that runs past it is **killed**,
+counted as one failure whose message reads `killed (timeout)`, and the next file
+still runs — so `fixtures/isolation` with `timeout_ms: 1000` answers
+`19 passed, 1 failed (1 host, …)` with `zz-endless.ts: killed (timeout)` as the
+failure. `rss_peak` is the highest resident set the call's one host reached, in
+MB, read from the same sampler `aetox-rt test` reports as `peak_rss_mb`; it is
+what the call cost, not a limit.
+
+A failing **test** is named `path: <suite> > <test>: <message>`, and carries
+`file:line` when the runtime's `vitest` shim puts the error's stack in the
+failure; the shim in this tree reports a name and a message only, so a thrown
+assertion has no place yet and the digest prints the line without a window
+rather than inventing one. A failure the bundler or the host itself reports — a
+file that does not compile, a missing import — carries `file:line:col` in its
+message and always gets its five source lines.
 
 ### 6.2 `run_build`
 
@@ -272,7 +293,7 @@ cannot find node answers `{code:"no-node"}` rather than failing the session.
 The three tools answer with **one** object, the same shape for all of them:
 
 ```json
-{"ok":true,"lane":"isolate","ms":768,"rss_peak":0,"digest":"10 passed, 0 failed","failure":null}
+{"ok":true,"lane":"isolate","ms":193,"rss_peak":20,"digest":"10 passed, 0 failed (1 host, 193 ms)","failure":null}
 ```
 
 | field | what it is |
@@ -280,16 +301,18 @@ The three tools answer with **one** object, the same shape for all of them:
 | `ok` | the work ran and passed; a failed run is `ok:false` with `failure`, never a protocol error |
 | `lane` | `isolate` — the runtime's own host ran it; `node` — the system Node did |
 | `ms` | the whole call as the session measured it |
-| `rss_peak` | peak resident set in MB where the session can read it (a `node` job's own sampler; `0` when it cannot — `run_tests` and `run_build` report what `aetox-rt test`/`build` report in their own `peak_rss_mb`) |
+| `rss_peak` | peak resident set in MB where the session can read it (a `node` job's own sampler; `0` when it cannot — `run_tests` reports the peak of the host it ran the files on, the number `aetox-rt test` prints as `peak_rss_mb`, and `run_build` what `build` reports) |
 | `digest` | the text to read — below |
 | `failure` | §1's object, `code`/`message`/`loc`/`reason` filled as the failure needs |
 
 `digest` is SPEC §3.3 ("first failure in full, the rest one line each") extended
 to every tool, in this order and nowhere else:
 
-1. **counts**, on the first line: `<P> passed, <F> failed` for `run_tests`, `<N>
-   pages built, <F> failed` for `run_build`, `<P> passed, <F> failed (node exit
-   <code>)` for `run_node`. A file with no test in it counts as one pass.
+1. **counts**, on the first line: `<P> passed, <F> failed (<N> host[s], <ms> ms)`
+   for `run_tests` — what it found and what it cost — `<N> pages built, <F>
+   failed` for `run_build`, `<P> passed, <F> failed (node exit <code>)` for
+   `run_node`. A file with no test in it counts as one pass; a file killed at
+   `timeout_ms` counts as one failure and the run continues.
 2. **the first failure in full**: its name, its message, and `file:line:col` when
    the failure names a place;
 3. **the source around it** — exactly five lines either side of that point (`±2`),
