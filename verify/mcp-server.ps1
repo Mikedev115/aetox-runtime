@@ -10,7 +10,10 @@
 #    "denied: fs ..."; `while(true){}` with timeout_ms 500 is killed with reason
 #    "timeout". A second session, rooted at the repository with --allow-fs on it,
 #    runs fixtures/esm through run_tests ("10 passed, 0 failed"), builds
-#    fixtures/bundle/svelte through run_build (its pages and the out path) and
+#    fixtures/bundle/two ("2 pages built": index.html and office.html named in
+#    the digest and both on disk) and fixtures/bundle/svelte ("1 pages built",
+#    index.html) through run_build, whose digest must name an absolute out path
+#    and carry a non-zero rss_peak, and
 #    runs hello.mjs through run_node (stdout "2", lane "node").
 # B. The supervisor (`aetox-rt mcp --config aetox-mcp.json`) with three fixture
 #    servers, one of them a hog: the hog is killed for RSS and restarted, the
@@ -132,6 +135,7 @@ process.exit(fail ? 1 : 0);
   # ---- A2: run_tests and run_build, one session rooted at the repository ----
   Section 'A2 run_tests / run_build (session rooted at the repository)'
   $outDir = (Join-Path $work 'dist-svelte') -replace '\\', '/'
+  $outTwo = (Join-Path $work 'dist-two') -replace '\\', '/'
   $clientT = Join-Path $proj 'aetox-mcp-tools-client.mjs'
   Set-Content $clientT @'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -140,10 +144,19 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 const bin = process.env.AETOX_RT;
 const root = process.env.AETOX_ROOT;
 const outDir = process.env.AETOX_OUT;
+const outTwo = process.env.AETOX_OUT2;
 let fail = 0;
 const Case = (n, ok, detail) => { console.log((ok ? 'PASS ' : 'FAIL ') + n + ' ' + detail); if (!ok) fail++; };
 const parse = (res) => JSON.parse((res.content || []).map((c) => c.text || '').join(''));
 const first = (s) => String(s || '').split('\n')[0];
+// The out line of a build digest: "out <absolute path> \u2014 <N> files in <ms> ms".
+const outOf = (digest) => {
+  const line = String(digest || '').split('\n')[1] || '';
+  const m = /^out (.+) \u2014 \d+ files in \d+ ms$/.exec(line);
+  return m ? m[1] : '';
+};
+// An absolute path, Windows or POSIX: a drive letter, or a leading slash.
+const IS_ABS = /^([A-Za-z]:[\\/]|[\\/])/;
 
 // The session's --allow-fs is the ceiling for run_tests and run_build: the
 // repository is granted, and the tools take their fs from it and nowhere else.
@@ -154,10 +167,29 @@ try {
   const t = parse(await client.callTool({ name: 'run_tests', arguments: { dir: 'fixtures/esm' } }));
   Case('runtests.esm', t.ok === true && t.lane === 'isolate' && first(t.digest) === '10 passed, 0 failed',
     'lane=' + t.lane + ' digest[0]=' + JSON.stringify(first(t.digest)));
+  // fixtures/bundle/two is two pages. Its hashed bundles and the copied public/
+  // files are files on the second line and never pages, and each page the build
+  // wrote is named one per line, relative to out.
+  const two = parse(await client.callTool({ name: 'run_build', arguments: { dir: 'fixtures/bundle/two', out: outTwo } }));
+  const twoLines = String(two.digest || '').split('\n');
+  Case('runbuild.two', two.ok === true && two.lane === 'isolate' && first(two.digest) === '2 pages built, 0 failed' &&
+    twoLines.includes('index.html') && twoLines.includes('office.html'),
+    'lane=' + two.lane + ' digest=' + JSON.stringify(two.digest));
+  const twoOut = outOf(two.digest);
+  Case('runbuild.two.outabs', IS_ABS.test(twoOut), 'out=' + twoOut);
+  Case('runbuild.two.rss', two.rss_peak > 0, 'rss_peak=' + two.rss_peak);
+  console.log('OUT two ' + twoOut);
   const b = parse(await client.callTool({ name: 'run_build', arguments: { dir: 'fixtures/bundle/svelte', out: outDir } }));
+  const svelteLines = String(b.digest || '').split('\n');
   const named = String(b.digest || '').includes(outDir);
-  Case('runbuild.svelte', b.ok === true && b.lane === 'isolate' && first(b.digest) === '1 pages built, 0 failed' && named,
+  Case('runbuild.svelte', b.ok === true && b.lane === 'isolate' && first(b.digest) === '1 pages built, 0 failed' && named &&
+    svelteLines.includes('index.html'),
     'lane=' + b.lane + ' digest=' + JSON.stringify(b.digest));
+  const svelteOut = outOf(b.digest);
+  Case('runbuild.svelte.outabs', IS_ABS.test(svelteOut), 'out=' + svelteOut);
+  Case('runbuild.svelte.rss', b.rss_peak > 0, 'rss_peak=' + b.rss_peak);
+  // Outside the digest is what counts: the path it printed is the path checked.
+  console.log('OUT svelte ' + svelteOut);
 } catch (e) {
   Case('tools.client', false, String(e && e.stack ? e.stack.split('\n')[0] : e));
 }
@@ -167,14 +199,23 @@ process.exit(fail ? 1 : 0);
   $env:AETOX_RT = $bin
   $env:AETOX_ROOT = $root
   $env:AETOX_OUT = $outDir
+  $env:AETOX_OUT2 = $outTwo
   $outT = & $node $clientT 2>&1 | Out-String
   $rcT = $LASTEXITCODE
   Remove-Item Env:AETOX_RT -ErrorAction SilentlyContinue
   Remove-Item Env:AETOX_ROOT -ErrorAction SilentlyContinue
   Remove-Item Env:AETOX_OUT -ErrorAction SilentlyContinue
+  Remove-Item Env:AETOX_OUT2 -ErrorAction SilentlyContinue
   $outT
   Case 'A2.exit' ($rcT -eq 0) "exit=$rcT"
-  # The digest says what the build wrote; the disk is what proves it did.
+  # The digest says what the build wrote; the disk is what proves it did. The
+  # paths checked here are the ones the digest printed, not ones rebuilt here.
+  $builtTwo = ''
+  if ($outT -match '(?m)^OUT two (.+)$') { $builtTwo = $Matches[1].Trim() }
+  $builtSvelte = ''
+  if ($outT -match '(?m)^OUT svelte (.+)$') { $builtSvelte = $Matches[1].Trim() }
+  Case 'runbuild.two.wrote' ($builtTwo -ne '' -and (Test-Path (Join-Path $builtTwo 'index.html')) -and (Test-Path (Join-Path $builtTwo 'office.html'))) "$builtTwo (index.html, office.html)"
+  Case 'runbuild.svelte.wrote' ($builtSvelte -ne '' -and (Test-Path (Join-Path $builtSvelte 'index.html'))) "$builtSvelte (index.html)"
   Case 'runbuild.wrote' (Test-Path (Join-Path $work 'dist-svelte\index.html')) "$work\dist-svelte\index.html"
 }
 

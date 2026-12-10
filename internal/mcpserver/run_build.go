@@ -16,6 +16,11 @@ import (
 	"github.com/aetox/aetox-runtime/internal/rtd"
 )
 
+// buildPageCap is how many pages the digest names one by one. Past it the first
+// line still carries the count and the list ends in one ellipsis, so a
+// hundred-page site stays a digest instead of a wall of paths.
+const buildPageCap = 20
+
 // runBuildArgs is §6's run_build.
 type runBuildArgs struct {
 	Dir    string `json:"dir"`
@@ -49,6 +54,14 @@ func (s *Server) runBuild(a runBuildArgs) (*ToolResult, error) {
 	if !filepath.IsAbs(outAbs) {
 		outAbs = filepath.Join(dir, out)
 	}
+	// The digest prints this path, so it has to be absolute even when the call
+	// named a bare "dist" from a session whose root is not absolute. A path the
+	// caller already gave in absolute form is kept as written.
+	if !filepath.IsAbs(outAbs) {
+		if abs, aerr := filepath.Abs(outAbs); aerr == nil {
+			outAbs = abs
+		}
+	}
 
 	rtdPath := s.opts.RtdPath
 	if rtdPath == "" {
@@ -74,6 +87,9 @@ func (s *Server) runBuild(a runBuildArgs) (*ToolResult, error) {
 		Log:    s.logWriter(),
 	})
 	res.MS = time.Since(start).Milliseconds()
+	// The build runs in this process, so the peak that answers for it is this
+	// process's own: psapi on Windows, VmHWM in /proc/self/status on Linux.
+	res.RSSPeak = ownPeakRSSMB()
 	if err != nil {
 		msg := err.Error()
 		res.OK = false
@@ -86,20 +102,41 @@ func (s *Server) runBuild(a runBuildArgs) (*ToolResult, error) {
 		return res, nil
 	}
 
-	pages := 0
+	// A page is a document: the *.html files this build wrote under out, at any
+	// depth. Everything else it wrote — a hashed bundle, a stylesheet, an asset,
+	// a copied public/ file — is a file, and only the second line counts those.
+	var pages []string
 	for _, f := range built.Files {
 		if strings.EqualFold(filepath.Ext(f), ".html") {
-			pages++
+			pages = append(pages, f)
 		}
+	}
+	lines := []string{fmt.Sprintf("out %s — %d files in %d ms", outAbs,
+		len(built.Files), built.MS)}
+	for i, p := range pages {
+		if i == buildPageCap {
+			lines = append(lines, "…")
+			break
+		}
+		lines = append(lines, p)
 	}
 	res.OK = true
 	res.Digest = buildDigest(digestSpec{
-		Summary: fmt.Sprintf("%d pages built, 0 failed", pages),
-		Output: []string{fmt.Sprintf("out %s — %d files in %d ms", outAbs,
-			len(built.Files), built.MS)},
-		Base: dir,
+		Summary: fmt.Sprintf("%d pages built, 0 failed", len(pages)),
+		Output:  lines,
+		Base:    dir,
 	})
 	return res, nil
+}
+
+// ownPeakRSSMB is this process's own peak resident set in MB — the build runs
+// in-process, so there is no child whose figure would answer for it — and 0 when
+// the platform will not say.
+func ownPeakRSSMB() int64 {
+	if _, peak, ok := rssSampleMB(os.Getpid()); ok {
+		return peak
+	}
+	return 0
 }
 
 // logWriter is where a tool's human progress goes: the session's log, which is

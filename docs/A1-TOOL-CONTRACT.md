@@ -227,6 +227,18 @@ process and no host job; a build that cannot run answers `ok:false` with
 `failure.code` `build`, or `denied: fs …` for a directory the session did not
 grant.
 
+The digest counts **pages, not files**: its first line is the `*.html` documents
+the build wrote under `out`, at any depth, so a hashed `assets/main-*.js`, the
+stylesheet split out of it, or a file copied from `public/` is one of the files
+on the second line and never a page. The second line is `out <absolute path> —
+<N> files in <ms> ms` — the directory as an absolute path, every file the build
+wrote, and what it cost — and the lines after it are those pages one each,
+relative to `out`: the first twenty, then a single `…`, so a model opens a page
+without deriving where the build put it. `rss_peak` is **this process's** peak
+resident set in MB (`GetProcessMemoryInfo` on Windows, `VmHWM` in
+`/proc/self/status` on Linux), never a child's: the build runs in the tools
+process, so the figure is what the build cost the session that made the call.
+
 ### 6.3 `run_node`
 
 | parameter | type | default | what it is |
