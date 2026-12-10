@@ -64,6 +64,13 @@ pwsh -File verify/mcp-server.ps1    # the MCP surface and the supervisor
 
 The §2 and §3 numbers are `verify/arena.ps1`'s three rounds of 10 Dec 2026 on MIKEDEV, plus one two-round run of `mcp-agent.ps1` and one run of `mcp-server.ps1` the same day on the same binary (`aetox-rt.exe`, sha256 `7F7B1D412B8C258C…`, commit `b34defc`). A number without a command does not belong in this file.
 
+The gates ran on the tree that holds the arena work — `3663a4a`, then the fixes
+`b7f8b1f` (the worker), `04baefa` (the lints and F15's fixture) and `be81e03` (the
+inspector fixture) — on 10 Dec 2026: `verify/windows.ps1` → `WINDOWS GATE GREEN`
+(15 PASS, 0 FAIL, 0 SKIP, `aetox-rt.exe` sha256 `F5048878…`), `verify/check.sh` on
+WSL → `lines: 22 passed, 1 failed (failed: F18 )`. The §2 rows above were measured on
+`b34defc`'s binary (sha256 `7F7B1D41…`) and were not re-taken for this.
+
 `--clean` is not a row `arena.ps1` prints: it is the same client, the same fixture and the same 200 calls with the server's arguments changed. After one run of `arena.ps1` has populated `.arena-run/` and the binary copy, write this config and run the client three times:
 
 ```json

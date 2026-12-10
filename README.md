@@ -27,7 +27,7 @@
   <img alt="CLI Go" src="https://img.shields.io/badge/CLI-Go-00ADD8?style=flat-square&labelColor=16212b">
   <img alt="host Rust + V8" src="https://img.shields.io/badge/host-Rust%20%2B%20V8-b7410e?style=flat-square&labelColor=16212b">
   <img alt="license MIT" src="https://img.shields.io/badge/license-MIT-4cc4f7?style=flat-square&labelColor=16212b">
-  <a href="verify/check.sh"><img alt="verify F1–F17, F19–F21 PASS; F18 open" src="https://img.shields.io/badge/verify-F1--F17%20%C2%B7%20F19--F21%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
+  <a href="verify/check.sh"><img alt="verify F1–F17, F19–F23 PASS; F18 open" src="https://img.shields.io/badge/verify-F1--F17%20%C2%B7%20F19--F23%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
   <a href="docs/reports/2026-12-07-f18-harness-svelte.md"><img alt="F18 284/285" src="https://img.shields.io/badge/F18-284%2F285-d29922?style=flat-square&labelColor=16212b"></a>
 </p>
 
@@ -40,10 +40,13 @@
 
 <p align="center">
   <b>Status: Slice 1 and its toolchain run — witnessed.</b> <code>verify/check.sh</code> passes
-  <b>F1–F12, F14–F17 and F21</b> on WSL (Ubuntu 26.04, 16 cores, 7 Dec 2026); the two DOM lines
-  <b>F19/F20</b> pass on Windows, where Edge is — <code>1/1</code> fixture, <code>3/3</code> harness tests.<br>
-  <b>F18 is open</b>: 284 of 285 harness components compile byte-identical to Node, and one
-  comment placement differs by 4 bytes (<code>docs/reports/2026-12-07-f18-harness-svelte.md</code>).<br>
+  <b>22 of 23 lines</b> at <code>be81e03</code> on 10 Dec 2026 — <code>lines: 22 passed, 1 failed
+  (failed: F18 )</code>, WAVE A GREEN — and <code>verify/windows.ps1</code> on the same tree is
+  <b>WINDOWS GATE GREEN</b>: 15 PASS, 0 FAIL, 0 SKIP, startup and ai-smoke measured
+  (<code>bin\aetox-rt.exe</code> sha256 <code>F5048878…</code>).<br>
+  <b>F18 is open</b> (Wave B, decision D4): the harness frontend has changed since the golden was
+  taken — first difference <code>OfficeApp.svelte 42931</code>
+  (<code>docs/reports/2026-12-07-f18-harness-svelte.md</code>).<br>
   CLI <code>aetox-rt</code> · npm <code>aetox-runtime</code> · protocol v0 (<code>docs/RUN-01.md</code> §4)
 </p>
 
@@ -144,7 +147,7 @@ its evidence column.
 
 ## What it does not compete on
 
-Six rows from `docs/ARENA.md` §3, each with the number that keeps it out:
+Six more rows from `docs/ARENA.md` §3 (`--clean`, above, is the seventh), each with the number that keeps it out:
 
 - **a call that will not stop at 500 ms** — aetox stops it at 579 ms and answers the next
   call in 4.9 ms; node's `vm` server stops it at 516 ms and answers in 2.0 ms, so this is
@@ -261,6 +264,19 @@ and this one stays.
 | F11 | real package | `aetox-rt fetch` then `test fixtures/pkg/` → `magic-string` from the store, `pkg: xabc` equals Node's |
 | F12 | parity with Node | every F3–F5 fixture: esm 10/10, strip 12/12, api 12/12 byte-identical to `node --experimental-strip-types` |
 | F13 | svelte parity | `test fixtures/svelte/` via `compile.mjs` → 20/20 identical to `svelte@5.60.2` on Node, digest 11396, exit 0 |
+
+### The gate of 10 Dec 2026
+
+`verify/check.sh` (WSL, Ubuntu 26.04, 16 cores, node v22.22.1) and `verify/windows.ps1`
+(Windows 11, 16 cores) both ran at `be81e03`: `lines: 22 passed, 1 failed (failed: F18 )`,
+WAVE A GREEN, and `WINDOWS GATE GREEN` — 15 PASS, 0 FAIL, 0 SKIP with real startup and
+ai-smoke numbers, `bin\aetox-rt.exe` sha256 `F5048878…`. Four lines were red on the same
+tree in the morning run and none was waived: F1 (three clippy lints), F15 (its fixture
+named `fs.openAsBlob`, implemented in `22c50b7b`, so it names `node:v8`'s `Serializer`
+now), and F23's two halves — the worker (`surface-gap.js` built `worker_threads` inside
+the snapshot, so every worker saw `parentPort = null`) and the inspector (its fixture
+spawned `run` without `--json` after D1). F21 failed once under memory pressure and
+passed on four re-runs of the same binary and in this run.
 
 ### F10 — this machine, 6 Dec 2026
 
