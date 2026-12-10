@@ -133,7 +133,7 @@ pub fn execute(
             crate::host::timing("cached", t_exec);
             j.sample_heap(scope);
             if j.cancel.timed_out.load(std::sync::atomic::Ordering::SeqCst) {
-                return Some(json!({"v":0,"ev":"job.killed","id":j.id,"reason":"timeout","ms":j.ms()}));
+                return Some(killed_event(j, "timeout"));
             }
             return Some(json!({"v":0,"ev":"job.result","id":j.id,"ok":true,
                 "ms":j.ms(),"peak_heap_mb":j.peak_mb()}));
@@ -209,10 +209,10 @@ pub fn execute(
             "message":format!("process.exit({})", code),"loc":null,"ms":j.ms()}));
     }
     if j.cancel.timed_out.load(std::sync::atomic::Ordering::SeqCst) {
-        return Some(json!({"v":0,"ev":"job.killed","id":j.id,"reason":"timeout","ms":j.ms()}));
+        return Some(killed_event(j, "timeout"));
     }
     if heap_check(j) {
-        return Some(json!({"v":0,"ev":"job.killed","id":j.id,"reason":"heap","ms":j.ms()}));
+        return Some(killed_event(j, "heap"));
     }
     if j.cancel.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
         return Some(json!({"v":0,"ev":"job.error","id":j.id,"code":"canceled",
@@ -222,11 +222,26 @@ pub fn execute(
         "ms":j.ms(),"peak_heap_mb":j.peak_mb()}))
 }
 
+/// The event a stopped job ends with: `job.killed`, and the source line it was
+/// stopped at when the host saw one.
+///
+/// `loc` is optional on this event on purpose (`docs/RUN-01.md` §4): a kill that
+/// lands between statements, or inside code V8 has no frame for, has no line to
+/// name, and a made-up one would send a person to the wrong place. The frame is
+/// the one `dump_stack` kept on this thread while the stack was still there.
+fn killed_event(j: &Job, reason: &str) -> serde_json::Value {
+    match kill_frame() {
+        Some(f) => json!({"v":0,"ev":"job.killed","id":j.id,"reason":reason,"ms":j.ms(),
+            "loc":{"file":f.file,"line":f.line,"col":f.col}}),
+        None => json!({"v":0,"ev":"job.killed","id":j.id,"reason":reason,"ms":j.ms()}),
+    }
+}
+
 pub(crate) fn killed_check(j: &Job) -> Option<serde_json::Value> {
     use std::sync::atomic::Ordering::SeqCst;
     if j.cancel.timed_out.load(SeqCst) {
         j.iso().cancel_terminate_execution();
-        return Some(json!({"v":0,"ev":"job.killed","id":j.id,"reason":"timeout","ms":j.ms()}));
+        return Some(killed_event(j, "timeout"));
     }
     if j.cancel.heap_out.load(SeqCst) {
         j.iso().cancel_terminate_execution();
@@ -234,7 +249,7 @@ pub(crate) fn killed_check(j: &Job) -> Option<serde_json::Value> {
         // stopped for its heap never reads as a bare `Error: null`.
         let used = j.iso().get_heap_statistics().used_heap_size();
         heap_stopped(j, Some(used));
-        return Some(json!({"v":0,"ev":"job.killed","id":j.id,"reason":"heap","ms":j.ms()}));
+        return Some(killed_event(j, "heap"));
     }
     if j.cancel.cancelled.load(SeqCst) {
         return Some(json!({"v":0,"ev":"job.error","id":j.id,"code":"canceled",
@@ -1818,10 +1833,10 @@ fn pump(
         }
         if j.cancel.timed_out.load(SeqCst) {
             j.iso().cancel_terminate_execution();
-            return Some(json!({"v":0,"ev":"job.killed","id":id,"reason":"timeout","ms":j.ms()}));
+            return Some(killed_event(j, "timeout"));
         }
         if heap_check(j) {
-            return Some(json!({"v":0,"ev":"job.killed","id":id,"reason":"heap","ms":j.ms()}));
+            return Some(killed_event(j, "heap"));
         }
         if j.cancel.cancelled.load(SeqCst) {
             j.iso().cancel_terminate_execution();
@@ -1832,8 +1847,7 @@ fn pump(
         // than running JS: the interrupt alone never reaches it.
         if crate::worker::stop_requested(j) {
             j.iso().cancel_terminate_execution();
-            return Some(json!({"v":0,"ev":"job.killed","id":id,"reason":"terminated",
-                "ms":j.ms()}));
+            return Some(killed_event(j, "terminated"));
         }
         if j.exit_code.get().is_some() {
             return None;

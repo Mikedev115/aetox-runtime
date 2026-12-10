@@ -51,7 +51,11 @@ after the change):
 ```
 
 A kill: `{"ev":"job.killed","id":1,"reason":"timeout","ms":1001,…}` where
-`reason` is `timeout`, `rss` or `heap` — the host survives all three.
+`reason` is `timeout`, `rss` or `heap` — the host survives all three. The
+failure may also name the source line the job was stopped at,
+`"loc":{"file":"spin.mjs","line":3,"col":1}`: it is there when the host saw a
+JS frame at that moment, and absent when there was none to name — a kill between
+statements, or inside code V8 has no frame for.
 
 ## 3. The codes the screen branches on
 
@@ -61,7 +65,7 @@ A kill: `{"ev":"job.killed","id":1,"reason":"timeout","ms":1001,…}` where
 | `unimplemented:export:<spec>#<name>` | same button, same banner, name is `<spec>.<name>` |
 | `denied: <kind> <target> (allowed: …)` | show the grant line as written; do not retry |
 | `unsupported-syntax:<what>` | point at `loc`; node will not help, the code has to change |
-| `killed` with `reason` | show the reason and the time; offer "raise the limit" |
+| `killed` with `reason` | show the reason and the time; point at `loc` when the failure carries one; offer "raise the limit" |
 | `module:not-found` | offer fetch/install, never the node button |
 | `mcp.server.exit` | a supervised MCP server exited on its own — §5.3 |
 | `mcp.server.capped` | its restart budget is spent and it stays down — §5.3 |

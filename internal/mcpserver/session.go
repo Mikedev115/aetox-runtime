@@ -235,7 +235,7 @@ func (s *Session) Run(c Call) (*Result, error) {
 				}, nil
 			case "job.error":
 				if cancelled && ev.Code == "canceled" {
-					return killedResult("timeout", time.Since(start), stdout.String(), stderr.String()), nil
+					return killedResult("timeout", nil, time.Since(start), stdout.String(), stderr.String()), nil
 				}
 				return &Result{
 					OK: false, MS: ev.MS.Or(time.Since(start).Milliseconds()),
@@ -243,7 +243,7 @@ func (s *Session) Run(c Call) (*Result, error) {
 					Failure: &Failure{Code: ev.Code, Message: ev.Message, Loc: ev.Loc, API: ev.API, Alternative: ev.Alternative},
 				}, nil
 			case "job.killed":
-				return killedResult(ev.Reason, time.Since(start), stdout.String(), stderr.String()), nil
+				return killedResult(ev.Reason, ev.Loc, time.Since(start), stdout.String(), stderr.String()), nil
 			}
 		case <-h.Done:
 			s.dropHost()
@@ -257,7 +257,7 @@ func (s *Session) Run(c Call) (*Result, error) {
 				continue
 			}
 			s.dropHost()
-			return killedResult("timeout", time.Since(start), stdout.String(), stderr.String()), nil
+			return killedResult("timeout", nil, time.Since(start), stdout.String(), stderr.String()), nil
 		}
 	}
 }
@@ -282,14 +282,18 @@ func (s *Session) dropHost() {
 	s.host = nil
 }
 
-func killedResult(reason string, d time.Duration, stdout, stderr string) *Result {
+// killedResult is what a killed job answers with. loc is the source line the
+// host saw the job stopped at and is nil when it saw none — a host that stops a
+// job between statements has no frame to name, and the failure says so by
+// leaving it out rather than by inventing one (docs/A1-TOOL-CONTRACT.md §2).
+func killedResult(reason string, loc *protocol.Loc, d time.Duration, stdout, stderr string) *Result {
 	if reason == "" {
 		reason = "unknown"
 	}
 	return &Result{
 		OK: false, MS: d.Milliseconds(), Runtime: runtimeTag(),
 		Stdout: stdout, Stderr: stderr,
-		Failure: &Failure{Code: "killed", Message: "killed: " + reason, Reason: reason},
+		Failure: &Failure{Code: "killed", Message: "killed: " + reason, Reason: reason, Loc: loc},
 	}
 }
 

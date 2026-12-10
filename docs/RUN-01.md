@@ -66,9 +66,15 @@ stdout. The host's stderr carries human logs only, never protocol.
     ← {"v":0,"ev":"job.result","id":1,"ok":true,"ms":12,"peak_heap_mb":9}
     ← {"v":0,"ev":"job.error","id":1,"code":"denied: net api.example.com",
        "message":"…","loc":{"file":"a.ts","line":3,"col":7},"ms":4}
-    ← {"v":0,"ev":"job.killed","id":1,"reason":"rss|heap|timeout","ms":900}
+    ← {"v":0,"ev":"job.killed","id":1,"reason":"rss|heap|timeout","ms":900,
+       "loc":{"file":"a.mjs","line":3,"col":1}}
 
-`loc` names the **source** file the user wrote, never the stripped output.
+`loc` names the **source** file the user wrote, never the stripped output. On
+`job.error` it is always there. On `job.killed` it is **optional**: it is present
+when the host saw a JS frame at the moment it stopped the job, and names the line
+that was running — the one line a person needs to see what spun. A kill that
+lands with no frame to name (between statements, or inside code V8 has none for)
+carries no `loc`, and a reader must not assume one.
 CLI exit codes: `0` every job passed, `1` a job failed, `2` usage or internal
 error.
 

@@ -1584,6 +1584,54 @@ thread_local! {
     static GUARD: RefCell<Option<HeapGuard>> = const { RefCell::new(None) };
 }
 
+/// The first JS frame that named a source file at the moment the job was
+/// stopped.
+///
+/// The stack is only readable on the isolate's own thread, inside the
+/// interrupt, and the `job.killed` event is built on that same thread once the
+/// termination has unwound — a thread-local is the one place the two can meet.
+/// The watchdog that asks for the stop cannot receive it: it is not the thread
+/// V8 runs the callback on.
+#[derive(Clone)]
+pub struct KillFrame {
+    pub file: String,
+    pub line: usize,
+    pub col: usize,
+}
+
+thread_local! {
+    static KILL_FRAME: RefCell<Option<KillFrame>> = const { RefCell::new(None) };
+}
+
+/// The line the stopped job was at, or `None` when the stack had no frame a
+/// person could open (`<no script>`, or line 0 all the way down).
+pub fn kill_frame() -> Option<KillFrame> {
+    KILL_FRAME.with(|f| f.borrow().clone())
+}
+
+/// Forget a captured frame. Called when a job starts, so a frame from the job
+/// before it cannot be handed to this one's kill.
+pub fn clear_kill_frame() {
+    KILL_FRAME.with(|f| {
+        *f.borrow_mut() = None;
+    });
+}
+
+/// Keep the first real frame of a dump. A second dump in the same job does not
+/// replace it: the first is the innermost frame, which is the line that ran.
+fn note_kill_frame(file: &str, line: usize, col: usize) {
+    KILL_FRAME.with(|f| {
+        let mut slot = f.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(KillFrame {
+                file: file.to_string(),
+                line,
+                col,
+            });
+        }
+    });
+}
+
 /// What an interrupt runs on the isolate's own thread, where the stack is:
 /// report it, then let the termination through so the job still ends.
 unsafe extern "C" fn stack_then_stop(_raw: v8::UnsafeRawIsolatePtr, _data: *mut std::ffi::c_void) {
@@ -1622,7 +1670,8 @@ pub fn with_job_context<R>(f: impl FnOnce(&mut v8::PinScope) -> R) -> Option<R> 
 ///
 /// Written to stderr on purpose: stdout carries the JSON event stream a caller
 /// parses, and a human-readable line in the middle of it is a line that caller
-/// cannot read. The job still ends with its usual `job.killed` event.
+/// cannot read. The job still ends with its usual `job.killed` event, which
+/// carries the first real frame kept here as its `loc`.
 fn dump_stack(iso: &mut v8::Isolate) {
     let pinned = std::pin::pin!(v8::HandleScope::new(iso));
     let scope = &mut pinned.init();
@@ -1656,11 +1705,15 @@ fn dump_stack(iso: &mut v8::Isolate) {
             .get_function_name(scope)
             .map(|s| s.to_rust_string_lossy(scope))
             .unwrap_or_else(|| "<anonymous>".to_string());
-        eprintln!(
-            "    at {func} ({script}:{}:{})",
-            frame.get_line_number(),
-            frame.get_column()
-        );
+        let line = frame.get_line_number();
+        let col = frame.get_column();
+        // Kept for the event that follows: a V8 frame with no script, or line 0,
+        // is not a line a person can open, so it is walked past rather than
+        // reported as the answer.
+        if script != "<no script>" && line > 0 {
+            note_kill_frame(&script, line, col);
+        }
+        eprintln!("    at {func} ({script}:{line}:{col})");
     }
 }
 
@@ -2471,6 +2524,9 @@ fn open_job(
     crate::loader::clear_probes();
     crate::vm::clear();
     crate::module::clear_rejects();
+    // A frame kept for the previous job on this thread is the previous job's
+    // line. The kill of this one must not read it.
+    clear_kill_frame();
     let boxed = Job::new(spec, id, cancel, tx.clone());
     timing("job-new", t_job);
     if spec.deterministic.is_none() {
