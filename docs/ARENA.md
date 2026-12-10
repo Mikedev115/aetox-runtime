@@ -39,7 +39,7 @@ The old kill row (a call that will not stop at a 500 ms limit, session kept) did
 | `--clean` — a fresh isolate per call | 3.40 ms/call against 0.35 ms stateful (p50 of 200 calls × 3 rounds) | arena's client with `mcp --clean` (§5) | it buys isolation per call and loses the race: 6.3× slower than node-import's 0.54 ms, 9.7× slower than its own stateful default. The arena's numbers are the stateful default for this reason |
 | K10 — `vite build` | node 90.62 s · aetox 111.17 s = +22.7% (median of 3) | `docs/reports/2026-12-09-vite-parity.md` | a build is Bun's and Node's job; the 375/375 identical files are the part that matters (`docs/reports/2026-12-09-vite-parity.md:106`) |
 
-The kill row owes one thing and says so: **M7 is red**. `job.killed` carries `{"code":"killed","reason":"timeout"}` and no source frame — killed at 528 ms and 527 ms in two rounds, the frame appearing only on the server's stderr (`./spin.mjs:3:1`), because protocol v0 (`docs/RUN-01.md` §4) has no `loc` on `job.killed`. That is a contract decision, not a measurement; until it changes, this row cannot name the line the person wrote.
+The kill row's debt is paid and the row still stays here: **M7 PASS in both rounds**. Protocol v0 now carries an **optional** `loc` on `job.killed` (`docs/RUN-01.md:69-77`), and both rounds put the line in the failure — killed at 533 ms and 530 ms, each answering `{"code":"killed","message":"killed: timeout","loc":{"file":"./spin.mjs","line":3,"col":1},"reason":"timeout"}` (`PASS M7 killed 533 ms, frame in failure: yes` and `PASS M7 killed 530 ms, frame in failure: yes`, `.aetox-rt/tmp/v4-mcp-agent2.log:29` and `:52`; the same field in `.aetox-rt/tmp/mcp-agent/r1/res-m7.json` and `r2/res-m7.json`). The contract changed in `4284de2`: `loc` is there when the host saw a JS frame at the stop, and absent when there was none to name — a kill between statements, or inside code V8 has no frame for (`docs/A1-TOOL-CONTRACT.md:55-58`). What keeps the row in §3 is the T5 line above: a draw against node-vm, not a win.
 
 ## 4. No competitor — feature rows, not a race
 
@@ -48,12 +48,31 @@ The kill row owes one thing and says so: **M7 is red**. `job.killed` carries `{"
 - `aetox-rt replay <audit>:<job>`, fixed clock and seed
 - a supervisor that runs several MCP servers inside one budget (`aetox-mcp.json`)
 
-What these are not: there is no OS sandbox — no AppContainer on Windows, no namespace on
-Linux — so a grant is a **guardrail, not a boundary**, and an allowed job can read what the
-process can read. `cwd` is where a job runs, not a wall: measured 10 Dec 2026, `cwd` may be
-`C:/Windows` and the call is accepted, and an `fs` grant does not cover the module loader —
-with `--allow-fs` naming one directory, a job whose `cwd` sits outside it still imports from
-there while `fs.readFileSync` on the same file is refused (`docs/A1-TOOL-CONTRACT.md` §5.1).
+What these are not: for a job there is still no OS sandbox — no AppContainer on Windows, no
+namespace on Linux around the runtime's own jobs or the Rust host's `run`-grant children — so
+a grant is a **guardrail, not a boundary**, and an allowed job can read what the process can
+read: `run_node` is the system node with the machine's own permissions
+(`docs/A1-TOOL-CONTRACT.md:277-279`), and `internal/sandbox` is reached from one file only,
+`internal/pkg/scripts.go:54`. The boundary that does exist confines **install lifecycle
+scripts**: on Linux with bubblewrap 0.11.1 (`.aetox-rt/compete/S1/sandbox-run.txt:4`) a script
+runs in a rebuilt root where a host path it was not granted is absent rather than refused — a
+postinstall reading `$HOME/.aetox-outside-secret` answers `cat: /home/mikedev/.aetox-outside-secret: No such file or directory` (`.aetox-rt/compete/S2/outside/final-confined.log:2`)
+while the same script prints `S2-OUTSIDE-SECRET-do-not-read` under `AETOX_SANDBOX_SCRIPTS=0`
+(`.aetox-rt/compete/S2/outside/final-control.log:1-2`), and it costs the install little: that
+one-line postinstall ran 87 ms confined against 15 ms unconfined (`script_runs[].ms` in the
+same two logs). Its limit is the mount namespace's, not an identity's: a file the caller owns
+inside a granted directory still reads (`FINDING S1-a2`, `docs/notes/2026-12-11-S-sandbox.md`
+§6). Windows, and a Linux without bubblewrap, run scripts unconfined and say so in one line
+naming what the machine lacked (`internal/pkg/scripts.go:32-35`). An unelevated AppContainer
+is reachable on this machine — profile created, child launched at Low integrity, profile and
+ACL denials observed, with no UAC prompt, verdict `reachable-unelevated`
+(`docs/notes/2026-12-11-S3-appcontainer.md` §2, §3) — and nothing in `aetox-rt` calls it, so it
+is a route, not a sandbox.
+
+`cwd` is where a job runs, not a wall: measured 10 Dec 2026, `cwd` may be `C:/Windows` and the
+call is accepted, and an `fs` grant does not cover the module loader — with `--allow-fs` naming
+one directory, a job whose `cwd` sits outside it still imports from there while
+`fs.readFileSync` on the same file is refused (`docs/A1-TOOL-CONTRACT.md` §5.1).
 
 ## 5. The commands
 
@@ -63,7 +82,7 @@ pwsh -File verify/arena.ps1         # T1–T6, T5 and T9 against node, both node
 pwsh -File verify/mcp-server.ps1    # the MCP surface and the supervisor
 ```
 
-The §2 and §3 numbers are `verify/arena.ps1`'s three rounds of 10 Dec 2026 on MIKEDEV, plus one two-round run of `mcp-agent.ps1` and one run of `mcp-server.ps1` the same day on the same binary (`aetox-rt.exe`, sha256 `7F7B1D412B8C258C…`, commit `b34defc`). A number without a command does not belong in this file.
+The §2 numbers are `verify/arena.ps1`'s three rounds of 10 Dec 2026 on MIKEDEV, plus one two-round run of `mcp-agent.ps1` and one run of `mcp-server.ps1` the same day on the same binary (`aetox-rt.exe`, sha256 `7F7B1D412B8C258C…`, commit `b34defc`). §3 is not one run: K1, K5, K6, K7 and K8 are the overnight scoreboard's rows `docs/reports/2026-12-10-overnight.md:249`, `:253`, `:254`, `:255` and `:256`, each measured by the command in its own row (K1's at `:516`); K10 is `docs/reports/2026-12-09-vite-parity.md`; the T5 line and `--clean` are `verify/arena.ps1` and the config below. A number without a command does not belong in this file.
 
 The gates ran on the tree that holds the arena work — `3663a4a`, then the fixes
 `b7f8b1f` (the worker), `04baefa` (the lints and F15's fixture) and `be81e03` (the
