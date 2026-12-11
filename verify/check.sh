@@ -401,12 +401,17 @@ f15_one() { # $1=file $2=the API its message must name $3=the code a UI branches
     f15_seen="$f15_seen $1($2 $3, node ok)"
   fi
 }
-# Two files here used to assert the opposite of what is now true: they required
-# `node:worker_threads` to refuse by name because a second isolate did not
-# exist. The worker lane gave it one, so these files now have to do what their
-# node run does -- print `worker_threads: online` and exit 0 -- or the "run with
-# node" alternative they exist to prove is a slogan. The assertion moved from
-# "names what is missing" to "works as node does"; it was not deleted.
+# The files here used to assert the opposite of what is now true, twice. Two
+# required `node:worker_threads` to refuse by name because a second isolate did
+# not exist; the worker lane gave it one. `missing-export.mjs` required
+# `node:v8` to refuse `Serializer`; the v8 lane wrote the class over the bridge.
+# So these files now have to do what their node run does -- print
+# `worker_threads: online`, or the roundtrip `serializer: {"a":1}`, and exit 0
+# -- or the "run with node" alternative they exist to prove is a slogan. The
+# refusal did not go away with the API: it moved to one still absent,
+# `node:repl`, where the loader names the module and offers node. The assertion
+# moved from "names what is missing" to "works as node does"; it was not
+# deleted.
 f15_works() { # $1=file $2=the line both runtimes must print
   local out rc nrc
   out=$TMP/f15-"$1".out
@@ -426,9 +431,10 @@ f15_works() { # $1=file $2=the line both runtimes must print
     f15_seen="$f15_seen $1($2, node ok)"
   fi
 }
-f15_one missing-export.mjs "Serializer" "unimplemented:export:node:v8#Serializer"
+f15_one missing-export.mjs "node:repl" "unimplemented:node:repl"
 f15_works worker.mjs "worker_threads: online"
 f15_works require-worker.cjs "worker_threads: online"
+f15_works serializer.mjs 'serializer: {"a":1}'
 if [ -z "$f15_bad" ]; then
   record F15 PASS "named API + Node alternative:$f15_seen"
 else
