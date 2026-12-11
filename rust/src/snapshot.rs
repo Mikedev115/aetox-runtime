@@ -1,19 +1,35 @@
 //! The startup snapshot: the prelude, built once and restored into every job.
 //!
-//! NOT WIRED YET. `module.rs` still creates a plain isolate and runs the prelude
-//! in every job (`host.rs:PRELUDE`, `module::run_prelude`), so nothing below is
-//! reachable from the host, hence the `dead_code` allowance at the top. The
-//! numbers it makes possible are measured today by
-//! `rust/examples/snap-prelude.rs`, which compiles this file directly.
+//! Wired into the host. `host::snapshot_bytes` builds the blob once per process
+//! with `create_with(host::PRELUDE, native::external_references(),
+//! native::install_bridge)` and memoises it in a `OnceCell`; `host::run_job`
+//! takes it from the second job of a process onwards (`jobs >= 2`), and on every
+//! job when the binary carries the `embedded-snapshot` feature, where the blob
+//! is compiled in from `rust/assets/prelude.snapshot`. The job's isolate is then
+//! `isolate_bytes(&blob, native::external_references(), heap_init)` and its
+//! context comes back from `v8::Context::new` on that isolate, so no later job
+//! runs `module::run_prelude` again: 1.8-2.1 ms per job against 4.6-5.7 ms with
+//! the prelude run from source (docs/reports/2026-12-08-prelude-snapshot.md).
+//! `AETOX_NO_SNAPSHOT` in the environment makes `snapshot_bytes` return `None`
+//! and puts every job back on the prelude-from-source path — that is the A/B the
+//! budget line is measured with, on the same binary.
 //!
-//! Wiring is two calls in a file this module does not own (see the report):
-//! build the blob once per process with `create_with(host::PRELUDE,
-//! native::REFS, native::install_bridge)`, then in `host::run_job` create the
-//! isolate with `isolate(&blob, native::REFS)` and take the context with
-//! `v8::Context::new` instead of running the prelude. `native::install_bridge`
-//! has to be the `setup` because the functions the prelude holds are carried in
-//! the blob, and a callback that travels that way must be listed in the
-//! `ExternalReference` table given to both sides.
+//! `verify/build-windows.ps1` is what puts the blob inside the binary: it builds
+//! once, runs `aetox-rt --make-snapshot rust/assets/prelude.snapshot` (whose
+//! `create_with` call in `main.rs` writes it), then builds again with
+//! `--features embedded-snapshot`, and `host.rs` embeds that file through
+//! `include_bytes!`. The feature-less build leaves job 1 on the old path on
+//! purpose, because a one-file run must not pay the ~26 ms the blob costs to
+//! build; the feature build starts even job 1 from it.
+//!
+//! `native::install_bridge` is the `setup` because the functions the prelude
+//! holds are carried in the blob, and a callback that travels that way must be
+//! listed in the `ExternalReference` table given to both sides — the same table
+//! `create_with` takes and `isolate_bytes` is handed.
+//!
+//! The `dead_code` allowance at the top now covers the pieces the host does not
+//! call: the inert bridge `create` installs, whose only caller is
+//! `rust/examples/snap-prelude.rs`, a file that compiles this module directly.
 //!
 //! Everything here rests on what `docs/reports/2026-12-07-napi-snapshot-spike.md`
 //! measured, and each line is that trap written down:
