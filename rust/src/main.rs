@@ -418,6 +418,9 @@ fn main() {
             host::JOBTOTAL_NS.load(Ordering::SeqCst) as f64 / 1e6,
             host::TEARDOWN_NS.load(Ordering::SeqCst) as f64 / 1e6,
         );
+        // Where the socket time went, not where the JS time went: one line, at
+        // exit, beside the summary above.
+        timing_sockets();
     }
 }
 
@@ -931,6 +934,16 @@ fn run_cli(args: &[String]) -> ! {
     run_one(spec)
 }
 
+/// The socket counters, at process exit and only under `AETOX_TIMING`. Two exits
+/// need it: the host loop's tail, beside the summary it prints there, and a
+/// one-job `run`, which ends at `std::process::exit` and never reaches that
+/// block. With the variable unset nothing is formatted and nothing is written.
+fn timing_sockets() {
+    if std::env::var_os("AETOX_TIMING").is_some() {
+        eprintln!("{}", crate::native::socket_report());
+    }
+}
+
 /// One job, one process, the terminal event's exit status: the tail `run` and a
 /// compiled program share, so `app.exe` and `aetox-rt run app.mjs` cannot drift
 /// apart in how a job is started or how its status is read.
@@ -976,5 +989,6 @@ fn run_one(spec: proto::JobSpec) -> ! {
             code = 2;
         }
     }
+    timing_sockets();
     std::process::exit(code);
 }

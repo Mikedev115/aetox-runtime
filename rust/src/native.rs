@@ -11,7 +11,7 @@ use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -4900,17 +4900,71 @@ fn net_addr(scope: &v8::PinScope, a: &v8::FunctionCallbackArguments) -> (String,
     (host, port)
 }
 
+/// Socket counters for `AETOX_TIMING`. One relaxed atomic add per syscall on
+/// the socket threads, whether or not the variable is set: that is the price of
+/// the measurement, and it is the only price. `SOCK_WRITE_CALLS` is bumped once
+/// per `write_all` and `SOCK_READ_CALLS` once per `read`, so each is the syscall
+/// count and not the number of JS chunks that fed it.
+static SOCK_WRITE_CALLS: AtomicU64 = AtomicU64::new(0);
+static SOCK_WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
+static SOCK_READ_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The one line `main` prints at exit under `AETOX_TIMING`:
+/// `timing sockets <writes> write calls, <bytes> write bytes, <reads> read calls`.
+/// Built only when called, so nothing is formatted for a run that is not timing.
+pub fn socket_report() -> String {
+    format!(
+        "timing sockets {} write calls, {} write bytes, {} read calls",
+        SOCK_WRITE_CALLS.load(Ordering::Relaxed),
+        SOCK_WRITE_BYTES.load(Ordering::Relaxed),
+        SOCK_READ_CALLS.load(Ordering::Relaxed),
+    )
+}
+
 /// The writer half: one thread per socket draining the command channel. It
 /// owns a duplicate handle, so a blocked `write_all` (peer not reading) parks
 /// this thread and not the event loop.
+///
+/// One `write_all` per wake, not per `Data`: a response's head and body are two
+/// commands queued back to back by the same JS turn, and the peer reads them as
+/// one segment whichever way they are written. So the first `recv` is followed
+/// by a drain of everything already queued, concatenated in channel order into
+/// one buffer. `End`/`Close` are not data: the drain stops at one, and it is
+/// handled after the bytes queued before it have gone out, exactly as before.
+/// `SOCK_WRITE_CALLS` still counts `write_all` calls — the syscall count — and
+/// `SOCK_WRITE_BYTES` the bytes those calls carried, so both stay honest.
 fn spawn_writer(mut s: TcpStream, rx: mpsc::Receiver<SockCmd>) {
     std::thread::spawn(move || {
-        while let Ok(cmd) = rx.recv() {
+        let mut buf: Vec<u8> = Vec::new();
+        // A command the drain took off the channel that is not data: it is
+        // handled on the next pass, in its place in the order.
+        let mut held: Option<SockCmd> = None;
+        loop {
+            let cmd = match held.take() {
+                Some(c) => c,
+                None => match rx.recv() {
+                    Ok(c) => c,
+                    Err(_) => break,
+                },
+            };
             match cmd {
                 SockCmd::Data(d) => {
-                    if s.write_all(&d).is_err() {
+                    buf.clear();
+                    buf.extend_from_slice(&d);
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            SockCmd::Data(more) => buf.extend_from_slice(&more),
+                            other => {
+                                held = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    SOCK_WRITE_CALLS.fetch_add(1, Ordering::Relaxed);
+                    if s.write_all(&buf).is_err() {
                         break;
                     }
+                    SOCK_WRITE_BYTES.fetch_add(buf.len() as u64, Ordering::Relaxed);
                 }
                 SockCmd::End => {
                     let _ = s.shutdown(std::net::Shutdown::Write);
@@ -4933,7 +4987,10 @@ fn spawn_reader(st: Arc<NetState>, id: u32, mut s: TcpStream) {
         loop {
             match s.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => st.push(id, "data", buf[..n].to_vec()),
+                Ok(n) => {
+                    SOCK_READ_CALLS.fetch_add(1, Ordering::Relaxed);
+                    st.push(id, "data", buf[..n].to_vec())
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     st.push(id, "error", format!("read {}: {}", e.kind(), e).into_bytes());
