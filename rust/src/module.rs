@@ -457,7 +457,7 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
         .insert(display, abs.to_path_buf());
     // The CommonJS half of the on-disk cache: the key is the wrapped source,
     // which is the text V8 compiles.
-    let cache_key = crate::codecache::enabled()
+    let cache_key = (crate::codecache::enabled() && crate::codecache::worth(wrapped.len()))
         .then(|| crate::codecache::key(&wrapped, "cjs", job().deterministic));
     let fail = {
         v8::tc_scope!(let tc, scope);
@@ -1033,7 +1033,7 @@ fn load_one<'s>(
     // The key is the text V8 is about to see: a `.ts` file's transform is part
     // of it, which is what makes the entry valid for the JavaScript this job
     // actually compiled.
-    let cache_key = crate::codecache::enabled()
+    let cache_key = (crate::codecache::enabled() && crate::codecache::worth(source.len()))
         .then(|| crate::codecache::key(&source, "esm", j.deterministic));
     let compiled = {
         v8::tc_scope!(let tc, scope);
@@ -1722,6 +1722,47 @@ fn js_io_pending(scope: &mut v8::PinScope) -> String {
     s.to_rust_string_lossy(tc)
 }
 
+/// A throw inside a `process.nextTick` callback, handed back to the loop.
+///
+/// The callback itself still runs as a microtask, which is where Node's tick
+/// queue and the promise queue share a turn boundary; what changes is the throw.
+/// The prelude keeps it (`rust/src/js/prelude.js` `__aetoxTickError`) instead of
+/// letting it become a rejected promise nobody holds, and this throws it here, in
+/// the host's own `tc_scope` — so it takes the one path a throwing timer callback
+/// already takes: `caught`, `job.error`, and the job's exit status (see the fire
+/// at the bottom of `pump`). The value thrown is the caller's own error, so the
+/// line and stack the report names are still the tick's.
+fn tick_error(scope: &mut v8::PinScope, j: &Job) -> Result<(), serde_json::Value> {
+    let global = scope.get_current_context().global(scope);
+    let Some(f) = get_prop(scope, global, "__aetoxTickError") else {
+        // A context without the prelude's hook (a bare snapshot) has nothing to
+        // report, which is not an error.
+        return Ok(());
+    };
+    let Ok(f) = v8::Local::<v8::Function>::try_from(f) else {
+        return Ok(());
+    };
+    let res = {
+        v8::tc_scope!(let tc, scope);
+        match f.call(tc, global.into(), &[]) {
+            Some(_) => Ok(()),
+            None => Err(caught(tc)),
+        }
+    };
+    match res {
+        Ok(()) => Ok(()),
+        Err(c) => {
+            // `process.exit()` inside a tick leaves this scope with a
+            // termination exception; the loop ends on the exit code, as it does
+            // for a timer callback.
+            if j.exit_code.get().is_some() {
+                return Ok(());
+            }
+            Err(j.error_event(c))
+        }
+    }
+}
+
 fn pump(
     scope: &mut v8::PinScope,
     promise: Option<v8::Local<v8::Promise>>,
@@ -1736,6 +1777,12 @@ fn pump(
     let mut last_progress = j.now_ms();
     let mut waited_reported = false;
     loop {
+        // A tick that threw during the last turn's microtasks is the job's
+        // failure, reported here the way a throwing timer callback is: Node's
+        // tick queue is the loop's, so its exception is the loop's too.
+        if let Err(ev) = tick_error(scope, j) {
+            return Some(ev);
+        }
         // A microtask checkpoint is where a chain of `await`s actually runs —
         // svelte compiling 200 components is one of them, 20 s long, with no
         // event and no dynamic import in sight. Measured, so that work is not
@@ -1929,6 +1976,12 @@ fn pump(
         let (deadline, tid, _repeat, interval) = match next {
             Some(t) => t,
             None => {
+                // A tick that threw in this turn's checkpoint (`await`
+                // continuations, a socket callback) has to be reported before
+                // the loop can call the job finished.
+                if let Err(ev) = tick_error(scope, j) {
+                    return Some(ev);
+                }
                 if napi_busy {
                     crate::napi::async_work::wait(2);
                     continue;

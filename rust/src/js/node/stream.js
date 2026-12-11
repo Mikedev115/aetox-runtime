@@ -523,7 +523,13 @@
   function Duplex(opts) {
     if (!(this instanceof Duplex)) return new Duplex(opts);
     Readable.call(this, opts);
-    Writable.call(this, opts);
+    // Not `Writable.call(this, opts)`: that guard answers a new `Writable` to
+    // anything that is not `instanceof Writable`, and a Duplex is not — its
+    // prototype chains through `Readable`. The call initialised nothing and
+    // left every plain Duplex without a writable half, which is why a composed
+    // stream swallowed its input and never finished.
+    this.__duplexOpts = opts;
+    initWritable(this, opts);
   }
   Object.setPrototypeOf(Duplex.prototype, Readable.prototype);
   Object.setPrototypeOf(Duplex, Readable);
@@ -574,8 +580,6 @@
   function Transform(opts) {
     if (!(this instanceof Transform)) return new Transform(opts);
     Duplex.call(this, opts);
-    this.__duplexOpts = opts;
-    initWritable(this, opts);
     this._transform = (opts && opts.transform) || this._transform;
     this._flush = (opts && opts.flush) || this._flush;
   }

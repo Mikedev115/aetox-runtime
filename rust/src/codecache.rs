@@ -35,6 +35,20 @@ const CEILING: u64 = 256 << 20;
 /// An entry larger than this is not written: TypeScript's own bytecode is
 /// ~10 MB, and past this a miss costs less than the disk it would take.
 const MAX_ENTRY: usize = 16 << 20;
+/// A source smaller than this is neither consulted nor stored. One entry costs
+/// three file syscalls to read and one write-open to touch (~0.3 ms each here,
+/// 6104 entries averaging 3.2 KB), while compiling a module this small costs
+/// ~0.1 ms: below this size a cache entry is a net loss. The measurement that
+/// set it is `.aetox-rt/arena/next/K8-cache-probe.log` — 752 modules, cache on
+/// 263 ms of instantiate against 184 ms with the cache off.
+const MIN_SOURCE: usize = 32 << 10;
+
+/// Whether a module's source is big enough for an entry to pay for itself.
+/// Asked at the same place `enabled()` is, so a source under it is neither
+/// loaded nor stored: the module compiles instead, which is what a miss does.
+pub fn worth(source_len: usize) -> bool {
+    source_len >= MIN_SOURCE
+}
 
 struct State {
     /// `None` once `enabled()` has said no, so the check runs once per process.

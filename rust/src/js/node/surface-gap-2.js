@@ -162,24 +162,39 @@
 
     // ---- timers -----------------------------------------------------------
     // Node 22 keeps the four pre-refresh names as deprecated shims over the
-    // timer's own bookkeeping (DEP0126/0095/0096/0127). They answer undefined;
-    // `enroll` is what sets `_idleTimeout`, and `_unrefActive` is what leaves
-    // the timer out of the loop.
+    // timer's own bookkeeping (DEP0126/0095/0096/0127). They answer undefined.
+    // `enroll` first unenrolls an already-scheduled timer, which leaves
+    // `_destroyed` set — so a later `unenroll` returns early and the duration
+    // `enroll` wrote is the one that stands, as node's own answer shows.
+    // `active` re-arms a timer refed; `_unrefActive` re-arms it unreferenced.
     var timersMod = timersModule();
     timersMod.active = function active(timer) {
-      if (timer && typeof timer.refresh === 'function') timer.refresh();
+      if (!timer) return;
+      if (typeof timer._idleTimeout === 'number' && timer._idleTimeout < 0) return;
+      timer._destroyed = false;
+      if (typeof timer.ref === 'function') timer.ref();
+      if (typeof timer.refresh === 'function') timer.refresh();
     };
     timersMod.enroll = function enroll(timer, msecs) {
-      if (timer) timer._idleTimeout = msecs;
+      if (!timer) return;
+      // A timer made by setTimeout is already in the loop (`_idleNext` in
+      // node's terms); a plain object handed to enroll is not.
+      if (timer.__aetoxTimer !== undefined || timer._idleTimeout !== undefined) {
+        timer._destroyed = true;
+      }
+      timer._idleTimeout = msecs;
     };
     timersMod.unenroll = function unenroll(timer) {
-      if (timer) timer._idleTimeout = -1;
+      if (!timer || timer._destroyed) return;
+      timer._destroyed = true;
+      timer._idleTimeout = -1;
     };
     timersMod._unrefActive = function _unrefActive(timer) {
-      if (timer) {
-        if (typeof timer.unref === 'function') timer.unref();
-        timersMod.active(timer);
-      }
+      if (!timer) return;
+      if (typeof timer._idleTimeout === 'number' && timer._idleTimeout < 0) return;
+      timer._destroyed = false;
+      if (typeof timer.unref === 'function') timer.unref();
+      if (typeof timer.refresh === 'function') timer.refresh();
     };
 
     // ---- tls --------------------------------------------------------------
@@ -203,9 +218,9 @@
       if (kind === 'system') return [];
       if (kind === 'bundled') return (tlsMod.rootCertificates || []).slice();
       if (kind !== 'default') {
-        var e = new TypeError(
-          'The argument \'type\' must be one of: \'default\', \'system\', \'bundled\'. Received \'' + kind + '\''
-        );
+        // Node's own text for `new ERR_INVALID_ARG_VALUE('type', type)` with
+        // no reason: "The argument 'type' is invalid. Received 'nope'".
+        var e = new TypeError("The argument 'type' is invalid. Received '" + kind + "'");
         e.code = 'ERR_INVALID_ARG_VALUE';
         throw e;
       }
@@ -311,14 +326,17 @@
       },
     });
     Histogram.prototype.record = function record(value) {
+      // Node validates an integer >= 1 (`validateInteger(val, 'val', 1)`) and
+      // then lets the histogram drop anything outside its own [lowest,
+      // highest]: a value above `highest` is not an error — `record(5000)`
+      // into a 1000-high histogram answers undefined and records nothing.
       var v = Number(value);
-      if (!isFinite(v)) throw typeError('value', 'of type number', value);
-      if (v < this.lowest || v > this.highest) {
-        var e = new RangeError('The value of "value" is out of range. It must be >= ' +
-          this.lowest + ' && <= ' + this.highest + '. Received ' + v);
+      if (typeof value !== 'bigint' && (!isFinite(v) || Math.floor(v) !== v || v < 1 || v > 9007199254740991)) {
+        var e = new RangeError('The value of "val" is out of range. It must be >= 1 && <= 9007199254740991. Received ' + v);
         e.code = 'ERR_OUT_OF_RANGE';
         throw e;
       }
+      if (v < this.lowest || v > this.highest) return;
       this._samples.push(v);
       this._sum += v;
       this._sumSq += v * v;

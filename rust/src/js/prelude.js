@@ -1089,6 +1089,71 @@
     return s;
   }
 
+  // ------------------------------------------------------------- next tick
+  // Node's tick queue is drained to empty before the promise queue of the same
+  // turn, and the drain is a microtask here because a microtask is the one turn
+  // boundary this runtime shares with it: `nextTick(f)` still runs before a
+  // `Promise.then(g)` queued after it, and a tick queued by a tick runs in the
+  // same drain rather than behind everything else already queued.
+  //
+  // What a throw inside a tick does is the part that was wrong. Node's tick
+  // queue belongs to the loop, so a throw there is an uncaught exception —
+  // printed, and status 1 with no handler — not a rejected promise nobody holds.
+  // `tickFailed` keeps it and the host throws it at the top of the next turn
+  // (`rust/src/module.rs` `tick_error`), which reports it exactly as it reports
+  // a throwing timer callback: same `caught`, same `job.error`, same exit
+  // status. Before this the throw was silent: no line, no event, exit 0.
+  var tickQueue = [];
+  var tickHead = 0;
+  var tickDrainQueued = false;
+  var tickErrors = [];
+
+  function tickDrain() {
+    tickDrainQueued = false;
+    while (tickHead < tickQueue.length) {
+      var t = tickQueue[tickHead];
+      tickQueue[tickHead] = undefined;
+      tickHead++;
+      try {
+        t.fn.apply(undefined, t.args);
+      } catch (e) {
+        // Node ends the process on the first one: the rest of this turn's ticks
+        // are not run, and the error is the job's to report.
+        tickQueue.length = 0;
+        tickHead = 0;
+        tickFailed(e);
+        return;
+      }
+    }
+    tickQueue.length = 0;
+    tickHead = 0;
+  }
+
+  G.__aetoxTickError = function () {
+    if (!tickErrors.length) return undefined;
+    var e = tickErrors[0];
+    tickErrors.length = 0;
+    throw e;
+  };
+
+  function tickFailed(e) {
+    // One job has one uncaught exception, as in Node: the first one wins and the
+    // rest are moot, because the job is about to end.
+    if (!tickErrors.length) tickErrors.push(e);
+  }
+
+  // Node's own refusal, word for word: the class of the value says what the
+  // caller passed when the value itself would not print.
+  function nextTickArgErr(fn) {
+    var got;
+    if (fn === null) got = 'null';
+    else if (fn === undefined) got = 'undefined';
+    else if (typeof fn === 'object')
+      got = 'an instance of ' + (fn.constructor && fn.constructor.name ? fn.constructor.name : 'Object');
+    else got = 'type ' + typeof fn + ' (' + String(fn) + ')';
+    return argTypeErr('The "callback" argument must be of type function. Received ' + got);
+  }
+
   // Created on first access, as Node creates it, and not before: a program that
   // reads nothing from it pays for nothing.
 
@@ -1141,10 +1206,12 @@
     stdout: stdout,
     stderr: stderr,
     nextTick: function (fn) {
-      var args = Array.prototype.slice.call(arguments, 1);
-      queueMicrotask(function () {
-        fn.apply(null, args);
-      });
+      if (typeof fn !== 'function') throw nextTickArgErr(fn);
+      tickQueue.push({ fn: fn, args: Array.prototype.slice.call(arguments, 1) });
+      if (!tickDrainQueued) {
+        tickDrainQueued = true;
+        queueMicrotask(tickDrain);
+      }
     },
     hrtime: (function () {
       var f = function (prev) {
@@ -1257,32 +1324,57 @@
   var handles = new Map();
   var nextId = 1;
 
-  function mkHandle(id) {
+  // `_idleTimeout` and `_idleStart` are Node's own names for a timer's delay and
+  // the moment it was last armed. A caller reads them, `timers.enroll` and
+  // friends write `_idleTimeout` (`js/node/surface-gap-2.js`), and `refresh`
+  // reschedules from the value they hold — so they are the timer's state here,
+  // not a copy of it. An `Immediate` has neither in Node.
+  function mkHandle(id, delay, immediate) {
+    var refed = true;
     var h = {
       __aetoxTimer: id,
       ref: function () {
+        refed = true;
         return h;
       },
       unref: function () {
+        refed = false;
         return h;
       },
       hasRef: function () {
-        return true;
+        return refed;
       },
+      // Node's `refresh()`: a timer still in the loop is rescheduled for now
+      // plus its delay, and one already cleared stays cleared (Node's
+      // `_destroyed` guard). The old native timer is cleared before the new one
+      // is armed, so the deadline it had cannot also fire.
       refresh: function () {
+        var t = timers.get(id);
+        if (!t || h._destroyed) return h;
+        var ms = typeof h._idleTimeout === 'number' ? h._idleTimeout : t.delay;
+        if (ms < 0) ms = t.delay;
+        h._idleStart = N.perf();
+        t.delay = ms;
+        N.timerClear(id);
+        N.timerAdd(id, ms, !!t.repeat);
         return h;
       },
       [Symbol.toPrimitive]: function () {
         return id;
       },
     };
+    if (!immediate) {
+      h._idleTimeout = delay;
+      h._idleStart = N.perf();
+    }
     return h;
   }
-  function addTimer(fn, ms, args, repeat) {
+  function addTimer(fn, ms, args, repeat, immediate) {
     var id = nextId++;
-    N.timerAdd(id, Math.max(0, Number(ms) || 0), !!repeat);
-    timers.set(id, { fn: fn, args: args, repeat: repeat });
-    var h = mkHandle(id);
+    var delay = Math.max(0, Number(ms) || 0);
+    N.timerAdd(id, delay, !!repeat);
+    timers.set(id, { fn: fn, args: args, repeat: repeat, delay: delay });
+    var h = mkHandle(id, delay, immediate);
     handles.set(id, h);
     return h;
   }
@@ -1291,19 +1383,23 @@
     if (id === undefined || id === null) return;
     if (timers.has(id)) {
       timers.delete(id);
+      // Node marks the handle when it leaves the loop, which is what stops a
+      // later `refresh()` from arming it again. A caller that passed a bare id
+      // instead of the handle has none to mark.
+      if (typeof h === 'object' && h) h._destroyed = true;
       handles.delete(id);
       N.timerClear(id);
     }
   }
 
   G.setTimeout = function (fn, ms) {
-    return addTimer(fn, ms, Array.prototype.slice.call(arguments, 2), false);
+    return addTimer(fn, ms, Array.prototype.slice.call(arguments, 2), false, false);
   };
   G.setInterval = function (fn, ms) {
-    return addTimer(fn, ms, Array.prototype.slice.call(arguments, 2), true);
+    return addTimer(fn, ms, Array.prototype.slice.call(arguments, 2), true, false);
   };
   G.setImmediate = function (fn) {
-    return addTimer(fn, 0, Array.prototype.slice.call(arguments, 1), false);
+    return addTimer(fn, 0, Array.prototype.slice.call(arguments, 1), false, true);
   };
   G.clearTimeout = clearTimer;
   G.clearInterval = clearTimer;
