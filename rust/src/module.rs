@@ -208,6 +208,14 @@ pub fn execute(
         return Some(json!({"v":0,"ev":"job.error","id":j.id,"code":"error",
             "message":format!("process.exit({})", code),"loc":null,"ms":j.ms()}));
     }
+    // The loop is done and a promise is still rejected with nobody holding it:
+    // Node says so and exits 1, and this did not — which is the same thing as a
+    // `vitest` run that failed and printed status 0. After the branch above on
+    // purpose: `process.exit(n)` is the program asking for a status, and an
+    // answer it asked for outranks one it did not.
+    if let Some(ev) = unhandled_rejection_event(scope, j) {
+        return Some(ev);
+    }
     if j.cancel.timed_out.load(std::sync::atomic::Ordering::SeqCst) {
         return Some(killed_event(j, "timeout"));
     }
@@ -345,6 +353,30 @@ fn is_ident(s: &str) -> bool {
     )
 }
 
+/// A leading `#!` line, replaced by an empty one.
+///
+/// A hashbang is legal only as the first characters of a script or a module,
+/// and the CommonJS wrapper makes the file's first line the second line of a
+/// function body. Node blanks the line for CommonJS for the same reason; an ES
+/// module keeps its own, because there V8 really does compile it first, which
+/// is why `.mjs` never needed this.
+fn strip_hashbang(src: String) -> String {
+    if !src.starts_with("#!") {
+        return src;
+    }
+    match src.find('\n') {
+        // The newline stays, so what follows keeps the line it was written on.
+        Some(i) => {
+            let mut out = String::with_capacity(src.len());
+            out.push('\n');
+            out.push_str(&src[i + 1..]);
+            out
+        }
+        // A file that is nothing but a hashbang runs as an empty body.
+        None => String::new(),
+    }
+}
+
 /// `module.exports` of a CommonJS file, Node-style: a function wrapper called
 /// with exports/require/module/__filename/__dirname, cached before it runs so
 /// a require cycle sees the partial exports.
@@ -398,6 +430,14 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
         }
     };
     let raw = raw.trim_start_matches('\u{feff}').to_string();
+    // Node's own treatment of a hashbang in a CommonJS file: the line is
+    // blanked, not deleted, so a line number the file's own stack traces print
+    // is still the one the person sees. It has to happen here because the
+    // wrapper below puts the file at line 2 of a function body, where `#!` is
+    // not a hashbang comment but two operators in a row — `SyntaxError: Invalid
+    // or unexpected token` at 2:1 — which is the first line of every npm bin
+    // shim, so no CommonJS CLI started at all.
+    let raw = strip_hashbang(raw);
     let module = v8::Object::new(scope);
     let exports = v8::Object::new(scope);
     let ek = v8::String::new(scope, "exports")?;
@@ -1606,95 +1646,218 @@ fn drain_io(scope: &mut v8::PinScope, j: &Job) -> NetDrain {
 //
 // A promise rejected with no handler is a job that stops making progress with
 // nothing to show for it: the `await` that was going to continue is gone, and
-// in Node the process says so and exits. This runtime used to say nothing at
-// all, which is the same picture as a promise nobody will ever settle. V8
-// reports each one as it happens; a job keeps the first few whole (message and
-// stack, which is the frame that rejected it) and the count of all of them.
+// in Node the process says so and exits 1. This runtime used to say nothing at
+// all, which is the same picture as a promise nobody will ever settle — a
+// failing `vitest` run printed its own startup error and left status 0, so a
+// run that failed looked green.
 //
-// Not fatal, and not yet an unhandledRejection event: the report is the point,
-// because the shape that cost the most was a build that waited 300 s on one
-// that was already dead.
+// V8 reports each rejection as it happens and reports the handler that arrives
+// afterwards, so a `.catch()` attached a turn late takes its promise back off
+// the list. What is left when the job's loop has nothing more to do is what
+// Node would have called unhandled, and `unhandled_rejection_event` is where
+// the job says so, with Node's status.
+//
+// The promise is kept as a handle (that is what a later handler is matched
+// against) and the reason as one (so the stack the job ends with is the stack
+// the reason carries, not a line folded into a string here).
+
+/// One promise rejected with no handler: the promise, to be taken back if a
+/// handler arrives; the reason, to be printed with its stack if none does; and
+/// one line of text for the wait report, which is written from a thread with no
+/// scope to read a value in.
+struct Reject {
+    promise: v8::Global<v8::Promise>,
+    reason: Option<v8::Global<v8::Value>>,
+    text: String,
+}
+
+#[derive(Default)]
+struct Rejects {
+    /// Still with no handler, in the order V8 reported them.
+    open: Vec<Reject>,
+    /// How many a handler took back after the fact.
+    taken: u64,
+}
 
 thread_local! {
-    static REJECTS: std::cell::RefCell<(u64, Vec<String>)> =
-        const { std::cell::RefCell::new((0, Vec::new())) };
+    static REJECTS: std::cell::RefCell<Rejects> =
+        std::cell::RefCell::new(Rejects::default());
 }
-/// How many of the rejections are kept whole. The rest only reach the count.
+/// How many rejections are kept whole. The rest only reach the count: a job
+/// with a thousand of them has one problem, not a thousand.
 const REJECTS_KEPT: usize = 8;
 
 pub fn clear_rejects() {
     REJECTS.with(|r| {
         let mut r = r.borrow_mut();
-        r.0 = 0;
-        r.1.clear();
+        r.open.clear();
+        r.taken = 0;
     });
 }
 
+/// What the wait report says about them. Only the ones nobody has taken back:
+/// a promise with a handler is not a job that has stopped.
 pub fn rejects_report() -> String {
     REJECTS.with(|r| {
         let r = r.borrow();
-        if r.0 == 0 {
+        let n = r.open.len();
+        if n == 0 {
             return String::new();
         }
         let mut s = format!(
             "{} promise{} rejected with no handler:",
-            r.0,
-            if r.0 == 1 { "" } else { "s" }
+            n,
+            if n == 1 { "" } else { "s" }
         );
-        for line in r.1.iter() {
+        for e in r.open.iter() {
             s.push_str("\n      ");
-            s.push_str(line);
+            s.push_str(&e.text);
+        }
+        if r.taken > 0 {
+            s.push_str(&format!(
+                "\n      and {} taken back by a handler attached later",
+                r.taken
+            ));
         }
         s
     })
 }
 
-/// V8's promise-reject hook. `PromiseRejectWithNoHandler` is the one that
-/// matters here; the others (`handler added after reject`, `reject after
-/// resolve`) are V8's own bookkeeping and say nothing about a stuck job.
+/// V8's promise-reject hook. `PromiseRejectWithNoHandler` opens an entry and
+/// `PromiseHandlerAddedAfterReject` closes the one it names; the other events
+/// are V8's own bookkeeping and say nothing about a job's fate.
 pub unsafe extern "C" fn promise_reject_cb(msg: v8::PromiseRejectMessage) {
-    if msg.get_event() != v8::PromiseRejectEvent::PromiseRejectWithNoHandler {
-        return;
+    match msg.get_event() {
+        v8::PromiseRejectEvent::PromiseRejectWithNoHandler => note_rejection(msg),
+        v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject => take_rejection_back(msg),
+        _ => {}
     }
-    let keep = REJECTS.with(|r| {
-        let mut r = r.borrow_mut();
-        r.0 += 1;
-        r.1.len() < REJECTS_KEPT
-    });
-    if !keep {
-        return;
-    }
-    let Some(value) = msg.get_value() else {
-        return;
-    };
-    // One line: what was rejected, then the top frames of the stack it carries.
-    let text = crate::host::with_job_context(|scope| {
-        let mut out = String::new();
-        if let Ok(obj) = v8::Local::<v8::Object>::try_from(value) {
-            let name = get_prop(scope, obj, "name").filter(|v| v.is_string());
-            let m = get_prop(scope, obj, "message").filter(|v| v.is_string());
-            let head = match (name, m) {
-                (Some(n), Some(m)) => format!("{}: {}", js_str(scope, n), js_str(scope, m)),
-                (None, Some(m)) => js_str(scope, m),
-                (Some(n), None) => js_str(scope, n),
-                (None, None) => String::new(),
-            };
-            out.push_str(if head.is_empty() { "<no message>" } else { &head });
-            if let Some(s) = get_prop(scope, obj, "stack").filter(|v| v.is_string()) {
-                let full = js_str(scope, s);
-                for line in full.lines().skip(1).take(4) {
-                    out.push_str("\n          ");
-                    out.push_str(line.trim());
-                }
+}
+
+/// Remember one rejection: the line the wait report prints, and the handles the
+/// job's last word needs. Both are made here because this hook is the one place
+/// that is handed a promise and a reason without a caller's scope.
+fn note_rejection(msg: v8::PromiseRejectMessage) {
+    let _ = crate::host::with_job_context(|scope| {
+        let promise = msg.get_promise();
+        let value = msg.get_value();
+        let text = match value {
+            Some(v) => rejection_line(scope, v),
+            None => "<no value>".to_string(),
+        };
+        REJECTS.with(|r| {
+            let mut r = r.borrow_mut();
+            if r.open.len() >= REJECTS_KEPT {
+                return;
             }
-        } else {
-            out.push_str(&js_str(scope, value));
-        }
-        out
+            r.open.push(Reject {
+                promise: v8::Global::new(scope, promise),
+                reason: value.map(|v| v8::Global::new(scope, v)),
+                text,
+            });
+        });
     });
-    if let Some(t) = text {
-        REJECTS.with(|r| r.borrow_mut().1.push(t));
+}
+
+/// A handler was attached after the rejection: the promise is not unhandled any
+/// more, and Node does not report it either.
+fn take_rejection_back(msg: v8::PromiseRejectMessage) {
+    let _ = crate::host::with_job_context(|scope| {
+        let taken: v8::Local<v8::Value> = msg.get_promise().into();
+        REJECTS.with(|r| {
+            let mut r = r.borrow_mut();
+            let at = r.open.iter().position(|e| {
+                let held: v8::Local<v8::Value> = v8::Local::new(scope, &e.promise).into();
+                held.strict_equals(taken)
+            });
+            if let Some(i) = at {
+                r.open.remove(i);
+                r.taken += 1;
+            }
+        });
+    });
+}
+
+/// One rejection as one line: what was rejected, then the top frames of the
+/// stack it carries. This is the wait report's line; the job's last word is
+/// built from the reason itself, below.
+fn rejection_line(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> String {
+    let mut out = String::new();
+    if let Ok(obj) = v8::Local::<v8::Object>::try_from(value) {
+        let name = get_prop(scope, obj, "name").filter(|v| v.is_string());
+        let m = get_prop(scope, obj, "message").filter(|v| v.is_string());
+        let head = match (name, m) {
+            (Some(n), Some(m)) => format!("{}: {}", js_str(scope, n), js_str(scope, m)),
+            (None, Some(m)) => js_str(scope, m),
+            (Some(n), None) => js_str(scope, n),
+            (None, None) => String::new(),
+        };
+        out.push_str(if head.is_empty() { "<no message>" } else { &head });
+        if let Some(s) = get_prop(scope, obj, "stack").filter(|v| v.is_string()) {
+            let full = js_str(scope, s);
+            for line in full.lines().skip(1).take(4) {
+                out.push_str("\n          ");
+                out.push_str(line.trim());
+            }
+        }
+    } else {
+        out.push_str(&js_str(scope, value));
     }
+    out
+}
+
+/// The job's last word on a promise nobody took, in Node's shape: one line
+/// naming what it is, then the reason with its own stack, then how many others
+/// there are. Node exits 1 here and so does this: the event is a `job.error`,
+/// which is what makes a run that failed look failed.
+///
+/// Called once the loop has nothing left to do, and after the explicit exits, so
+/// a `process.exit(n)` the program asked for still wins.
+fn unhandled_rejection_event(
+    scope: &mut v8::PinScope,
+    j: &Job,
+) -> Option<serde_json::Value> {
+    let mut open: Vec<Reject> = REJECTS.with(|r| std::mem::take(&mut r.borrow_mut().open));
+    if open.is_empty() {
+        return None;
+    }
+    let first = open.remove(0);
+    let reason = first.reason.as_ref().map(|g| v8::Local::new(&*scope, g));
+    let mut msg = match reason {
+        Some(v) => format!("UnhandledPromiseRejection: {}", describe(&*scope, v).message),
+        None => "UnhandledPromiseRejection".to_string(),
+    };
+    if let Some(v) = reason {
+        let stack = v8::Local::<v8::Object>::try_from(v)
+            .ok()
+            .and_then(|o| get_prop(&*scope, o, "stack"))
+            .filter(|s| s.is_string())
+            .map(|s| js_str(&*scope, s))
+            .unwrap_or_default();
+        for line in stack.lines().skip(1) {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            msg.push_str("\n    ");
+            msg.push_str(t);
+        }
+    }
+    if !open.is_empty() {
+        let n = open.len();
+        msg.push_str(&format!(
+            "\nand {} more promise{} rejected with no handler",
+            n,
+            if n == 1 { "" } else { "s" }
+        ));
+    }
+    Some(j.error_event(Caught {
+        code: "unhandled-rejection".to_string(),
+        message: msg,
+        file: None,
+        line: 0,
+        col: 0,
+    }))
 }
 
 /// What the job's file operations are still waiting for, one line each, as
