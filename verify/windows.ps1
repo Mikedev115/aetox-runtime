@@ -168,6 +168,41 @@ if ($smokeCode -eq 0) {
   Write-Output ($smokeOut -split "`r?`n" | Select-Object -Last 25)
 }
 
+# ------------------------------------------------------------------ F28
+# N3: one behaviour file, one `check=` line per behaviour, run on node and on
+# aetox-rt and compared line for line. Node is the answer key; the detail
+# names the first line that differs, so a drift says which behaviour moved.
+$nodeExe = (Get-Command node -ErrorAction SilentlyContinue)
+if (-not $nodeExe) {
+  'SKIP F28 n3-behaviour: node is not on PATH'
+} else {
+  $n3Want = @(& $nodeExe.Source verify\fixtures\n3-behaviour.mjs 2>$null)
+  $n3WantCode = $LASTEXITCODE
+  $n3Got = @(& $AETOX run -A verify\fixtures\n3-behaviour.mjs 2>$null)
+  $n3GotCode = $LASTEXITCODE
+  $n3First = $null
+  $n3Lines = [Math]::Max($n3Want.Count, $n3Got.Count)
+  for ($i = 0; $i -lt $n3Lines; $i++) {
+    $want = if ($i -lt $n3Want.Count) { $n3Want[$i] } else { '<missing>' }
+    $got = if ($i -lt $n3Got.Count) { $n3Got[$i] } else { '<missing>' }
+    if ($want -cne $got) {
+      $n3First = "line $($i + 1): node=$want | aetox=$got"
+      break
+    }
+  }
+  if ($n3WantCode -eq 0 -and $n3GotCode -eq 0 -and $n3Want.Count -gt 0 -and $null -eq $n3First) {
+    Record 'F28' $true "n3-behaviour: $($n3Want.Count) lines identical"
+  } else {
+    if ($n3First) { $n3Why = $n3First }
+    elseif ($n3WantCode -ne 0) { $n3Why = "node exited $n3WantCode" }
+    elseif ($n3GotCode -ne 0) { $n3Why = "aetox-rt exited $n3GotCode" }
+    elseif ($n3Want.Count -eq 0) { $n3Why = 'node produced no lines' }
+    else { $n3Why = "line counts differ: node=$($n3Want.Count) aetox=$($n3Got.Count)" }
+    Record 'F28' $false "n3-behaviour: $n3Why"
+    Write-Output ($n3Got | Select-Object -Last 25)
+  }
+}
+
 # ------------------------------------------------------------------ summary
 '---'
 if ($fail -eq 0) { 'WINDOWS GATE GREEN' } else { "WINDOWS GATE RED: $fail line(s) failed" }
