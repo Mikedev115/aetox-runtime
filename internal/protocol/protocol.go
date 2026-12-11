@@ -44,6 +44,17 @@ type Job struct {
 	Allow         Allow             `json:"allow"`
 	Limits        Limits            `json:"limits"`
 	Deterministic *Deterministic    `json:"deterministic,omitempty"`
+	// Audit is the JSONL file the host writes one grant decision per line to
+	// (docs/A1-TOOL-CONTRACT.md §2). Opened once per host process.
+	Audit string `json:"audit,omitempty"`
+	// Raw asks the host for the program's own bytes on fd 1/2 instead of one
+	// event per line. The MCP tool and the JSON-line callers leave it false.
+	Raw bool `json:"raw"`
+	// Stateful asks the host to keep this job's realm — isolate, context and
+	// module table — for the next job of the session. The MCP server sends it
+	// on every job.start; `run`, `test` and `eval` leave it nil, which is how
+	// "absent" stays absent on the wire and the host's own default decides.
+	Stateful *bool `json:"stateful,omitempty"`
 }
 
 // StartOp starts one job.
@@ -125,6 +136,10 @@ type Event struct {
 	Message    string `json:"message,omitempty"`
 	Loc        *Loc   `json:"loc,omitempty"`
 	Reason     string `json:"reason,omitempty"`
+	// API and Alternative carry A1's two "not here, use node" cases; a host
+	// that does not send them leaves both empty.
+	API         string `json:"api,omitempty"`
+	Alternative string `json:"alternative,omitempty"`
 }
 
 // KilledLine renders a synthesized job.killed event.

@@ -6,6 +6,34 @@ use crate::proto::JobSpec;
 use crate::transform;
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// The program a `compile`d executable carries: the path it is run under and
+/// the bundled source compiled instead of the file. The path is inside the
+/// entry's own directory, so every relative import still resolves there, and
+/// the file at it need not exist — which is the feature: the executable runs
+/// with no source beside it.
+static VIRTUAL_ENTRY: OnceLock<(PathBuf, String)> = OnceLock::new();
+
+pub fn set_virtual_entry(path: PathBuf, source: String) {
+    let _ = VIRTUAL_ENTRY.set((path, source));
+}
+
+/// The bundled source for `abs`, when it is the embedded entry.
+fn virtual_source(abs: &Path) -> Option<String> {
+    VIRTUAL_ENTRY
+        .get()
+        .filter(|(p, _)| p == abs)
+        .map(|(_, s)| s.clone())
+}
+
+/// The embedded entry's path, when `entry` is the spelling it was run under.
+fn virtual_entry(entry: &str) -> Option<PathBuf> {
+    VIRTUAL_ENTRY
+        .get()
+        .filter(|(p, _)| p.to_string_lossy() == entry)
+        .map(|(p, _)| p.clone())
+}
 
 /// Tell the prelude a new job started. When the prelude came out of the startup
 /// snapshot, argv, env, cwd and the clock are the only state that has to move:
@@ -33,6 +61,19 @@ pub fn execute(
 ) -> Option<serde_json::Value> {
     let t_exec = std::time::Instant::now();
     let j = job();
+    // The on-disk code cache is written once, at the end of the job, the way
+    // Node writes its own when the instance is about to exit. A guard rather
+    // than a call on each of this function's dozen return paths.
+    struct FlushCache;
+    impl Drop for FlushCache {
+        fn drop(&mut self) {
+            crate::codecache::flush();
+            if std::env::var_os("AETOX_TIMING").is_some() {
+                eprintln!("timing {}", crate::codecache::report());
+            }
+        }
+    }
+    let _flush_cache = FlushCache;
     if from_snapshot {
         // Bridge and prelude both came back with the blob, so the only thing a
         // new job owes the prelude is the news that its values changed.
@@ -47,7 +88,11 @@ pub fn execute(
         crate::host::timing("prelude", t_exec);
     }
 
-    let entry_abs = match loader::resolve(&spec.entry, None, &j.cwd, &j.store) {
+    // A compiled program's entry is a path that may not exist: its source is
+    // the bundle this process carries, not a file to resolve.
+    let entry_abs = match virtual_entry(&spec.entry) {
+        Some(p) => p,
+        None => match loader::resolve(&spec.entry, None, &j.cwd, &j.store) {
         Ok(Resolved::File(p)) => p,
         Ok(Resolved::Builtin(_)) => {
             return Some(j.error_event(Caught {
@@ -67,7 +112,33 @@ pub fn execute(
                 col: 0,
             }))
         }
+        },
     };
+
+    // A realm keeps the module it ran. The same entry in the same realm answers
+    // with what is already there instead of running its top level again, which
+    // is node's module cache: a second `import()` of one specifier in one
+    // process executes the file once. `console.log` of a cached entry therefore
+    // prints once per realm and not once per call — that is the behaviour being
+    // followed, not a print that went missing.
+    //
+    // A module that is in the table but never finished — `Errored`, or still
+    // `Instantiated` because a job was stopped while it evaluated — is not a
+    // hit: the call below retries it, which is what node does with a module
+    // whose top level threw.
+    let cached_entry = j.modules.borrow().get(&entry_abs).cloned();
+    if let Some(g) = cached_entry {
+        let m = v8::Local::new(scope, &g);
+        if m.get_status() == v8::ModuleStatus::Evaluated {
+            crate::host::timing("cached", t_exec);
+            j.sample_heap(scope);
+            if j.cancel.timed_out.load(std::sync::atomic::Ordering::SeqCst) {
+                return Some(killed_event(j, "timeout"));
+            }
+            return Some(json!({"v":0,"ev":"job.result","id":j.id,"ok":true,
+                "ms":j.ms(),"peak_heap_mb":j.peak_mb()}));
+        }
+    }
 
     let module = match load_one_checked(scope, &entry_abs, Some(&spec.entry)) {
         Ok(m) => m,
@@ -138,10 +209,10 @@ pub fn execute(
             "message":format!("process.exit({})", code),"loc":null,"ms":j.ms()}));
     }
     if j.cancel.timed_out.load(std::sync::atomic::Ordering::SeqCst) {
-        return Some(json!({"v":0,"ev":"job.killed","id":j.id,"reason":"timeout","ms":j.ms()}));
+        return Some(killed_event(j, "timeout"));
     }
     if heap_check(j) {
-        return Some(json!({"v":0,"ev":"job.killed","id":j.id,"reason":"heap","ms":j.ms()}));
+        return Some(killed_event(j, "heap"));
     }
     if j.cancel.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
         return Some(json!({"v":0,"ev":"job.error","id":j.id,"code":"canceled",
@@ -151,11 +222,26 @@ pub fn execute(
         "ms":j.ms(),"peak_heap_mb":j.peak_mb()}))
 }
 
+/// The event a stopped job ends with: `job.killed`, and the source line it was
+/// stopped at when the host saw one.
+///
+/// `loc` is optional on this event on purpose (`docs/RUN-01.md` §4): a kill that
+/// lands between statements, or inside code V8 has no frame for, has no line to
+/// name, and a made-up one would send a person to the wrong place. The frame is
+/// the one `dump_stack` kept on this thread while the stack was still there.
+fn killed_event(j: &Job, reason: &str) -> serde_json::Value {
+    match kill_frame() {
+        Some(f) => json!({"v":0,"ev":"job.killed","id":j.id,"reason":reason,"ms":j.ms(),
+            "loc":{"file":f.file,"line":f.line,"col":f.col}}),
+        None => json!({"v":0,"ev":"job.killed","id":j.id,"reason":reason,"ms":j.ms()}),
+    }
+}
+
 pub(crate) fn killed_check(j: &Job) -> Option<serde_json::Value> {
     use std::sync::atomic::Ordering::SeqCst;
     if j.cancel.timed_out.load(SeqCst) {
         j.iso().cancel_terminate_execution();
-        return Some(json!({"v":0,"ev":"job.killed","id":j.id,"reason":"timeout","ms":j.ms()}));
+        return Some(killed_event(j, "timeout"));
     }
     if j.cancel.heap_out.load(SeqCst) {
         j.iso().cancel_terminate_execution();
@@ -163,7 +249,7 @@ pub(crate) fn killed_check(j: &Job) -> Option<serde_json::Value> {
         // stopped for its heap never reads as a bare `Error: null`.
         let used = j.iso().get_heap_statistics().used_heap_size();
         heap_stopped(j, Some(used));
-        return Some(json!({"v":0,"ev":"job.killed","id":j.id,"reason":"heap","ms":j.ms()}));
+        return Some(killed_event(j, "heap"));
     }
     if j.cancel.cancelled.load(SeqCst) {
         return Some(json!({"v":0,"ev":"job.error","id":j.id,"code":"canceled",
@@ -364,13 +450,51 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
         false,
         None,
     );
+    crate::coverage::note_source(&display, &wrapped);
     job()
         .abs_by_display
         .borrow_mut()
         .insert(display, abs.to_path_buf());
+    // The CommonJS half of the on-disk cache: the key is the wrapped source,
+    // which is the text V8 compiles.
+    let cache_key = (crate::codecache::enabled() && crate::codecache::worth(wrapped.len()))
+        .then(|| crate::codecache::key(&wrapped, "cjs", job().deterministic));
     let fail = {
         v8::tc_scope!(let tc, scope);
-        match v8::Script::compile(tc, src, Some(&origin)) {
+        let cached = cache_key.as_deref().and_then(crate::codecache::load);
+        let mut source_ = match &cached {
+            Some(bytes) => v8::script_compiler::Source::new_with_cached_data(
+                src,
+                Some(&origin),
+                v8::CachedData::new(bytes),
+            ),
+            None => v8::script_compiler::Source::new(src, Some(&origin)),
+        };
+        let opts = if cached.is_some() {
+            v8::script_compiler::CompileOptions::ConsumeCodeCache
+        } else {
+            v8::script_compiler::CompileOptions::NoCompileOptions
+        };
+        let script = v8::script_compiler::compile(
+            tc,
+            &mut source_,
+            opts,
+            v8::script_compiler::NoCacheReason::NoReason,
+        );
+        if let Some(k) = &cache_key {
+            let rejected = source_
+                .get_cached_data()
+                .map(|c| c.rejected())
+                .unwrap_or(false);
+            if cached.is_none() || rejected {
+                if let Some(s) = &script {
+                    if let Some(cc) = s.get_unbound_script(tc).create_code_cache() {
+                        crate::codecache::store(k.clone(), &cc);
+                    }
+                }
+            }
+        }
+        match script {
             None => Some(caught(tc)),
             Some(script) => match script.run(tc) {
                 None => Some(caught(tc)),
@@ -722,75 +846,107 @@ fn load_one_checked<'s>(
 
 /// The source the host answers for a bare specifier. Public so the browser test
 /// page can serve the same `vitest` shim the host does, from one copy.
+///
+/// Only `vitest` has a written-out source now. Every other builtin's ES module
+/// is generated from the module's own keys, by `builtin_esm_source`: Node's
+/// rule is that a builtin's named exports ARE the properties of its `exports`
+/// object, and a default export is that object
+/// (<https://nodejs.org/api/esm.html#built-in-modules>). A list written here by
+/// hand is a second copy of that object's keys, and the copy is what goes
+/// stale — the 40 hand-written lists this replaced were missing names `require`
+/// already answered.
 pub fn builtin_source(name: &str) -> &'static str {
     match name {
-        "fs" => "const m = globalThis.__aetoxBuiltins.fs;\nexport default m;\nexport const readFileSync = m.readFileSync;\nexport const writeFileSync = m.writeFileSync;\nexport const appendFileSync = m.appendFileSync;\nexport const existsSync = m.existsSync;\nexport const readdirSync = m.readdirSync;\nexport const statSync = m.statSync;\nexport const lstatSync = m.lstatSync;\nexport const mkdirSync = m.mkdirSync;\nexport const rmSync = m.rmSync;\nexport const unlinkSync = m.unlinkSync;\nexport const renameSync = m.renameSync;\nexport const realpathSync = m.realpathSync;\nexport const copyFileSync = m.copyFileSync;\nexport const accessSync = m.accessSync;\nexport const readlinkSync = m.readlinkSync;\nexport const constants = m.constants;\nexport const promises = m.promises;\nexport const readFile = m.readFile;\nexport const writeFile = m.writeFile;\nexport const appendFile = m.appendFile;\nexport const readdir = m.readdir;\nexport const stat = m.stat;\nexport const lstat = m.lstat;\nexport const mkdir = m.mkdir;\nexport const rm = m.rm;\nexport const unlink = m.unlink;\nexport const rename = m.rename;\nexport const copyFile = m.copyFile;\nexport const access = m.access;\nexport const realpath = m.realpath;\nexport const exists = m.exists;\nexport const openSync = m.openSync;\nexport const open = m.open;\nexport const readSync = m.readSync;\nexport const read = m.read;\nexport const writeSync = m.writeSync;\nexport const write = m.write;\nexport const closeSync = m.closeSync;\nexport const close = m.close;\nexport const fstatSync = m.fstatSync;\nexport const fsyncSync = m.fsyncSync;\nexport const ftruncateSync = m.ftruncateSync;\nexport const truncateSync = m.truncateSync;\nexport const createReadStream = m.createReadStream;\nexport const createWriteStream = m.createWriteStream;\nexport const watch = m.watch;\nexport const watchFile = m.watchFile;\nexport const unwatchFile = m.unwatchFile;\nexport const chmodSync = m.chmodSync;\nexport const chownSync = m.chownSync;\nexport const linkSync = m.linkSync;\nexport const symlinkSync = m.symlinkSync;\nexport const mkdtempSync = m.mkdtempSync;\nexport const cpSync = m.cpSync;\nexport const opendirSync = m.opendirSync;\nexport const utimesSync = m.utimesSync;\nexport const rmdirSync = m.rmdirSync;\n",
-        "path" => "const m = globalThis.__aetoxBuiltins.path;\nexport default m;\nexport const join = m.join;\nexport const resolve = m.resolve;\nexport const dirname = m.dirname;\nexport const basename = m.basename;\nexport const extname = m.extname;\nexport const sep = m.sep;\nexport const delimiter = m.delimiter;\nexport const posix = m.posix;\nexport const win32 = m.win32;\nexport const normalize = m.normalize;\nexport const isAbsolute = m.isAbsolute;\nexport const relative = m.relative;\nexport const parse = m.parse;\n",
-        "url" => "const m = globalThis.__aetoxBuiltins.url;\nexport default m;\nexport const URL = m.URL;\nexport const URLSearchParams = m.URLSearchParams;\nexport const fileURLToPath = m.fileURLToPath;\nexport const pathToFileURL = m.pathToFileURL;\nexport const format = m.format;\nexport const urlToHttpOptions = m.urlToHttpOptions;\nexport const domainToASCII = m.domainToASCII;\nexport const domainToUnicode = m.domainToUnicode;\nexport const resolve = m.resolve;\nexport const parse = m.parse;\n",
-        "util/types" => "const m = globalThis.__aetoxBuiltins['util/types'];\nexport default m;\nexport const isAnyArrayBuffer = m.isAnyArrayBuffer;\nexport const isArgumentsObject = m.isArgumentsObject;\nexport const isArrayBuffer = m.isArrayBuffer;\nexport const isAsyncFunction = m.isAsyncFunction;\nexport const isBigIntObject = m.isBigIntObject;\nexport const isBooleanObject = m.isBooleanObject;\nexport const isBoxedPrimitive = m.isBoxedPrimitive;\nexport const isDataView = m.isDataView;\nexport const isDate = m.isDate;\nexport const isExternal = m.isExternal;\nexport const isGeneratorFunction = m.isGeneratorFunction;\nexport const isMap = m.isMap;\nexport const isMapIterator = m.isMapIterator;\nexport const isModuleNamespaceObject = m.isModuleNamespaceObject;\nexport const isNativeError = m.isNativeError;\nexport const isNumberObject = m.isNumberObject;\nexport const isPromise = m.isPromise;\nexport const isProxy = m.isProxy;\nexport const isRegExp = m.isRegExp;\nexport const isSet = m.isSet;\nexport const isSetIterator = m.isSetIterator;\nexport const isSharedArrayBuffer = m.isSharedArrayBuffer;\nexport const isStringObject = m.isStringObject;\nexport const isSymbolObject = m.isSymbolObject;\nexport const isTypedArray = m.isTypedArray;\nexport const isWeakMap = m.isWeakMap;\nexport const isWeakSet = m.isWeakSet;\n",
-        "process" => "const m = globalThis.__aetoxBuiltins.process;\nexport default m;\nexport const argv = m.argv;\nexport const env = m.env;\nexport const exit = m.exit;\nexport const cwd = m.cwd;\nexport const platform = m.platform;\nexport const versions = m.versions;\nexport const nextTick = m.nextTick;\nexport const stdin = m.stdin;\nexport const stdout = m.stdout;\nexport const stderr = m.stderr;\n",
-        "buffer" => "const m = globalThis.__aetoxBuiltins.buffer;\nexport default m;\nexport const Buffer = m.Buffer;\nexport const constants = m.constants;\nexport const isAscii = m.isAscii;\nexport const isUtf8 = m.isUtf8;\n",
-        "events" => "const m = globalThis.__aetoxBuiltins.events;\nexport default m;\nexport const EventEmitter = m.EventEmitter;\nexport const once = m.once;\nexport const on = m.on;\nexport const addAbortListener = m.addAbortListener;\nexport const getEventListeners = m.getEventListeners;\nexport const getMaxListeners = m.getMaxListeners;\nexport const setMaxListeners = m.setMaxListeners;\nexport const listenerCount = m.listenerCount;\nexport const init = m.init;\n",
-        "stream" => "const m = globalThis.__aetoxBuiltins.stream;\nexport default m;\nexport const Stream = m.Stream;\nexport const Readable = m.Readable;\nexport const Writable = m.Writable;\nexport const Duplex = m.Duplex;\nexport const Transform = m.Transform;\nexport const PassThrough = m.PassThrough;\nexport const finished = m.finished;\nexport const pipeline = m.pipeline;\nexport const promises = m.promises;\nexport const addAbortSignal = m.addAbortSignal;\nexport const isReadable = m.isReadable;\nexport const isWritable = m.isWritable;\nexport const getDefaultHighWaterMark = m.getDefaultHighWaterMark;\n",
-        "util" => "const m = globalThis.__aetoxBuiltins.util;\nexport default m;\nexport const format = m.format;\nexport const formatWithOptions = m.formatWithOptions;\nexport const inspect = m.inspect;\nexport const isDeepStrictEqual = m.isDeepStrictEqual;\nexport const promisify = m.promisify;\nexport const callbackify = m.callbackify;\nexport const inherits = m.inherits;\nexport const types = m.types;\nexport const deprecate = m.deprecate;\nexport const parseArgs = m.parseArgs;\nexport const stripVTControlCharacters = m.stripVTControlCharacters;\nexport const debuglog = m.debuglog;\nexport const getSystemErrorName = m.getSystemErrorName;\nexport const toUSVString = m.toUSVString;\nexport const isArray = m.isArray;\nexport const aborted = m.aborted;\nexport const TextEncoder = m.TextEncoder;\nexport const TextDecoder = m.TextDecoder;\nexport const styleText = m.styleText;\n",
-        "os" => "const m = globalThis.__aetoxBuiltins.os;\nexport default m;\nexport const EOL = m.EOL;\nexport const devNull = m.devNull;\nexport const constants = m.constants;\nexport const arch = m.arch;\nexport const platform = m.platform;\nexport const type = m.type;\nexport const release = m.release;\nexport const version = m.version;\nexport const machine = m.machine;\nexport const hostname = m.hostname;\nexport const homedir = m.homedir;\nexport const tmpdir = m.tmpdir;\nexport const endianness = m.endianness;\nexport const cpus = m.cpus;\nexport const availableParallelism = m.availableParallelism;\nexport const totalmem = m.totalmem;\nexport const freemem = m.freemem;\nexport const uptime = m.uptime;\nexport const loadavg = m.loadavg;\nexport const userInfo = m.userInfo;\nexport const networkInterfaces = m.networkInterfaces;\n",
-        "async_hooks" => "const m = globalThis.__aetoxBuiltins.async_hooks;\nexport default m;\nexport const AsyncLocalStorage = m.AsyncLocalStorage;\nexport const AsyncResource = m.AsyncResource;\nexport const executionAsyncId = m.executionAsyncId;\nexport const triggerAsyncId = m.triggerAsyncId;\nexport const executionAsyncResource = m.executionAsyncResource;\nexport const createHook = m.createHook;\n",
-        "module" => "const m = globalThis.__aetoxBuiltins.module;\nexport default m;\nexport const Module = m.Module;\nexport const builtinModules = m.builtinModules;\nexport const isBuiltin = m.isBuiltin;\nexport const createRequire = m.createRequire;\nexport const syncBuiltinESMExports = m.syncBuiltinESMExports;\nexport const findSourceMap = m.findSourceMap;\nexport const SourceMap = m.SourceMap;\n",
-        "fs/promises" => "const m = globalThis.__aetoxBuiltins['fs/promises'];\nexport default m;\nexport const readFile = m.readFile;\nexport const writeFile = m.writeFile;\nexport const appendFile = m.appendFile;\nexport const readdir = m.readdir;\nexport const stat = m.stat;\nexport const lstat = m.lstat;\nexport const mkdir = m.mkdir;\nexport const rm = m.rm;\nexport const unlink = m.unlink;\nexport const rename = m.rename;\nexport const copyFile = m.copyFile;\nexport const access = m.access;\nexport const realpath = m.realpath;\nexport const constants = m.constants;\nexport const open = m.open;\nexport const opendir = m.opendir;\nexport const mkdtemp = m.mkdtemp;\nexport const readlink = m.readlink;\nexport const symlink = m.symlink;\nexport const chmod = m.chmod;\nexport const chown = m.chown;\nexport const utimes = m.utimes;\nexport const truncate = m.truncate;\nexport const rmdir = m.rmdir;\nexport const cp = m.cp;\nexport const watch = m.watch;\nexport const link = m.link;\n",
-        "assert" => "const m = globalThis.__aetoxBuiltins.assert;\nexport default m;\nexport const ok = m.ok;\nexport const fail = m.fail;\nexport const equal = m.equal;\nexport const notEqual = m.notEqual;\nexport const strictEqual = m.strictEqual;\nexport const notStrictEqual = m.notStrictEqual;\nexport const deepEqual = m.deepEqual;\nexport const deepStrictEqual = m.deepStrictEqual;\nexport const notDeepStrictEqual = m.notDeepStrictEqual;\nexport const throws = m.throws;\nexport const doesNotThrow = m.doesNotThrow;\nexport const rejects = m.rejects;\nexport const match = m.match;\nexport const ifError = m.ifError;\nexport const AssertionError = m.AssertionError;\nexport const strict = m.strict;\n",
-        "querystring" => "const m = globalThis.__aetoxBuiltins.querystring;\nexport default m;\nexport const parse = m.parse;\nexport const stringify = m.stringify;\nexport const escape = m.escape;\nexport const unescape = m.unescape;\n",
-        "string_decoder" => "const m = globalThis.__aetoxBuiltins.string_decoder;\nexport default m;\nexport const StringDecoder = m.StringDecoder;\n",
-        "tty" => "const m = globalThis.__aetoxBuiltins.tty;\nexport default m;\nexport const isatty = m.isatty;\nexport const ReadStream = m.ReadStream;\nexport const WriteStream = m.WriteStream;\n",
-        "readline" => "const m = globalThis.__aetoxBuiltins.readline;\nexport default m;\nexport const Interface = m.Interface;\nexport const createInterface = m.createInterface;\nexport const clearLine = m.clearLine;\nexport const clearScreenDown = m.clearScreenDown;\nexport const cursorTo = m.cursorTo;\nexport const moveCursor = m.moveCursor;\nexport const emitKeypressEvents = m.emitKeypressEvents;\n",
-        "perf_hooks" => "const m = globalThis.__aetoxBuiltins.perf_hooks;\nexport default m;\nexport const performance = m.performance;\nexport const PerformanceObserver = m.PerformanceObserver;\nexport const PerformanceEntry = m.PerformanceEntry;\nexport const PerformanceMark = m.PerformanceMark;\nexport const PerformanceMeasure = m.PerformanceMeasure;\nexport const PerformanceObserverEntryList = m.PerformanceObserverEntryList;\nexport const monitorEventLoopDelay = m.monitorEventLoopDelay;\nexport const constants = m.constants;\n",
         // The test API the runtime answers itself: a test file's `from 'vitest'`
         // must not reach the real vitest, which needs the Node process this
         // runtime exists to replace.
         "vitest" => include_str!("js/vitest.js"),
-        // Every name `node:crypto` exports, so `import { hkdfSync } from
-        // 'node:crypto'` links. A name this runtime has not implemented is
-        // still exported: reading it is what a package does at load time, and
-        // calling it is where the runtime says it is missing.
-        "crypto" => "const m = globalThis.__aetoxBuiltins.crypto;\nexport default m;\nexport const Certificate = m.Certificate;\nexport const Cipher = m.Cipher;\nexport const Cipheriv = m.Cipheriv;\nexport const Decipher = m.Decipher;\nexport const Decipheriv = m.Decipheriv;\nexport const DiffieHellman = m.DiffieHellman;\nexport const DiffieHellmanGroup = m.DiffieHellmanGroup;\nexport const ECDH = m.ECDH;\nexport const Hash = m.Hash;\nexport const Hmac = m.Hmac;\nexport const KeyObject = m.KeyObject;\nexport const Sign = m.Sign;\nexport const Verify = m.Verify;\nexport const X509Certificate = m.X509Certificate;\nexport const checkPrime = m.checkPrime;\nexport const checkPrimeSync = m.checkPrimeSync;\nexport const constants = m.constants;\nexport const createCipheriv = m.createCipheriv;\nexport const createDecipheriv = m.createDecipheriv;\nexport const createDiffieHellman = m.createDiffieHellman;\nexport const createDiffieHellmanGroup = m.createDiffieHellmanGroup;\nexport const createECDH = m.createECDH;\nexport const createHash = m.createHash;\nexport const createHmac = m.createHmac;\nexport const createPrivateKey = m.createPrivateKey;\nexport const createPublicKey = m.createPublicKey;\nexport const createSecretKey = m.createSecretKey;\nexport const createSign = m.createSign;\nexport const createVerify = m.createVerify;\nexport const diffieHellman = m.diffieHellman;\nexport const generateKey = m.generateKey;\nexport const generateKeyPair = m.generateKeyPair;\nexport const generateKeyPairSync = m.generateKeyPairSync;\nexport const generateKeySync = m.generateKeySync;\nexport const generatePrime = m.generatePrime;\nexport const generatePrimeSync = m.generatePrimeSync;\nexport const getCipherInfo = m.getCipherInfo;\nexport const getCiphers = m.getCiphers;\nexport const getCurves = m.getCurves;\nexport const getDiffieHellman = m.getDiffieHellman;\nexport const getFips = m.getFips;\nexport const getHashes = m.getHashes;\nexport const getRandomValues = m.getRandomValues;\nexport const hash = m.hash;\nexport const hkdf = m.hkdf;\nexport const hkdfSync = m.hkdfSync;\nexport const pbkdf2 = m.pbkdf2;\nexport const pbkdf2Sync = m.pbkdf2Sync;\nexport const privateDecrypt = m.privateDecrypt;\nexport const privateEncrypt = m.privateEncrypt;\nexport const publicDecrypt = m.publicDecrypt;\nexport const publicEncrypt = m.publicEncrypt;\nexport const randomBytes = m.randomBytes;\nexport const randomFill = m.randomFill;\nexport const randomFillSync = m.randomFillSync;\nexport const randomInt = m.randomInt;\nexport const randomUUID = m.randomUUID;\nexport const scrypt = m.scrypt;\nexport const scryptSync = m.scryptSync;\nexport const secureHeapUsed = m.secureHeapUsed;\nexport const setEngine = m.setEngine;\nexport const setFips = m.setFips;\nexport const sign = m.sign;\nexport const subtle = m.subtle;\nexport const timingSafeEqual = m.timingSafeEqual;\nexport const verify = m.verify;\nexport const webcrypto = m.webcrypto;\n",
-        // The socket family. Each is a lazy getter on `__aetoxBuiltins`, so a
-        // module graph that imports one pays for it and a job that imports none
-        // pays for nothing.
-        "net" => "const m = globalThis.__aetoxBuiltins.net;\nexport default m;\nexport const Socket = m.Socket;\nexport const Server = m.Server;\nexport const Stream = m.Stream;\nexport const connect = m.connect;\nexport const createConnection = m.createConnection;\nexport const createServer = m.createServer;\nexport const isIP = m.isIP;\nexport const isIPv4 = m.isIPv4;\nexport const isIPv6 = m.isIPv6;\nexport const isIPInput = m.isIP;\nexport const BlockList = m.BlockList;\n",
-        "http" => "const m = globalThis.__aetoxBuiltins.http;\nexport default m;\nexport const Server = m.Server;\nexport const IncomingMessage = m.IncomingMessage;\nexport const ServerResponse = m.ServerResponse;\nexport const OutgoingMessage = m.ServerResponse;\nexport const ClientRequest = m.ClientRequest;\nexport const createServer = m.createServer;\nexport const request = m.request;\nexport const get = m.get;\nexport const STATUS_CODES = m.STATUS_CODES;\nexport const METHODS = m.METHODS;\nexport const validateHeaderName = m.validateHeaderName;\nexport const validateHeaderValue = m.validateHeaderValue;\nexport const maxHeaderSize = m.maxHeaderSize;\nexport const setMaxIdleHTTPParsers = m.setMaxIdleHTTPParsers;\n",
-        "https" => "const m = globalThis.__aetoxBuiltins.https;\nexport default m;\nexport const Server = m.Server;\nexport const createServer = m.createServer;\nexport const request = m.request;\nexport const get = m.get;\nexport const Agent = m.Agent;\nexport const globalAgent = m.globalAgent;\n",
-        "tls" => "const m = globalThis.__aetoxBuiltins.tls;\nexport default m;\nexport const connect = m.connect;\nexport const createServer = m.createServer;\nexport const createSecureContext = m.createSecureContext;\nexport const TLSSocket = m.TLSSocket;\nexport const Server = m.Server;\nexport const SecureContext = m.SecureContext;\nexport const rootCertificates = m.rootCertificates;\nexport const DEFAULT_MIN_VERSION = m.DEFAULT_MIN_VERSION;\nexport const DEFAULT_MAX_VERSION = m.DEFAULT_MAX_VERSION;\n",
-        "child_process" => "const m = globalThis.__aetoxBuiltins.child_process;\nexport default m;\nexport const spawn = m.spawn;\nexport const spawnSync = m.spawnSync;\nexport const exec = m.exec;\nexport const execSync = m.execSync;\nexport const execFile = m.execFile;\nexport const execFileSync = m.execFileSync;\nexport const fork = m.fork;\nexport const ChildProcess = m.ChildProcess;\n",
-        "zlib" => "const m = globalThis.__aetoxBuiltins.zlib;\nexport default m;\nexport const constants = m.constants;\nexport const crc32 = m.crc32;\nexport const deflate = m.deflate;\nexport const deflateSync = m.deflateSync;\nexport const inflate = m.inflate;\nexport const inflateSync = m.inflateSync;\nexport const deflateRaw = m.deflateRaw;\nexport const deflateRawSync = m.deflateRawSync;\nexport const inflateRaw = m.inflateRaw;\nexport const inflateRawSync = m.inflateRawSync;\nexport const gzip = m.gzip;\nexport const gzipSync = m.gzipSync;\nexport const gunzip = m.gunzip;\nexport const gunzipSync = m.gunzipSync;\nexport const unzip = m.unzip;\nexport const unzipSync = m.unzipSync;\nexport const brotliCompress = m.brotliCompress;\nexport const brotliCompressSync = m.brotliCompressSync;\nexport const brotliDecompress = m.brotliDecompress;\nexport const brotliDecompressSync = m.brotliDecompressSync;\nexport const createGzip = m.createGzip;\nexport const createGunzip = m.createGunzip;\nexport const createDeflate = m.createDeflate;\nexport const createInflate = m.createInflate;\nexport const createDeflateRaw = m.createDeflateRaw;\nexport const createInflateRaw = m.createInflateRaw;\nexport const createUnzip = m.createUnzip;\nexport const Zlib = m.Zlib;\n",
-        "v8" => "const m = globalThis.__aetoxBuiltins.v8;\nexport default m;\nexport const getHeapStatistics = m.getHeapStatistics;\nexport const getHeapSpaceStatistics = m.getHeapSpaceStatistics;\nexport const cachedDataVersionTag = m.cachedDataVersionTag;\nexport const setFlagsFromString = m.setFlagsFromString;\nexport const serialize = m.serialize;\nexport const deserialize = m.deserialize;\nexport const DefaultSerializer = m.DefaultSerializer;\nexport const DefaultDeserializer = m.DefaultDeserializer;\nexport const writeHeapSnapshot = m.writeHeapSnapshot;\nexport const takeCoverage = m.takeCoverage;\nexport const stopCoverage = m.stopCoverage;\nexport const startupSnapshot = m.startupSnapshot;\n",
-        "vm" => "const m = globalThis.__aetoxBuiltins.vm;\nexport default m;\nexport const runInThisContext = m.runInThisContext;\nexport const runInNewContext = m.runInNewContext;\nexport const runInContext = m.runInContext;\nexport const createContext = m.createContext;\nexport const isContext = m.isContext;\nexport const compileFunction = m.compileFunction;\nexport const Script = m.Script;\nexport const Module = m.Module;\nexport const SourceTextModule = m.SourceTextModule;\nexport const SyntheticModule = m.SyntheticModule;\nexport const measureMemory = m.measureMemory;\nexport const constants = m.constants;\n",
-        "timers" => "const m = globalThis.__aetoxBuiltins.timers;\nexport default m;\nexport const setTimeout = m.setTimeout;\nexport const clearTimeout = m.clearTimeout;\nexport const setInterval = m.setInterval;\nexport const clearInterval = m.clearInterval;\nexport const setImmediate = m.setImmediate;\nexport const clearImmediate = m.clearImmediate;\nexport const promises = m.promises;\n",
-        "timers/promises" => "const m = globalThis.__aetoxBuiltins['timers/promises'];\nexport default m;\nexport const setTimeout = m.setTimeout;\nexport const setImmediate = m.setImmediate;\nexport const setInterval = m.setInterval;\nexport const scheduler = m.scheduler;\n",
-        "console" => "const m = globalThis.__aetoxBuiltins.console;\nexport default m;\nexport const console = m.console;\nexport const Console = m.Console;\nexport const clear = m.clear;\n",
-        "worker_threads" => "const m = globalThis.__aetoxBuiltins.worker_threads;\nexport default m;\nexport const isMainThread = m.isMainThread;\nexport const threadId = m.threadId;\nexport const workerData = m.workerData;\nexport const parentPort = m.parentPort;\nexport const resourceLimits = m.resourceLimits;\nexport const SHARE_ENV = m.SHARE_ENV;\nexport const Worker = m.Worker;\nexport const MessagePort = m.MessagePort;\nexport const MessageChannel = m.MessageChannel;\nexport const BroadcastChannel = m.BroadcastChannel;\nexport const receiveMessageOnPort = m.receiveMessageOnPort;\nexport const markAsUntransferable = m.markAsUntransferable;\nexport const moveMessagePortToContext = m.moveMessagePortToContext;\nexport const setEnvironmentData = m.setEnvironmentData;\nexport const getEnvironmentData = m.getEnvironmentData;\n",
-        "cluster" => "const m = globalThis.__aetoxBuiltins.cluster;\nexport default m;\nexport const isPrimary = m.isPrimary;\nexport const isMaster = m.isMaster;\nexport const isWorker = m.isWorker;\nexport const worker = m.worker;\nexport const workers = m.workers;\nexport const settings = m.settings;\nexport const fork = m.fork;\nexport const disconnect = m.disconnect;\nexport const setupPrimary = m.setupPrimary;\nexport const setupMaster = m.setupMaster;\n",
-        "stream/promises" => "const m = globalThis.__aetoxBuiltins['stream/promises'];\nexport default m;\nexport const pipeline = m.pipeline;\nexport const finished = m.finished;\n",
-        "diagnostics_channel" => "const m = globalThis.__aetoxBuiltins.diagnostics_channel;\nexport default m;\nexport const channel = m.channel;\nexport const Channel = m.Channel;\nexport const subscribe = m.subscribe;\nexport const unsubscribe = m.unsubscribe;\nexport const hasSubscribers = m.hasSubscribers;\nexport const tracingChannel = m.tracingChannel;\n",
-        "dns" => "const m = globalThis.__aetoxBuiltins.dns;\nexport default m;\nexport const lookup = m.lookup;\nexport const lookupService = m.lookupService;\nexport const resolve = m.resolve;\nexport const resolve4 = m.resolve4;\nexport const resolve6 = m.resolve6;\nexport const resolveAny = m.resolveAny;\nexport const resolveCname = m.resolveCname;\nexport const resolveMx = m.resolveMx;\nexport const resolveNs = m.resolveNs;\nexport const resolveSrv = m.resolveSrv;\nexport const resolveTxt = m.resolveTxt;\nexport const reverse = m.reverse;\nexport const promises = m.promises;\nexport const getServers = m.getServers;\nexport const setServers = m.setServers;\nexport const Resolver = m.Resolver;\n",
-        "dgram" => "const m = globalThis.__aetoxBuiltins.dgram;\nexport default m;\nexport const createSocket = m.createSocket;\nexport const Socket = m.Socket;\n",
-        "http2" => "const m = globalThis.__aetoxBuiltins.http2;\nexport default m;\nexport const connect = m.connect;\nexport const createServer = m.createServer;\nexport const createSecureServer = m.createSecureServer;\nexport const Http2Session = m.Http2Session;\nexport const ServerHttp2Session = m.ServerHttp2Session;\nexport const ClientHttp2Session = m.ClientHttp2Session;\nexport const Http2Stream = m.Http2Stream;\nexport const ServerHttp2Stream = m.ServerHttp2Stream;\nexport const ClientHttp2Stream = m.ClientHttp2Stream;\nexport const Http2Server = m.Http2Server;\nexport const Http2SecureServer = m.Http2SecureServer;\nexport const Http2ServerRequest = m.Http2ServerRequest;\nexport const Http2ServerResponse = m.Http2ServerResponse;\nexport const constants = m.constants;\nexport const sensitiveHeaders = m.sensitiveHeaders;\nexport const getDefaultSettings = m.getDefaultSettings;\nexport const getPackedSettings = m.getPackedSettings;\nexport const getUnpackedSettings = m.getUnpackedSettings;\n",
-        // `node:test` is plain JavaScript in the prelude; the shim is only the
-        // named bindings a test file imports.
-        "test" => "const m = globalThis.__aetoxBuiltins.test;\nexport default m;\nexport const test = m.test;\nexport const it = m.it;\nexport const describe = m.describe;\nexport const suite = m.suite;\nexport const before = m.before;\nexport const after = m.after;\nexport const beforeEach = m.beforeEach;\nexport const afterEach = m.afterEach;\nexport const mock = m.mock;\nexport const run = m.run;\n",
-        "test/reporters" => "const m = globalThis.__aetoxBuiltins['test/reporters'];\nexport default m;\nexport const spec = m.spec;\nexport const tap = m.tap;\nexport const dot = m.dot;\n",
-        // The constants table is 242 names; the default export is the whole of
-        // it and the named ones here are what an `import { F_OK }` in the wild
-        // asks for. A name that is not listed is still reachable through the
-        // default, which is how the module is read anyway.
-        "constants" => "const m = globalThis.__aetoxBuiltins.constants;\nexport default m;\nexport const F_OK = m.F_OK;\nexport const R_OK = m.R_OK;\nexport const W_OK = m.W_OK;\nexport const X_OK = m.X_OK;\nexport const O_RDONLY = m.O_RDONLY;\nexport const O_WRONLY = m.O_WRONLY;\nexport const O_RDWR = m.O_RDWR;\nexport const O_CREAT = m.O_CREAT;\nexport const O_TRUNC = m.O_TRUNC;\nexport const O_APPEND = m.O_APPEND;\nexport const O_EXCL = m.O_EXCL;\nexport const S_IFMT = m.S_IFMT;\nexport const S_IFREG = m.S_IFREG;\nexport const S_IFDIR = m.S_IFDIR;\nexport const COPYFILE_EXCL = m.COPYFILE_EXCL;\nexport const SSL_OP_ALL = m.SSL_OP_ALL;\n",
-        "punycode" => "const m = globalThis.__aetoxBuiltins.punycode;\nexport default m;\nexport const version = m.version;\nexport const ucs2 = m.ucs2;\nexport const decode = m.decode;\nexport const encode = m.encode;\nexport const toASCII = m.toASCII;\nexport const toUnicode = m.toUnicode;\n",
-        "domain" => "const m = globalThis.__aetoxBuiltins.domain;\nexport default m;\nexport const Domain = m.Domain;\nexport const create = m.create;\nexport const createDomain = m.createDomain;\nexport const active = m.active;\nexport const _stack = m._stack;\n",
-        "assert/strict" => "const m = globalThis.__aetoxBuiltins['assert/strict'];\nexport default m;\nexport const ok = m.ok;\nexport const fail = m.fail;\nexport const equal = m.equal;\nexport const notEqual = m.notEqual;\nexport const strictEqual = m.strictEqual;\nexport const notStrictEqual = m.notStrictEqual;\nexport const deepEqual = m.deepEqual;\nexport const deepStrictEqual = m.deepStrictEqual;\nexport const notDeepStrictEqual = m.notDeepStrictEqual;\nexport const throws = m.throws;\nexport const doesNotThrow = m.doesNotThrow;\nexport const rejects = m.rejects;\nexport const match = m.match;\nexport const ifError = m.ifError;\nexport const AssertionError = m.AssertionError;\nexport const strict = m.strict;\n",
-        "path/posix" => "const m = globalThis.__aetoxBuiltins['path/posix'];\nexport default m;\nexport const join = m.join;\nexport const resolve = m.resolve;\nexport const dirname = m.dirname;\nexport const basename = m.basename;\nexport const extname = m.extname;\nexport const sep = m.sep;\nexport const delimiter = m.delimiter;\nexport const posix = m.posix;\nexport const win32 = m.win32;\nexport const normalize = m.normalize;\nexport const isAbsolute = m.isAbsolute;\nexport const relative = m.relative;\nexport const parse = m.parse;\n",
-        "path/win32" => "const m = globalThis.__aetoxBuiltins['path/win32'];\nexport default m;\nexport const join = m.join;\nexport const resolve = m.resolve;\nexport const dirname = m.dirname;\nexport const basename = m.basename;\nexport const extname = m.extname;\nexport const sep = m.sep;\nexport const delimiter = m.delimiter;\nexport const posix = m.posix;\nexport const win32 = m.win32;\nexport const normalize = m.normalize;\nexport const isAbsolute = m.isAbsolute;\nexport const relative = m.relative;\nexport const parse = m.parse;\n",
-        "dns/promises" => "const m = globalThis.__aetoxBuiltins['dns/promises'];\nexport default m;\nexport const Resolver = m.Resolver;\nexport const lookup = m.lookup;\nexport const lookupService = m.lookupService;\nexport const resolve = m.resolve;\nexport const resolve4 = m.resolve4;\nexport const resolve6 = m.resolve6;\nexport const resolveAny = m.resolveAny;\nexport const resolveCaa = m.resolveCaa;\nexport const resolveCname = m.resolveCname;\nexport const resolveMx = m.resolveMx;\nexport const resolveNaptr = m.resolveNaptr;\nexport const resolveNs = m.resolveNs;\nexport const resolvePtr = m.resolvePtr;\nexport const resolveSoa = m.resolveSoa;\nexport const resolveSrv = m.resolveSrv;\nexport const resolveTlsa = m.resolveTlsa;\nexport const resolveTxt = m.resolveTxt;\nexport const reverse = m.reverse;\nexport const getServers = m.getServers;\nexport const setServers = m.setServers;\nexport const getDefaultResultOrder = m.getDefaultResultOrder;\nexport const setDefaultResultOrder = m.setDefaultResultOrder;\nexport const NODATA = m.NODATA;\nexport const NOTFOUND = m.NOTFOUND;\nexport const SERVFAIL = m.SERVFAIL;\nexport const TIMEOUT = m.TIMEOUT;\n",
-        "readline/promises" => "const m = globalThis.__aetoxBuiltins['readline/promises'];\nexport default m;\nexport const Interface = m.Interface;\nexport const Readline = m.Readline;\nexport const createInterface = m.createInterface;\n",
         _ => "",
     }
+}
+
+/// The ES module that stands in for a builtin, generated from that module's own
+/// enumerable keys: one named binding per key that can be an identifier, plus
+/// `default`. This is Node's rule, and it is read at import time rather than
+/// written down, so a name the module gains is importable without anyone
+/// editing a list.
+fn builtin_esm_source(scope: &mut v8::PinScope, name: &str) -> String {
+    // `vitest` is not a CommonJS export object: the shim is a whole ES module
+    // written out, so it is served as it is.
+    if name == "vitest" {
+        return builtin_source("vitest").to_string();
+    }
+    let mut src = format!(
+        "const m = globalThis.__aetoxBuiltins[{}];\nexport default m;\n",
+        js_string_literal(name)
+    );
+    for key in builtin_export_keys(scope, name) {
+        if !is_ident(&key) {
+            continue;
+        }
+        src.push_str("export const ");
+        src.push_str(&key);
+        src.push_str(" = m.");
+        src.push_str(&key);
+        src.push_str(";\n");
+    }
+    src
+}
+
+/// `Object.keys(globalThis.__aetoxBuiltins[name])`, read through the isolate so
+/// it is the same object `require('node:<name>')` answers with. A name with no
+/// module behind it answers no keys rather than failing the import: the module
+/// then has only a `default`, which is what `undefined` deserves.
+fn builtin_export_keys(scope: &mut v8::PinScope, name: &str) -> Vec<String> {
+    let probe = format!(
+        "(function(){{var b=globalThis.__aetoxBuiltins;if(!b)return [];\
+         var m=b[{}];return (m===undefined||m===null)?[]:Object.keys(m);}})()",
+        js_string_literal(name)
+    );
+    let Some(code) = v8::String::new(scope, &probe) else {
+        return Vec::new();
+    };
+    let Some(script) = v8::Script::compile(scope, code, None) else {
+        return Vec::new();
+    };
+    let Some(value) = script.run(scope) else {
+        return Vec::new();
+    };
+    let Ok(keys) = v8::Local::<v8::Array>::try_from(value) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(keys.length() as usize);
+    for i in 0..keys.length() {
+        let Some(k) = keys.get_index(scope, i) else {
+            continue;
+        };
+        let Some(ks) = k.to_string(scope) else {
+            continue;
+        };
+        out.push(ks.to_rust_string_lossy(scope));
+    }
+    out
+}
+
+/// A Rust string as a JavaScript string literal. Builtin names are plain
+/// identifiers (`fs/promises` has the one punctuation mark), but a literal
+/// built by quoting is a literal that breaks the day a name has a quote in it.
+fn js_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn load_one<'s>(
@@ -807,11 +963,13 @@ fn load_one<'s>(
         .and_then(|s| s.strip_prefix("builtin:"))
         .map(|s| s.to_string());
     let (display, source) = if let Some(name) = builtin {
-        (format!("node:{}", name), builtin_source(&name).to_string())
+        (format!("node:{}", name), builtin_esm_source(scope, &name))
     } else {
         let is_entry = entry_spelling.is_some();
         let display = loader::display_name(abs, &j.cwd, entry_spelling, is_entry);
-        if loader::format_of(abs) == loader::Format::Cjs {
+        if let Some(bundled) = virtual_source(abs) {
+            (display, bundled)
+        } else if loader::format_of(abs) == loader::Format::Cjs {
             {
                 let s = cjs_wrapper_source(scope, abs)?;
                 (display, s)
@@ -861,6 +1019,10 @@ fn load_one<'s>(
         }
     };
 
+    // `--coverage` measures offsets into this exact text, so it is this text
+    // that has to be handed to the report: a .ts file's coverage is its
+    // transform's, and re-reading the file would put every line elsewhere.
+    crate::coverage::note_source(&display, &source);
     let sid = j.next_sid.get();
     j.next_sid.set(sid + 1);
     let src = v8::String::new(scope, &source)?;
@@ -868,15 +1030,52 @@ fn load_one<'s>(
     let origin = v8::ScriptOrigin::new(
         scope, name.into(), 0, 0, false, sid, None, false, false, true, None,
     );
+    // The key is the text V8 is about to see: a `.ts` file's transform is part
+    // of it, which is what makes the entry valid for the JavaScript this job
+    // actually compiled.
+    let cache_key = (crate::codecache::enabled() && crate::codecache::worth(source.len()))
+        .then(|| crate::codecache::key(&source, "esm", j.deterministic));
     let compiled = {
         v8::tc_scope!(let tc, scope);
-        let mut source_ = v8::script_compiler::Source::new(src, Some(&origin));
+        let cached = cache_key.as_deref().and_then(crate::codecache::load);
+        let mut source_ = match &cached {
+            Some(bytes) => v8::script_compiler::Source::new_with_cached_data(
+                src,
+                Some(&origin),
+                v8::CachedData::new(bytes),
+            ),
+            None => v8::script_compiler::Source::new(src, Some(&origin)),
+        };
+        let opts = if cached.is_some() {
+            v8::script_compiler::CompileOptions::ConsumeCodeCache
+        } else {
+            v8::script_compiler::CompileOptions::NoCompileOptions
+        };
         let t_compile = std::time::Instant::now();
-        match v8::script_compiler::compile_module(tc, &mut source_) {
+        match v8::script_compiler::compile_module2(
+            tc,
+            &mut source_,
+            opts,
+            v8::script_compiler::NoCacheReason::NoReason,
+        ) {
             Some(m) => {
                 j.compile_ms
                     .set(j.compile_ms.get() + t_compile.elapsed().as_secs_f64() * 1000.0);
                 j.module_count.set(j.module_count.get() + 1);
+                // Nothing cached, or V8 threw the entry away (`rejected`):
+                // either way this module's bytecode is what the next job wants.
+                let rejected = source_
+                    .get_cached_data()
+                    .map(|c| c.rejected())
+                    .unwrap_or(false);
+                if let Some(k) = &cache_key {
+                    if cached.is_none() || rejected {
+                        let u = m.get_unbound_module_script(tc);
+                        if let Some(cc) = u.create_code_cache() {
+                            crate::codecache::store(k.clone(), &cc);
+                        }
+                    }
+                }
                 Ok(m)
             }
             None => Err(caught(tc)),
@@ -1523,6 +1722,47 @@ fn js_io_pending(scope: &mut v8::PinScope) -> String {
     s.to_rust_string_lossy(tc)
 }
 
+/// A throw inside a `process.nextTick` callback, handed back to the loop.
+///
+/// The callback itself still runs as a microtask, which is where Node's tick
+/// queue and the promise queue share a turn boundary; what changes is the throw.
+/// The prelude keeps it (`rust/src/js/prelude.js` `__aetoxTickError`) instead of
+/// letting it become a rejected promise nobody holds, and this throws it here, in
+/// the host's own `tc_scope` — so it takes the one path a throwing timer callback
+/// already takes: `caught`, `job.error`, and the job's exit status (see the fire
+/// at the bottom of `pump`). The value thrown is the caller's own error, so the
+/// line and stack the report names are still the tick's.
+fn tick_error(scope: &mut v8::PinScope, j: &Job) -> Result<(), serde_json::Value> {
+    let global = scope.get_current_context().global(scope);
+    let Some(f) = get_prop(scope, global, "__aetoxTickError") else {
+        // A context without the prelude's hook (a bare snapshot) has nothing to
+        // report, which is not an error.
+        return Ok(());
+    };
+    let Ok(f) = v8::Local::<v8::Function>::try_from(f) else {
+        return Ok(());
+    };
+    let res = {
+        v8::tc_scope!(let tc, scope);
+        match f.call(tc, global.into(), &[]) {
+            Some(_) => Ok(()),
+            None => Err(caught(tc)),
+        }
+    };
+    match res {
+        Ok(()) => Ok(()),
+        Err(c) => {
+            // `process.exit()` inside a tick leaves this scope with a
+            // termination exception; the loop ends on the exit code, as it does
+            // for a timer callback.
+            if j.exit_code.get().is_some() {
+                return Ok(());
+            }
+            Err(j.error_event(c))
+        }
+    }
+}
+
 fn pump(
     scope: &mut v8::PinScope,
     promise: Option<v8::Local<v8::Promise>>,
@@ -1537,6 +1777,12 @@ fn pump(
     let mut last_progress = j.now_ms();
     let mut waited_reported = false;
     loop {
+        // A tick that threw during the last turn's microtasks is the job's
+        // failure, reported here the way a throwing timer callback is: Node's
+        // tick queue is the loop's, so its exception is the loop's too.
+        if let Err(ev) = tick_error(scope, j) {
+            return Some(ev);
+        }
         // A microtask checkpoint is where a chain of `await`s actually runs —
         // svelte compiling 200 components is one of them, 20 s long, with no
         // event and no dynamic import in sight. Measured, so that work is not
@@ -1666,10 +1912,10 @@ fn pump(
         }
         if j.cancel.timed_out.load(SeqCst) {
             j.iso().cancel_terminate_execution();
-            return Some(json!({"v":0,"ev":"job.killed","id":id,"reason":"timeout","ms":j.ms()}));
+            return Some(killed_event(j, "timeout"));
         }
         if heap_check(j) {
-            return Some(json!({"v":0,"ev":"job.killed","id":id,"reason":"heap","ms":j.ms()}));
+            return Some(killed_event(j, "heap"));
         }
         if j.cancel.cancelled.load(SeqCst) {
             j.iso().cancel_terminate_execution();
@@ -1680,8 +1926,7 @@ fn pump(
         // than running JS: the interrupt alone never reaches it.
         if crate::worker::stop_requested(j) {
             j.iso().cancel_terminate_execution();
-            return Some(json!({"v":0,"ev":"job.killed","id":id,"reason":"terminated",
-                "ms":j.ms()}));
+            return Some(killed_event(j, "terminated"));
         }
         if j.exit_code.get().is_some() {
             return None;
@@ -1731,6 +1976,12 @@ fn pump(
         let (deadline, tid, _repeat, interval) = match next {
             Some(t) => t,
             None => {
+                // A tick that threw in this turn's checkpoint (`await`
+                // continuations, a socket callback) has to be reported before
+                // the loop can call the job finished.
+                if let Err(ev) = tick_error(scope, j) {
+                    return Some(ev);
+                }
                 if napi_busy {
                     crate::napi::async_work::wait(2);
                     continue;

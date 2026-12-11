@@ -776,6 +776,14 @@ fn cb_worker_new(
             timeout_ms: 0,
         }),
         deterministic: None,
+        // A worker's decisions land in the same log — the file is the process's,
+        // opened once, so there is no path to carry.
+        audit: None,
+        // A worker's output goes to its parent, not to fd 1: no raw mode.
+        raw: false,
+        // A worker is one job on its own isolate and ends with it; the parent's
+        // realm, if it has one, is not the worker's to keep.
+        stateful: Some(false),
     };
     parent.workers.borrow_mut().insert(id, handle.clone());
     spawn(Start {

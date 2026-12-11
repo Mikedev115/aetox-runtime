@@ -2,6 +2,7 @@
 
 use crate::proto::{Deterministic, JobSpec};
 use serde_json::json;
+use std::io::Write;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
@@ -24,6 +25,9 @@ pub static JOBS: AtomicU32 = AtomicU32::new(0);
 /// that follows it. Both print once at exit under AETOX_TIMING.
 pub static JOBTOTAL_NS: AtomicU64 = AtomicU64::new(0);
 pub static TEARDOWN_NS: AtomicU64 = AtomicU64::new(0);
+/// Jobs this process has run, a realm's second job included: `JOBS` counts the
+/// isolates that were made, and a session makes one for many jobs.
+pub static JOBRUNS: AtomicU64 = AtomicU64::new(0);
 
 /// The prelude's context as a startup blob, built once and shared by every job.
 /// `None` is a real answer — V8 can refuse — and a job then runs on the compile
@@ -442,6 +446,28 @@ pub struct IoEvent {
     pub data: Vec<u8>,
 }
 
+/// One writer for both fds: a job's isolate thread and the process's own lines
+/// (a killed reason, an addon's parting message) can be written from different
+/// threads, and two interleaved `write` calls on one fd would tear a chunk in
+/// half. Bytes go out as they are: no line buffering, no re-encoding.
+pub static RAW_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn raw_write(fd: i32, bytes: &[u8]) {
+    use std::io::Write;
+    let _g = RAW_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if fd == 1 {
+        let out = std::io::stdout();
+        let mut lock = out.lock();
+        let _ = lock.write_all(bytes);
+        let _ = lock.flush();
+    } else {
+        let err = std::io::stderr();
+        let mut lock = err.lock();
+        let _ = lock.write_all(bytes);
+        let _ = lock.flush();
+    }
+}
+
 pub struct IoState {
     queue: Mutex<VecDeque<IoEvent>>,
     cv: Condvar,
@@ -534,6 +560,10 @@ pub struct Job {
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub allow_fs: Vec<PathBuf>,
+    /// `--allow-fs=*` (and so `-A`): every path, with no root to compare
+    /// against. Kept beside the roots rather than as one, because a root of
+    /// `/` or of a drive letter is not the same statement on Windows.
+    pub allow_fs_any: bool,
     pub allow_net: Vec<String>,
     pub allow_env: Vec<String>,
     pub allow_run: Vec<String>,
@@ -594,6 +624,17 @@ pub struct Job {
     /// `cluster` sets this in a worker: every worker binds the same port and
     /// the process keeps one listening socket for it.
     pub shared_ports: Cell<bool>,
+    /// Raw output mode: the program's bytes go to fd 1/2 as they are written,
+    /// with no line splitting and no re-encoding, the way Node's own stdout
+    /// behaves (process.html "A note on process I/O"). False under `--json`
+    /// and in `--host` mode, where the event stream *is* the interface.
+    pub raw: bool,
+    /// The id the stdin reader thread pushes under; 0 until one is started.
+    pub stdin_id: Cell<u32>,
+    /// Whether reading stdin currently holds the loop open. Node's stdin is a
+    /// paused stream until `resume()`, and a paused one is not a reason to keep
+    /// a process alive.
+    pub stdin_ref: Cell<bool>,
 }
 
 // One job per thread. A worker (`worker.rs`) is a second isolate on a second
@@ -632,6 +673,24 @@ pub fn current_isolate() -> *mut v8::Isolate {
 }
 
 
+/// The directory a job runs in: its own `cwd` when it names one, else the
+/// host's, normalised once. The realm key and the `Job` both read it from
+/// here, so a job cannot be filed under one directory and run in another.
+fn job_cwd(spec: &JobSpec) -> PathBuf {
+    let cwd = match &spec.cwd {
+        Some(c) if !c.is_empty() => {
+            let p = PathBuf::from(c);
+            if p.is_absolute() {
+                p
+            } else {
+                std::env::current_dir().unwrap_or_default().join(p)
+            }
+        }
+        _ => std::env::current_dir().unwrap_or_default(),
+    };
+    norm(&cwd)
+}
+
 impl Job {
     pub(crate) fn new(
         spec: &JobSpec,
@@ -639,22 +698,13 @@ impl Job {
         cancel: Arc<Cancel>,
         tx: mpsc::Sender<Ev>,
     ) -> Box<Job> {
-        let cwd = match &spec.cwd {
-            Some(c) if !c.is_empty() => {
-                let p = PathBuf::from(c);
-                if p.is_absolute() {
-                    p
-                } else {
-                    std::env::current_dir().unwrap_or_default().join(p)
-                }
-            }
-            _ => std::env::current_dir().unwrap_or_default(),
-        };
-        let cwd = norm(&cwd);
+        let cwd = job_cwd(spec);
+        let allow_fs_any = spec.allow.fs.iter().any(|g| g == "*");
         let allow_fs = spec
             .allow
             .fs
             .iter()
+            .filter(|g| g.as_str() != "*")
             .map(|p| {
                 let p = PathBuf::from(p);
                 let p = if p.is_absolute() {
@@ -693,7 +743,13 @@ impl Job {
         let entry_dir = {
             let e = PathBuf::from(&spec.entry);
             let e = if e.is_absolute() { e } else { cwd.join(e) };
-            real_path(&e).and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            // The entry's directory is a grant root, like the cwd and the fs
+            // grants below it, and it is memoised the same way: a session asks
+            // for the same entry fifty times and `canonicalize` opens the file
+            // on Windows (~100 µs measured here). A file that is *opened* is
+            // still proved against its path at the open, which is what keeps a
+            // swapped link refused.
+            cached_real(&e).and_then(|p| p.parent().map(|d| d.to_path_buf()))
         };
         Box::new(Job {
             id,
@@ -725,6 +781,7 @@ impl Job {
                     cached_real(&p).unwrap_or(p)
                 })
                 .collect(),
+            allow_fs_any,
             allow_native_any: spec.allow.native.iter().any(|g| g == "*"),
             heap_max: (limits.heap_mb as usize).saturating_mul(1024 * 1024),
             clock_base: Cell::new(clock_base),
@@ -762,6 +819,9 @@ impl Job {
             workers: RefCell::new(HashMap::new()),
             self_worker: RefCell::new(None),
             shared_ports: Cell::new(false),
+            raw: spec.raw,
+            stdin_id: Cell::new(0),
+            stdin_ref: Cell::new(false),
         })
     }
 
@@ -811,24 +871,67 @@ impl Job {
     }
 
     // ---- permissions -----------------------------------------------------
+    /// One audit line per decision: the job, what was asked for, and which
+    /// grant answered. No file, no work — the check is one OnceLock read.
+    pub fn audit(&self, kind: &str, target: &str, allowed: bool, rule: &str) {
+        if !audit_open() {
+            return;
+        }
+        let ts = self.clock.get().round() as i64;
+        let line = json!({
+            "ts_ms": ts,
+            "job": self.id,
+            "kind": kind,
+            "target": target,
+            "decision": if allowed { "allow" } else { "deny" },
+            "rule": rule,
+        });
+        audit_write(&line.to_string());
+    }
+    /// The fs grant that covers `rp`, or none. `*` answers `*`. The audit log's
+    /// own file is never covered: a job that could rewrite the log would be
+    /// rewriting the evidence about itself.
+    fn fs_grant(&self, rp: &Path) -> Option<&Path> {
+        if audit_real().is_some_and(|a| a == rp) {
+            return None;
+        }
+        if self.allow_fs_any {
+            return Some(Path::new("*"));
+        }
+        self.allow_fs
+            .iter()
+            .find(|a| rp == *a || rp.starts_with(a))
+            .map(|p| p.as_path())
+    }
+    fn audit_fs(&self, p: &Path, hit: Option<&Path>) {
+        let rule = hit.map(|h| h.display().to_string()).unwrap_or_default();
+        self.audit("fs", &p.display().to_string(), hit.is_some(), &rule);
+    }
     /// Allowed when the path's real form sits under a granted root. The typed
     /// path is not enough: a link inside a granted tree reaches anything the
     /// process can read, which is the hole every such gate has had.
     pub fn allow_path(&self, p: &Path) -> bool {
-        match real_path_cached(p) {
-            Some(rp) => self.allow_real(&rp),
-            None => false,
-        }
+        let hit = real_path_cached(p).and_then(|rp| self.fs_grant(&rp));
+        self.audit_fs(p, hit);
+        hit.is_some()
     }
     pub fn allow_real(&self, rp: &Path) -> bool {
-        self.allow_fs.iter().any(|a| rp == a || rp.starts_with(a))
+        let hit = self.fs_grant(rp);
+        self.audit_fs(rp, hit);
+        hit.is_some()
     }
     /// The refusal a job gets when it reaches outside its grants. The path alone
     /// does not say which grant is missing, so the roots it was given are
     /// appended: that is the line the caller has to change.
     pub fn denied(&self, kind: &str, what: &str) -> String {
         let allowed: Vec<String> = match kind {
-            "fs" => self.allow_fs.iter().map(|p| p.display().to_string()).collect(),
+            "fs" => {
+                if self.allow_fs_any {
+                    vec!["* (every path)".to_string()]
+                } else {
+                    self.allow_fs.iter().map(|p| p.display().to_string()).collect()
+                }
+            }
             "net" => self.allow_net.clone(),
             "run" => self.allow_run.clone(),
             "native" => {
@@ -855,7 +958,7 @@ impl Job {
         match real_path_cached(p) {
             Some(rp) => {
                 rp.starts_with(&self.cwd_real)
-                    || self.allow_real(&rp)
+                    || self.fs_grant(&rp).is_some()
                     || self
                         .entry_dir
                         .as_ref()
@@ -868,23 +971,57 @@ impl Job {
     /// it. The comparison is on the real path, so a grant for a directory
     /// covers the addons inside it and nothing a link points at outside.
     pub fn allow_native(&self, p: &Path) -> bool {
-        if self.allow_native_any {
-            return true;
-        }
-        let Some(rp) = real_path_cached(p) else {
-            return false;
+        let hit = if self.allow_native_any {
+            Some(Path::new("*"))
+        } else {
+            real_path_cached(p).and_then(|rp| {
+                self.allow_native
+                    .iter()
+                    .find(|a| rp == **a || rp.starts_with(*a))
+                    .map(|a| a.as_path())
+            })
         };
-        self.allow_native
-            .iter()
-            .any(|a| rp == *a || rp.starts_with(a))
+        let rule = hit.map(|h| h.display().to_string()).unwrap_or_default();
+        self.audit("native", &p.display().to_string(), hit.is_some(), &rule);
+        hit.is_some()
     }
     pub fn resolve_path(&self, s: &str) -> PathBuf {
         let p = PathBuf::from(s);
         let p = if p.is_absolute() { p } else { self.cwd.join(p) };
-        norm(&p)
+        // `norm` rebuilds the path one component at a time, which costs an
+        // allocation per component on every fs call. It only has work to do
+        // when there is something to normalise, and every path `path.join`
+        // produces is already in that form (measured: this is the difference
+        // between 8.7 and 7 µs for one `statSync`).
+        if s.contains("..") || s.contains("/.") || s.contains("\\.") || s.contains("//") {
+            return norm(&p);
+        }
+        p
+    }
+    /// One connect checks two spellings — `host` and `host:port` — and that is
+    /// one decision: two `allow_host` calls wrote two audit lines for it.
+    pub fn allow_connect(&self, host: &str, hostport: &str) -> bool {
+        let hit = self.allow_net.iter().find(|g| {
+            g.as_str() == "*" || g.as_str() == host || g.as_str() == hostport
+        });
+        self.audit(
+            "net",
+            hostport,
+            hit.is_some(),
+            hit.map(|s| s.as_str()).unwrap_or(""),
+        );
+        hit.is_some()
     }
     pub fn allow_host(&self, host: &str) -> bool {
-        self.allow_net.iter().any(|g| g == host)
+        // `*` is the grant `-A` makes; `HOST` and `HOST:PORT` are the scoped
+        // ones, and both arrive here as the host alone (the port is checked by
+        // the caller that has one).
+        let hit = self
+            .allow_net
+            .iter()
+            .find(|g| g.as_str() == "*" || g.as_str() == host);
+        self.audit("net", host, hit.is_some(), hit.map(|s| s.as_str()).unwrap_or(""));
+        hit.is_some()
     }
     /// A grant names a program, not a path: `node`, `git`, or `*`. The base
     /// name is compared without its extension, so `--allow-run=node` covers
@@ -894,20 +1031,27 @@ impl Job {
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| exe.to_string());
-        self.allow_run.iter().any(|g| {
-            g == "*"
+        let hit = self.allow_run.iter().find(|g| {
+            g.as_str() == "*"
                 || if cfg!(windows) {
                     g.eq_ignore_ascii_case(&base)
                 } else {
-                    g == &base
+                    g.as_str() == base
                 }
-        })
+        });
+        self.audit("run", exe, hit.is_some(), hit.map(|s| s.as_str()).unwrap_or(""));
+        hit.is_some()
     }
     pub fn allow_env_key(&self, k: &str) -> bool {
         // "*" is the grant a test runner asks for: a project's own tests read
         // whatever name they like, the way they do under vitest, and the spec
         // still says so in one token.
-        self.allow_env.iter().any(|e| e == k || e == "*")
+        let hit = self
+            .allow_env
+            .iter()
+            .find(|e| e.as_str() == k || e.as_str() == "*");
+        self.audit("env", k, hit.is_some(), hit.map(|s| s.as_str()).unwrap_or(""));
+        hit.is_some()
     }
 
     // ---- events ----------------------------------------------------------
@@ -915,16 +1059,60 @@ impl Job {
         let line = serde_json::to_string(&with_runtime(v)).unwrap_or_else(|_| "{}".into());
         let _ = self.tx.send(Ev::Line(line));
     }
+    /// A program's stdout. In raw mode the bytes are the answer: they go to
+    /// fd 1 unchanged, exactly once per write, and nothing splits them.
     pub fn out_lines(&self, text: &str) {
+        if self.raw {
+            // `N.print` is a line, not a write: `console.log` builds its text
+            // without one and the event stream used to add it back per
+            // segment. So a line goes out as a line — one write, ending in
+            // the newline the program's `console.log` meant.
+            let t = text.strip_suffix('\n').unwrap_or(text);
+            let mut buf = Vec::with_capacity(text.len() + 2);
+            for seg in t.split('\n') {
+                buf.extend_from_slice(seg.as_bytes());
+                buf.push(b'\n');
+            }
+            raw_write(1, &buf);
+            return;
+        }
         let t = text.strip_suffix('\n').unwrap_or(text);
         for seg in t.split('\n') {
             self.send(json!({"v":0,"ev":"out","id":self.id,"text":seg}));
         }
     }
     pub fn err_lines(&self, text: &str) {
+        if self.raw {
+            let t = text.strip_suffix('\n').unwrap_or(text);
+            let mut buf = Vec::with_capacity(text.len() + 2);
+            for seg in t.split('\n') {
+                buf.extend_from_slice(seg.as_bytes());
+                buf.push(b'\n');
+            }
+            raw_write(2, &buf);
+            return;
+        }
         let t = text.strip_suffix('\n').unwrap_or(text);
         for seg in t.split('\n') {
             self.send(json!({"v":0,"ev":"err","id":self.id,"text":seg}));
+        }
+    }
+    /// A write whose bytes are already bytes: a Buffer from
+    /// `process.stdout.write`. Raw mode hands them to the fd; the event stream
+    /// has only text, so there they are decoded the way a JSON line can carry
+    /// them (lossily, which is why raw is the default).
+    pub fn out_bytes(&self, b: &[u8]) {
+        if self.raw {
+            raw_write(1, b);
+        } else {
+            self.out_lines(&String::from_utf8_lossy(b));
+        }
+    }
+    pub fn err_bytes(&self, b: &[u8]) {
+        if self.raw {
+            raw_write(2, b);
+        } else {
+            self.err_lines(&String::from_utf8_lossy(b));
         }
     }
     pub fn ms(&self) -> u64 {
@@ -1064,27 +1252,218 @@ fn cached_real(p: &Path) -> Option<PathBuf> {
 /// from outside the process inside one write-free window can make a `stat`
 /// report the old target. It is a deliberate trade — see the report.
 pub fn real_path_cached(p: &Path) -> Option<PathBuf> {
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<Mutex<(u64, HashMap<PathBuf, PathBuf>)>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new((0, HashMap::new())));
+    real_path_and_attr(p).0
+}
+
+/// What a `stat` needs, from the cheapest call that answers it.
+///
+/// `std::fs::metadata` opens the file and asks the handle; measured on this
+/// tree that is 39-40 µs per call against 4.2 µs for the attribute query
+/// (`.aetox-rt/bench/stat.rs`, 4494 paths, two rounds each). `link` is what the
+/// directory cache below needs before it may answer "this file sits where its
+/// directory sits".
+#[derive(Clone, Copy)]
+pub struct Attr {
+    pub len: u64,
+    pub dir: bool,
+    pub mtime_ms: f64,
+    pub mode: u32,
+    /// A reparse point. Only Windows asks: there `real_path_and_attr` answers a
+    /// file's real path from its directory, and a leaf that is itself a link
+    /// must go through `canonicalize` instead. Unix resolves with
+    /// `canonicalize` either way, which follows links by itself, so the field
+    /// is filled false and read by nothing there.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub link: bool,
+}
+
+#[cfg(windows)]
+pub fn attr_of(p: &Path) -> Option<Attr> {
+    use std::os::windows::ffi::OsStrExt;
+    // GetFileAttributesExW, not std::fs::metadata: the latter is CreateFileW
+    // plus GetFileInformationByHandle, and this runtime asks for a stat
+    // several times per module Vite resolves.
+    #[repr(C)]
+    struct Raw {
+        attributes: u32,
+        creation: [u32; 2],
+        access: [u32; 2],
+        write: [u32; 2],
+        size_high: u32,
+        size_low: u32,
+    }
+    extern "system" {
+        fn GetFileAttributesExW(name: *const u16, level: i32, info: *mut Raw) -> i32;
+    }
+    const REPARSE_POINT: u32 = 0x400;
+    const DIRECTORY: u32 = 0x10;
+    const READONLY: u32 = 0x1;
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut out = std::mem::MaybeUninit::<Raw>::uninit();
+    if unsafe { GetFileAttributesExW(wide.as_ptr(), 0, out.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    let raw = unsafe { out.assume_init() };
+    let ticks = ((raw.write[1] as u64) << 32) | raw.write[0] as u64;
+    let dir = raw.attributes & DIRECTORY != 0;
+    let mode = if dir {
+        0o755
+    } else if raw.attributes & READONLY == 0 {
+        0o644
+    } else {
+        0o444
+    };
+    Some(Attr {
+        len: ((raw.size_high as u64) << 32) | raw.size_low as u64,
+        dir,
+        mtime_ms: (ticks as f64 / 10_000.0) - 11_644_473_600_000.0,
+        mode,
+        link: raw.attributes & REPARSE_POINT != 0,
+    })
+}
+
+#[cfg(unix)]
+pub fn attr_of(p: &Path) -> Option<Attr> {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::metadata(p).ok()?;
+    let mtime_ms = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    Some(Attr {
+        len: md.len(),
+        dir: md.is_dir(),
+        mtime_ms,
+        mode: md.mode(),
+        link: false,
+    })
+}
+
+type RealCache = std::sync::OnceLock<Mutex<(u64, HashMap<PathBuf, PathBuf>)>>;
+
+fn real_cache() -> &'static RealCache {
+    static CACHE: RealCache = std::sync::OnceLock::new();
+    &CACHE
+}
+
+fn cache_get(p: &Path) -> Option<PathBuf> {
+    let cache = real_cache().get_or_init(|| Mutex::new((0, HashMap::new())));
     let gen = crate::loader::FS_GEN.load(std::sync::atomic::Ordering::Relaxed);
-    if let Ok(mut g) = cache.lock() {
-        if g.0 != gen {
-            g.0 = gen;
-            g.1.clear();
-        }
-        if let Some(hit) = g.1.get(p) {
-            return Some(hit.clone());
+    let mut g = cache.lock().ok()?;
+    if g.0 != gen {
+        g.0 = gen;
+        g.1.clear();
+    }
+    g.1.get(p).cloned()
+}
+
+fn cache_put(p: &Path, real: &Path) {
+    let Some(cache) = real_cache().get() else {
+        return;
+    };
+    let Ok(mut g) = cache.lock() else { return };
+    if g.1.len() > 1 << 16 {
+        g.1.clear();
+    }
+    g.1.insert(p.to_path_buf(), real.to_path_buf());
+}
+
+/// The path an open should use: the real one, because the typed path may be a
+/// link and following it at the open would be a second resolution after the
+/// grant was checked.
+///
+/// No attribute query here, unlike `real_path_and_attr`: a link at the leaf is
+/// found by `attr_of` when the directory cache has to decide, and a plain file
+/// in a known directory needs no syscall at all.
+#[cfg(windows)]
+pub fn real_for_read(p: &Path) -> Option<PathBuf> {
+    if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+        if let Some(dir) = dir_real(parent) {
+            let cand = dir.join(name);
+            // A leaf that is itself a link must be resolved, or opening it would
+            // follow it — which is the one thing this path exists to avoid.
+            return match attr_of(&cand) {
+                Some(attr) if attr.link => real_path(&cand),
+                _ => Some(cand),
+            };
         }
     }
-    let real = real_path(p)?;
-    if let Ok(mut g) = cache.lock() {
-        if g.1.len() > 1 << 16 {
-            g.1.clear();
+    real_path_cached(p)
+}
+
+#[cfg(not(windows))]
+pub fn real_for_read(p: &Path) -> Option<PathBuf> {
+    real_path_cached(p)
+}
+
+/// The real path of `p` and, when the answer came without opening the file,
+/// its attributes — so a `stat` costs one syscall instead of two.
+///
+/// On Windows the directory is the part that pays: `canonicalize` on a file is
+/// ~60 µs (it opens it), while a plain file in a directory already resolved is
+/// that directory plus its name, provided the file itself is not a reparse
+/// point. Each directory is canonicalized once per write-free window instead of
+/// each file, which is what a build over ~2,600 modules needs.
+#[cfg(windows)]
+pub fn real_path_and_attr(p: &Path) -> (Option<PathBuf>, Option<Attr>) {
+    // The attribute query comes first, not a cache lookup: a `stat` answers
+    // with what is on disk now, and the cache only stands in for the expensive
+    // half (resolving the directory), never for the file's own state.
+    if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+        if let Some(dir) = dir_real(parent) {
+            let cand = dir.join(name);
+            match attr_of(&cand) {
+                Some(attr) if !attr.link => {
+                    cache_put(p, &cand);
+                    return (Some(cand), Some(attr));
+                }
+                // Not there yet: this is where a create would land, which is
+                // what `real_path` answers for a missing file too.
+                None => {
+                    cache_put(p, &cand);
+                    return (Some(cand), None);
+                }
+                Some(_) => {}
+            }
         }
-        g.1.insert(p.to_path_buf(), real.clone());
     }
+    match real_path(p) {
+        Some(real) => {
+            cache_put(p, &real);
+            (Some(real), None)
+        }
+        None => (None, None),
+    }
+}
+
+#[cfg(windows)]
+fn dir_real(dir: &Path) -> Option<PathBuf> {
+    if let Some(hit) = cache_get(dir) {
+        return Some(hit);
+    }
+    let real = real_path(dir)?;
+    cache_put(dir, &real);
     Some(real)
+}
+
+/// On unix `canonicalize` is one cheap syscall chain (statx/lstat per
+/// component, no file open), and it resolves a symlinked *file* whose directory
+/// cache would otherwise answer with the link's own name. Same answer, same
+/// cost as before: no directory cache here.
+#[cfg(not(windows))]
+pub fn real_path_and_attr(p: &Path) -> (Option<PathBuf>, Option<Attr>) {
+    if let Some(hit) = cache_get(p) {
+        return (Some(hit), None);
+    }
+    match real_path(p) {
+        Some(real) => {
+            cache_put(p, &real);
+            (Some(real), None)
+        }
+        None => (None, None),
+    }
 }
 
 /// The real path of `p`, with symlinks and junctions resolved. When `p` does
@@ -1205,6 +1584,54 @@ thread_local! {
     static GUARD: RefCell<Option<HeapGuard>> = const { RefCell::new(None) };
 }
 
+/// The first JS frame that named a source file at the moment the job was
+/// stopped.
+///
+/// The stack is only readable on the isolate's own thread, inside the
+/// interrupt, and the `job.killed` event is built on that same thread once the
+/// termination has unwound — a thread-local is the one place the two can meet.
+/// The watchdog that asks for the stop cannot receive it: it is not the thread
+/// V8 runs the callback on.
+#[derive(Clone)]
+pub struct KillFrame {
+    pub file: String,
+    pub line: usize,
+    pub col: usize,
+}
+
+thread_local! {
+    static KILL_FRAME: RefCell<Option<KillFrame>> = const { RefCell::new(None) };
+}
+
+/// The line the stopped job was at, or `None` when the stack had no frame a
+/// person could open (`<no script>`, or line 0 all the way down).
+pub fn kill_frame() -> Option<KillFrame> {
+    KILL_FRAME.with(|f| f.borrow().clone())
+}
+
+/// Forget a captured frame. Called when a job starts, so a frame from the job
+/// before it cannot be handed to this one's kill.
+pub fn clear_kill_frame() {
+    KILL_FRAME.with(|f| {
+        *f.borrow_mut() = None;
+    });
+}
+
+/// Keep the first real frame of a dump. A second dump in the same job does not
+/// replace it: the first is the innermost frame, which is the line that ran.
+fn note_kill_frame(file: &str, line: usize, col: usize) {
+    KILL_FRAME.with(|f| {
+        let mut slot = f.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(KillFrame {
+                file: file.to_string(),
+                line,
+                col,
+            });
+        }
+    });
+}
+
 /// What an interrupt runs on the isolate's own thread, where the stack is:
 /// report it, then let the termination through so the job still ends.
 unsafe extern "C" fn stack_then_stop(_raw: v8::UnsafeRawIsolatePtr, _data: *mut std::ffi::c_void) {
@@ -1243,7 +1670,8 @@ pub fn with_job_context<R>(f: impl FnOnce(&mut v8::PinScope) -> R) -> Option<R> 
 ///
 /// Written to stderr on purpose: stdout carries the JSON event stream a caller
 /// parses, and a human-readable line in the middle of it is a line that caller
-/// cannot read. The job still ends with its usual `job.killed` event.
+/// cannot read. The job still ends with its usual `job.killed` event, which
+/// carries the first real frame kept here as its `loc`.
 fn dump_stack(iso: &mut v8::Isolate) {
     let pinned = std::pin::pin!(v8::HandleScope::new(iso));
     let scope = &mut pinned.init();
@@ -1277,11 +1705,15 @@ fn dump_stack(iso: &mut v8::Isolate) {
             .get_function_name(scope)
             .map(|s| s.to_rust_string_lossy(scope))
             .unwrap_or_else(|| "<anonymous>".to_string());
-        eprintln!(
-            "    at {func} ({script}:{}:{})",
-            frame.get_line_number(),
-            frame.get_column()
-        );
+        let line = frame.get_line_number();
+        let col = frame.get_column();
+        // Kept for the event that follows: a V8 frame with no script, or line 0,
+        // is not a line a person can open, so it is walked past rather than
+        // reported as the answer.
+        if script != "<no script>" && line > 0 {
+            note_kill_frame(&script, line, col);
+        }
+        eprintln!("    at {func} ({script}:{line}:{col})");
     }
 }
 
@@ -1507,22 +1939,595 @@ pub fn with_runtime(mut v: serde_json::Value) -> serde_json::Value {
     v
 }
 
+thread_local! {
+    /// The instant the last `timing` line on this thread was taken. A stage's
+    /// own cost is the gap since the one before it, which is the number that
+    /// says where a call's milliseconds are; the cumulative figure alone makes
+    /// every stage look like the sum of everything before it.
+    static TIMING_LAST: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
 pub fn timing(label: &str, t0: std::time::Instant) {
     if std::env::var_os("AETOX_TIMING").is_some() {
+        let now = std::time::Instant::now();
+        let prev = TIMING_LAST.with(|c| c.replace(Some(now))).unwrap_or(t0);
         eprintln!(
-            "timing {:<12} {:7.2} ms",
+            "timing {:<12} {:7.2} ms  (+{:6.2})",
             label,
-            t0.elapsed().as_secs_f64() * 1000.0
+            t0.elapsed().as_secs_f64() * 1000.0,
+            now.duration_since(prev).as_secs_f64() * 1000.0
         );
     }
 }
 
+/// Start a job's timeline: the first `timing` of the job then reports its own
+/// cost rather than the gap since the previous job's last stage.
+pub fn timing_mark(t: std::time::Instant) {
+    TIMING_LAST.with(|c| c.set(Some(t)));
+}
+
+
+
+// ---- the audit log -------------------------------------------------------
+//
+// One JSONL line per grant decision, in the order they were made, in a file the
+// host opens once and holds for the life of the process:
+//
+//   {"ts_ms":1700000000000,"job":1,"kind":"fs","target":"…","decision":"allow","rule":"…"}
+//
+// `rule` is the grant that matched, and "" when the answer was no. `--audit=`
+// on the host line, or the `audit` field of a job spec, names the file; the
+// first one wins, so a job cannot point the log somewhere else mid-run.
+//
+// The fd is the host's and a job cannot write it even with a grant that covers
+// the path (`fs_grant` refuses it): a log a job can rewrite is not evidence.
+
+struct AuditFile {
+    path: PathBuf,
+    real: PathBuf,
+    file: Mutex<std::fs::File>,
+}
+
+static AUDIT: std::sync::OnceLock<Option<AuditFile>> = std::sync::OnceLock::new();
+
+/// Open the audit file, once. A path that cannot be opened is a stderr line and
+/// no log — a job does not fail because a log path is wrong.
+pub fn audit_configure(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let p = PathBuf::from(path);
+    let p = if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir().unwrap_or_default().join(&p)
+    };
+    let slot = AUDIT.get_or_init(|| {
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&p)
+        {
+            Ok(f) => {
+                let real = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                Some(AuditFile {
+                    path: p.clone(),
+                    real,
+                    file: Mutex::new(f),
+                })
+            }
+            Err(e) => {
+                eprintln!("aetox-rtd: audit {}: {}", p.display(), e);
+                None
+            }
+        }
+    });
+    match slot {
+        Some(a) => {
+            if a.path != p {
+                eprintln!(
+                    "aetox-rtd: audit already open at {}; {} ignored",
+                    a.path.display(),
+                    p.display()
+                );
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// The file a job may not write, if a log is open.
+fn audit_real() -> Option<&'static Path> {
+    AUDIT.get()
+        .and_then(|o| o.as_ref())
+        .map(|a| a.real.as_path())
+}
+
+fn audit_open() -> bool {
+    matches!(AUDIT.get(), Some(Some(_)))
+}
+
+fn audit_write(line: &str) {
+    if let Some(Some(a)) = AUDIT.get() {
+        if let Ok(mut f) = a.file.lock() {
+            // Append and flush per line: a run that is killed still leaves the
+            // decisions it made, which is the whole point of the file.
+            let _ = f.write_all(line.as_bytes());
+            let _ = f.write_all(b"\n");
+            let _ = f.flush();
+        }
+    }
+}
+
+// ---- the prewarm pool ----------------------------------------------------
+//
+// `{"op":"prewarm","n":k}` arms it. Until that line arrives nothing below
+// runs, and a one-file run pays exactly what it paid before — a pool that
+// warmed itself on start is the ~26 ms blob a `run <file>` must not buy.
+//
+// A slot is a thread that already holds an isolate restored from the prelude's
+// blob, parked on a channel. It has to be a thread: `v8::OwnedIsolate` is not
+// `Send` in crate 158 (the only `unsafe impl Send` in `isolate.rs` is
+// `IsolateHandleInner`, and `isolate_group.rs` has its own), so a
+// `Mutex<Vec<(usize, OwnedIsolate)>>` in a static does not compile. Letting the
+// thread make the isolate and keep it also keeps V8's own rule — an isolate is
+// used by one thread — rather than asserting it away.
+//
+// A slot is never put back after its job. The context, the global and every
+// table the script installed live inside that isolate; handing it to the next
+// job would leak one job's state — and one job's grants — into another. The
+// thread runs one job, drops the isolate with the job's teardown, and exits; the
+// replacement is built beside the running job, so the job pays nothing for it.
+
+/// One job handed to a slot thread that already holds an isolate.
+struct Queued {
+    spec: Box<JobSpec>,
+    id: u64,
+    cancel: Arc<Cancel>,
+    tx: mpsc::Sender<Ev>,
+}
+
+struct Slot {
+    /// The heap ceiling the isolate was built with. A job is served from the
+    /// pool only when its own ceiling is this exact number.
+    heap_max: usize,
+    tx: mpsc::Sender<Queued>,
+}
+
+static POOL: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
+/// Slots the pool keeps. 0 until the first `prewarm`, and every job takes the
+/// compile path while it is 0.
+static POOL_TARGET: AtomicUsize = AtomicUsize::new(0);
+/// `--max-pool`, the ceiling on one `prewarm` line (4).
+static POOL_CAP: AtomicUsize = AtomicUsize::new(4);
+/// The ceiling a prewarmed isolate is built for: the host's `--max-heap` when it
+/// was given one, else the protocol's own default (`Limits::default`).
+static POOL_HEAP: AtomicUsize = AtomicUsize::new(512 * 1024 * 1024);
+
+pub fn set_max_pool(n: usize) {
+    POOL_CAP.store(n.max(1), Ordering::SeqCst);
+}
+
+pub fn set_pool_heap(mb: u64) {
+    POOL_HEAP.store(
+        (mb as usize).saturating_mul(1024 * 1024).max(8 * 1024 * 1024),
+        Ordering::SeqCst,
+    );
+}
+
+/// The ceiling a job is held to, from its spec alone: `spec.limits.heap_mb`,
+/// never below the 8 MB floor `Job::heap_ceiling` applies. The pool needs it
+/// before a `Job` exists, and one copy is what keeps the two from drifting.
+pub fn heap_ceiling_for(spec: &JobSpec) -> usize {
+    let mb = spec.limits.clone().unwrap_or_default().heap_mb;
+    (mb as usize)
+        .saturating_mul(1024 * 1024)
+        .max(8 * 1024 * 1024)
+}
+
+fn pool_lock() -> std::sync::MutexGuard<'static, Vec<Slot>> {
+    // A panic in one job must not empty the pool for the rest of the process.
+    POOL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn pool_len() -> usize {
+    pool_lock().len()
+}
+
+/// A slot thread with its isolate already made. Blocks until the isolate exists,
+/// because the `prewarmed` answer is a promise the next job can lean on.
+fn make_slot(heap_max: usize) -> Option<Slot> {
+    let bytes = snapshot_bytes()?;
+    let heap_init = (heap_max / 8).max(1024 * 1024);
+    let (tx, rx) = mpsc::channel::<Queued>();
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let owned = crate::snapshot::isolate_bytes(
+            bytes,
+            crate::native::external_references(),
+            heap_init,
+            heap_max,
+        );
+        let _ = ready_tx.send(());
+        if let Ok(q) = rx.recv() {
+            if std::env::var_os("AETOX_TIMING").is_some() {
+                eprintln!("timing pool-serve job {}", q.id);
+            }
+            run_job_with(Some(owned), *q.spec, q.id, q.cancel, q.tx);
+        }
+    });
+    ready_rx.recv().ok()?;
+    Some(Slot { heap_max, tx })
+}
+
+/// Take one slot with this ceiling, if the pool has one.
+fn take_slot(heap_max: usize) -> Option<Slot> {
+    let mut g = pool_lock();
+    let i = g.iter().position(|s| s.heap_max == heap_max)?;
+    Some(g.remove(i))
+}
+
+/// Put one back beside the job that took it: the job does not wait for it.
+fn refill(heap_max: usize) {
+    if POOL_TARGET.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    std::thread::spawn(move || {
+        let target = POOL_TARGET.load(Ordering::SeqCst);
+        if target == 0 || pool_len() >= target {
+            return;
+        }
+        if let Some(s) = make_slot(heap_max) {
+            let mut g = pool_lock();
+            if g.len() < target {
+                g.push(s);
+            }
+        }
+    });
+}
+
+/// Fill the pool to `min(n, --max-pool)` and answer with what it holds.
+pub fn prewarm(n: usize) -> usize {
+    let target = n.min(POOL_CAP.load(Ordering::SeqCst).max(1));
+    POOL_TARGET.store(target, Ordering::SeqCst);
+    let heap_max = POOL_HEAP.load(Ordering::SeqCst);
+    {
+        // A smaller `prewarm` than the pool already holds drops the extras: a
+        // slot whose Sender goes away wakes with Err and takes its isolate with
+        // it, so the threads do not pile up across calls.
+        let mut g = pool_lock();
+        while g.len() > target {
+            g.pop();
+        }
+    }
+    let mut ready = pool_len();
+    while ready < target {
+        match make_slot(heap_max) {
+            Some(s) => {
+                pool_lock().push(s);
+                ready += 1;
+            }
+            // V8 refused the blob: there is no pool to have, and every job
+            // compiles the prelude itself, which is where it was before.
+            None => break,
+        }
+    }
+    pool_len().min(target)
+}
+
 pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>) {
-    let t_job = std::time::Instant::now();
+    if POOL_TARGET.load(Ordering::SeqCst) > 0 {
+        let heap_max = heap_ceiling_for(&spec);
+        if std::env::var_os("AETOX_TIMING").is_some() {
+            let held: Vec<usize> = pool_lock().iter().map(|s| s.heap_max).collect();
+            eprintln!(
+                "timing pool-look  job {} wants {} pool {:?} (target {})",
+                id,
+                heap_max,
+                held,
+                POOL_TARGET.load(Ordering::SeqCst)
+            );
+        }
+        if let Some(slot) = take_slot(heap_max) {
+            refill(heap_max);
+            let q = Queued {
+                spec: Box::new(spec),
+                id,
+                cancel,
+                tx,
+            };
+            match slot.tx.send(q) {
+                Ok(()) => return,
+                // The slot's thread went away between the take and the send.
+                // Nothing ran, so the job takes the ordinary path.
+                Err(mpsc::SendError(q)) => return run_job_with(None, *q.spec, q.id, q.cancel, q.tx),
+            }
+        }
+    }
+    run_job_with(None, spec, id, cancel, tx)
+}
+
+// ---- the realm: one isolate kept across the jobs of a session -------------
+//
+// A one-file run and a session ask different questions of this runtime. A run
+// wants one isolate, one job, and the memory back afterwards; a session asks
+// the same file fifty times an hour and, without a realm, pays for V8's
+// startup, the prelude and the module graph on every call. `stateful` on a job
+// says which question it is — the host line's `--stateful` (or `AETOX_STATEFUL`)
+// is the default a CLI sets for a session, and the field itself wins over it.
+//
+// A realm is kept under the key `(cwd, allow, heap_max)`: the directory the
+// graph resolves against, what its code may touch, and the ceiling V8 fixes
+// when the isolate is made. A job whose key differs gets a realm of its own;
+// the process keeps two and retires the one used longest ago.
+//
+// What a kept realm promises, and what it does not:
+//
+//   * an entry that already ran in the realm is not run again: the call answers
+//     with the module namespace that is already there. That is node's module
+//     cache — a second `import()` of the same specifier in one process does not
+//     re-execute the file — and it is why `console.log` of an entry prints once
+//     per realm and not once per call;
+//   * a dependency that is already instantiated is not loaded again;
+//   * a new entry runs at once, with the cached modules behind it;
+//   * a job stopped by its timeout is stopped with `TerminateExecution`, which
+//     V8 cannot undo: the realm goes with it and the next call builds a new one
+//     with an empty module graph. That is the same loss a killed `vm` context
+//     has in node, and it is not claimed otherwise;
+//   * the ceiling is the realm's, fixed when it was built. A stateful job's
+//     `max_heap_mb` is therefore the session's peak, not a per-call one, and a
+//     second ceiling is a second realm;
+//   * everything that is a descriptor stays per job and is torn down as it
+//     always was: sockets, files, children, workers, timers. A realm keeps
+//     code, never a handle.
+
+/// The module tables a realm keeps between jobs. Every map here holds V8
+/// globals, so all of them are dropped before the isolate they point into.
+#[derive(Default)]
+pub struct RealmTables {
+    modules: HashMap<PathBuf, v8::Global<v8::Module>>,
+    cjs: HashMap<PathBuf, v8::Global<v8::Object>>,
+    cjs_by_sid: HashMap<u32, v8::Global<v8::Value>>,
+    /// Script id to file: a stack trace from a cached module in a later call
+    /// still names the line the person wrote.
+    mod_ids: HashMap<i32, PathBuf>,
+    abs_by_display: HashMap<String, PathBuf>,
+    /// A job's script ids start at 1; a realm's table carries the ids it has
+    /// already used, so the counter has to carry on or two scripts would share
+    /// an id and a trace would point at the wrong file.
+    next_sid: i32,
+}
+
+/// One realm, whole. The field order is the drop order and it is load-bearing:
+/// the tables and the context are V8 globals and must go before the isolate.
+pub struct Realm {
+    tables: RealmTables,
+    ctx: v8::Global<v8::Context>,
+    iso: v8::OwnedIsolate,
+}
+
+/// The three things that make a realm legal for a job. Two jobs that differ in
+/// any of them are two realms: the cwd is what the graph resolves against, the
+/// grants are what its code may touch, and the ceiling is fixed at isolate
+/// creation.
+#[derive(Clone, PartialEq, Eq)]
+struct RealmKey {
+    cwd: String,
+    allow: String,
+    heap_max: usize,
+}
+
+fn realm_key(spec: &JobSpec) -> RealmKey {
+    let a = &spec.allow;
+    let one = |v: &Vec<String>| v.join("\u{1f}");
+    RealmKey {
+        cwd: job_cwd(spec).display().to_string(),
+        allow: format!(
+            "{}\u{1e}{}\u{1e}{}\u{1e}{}\u{1e}{}",
+            one(&a.fs),
+            one(&a.net),
+            one(&a.env),
+            one(&a.run),
+            one(&a.native)
+        ),
+        heap_max: heap_ceiling_for(spec),
+    }
+}
+
+/// A realm's thread and when it was last asked for. The isolate lives on that
+/// thread — V8 is used by one thread at a time — so the registry holds a
+/// channel and never an isolate, which is also why a retired realm is a
+/// dropped Sender and not a value somebody has to go and free.
+struct RealmSlot {
+    key: RealmKey,
+    tx: mpsc::Sender<Queued>,
+    used: u64,
+}
+
+static REALMS: Mutex<Vec<RealmSlot>> = Mutex::new(Vec::new());
+/// How many realms a process keeps, `--max-realms`: two, so a session that
+/// alternates between two projects does not rebuild V8 per call, and a third
+/// costs the least recently used one.
+static REALM_CAP: AtomicUsize = AtomicUsize::new(2);
+/// The order realms were last used in.
+static REALM_USE: AtomicU64 = AtomicU64::new(0);
+/// The host line's default for "is this job a session job"; a job's own field
+/// wins, so one host can serve both kinds.
+static STATE_DEFAULT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_realm_cap(n: usize) {
+    REALM_CAP.store(n.max(1), Ordering::SeqCst);
+}
+
+pub fn set_stateful_default(on: bool) {
+    STATE_DEFAULT.store(on, Ordering::SeqCst);
+}
+
+pub fn stateful_default() -> bool {
+    STATE_DEFAULT.load(Ordering::SeqCst)
+}
+
+/// Whether this job keeps its realm. A field the caller sent decides; a job
+/// that says nothing takes the host line's default.
+fn stateful(spec: &JobSpec) -> bool {
+    spec.stateful.unwrap_or_else(stateful_default)
+}
+
+fn realms_lock() -> std::sync::MutexGuard<'static, Vec<RealmSlot>> {
+    REALMS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The sender of the realm this key names: the one already kept, else a new
+/// thread, with the least recently used realm retired to make room.
+fn realm_for(key: RealmKey) -> mpsc::Sender<Queued> {
+    let mut g = realms_lock();
+    let stamp = REALM_USE.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some(i) = g.iter().position(|s| s.key == key) {
+        g[i].used = stamp;
+        return g[i].tx.clone();
+    }
+    let cap = REALM_CAP.load(Ordering::SeqCst).max(1);
+    while g.len() >= cap {
+        let Some(i) = g
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| s.used)
+            .map(|(i, _)| i)
+        else {
+            break;
+        };
+        // Dropping the Sender ends that realm's thread: its `recv` answers
+        // Err, the loop exits, and `Realm`'s field order takes the globals
+        // down before the isolate.
+        g.remove(i);
+    }
+    let heap_max = key.heap_max;
+    let (tx, rx) = mpsc::channel::<Queued>();
+    std::thread::spawn(move || realm_thread(rx, heap_max));
+    g.push(RealmSlot {
+        key,
+        tx: tx.clone(),
+        used: stamp,
+    });
+    tx
+}
+
+/// Forget a realm whose thread is gone: the next job for its key builds one.
+fn forget_realm(key: &RealmKey) {
+    realms_lock().retain(|s| &s.key != key);
+}
+
+/// One realm's whole life: build the isolate, then serve jobs on this thread
+/// until the sender goes away or a job leaves V8 terminated.
+fn realm_thread(rx: mpsc::Receiver<Queued>, heap_max: usize) {
+    let Some(bytes) = snapshot_bytes() else {
+        return;
+    };
+    let heap_init = (heap_max / 8).max(1024 * 1024);
+    let mut iso = crate::snapshot::isolate_bytes(
+        bytes,
+        crate::native::external_references(),
+        heap_init,
+        heap_max,
+    );
+    // Per isolate, once: the callbacks a module reaches through, and the two
+    // profilers, which belong to an isolate and would be detached by the next
+    // job's teardown.
+    iso.add_near_heap_limit_callback(near_limit, std::ptr::null_mut());
+    iso.set_host_initialize_import_meta_object_callback(crate::module::import_meta_cb);
+    iso.set_host_import_module_dynamically_callback(crate::module::dyn_import_cb);
+    iso.set_promise_reject_callback(crate::module::promise_reject_cb);
+    crate::inspector::attach(&mut iso);
+    crate::coverage::attach(&mut iso);
+    let ctx = {
+        let scope = std::pin::pin!(v8::HandleScope::new(&mut iso));
+        let scope = &mut scope.init();
+        let context = v8::Context::new(scope, Default::default());
+        v8::Global::new(scope, context)
+    };
+    let mut realm = Realm {
+        tables: RealmTables::default(),
+        ctx,
+        iso,
+    };
+    while let Ok(q) = rx.recv() {
+        let t_job = Instant::now();
+        timing_mark(t_job);
+        let keep = run_in(
+            &mut realm.iso,
+            Some((&realm.ctx, &mut realm.tables)),
+            *q.spec,
+            q.id,
+            q.cancel,
+            q.tx,
+            true,
+            t_job,
+        );
+        if !keep {
+            break;
+        }
+    }
+}
+
+/// Hand a job to the realm its key names. A realm whose thread is gone (it was
+/// retired, or it died with a terminated job) is replaced; if even a fresh one
+/// cannot take the job, it runs the way it would without a session — slower,
+/// never skipped.
+fn run_job_realm(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>) {
+    let key = realm_key(&spec);
+    let first = realm_for(key.clone());
+    let q = Queued {
+        spec: Box::new(spec),
+        id,
+        cancel,
+        tx,
+    };
+    match first.send(q) {
+        Ok(()) => {}
+        Err(mpsc::SendError(q)) => {
+            forget_realm(&key);
+            match realm_for(key).send(q) {
+                Ok(()) => {}
+                Err(mpsc::SendError(q)) => run_job_with(None, *q.spec, q.id, q.cancel, q.tx),
+            }
+        }
+    }
+}
+
+/// Start one job: a session job goes to its realm's thread and this thread is
+/// free again at once; every other job gets a thread of its own, which is what
+/// a one-file run has always done.
+pub fn start_job(id: u64, spec: JobSpec, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>) {
+    if stateful(&spec) {
+        run_job_realm(spec, id, cancel, tx);
+        return;
+    }
+    std::thread::spawn(move || run_job(spec, id, cancel, tx));
+}
+
+/// Everything a job owes before a line of its code runs: the audit file, the
+/// per-job tables, the `Job` itself and the `job.start` event the caller waits
+/// for. Answers the pointer this thread's job is installed under.
+fn open_job(
+    spec: &JobSpec,
+    id: u64,
+    cancel: Arc<Cancel>,
+    tx: mpsc::Sender<Ev>,
+    t_job: Instant,
+) -> *mut Job {
+    // The audit log a spec names is opened before anything in the job can make
+    // a decision; the host line's `--audit=` has usually opened it already.
+    if let Some(p) = &spec.audit {
+        audit_configure(p);
+    }
     crate::loader::clear_probes();
     crate::vm::clear();
     crate::module::clear_rejects();
-    let boxed = Job::new(&spec, id, cancel.clone(), tx.clone());
+    // A frame kept for the previous job on this thread is the previous job's
+    // line. The kill of this one must not read it.
+    clear_kill_frame();
+    let boxed = Job::new(spec, id, cancel, tx.clone());
     timing("job-new", t_job);
     if spec.deterministic.is_none() {
         let now = std::time::SystemTime::now()
@@ -1534,54 +2539,60 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
     }
     let jp: *mut Job = Box::into_raw(boxed);
     install_job(jp);
-
     tx.send(Ev::Line(
         json!({"v":0,"ev":"job.start","id":id}).to_string(),
     ))
     .ok();
+    timing("job.start", t_job);
+    jp
+}
 
+// Eight inputs from four layers — the isolate, the realm, the job's spec, and
+// the channel/timing it answers on — and a struct would rename them without
+// removing one.
+#[allow(clippy::too_many_arguments)]
+/// One job on an isolate that already exists. `iso` is the job's own when
+/// `realm` is `None`, and a session's when it is `Some`: the realm's tables
+/// seed this job's module table, and what the job adds goes back to them.
+///
+/// Answers whether the isolate can take another job. A terminated isolate
+/// cannot: `TerminateExecution` leaves every script in it dead, so the caller
+/// drops the realm and the next call builds a new one.
+fn run_in(
+    iso: &mut v8::OwnedIsolate,
+    realm: Option<(&v8::Global<v8::Context>, &mut RealmTables)>,
+    spec: JobSpec,
+    id: u64,
+    cancel: Arc<Cancel>,
+    tx: mpsc::Sender<Ev>,
+    from_snapshot: bool,
+    t_job: Instant,
+) -> bool {
+    JOBRUNS.fetch_add(1, Ordering::SeqCst);
+    let jp = open_job(&spec, id, cancel.clone(), tx.clone(), t_job);
     let limits = spec.limits.clone().unwrap_or_default();
     let heap_max = unsafe { &*jp }.heap_ceiling();
-    let heap_init = (heap_max / 8).max(1024 * 1024);
+    let (ctx_global, mut tables) = match realm {
+        Some((c, t)) => (Some(c), Some(t)),
+        None => (None, None),
+    };
+    // The realm's tables become this job's: a global is one reference more and
+    // not a copy of the module, and the job's own tables are what the realm is
+    // set back from at the end.
+    if let Some(t) = tables.as_deref_mut() {
+        let j = unsafe { &*jp };
+        *j.modules.borrow_mut() = t.modules.clone();
+        *j.cjs.borrow_mut() = t.cjs.clone();
+        *j.cjs_by_sid.borrow_mut() = t.cjs_by_sid.clone();
+        *j.mod_ids.borrow_mut() = t.mod_ids.clone();
+        *j.abs_by_display.borrow_mut() = t.abs_by_display.clone();
+        j.next_sid.set(t.next_sid);
+        timing("seed", t_job);
+    }
 
-    // The prelude's context is the same in every job, so once one job has paid
-    // for it the process keeps it as a V8 startup blob and every later job
-    // starts from that: 1.8-2.1 ms per job against 4.6-5.7 ms measured, blob and
-    // numbers in docs/reports/2026-12-08-prelude-snapshot.md. The first job
-    // stays on the old path on purpose — a one-file run must not pay the ~26 ms
-    // the blob costs to build.
-    let jobs = JOBS.fetch_add(1, Ordering::SeqCst) + 1;
-    let blob = if jobs >= 2 || cfg!(feature = "embedded-snapshot") {
-        snapshot_bytes()
-    } else {
-        None
-    };
-    let from_snapshot = blob.is_some();
-    // Owned so the drop can be timed: `teardown` is the number the per-file
-    // floor is made of, and a borrow would put it past the end of the function
-    // where nothing can measure it.
-    let mut owned = match blob {
-        Some(bytes) => crate::snapshot::isolate_bytes(
-            bytes,
-            crate::native::external_references(),
-            heap_init,
-            heap_max,
-        ),
-        None => {
-            let params = v8::CreateParams::default().heap_limits(heap_init, heap_max);
-            v8::Isolate::new(params)
-        }
-    };
-    let isolate = &mut owned;
-    timing("isolate", t_job);
-    let iso_ptr: *mut v8::Isolate = &mut **isolate;
+    let iso_ptr: *mut v8::Isolate = &mut **iso;
     unsafe { &*jp }.isolate.set(iso_ptr);
-    // `--inspect`: the session lives on this thread, because every V8 call the
-    // inspector makes has to be made from here. Nothing happens when the flag
-    // was not given.
-    crate::inspector::attach(isolate);
-    crate::napi::async_work::install(unsafe { &*jp }.napi.clone());
-    let handle = isolate.thread_safe_handle();
+    let handle = iso.thread_safe_handle();
     if let Ok(mut g) = cancel.handle.lock() {
         *g = Some(handle.clone());
     }
@@ -1593,10 +2604,7 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
             ctx: None,
         })
     });
-    isolate.add_near_heap_limit_callback(near_limit, std::ptr::null_mut());
-    isolate.set_host_initialize_import_meta_object_callback(crate::module::import_meta_cb);
-    isolate.set_host_import_module_dynamically_callback(crate::module::dyn_import_cb);
-    isolate.set_promise_reject_callback(crate::module::promise_reject_cb);
+    crate::napi::async_work::install(unsafe { &*jp }.napi.clone());
 
     // watchdog: the host's own time limit, enforced off the isolate thread
     let (dtx, drx) = mpsc::channel::<()>();
@@ -1622,9 +2630,14 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
 
     let outcome: Option<serde_json::Value>;
     {
-        let scope = std::pin::pin!(v8::HandleScope::new(isolate));
+        let scope = std::pin::pin!(v8::HandleScope::new(iso));
         let scope = &mut scope.init();
-        let context = v8::Context::new(scope, Default::default());
+        let context = match ctx_global {
+            // The realm's context, re-entered: the prelude and every module
+            // in the table are already in it.
+            Some(g) => v8::Local::new(scope, g),
+            None => v8::Context::new(scope, Default::default()),
+        };
         GUARD.with(|g| {
             if let Some(gg) = g.borrow_mut().as_mut() {
                 gg.ctx = Some(v8::Global::new(scope, context));
@@ -1632,15 +2645,26 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
         });
         timing("context", t_job);
         crate::inspector::context_created(scope, context);
+        crate::coverage::context_created(scope, context);
+        crate::coverage::start();
         let scope = &mut v8::ContextScope::new(scope, context);
         // `--inspect-brk` holds the program here, before the entry module is
         // even compiled, so the debugger that attaches sees the first line.
         crate::inspector::wait_for_debugger(scope, limits.timeout_ms);
         outcome = run(scope, &spec, id, from_snapshot);
+        // The numbers are taken while the scope the program ran in is still
+        // open: after this block the isolate is on its way out.
+        crate::coverage::finish(scope);
         timing("execute", t_job);
     }
 
-    crate::inspector::detach();
+    // A profiler that was attached once for the realm must not be detached by
+    // one job in the middle of it; a job's own isolate detaches as it always
+    // has, before it is dropped.
+    if ctx_global.is_none() {
+        crate::inspector::detach();
+        crate::coverage::detach();
+    }
     drop(dtx);
     let _ = watchdog.join();
     if let Ok(mut g) = cancel.handle.lock() {
@@ -1677,20 +2701,120 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
         // an isolate nobody drains.
         crate::worker::kill_all(j);
         j.pending.borrow_mut().clear();
-        j.modules.borrow_mut().clear();
+        if let Some(t) = tables {
+            // What the job added is the realm's from here: the modules it
+            // loaded, the ids their scripts got, the display name a stack
+            // trace in the next call will need.
+            t.modules = std::mem::take(&mut *j.modules.borrow_mut());
+            t.cjs = std::mem::take(&mut *j.cjs.borrow_mut());
+            t.cjs_by_sid = std::mem::take(&mut *j.cjs_by_sid.borrow_mut());
+            t.mod_ids = std::mem::take(&mut *j.mod_ids.borrow_mut());
+            t.abs_by_display = std::mem::take(&mut *j.abs_by_display.borrow_mut());
+            t.next_sid = j.next_sid.get();
+        } else {
+            j.modules.borrow_mut().clear();
+        }
     }
     clear_job();
+    timing("job-end", t_job);
     unsafe {
         drop(Box::from_raw(jp));
     }
+    let t_resp = std::time::Instant::now();
     if let Some(ev) = outcome {
         tx.send(Ev::Line(with_runtime(ev).to_string())).ok();
     }
     tx.send(Ev::Done).ok();
+    timing("respond", t_resp);
     JOBTOTAL_NS.fetch_add(t_job.elapsed().as_nanos() as u64, Ordering::SeqCst);
+
+    // A terminated job takes its realm with it. Both flags are set by the code
+    // that asks V8 to stop, so neither can be a job that simply ended: a job
+    // that timed out or was cancelled, and a job the heap guard stopped, left
+    // scripts in the isolate that can never run again.
+    !(cancel.timed_out.load(Ordering::SeqCst)
+        || cancel.heap_out.load(Ordering::SeqCst)
+        || cancel.cancelled.load(Ordering::SeqCst))
+}
+
+/// One job on one isolate of its own. `owned` is a prewarmed isolate from the
+/// pool; `None` makes one here, which is the only path a process without
+/// `prewarm` takes.
+pub fn run_job_with(
+    owned_iso: Option<v8::OwnedIsolate>,
+    spec: JobSpec,
+    id: u64,
+    cancel: Arc<Cancel>,
+    tx: mpsc::Sender<Ev>,
+) {
+    let t_job = std::time::Instant::now();
+    timing_mark(t_job);
+    let heap_max = heap_ceiling_for(&spec);
+    let heap_init = (heap_max / 8).max(1024 * 1024);
+
+    // The prelude's context is the same in every job, so once one job has paid
+    // for it the process keeps it as a V8 startup blob and every later job
+    // starts from that: 1.8-2.1 ms per job against 4.6-5.7 ms measured, blob and
+    // numbers in docs/reports/2026-12-08-prelude-snapshot.md. The first job
+    // stays on the old path on purpose — a one-file run must not pay the ~26 ms
+    // the blob costs to build.
+    let jobs = JOBS.fetch_add(1, Ordering::SeqCst) + 1;
+    let blob = if jobs >= 2 || cfg!(feature = "embedded-snapshot") {
+        snapshot_bytes()
+    } else {
+        None
+    };
+    let mut from_snapshot = blob.is_some();
+    // Owned so the drop can be timed: `teardown` is the number the per-file
+    // floor is made of, and a borrow would put it past the end of the function
+    // where nothing can measure it.
+    let mut owned = match owned_iso {
+        // A prewarmed isolate was restored from the same blob and carries the
+        // same context, so the job runs the path a second job already takes.
+        Some(iso) => {
+            from_snapshot = true;
+            iso
+        }
+        None => match blob {
+            Some(bytes) => crate::snapshot::isolate_bytes(
+                bytes,
+                crate::native::external_references(),
+                heap_init,
+                heap_max,
+            ),
+            None => {
+                let params = v8::CreateParams::default().heap_limits(heap_init, heap_max);
+                v8::Isolate::new(params)
+            }
+        },
+    };
+    // `--inspect`: the session lives on this thread, because every V8 call the
+    // inspector makes has to be made from here. Nothing happens when the flag
+    // was not given.
+    crate::inspector::attach(&mut owned);
+    // `--coverage`: the profiler's session, made here because the isolate is
+    // here, and started before any script of the job compiles.
+    crate::coverage::attach(&mut owned);
+    owned.add_near_heap_limit_callback(near_limit, std::ptr::null_mut());
+    owned.set_host_initialize_import_meta_object_callback(crate::module::import_meta_cb);
+    owned.set_host_import_module_dynamically_callback(crate::module::dyn_import_cb);
+    owned.set_promise_reject_callback(crate::module::promise_reject_cb);
+    timing("isolate", t_job);
+
+    run_in(
+        &mut owned,
+        None,
+        spec,
+        id,
+        cancel,
+        tx,
+        from_snapshot,
+        t_job,
+    );
     let t_teardown = std::time::Instant::now();
     drop(owned);
     TEARDOWN_NS.fetch_add(t_teardown.elapsed().as_nanos() as u64, Ordering::SeqCst);
+    timing("drop-iso", t_teardown);
 }
 
 pub fn run(

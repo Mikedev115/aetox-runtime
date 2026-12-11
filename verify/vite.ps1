@@ -19,6 +19,7 @@ $fx = Join-Path $root 'fixtures\vite'
 
 $common = @(
   'run',
+  '--json',
   "--allow-fs=D:\Aetox",
   '--allow-env=*',
   "--allow-run=*",

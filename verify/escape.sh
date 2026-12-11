@@ -19,7 +19,7 @@ fail=0
 show() { printf '  %s\n' "$1"; }
 
 # 1. read through a link inside the granted tree -> outside it
-out=$("$AETOX" run --allow-fs="$TMP/allowed" "$ROOT/fixtures/escape/read-arg.ts" \
+out=$("$AETOX" run --json --allow-fs="$TMP/allowed" "$ROOT/fixtures/escape/read-arg.ts" \
   "$TMP/allowed/esc/outside.txt" 2>&1)
 if printf '%s' "$out" | grep -q '"code":"denied: fs'; then
   show "link escape: denied"
@@ -29,7 +29,7 @@ else
 fi
 
 # 2. a file inside the grant still reads
-out=$("$AETOX" run --allow-fs="$TMP/allowed" "$ROOT/fixtures/escape/read-arg.ts" \
+out=$("$AETOX" run --json --allow-fs="$TMP/allowed" "$ROOT/fixtures/escape/read-arg.ts" \
   "$TMP/allowed/inside.txt" 2>&1)
 if printf '%s' "$out" | grep -q 'READ-OK'; then
   show "inside grant: read"
@@ -39,7 +39,7 @@ else
 fi
 
 # 3. import of a path outside the job's cwd
-out=$("$AETOX" run "$ROOT/fixtures/escape/import-arg.ts" "$TMP/leak.ts" 2>&1)
+out=$("$AETOX" run --json "$ROOT/fixtures/escape/import-arg.ts" "$TMP/leak.ts" 2>&1)
 if printf '%s' "$out" | grep -q '"code":"denied: fs'; then
   show "import outside cwd: denied"
 elif printf '%s' "$out" | grep -q 'IMPORTED "ESCAPED"'; then

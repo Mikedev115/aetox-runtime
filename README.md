@@ -10,25 +10,62 @@
 </p>
 
 <p align="center">
-  <a href="verify/check.sh"><img alt="verify F1–F17, F19–F21 PASS; F18 open" src="https://img.shields.io/badge/verify-F1--F17%20%C2%B7%20F19--F21%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
-  <a href="docs/reports/2026-12-07-f18-harness-svelte.md"><img alt="F18 284/285" src="https://img.shields.io/badge/F18-284%2F285-d29922?style=flat-square&labelColor=16212b"></a>
+  Node and Bun run the application. This runs what the agent asks the application to do.
+  Not a replacement — the layer their runtime leaves out: a call that can be killed at a
+  limit, a memory bill per session, a refusal that names itself, and a record that replays.
+</p>
+
+<p align="center">
+  <img alt="fresh isolate per job" src="https://img.shields.io/badge/isolate-per%20job-3fb950?style=flat-square&labelColor=16212b">
+  <img alt="permissions by name" src="https://img.shields.io/badge/permissions-fs%20%C2%B7%20net%20%C2%B7%20env-3fb950?style=flat-square&labelColor=16212b">
+  <img alt="RSS cap per job" src="https://img.shields.io/badge/RSS%20cap-per%20job-3fb950?style=flat-square&labelColor=16212b">
+  <img alt="deterministic mode" src="https://img.shields.io/badge/deterministic-clock%20%2B%20seed-3fb950?style=flat-square&labelColor=16212b">
+</p>
+
+<p align="center">
   <img alt="protocol v0" src="https://img.shields.io/badge/protocol-v0-4cc4f7?style=flat-square&labelColor=16212b">
   <img alt="CLI Go" src="https://img.shields.io/badge/CLI-Go-00ADD8?style=flat-square&labelColor=16212b">
   <img alt="host Rust + V8" src="https://img.shields.io/badge/host-Rust%20%2B%20V8-b7410e?style=flat-square&labelColor=16212b">
   <img alt="license MIT" src="https://img.shields.io/badge/license-MIT-4cc4f7?style=flat-square&labelColor=16212b">
+  <a href="verify/check.sh"><img alt="verify F1–F23 PASS" src="https://img.shields.io/badge/verify-F1--F23%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
+  <a href="fixtures/harness-svelte/golden.txt"><img alt="F18 309/309" src="https://img.shields.io/badge/F18-309%2F309-3fb950?style=flat-square&labelColor=16212b"></a>
+</p>
+
+<p align="center">
+  <b>Not a Node replacement.</b> The one job Node and Bun were not built for is code a model
+  wrote, arriving on someone else's machine: a fresh isolate per job, <code>fs</code>/<code>net</code>/<code>env</code>
+  granted by name, a memory cap that kills the one job and lets the rest finish, and a
+  deterministic mode that replays a failure exactly.
 </p>
 
 <p align="center">
   <b>Status: Slice 1 and its toolchain run — witnessed.</b> <code>verify/check.sh</code> passes
-  <b>F1–F12, F14–F17 and F21</b> on WSL (Ubuntu 26.04, 16 cores, 7 Dec 2026); the two DOM lines
-  <b>F19/F20</b> pass on Windows, where Edge is — <code>1/1</code> fixture, <code>3/3</code> harness tests.<br>
-  <b>F18 is open</b>: 284 of 285 harness components compile byte-identical to Node, and one
-  comment placement differs by 4 bytes (<code>docs/reports/2026-12-07-f18-harness-svelte.md</code>).<br>
+  <b>22 of 23 lines</b> at <code>be81e03</code> on 10 Dec 2026 — <code>lines: 22 passed, 1 failed
+  (failed: F18 )</code>, WAVE A GREEN — and <code>verify/windows.ps1</code> on the same tree is
+  <b>WINDOWS GATE GREEN</b>: 15 PASS, 0 FAIL, 0 SKIP, startup and ai-smoke measured
+  (<code>bin\aetox-rt.exe</code> sha256 <code>F5048878…</code>).<br>
+  <b>F18 is green</b> (Wave B): the golden was re-taken on the harness frontend as it stands,
+  <b>309 components</b>, and the node-versus-runtime leg agrees on all of them —
+  <code>309/309 identical — node v22.22.1 and aetox-rt on svelte 5.57.3</code>
+  (<code>fixtures/harness-svelte/golden.txt</code>). The 10 Dec red was that stale fixture, not a
+  runtime difference; the fixture is pinned to the frontend of 12 Dec 02:58 and nothing
+  regenerates it by itself.<br>
   CLI <code>aetox-rt</code> · npm <code>aetox-runtime</code> · protocol v0 (<code>docs/RUN-01.md</code> §4)
 </p>
 
 > Aetox Runtime is a separate, open-source project.
 > The Aetox harness is not open source, and nothing in this repository changes that.
+> The runtime and its toolchain are the only things this repository holds.
+
+> **Known gap, stated first.** A job has no OS sandbox around it: a grant is a guardrail,
+> not a boundary, and an allowed job can read what the process can read. An install
+> lifecycle script runs with its own working directory, environment and temp, and its
+> whole tree is killed at the deadline; on Linux with bubblewrap it also runs in a
+> rebuilt root where a host path it was not granted is absent rather than refused. The
+> Windows AppContainer is a reachable route that nothing calls yet, and Windows, and a
+> Linux without bubblewrap, run scripts unconfined — one line names what the machine
+> lacked. Measured in `docs/ARENA.md` §4 and `docs/notes/2026-12-11-S3-appcontainer.md`.
+> Everything else claimed below is enforced by the runtime itself.
 
 ## What runs today
 
@@ -46,6 +83,20 @@
   nine pass; `--workers=N` drives N host processes at once, and the report says
   `"hosts":N`, `"execution":"parallel"` — the peak it prints is the sum over
   those hosts, so it scales with N.
+- `aetox-rt mcp` — the agent's door, MCP over stdio: one tool, `run_js`, and a session
+  that keeps its realm — isolate, context and module graph — across calls, so a file the
+  agent already ran is not run again (`--stateful`, on by default); `--clean` asks for a
+  fresh isolate per call instead, and pays for it. `--audit=FILE` writes one JSONL line
+  per grant decision, and `aetox-rt replay <audit>:<job>` plays a record back to the same
+  stdout, exit code and failure. `aetox-mcp.json` runs several MCP servers inside one
+  budget, killing and restarting the one that crosses it while the rest keep answering.
+  A grant is a guardrail, not a boundary: a job has no OS sandbox around it, so an allowed
+  job can read what the process can read, and `cwd` is where a job runs — not a wall
+  (`docs/A1-TOOL-CONTRACT.md` §5.1). Install scripts are the exception: bubblewrap on Linux,
+  and the Windows AppContainer a reachable route nothing calls yet (`docs/ARENA.md` §4,
+  `docs/notes/2026-12-11-S3-appcontainer.md`).
+  The contract is `docs/A1-TOOL-CONTRACT.md` §5, the measurements are
+  `docs/reports/2026-12-10-agent-runtime.md`, and the scoreboard is `docs/ARENA.md`.
 - `aetox-rt fetch` — lockfile → store: npm tarballs into
   `.aetox-rt/store/node_modules`, sha512 verified, idempotent. Proven with
   `magic-string` (F11) and the 19-package `svelte@5.60.2` tree (F13), including
@@ -67,20 +118,13 @@
   turns them off, and a failure names the package and prints the end of what it
   said. Deno blocks install scripts by default; we do not, because a package
   such as esbuild or rollup installs its platform binary from one, and an
-  install that skips it produces a tree that cannot run. What is *not* yet
-  enforced is path- and network-level confinement of the child process: the
-  script gets its own working directory, environment and temp, but not an OS
-  sandbox (an AppContainer on Windows, a namespace on Linux) — that is the next
-  step, and until it lands a script can read what the user can read.
-- `aetox-rt build <dir>` — every `*.html` entry bundled with esbuild, Svelte and
-  the loaders the harness uses; each page boots in a real browser showing the
-  text it was built to produce (F14).
-- `aetox-rt dev <dir>` — serves that build, rebuilds on change and reloads the
-  page (F21). Full reload, not HMR.
-- `aetox-rt check <dir>` — the project's own TypeScript compiler, run as a job.
-- `aetox-rt test --dom=auto` — a file that imports `@testing-library/svelte`
-  runs inside a real headless browser page and its result comes back over CDP
-  (F19); three of the harness's own tests run there unchanged (F20).
+  install that skips it produces a tree that cannot run. On Linux with bubblewrap
+  the child is confined to a rebuilt root, where a host path it was not granted is
+  absent rather than refused; the script gets its own working directory,
+  environment and temp either way. Windows, and a Linux without bubblewrap, run
+  scripts unconfined and say so in one line naming what the machine lacked, and the
+  Windows AppContainer is a reachable route nothing calls yet (`docs/ARENA.md` §4,
+  `docs/notes/2026-12-11-S3-appcontainer.md`).
 - The surface: `process`, `console`, `Buffer`, `fs`, `path`, `URL`/`url`,
   timers, `crypto`, `TextEncoder`/`TextDecoder`, `structuredClone`, `atob`/`btoa`,
   `fetch` behind the `net` grant (HTTP/1.1 over `http:` and `https:`), and the
@@ -90,6 +134,67 @@
   `fixtures/nodecompat/`, `fixtures/net/`, `fixtures/tls/` and
   `fixtures/child/` are their tests; the surface fixture is byte-identical to
   Node, ESM and CJS. Anything outside it fails with a named error.
+
+## Where this competes
+
+Against a resident node MCP server — the SDK's own client, the same fixture and the same
+machine, three rounds of `verify/arena.ps1` on 10 Dec 2026 (node v22.23.2,
+`@modelcontextprotocol/sdk` 1.32.2; commit `b34defc`). Node's better engine is the
+opponent, aetox runs its default `--stateful` session, and a row inside 5% would be a draw.
+
+| row | aetox | opponent (best) | result |
+|---|---|---|---|
+| one call in a session vs one process per call | 0.33–0.35 ms | 18.9–19.5 ms (a fresh process each) | 54–59× faster |
+| a small call, p50 of 200 in one session | **0.30 ms** | 0.54 ms (node-import) | 1.80× faster (node-vm 0.91 ms) |
+| a call that imports zod, p50 (calls 2–50 the same) | **0.35 ms** | 0.96 ms (node-import) | 2.75× faster (node-vm 38.93 ms) |
+| peak RSS, one session · ten sessions at once | **6.70 MB · 66.50 MB** | 65.60 MB · 615.40 MB | 9.79× · 9.25× smaller |
+| cold start, spawn → initialize | **36.42 ms** | 190.14 ms | 5.22× faster (node-vm 192.93 ms) |
+| replay of a recorded call | identical 3/3 | — | nothing to compare |
+| MCP servers under one budget | 168 MB peak; the hog killed in 16 ms, restarted | one uncapped process each | capped |
+| cold install, 7-dep AI project | **16,067 ms** | 20,513 ms (npm, cold, same project) | 1.28× faster (**0.78×** npm) |
+
+with `--clean`, 3.40 ms/call — isolation per call, and node takes the row back (0.54 ms).
+The first call of a stateful session pays for its module graph once (101.3 ms on the zod
+fixture); every call after it is the row above. `docs/ARENA.md` §2 is the same table with
+its evidence column. A8 is the install row, and not a session: 16,067 ms cold against
+npm's 20,513 ms on the same 7-dependency project, `pwsh -File verify/bench/install.ps1
+-Phase cold -Only aetox-rt` on the tree of `821c891`, one cold run each side (N=1, said
+plainly).
+
+## What it does not compete on
+
+Six more rows from `docs/ARENA.md` §3 (`--clean`, above, is the seventh), each with the number that keeps it out:
+
+- **a call that will not stop at 500 ms** — aetox stops it at 579 ms and answers the next
+  call in 4.9 ms; node's `vm` server stops it at 516 ms and answers in 2.0 ms, so this is
+  a draw, not a win, and node's `import()` server never stops it at all (the client gave up
+  at 3,004 ms). `job.killed` still carries no source frame — `M7` is red until protocol v0
+  gives it one.
+- **`node:http` throughput** — 0.77× node, 0.61× bun (11,702 vs 15,224 vs 19,224 req/s).
+  A server is Node's job.
+- **`vite build`** — node 90.62 s, aetox 111.17 s (+22.7%), median of 3; the 375 output
+  files are identical.
+- **Node's own test suite** — 1,585 of 3,492 (45.4%) against bun's 76.4% (2,668 of 3,493).
+  Compatibility is a floor here, not a race.
+- **standalone process startup** — 43.0 ms against bun's 32.6 ms = 1.32×. Every call here
+  runs inside a session.
+- **the AI SDK smoke wall clock** — 385 ms against bun's 221 ms = 1.74× (node 447 ms). It
+  prints the same five lines; the race is not the product.
+
+## Also in the box
+
+These are a build and a dev loop, not the reason the runtime exists — each runs one
+job at a time, and each is measured against the cost gates before it stays.
+
+- `aetox-rt build <dir>` — every `*.html` entry bundled with esbuild, Svelte and
+  the loaders the harness uses; each page boots in a real browser showing the
+  text it was built to produce (F14).
+- `aetox-rt dev <dir>` — serves that build, rebuilds on change and reloads the
+  page (F21). Full reload, not HMR.
+- `aetox-rt check <dir>` — the project's own TypeScript compiler, run as a job.
+- `aetox-rt test --dom=auto` — a file that imports `@testing-library/svelte`
+  runs inside a real headless browser page and its result comes back over CDP
+  (F19); three of the harness's own tests run there unchanged (F20).
 
 ## Download and run
 
@@ -107,16 +212,17 @@ Unpack it and run from that directory — no Node, no Rust toolchain, no install
     ./aetox-rt run hello.ts
     ./aetox-rt test --dom=auto .
 
-The CLI finds `aetox-rtd` beside itself, which is the archive's layout; a
-`target/release` build tree works too, and `AETOX_RTD=/path/to/aetox-rtd`
-overrides both. Each archive has a `.sha256` beside it on the release page. The
+One binary is both the front door and the host — `aetox-rt` — and
+`aetox-rt-tools` sits beside it; the tools find the host by that name, which is
+the archive's layout. A `target/release` build tree works too, and
+`AETOX_RTD=/path/to/aetox-rt` overrides both. Each archive has a `.sha256` beside it on the release page. The
 npm name `aetox-runtime` is reserved and carries no binaries yet.
 
 Where each platform keeps the icon and the display name:
 
 | platform | what carries it |
 |---|---|
-| Windows | inside `aetox-rtd.exe`: Explorer, Task Manager and the file's Properties read the icon and `Aetox Runtime` out of the exe |
+| Windows | inside `aetox-rt.exe`: Explorer, Task Manager and the file's Properties read the icon and `Aetox Runtime` out of the exe |
 | macOS | `Aetox Runtime.app` in the archive holds both binaries and `aetox.icns`; `./aetox-rt` beside it is a symlink into the bundle, and the CLI resolves it |
 | Linux | `./install.sh` puts `share/applications/aetox-runtime.desktop` and the `hicolor` icons under `$PREFIX`, which is what the app menu and the dock draw; a bare ELF carries no icon |
 
@@ -154,14 +260,18 @@ git-ignored: `.tools/clippy/bin` (distro clippy 0.1.93 — this machine has no
 rustup) and `.tools/node/bin/node` (official v22.22.1 — the distro Node is built
 without amaro, so `--experimental-strip-types` is unavailable in it).
 
-## The witnesses — `verify/check.sh`, 6 Dec 2026
+## History — the F-line witnesses
+
+These are the F lines as they were measured, kept for the record: **6–7 Dec 2026**, on the
+binaries of that day. Later work does not re-date them; a line that moves gets a new row
+and this one stays.
 
 | # | Line | What the command showed |
 |---|---|---|
 | F1 | clean build | `cargo build --release`, `cargo clippy --release -- -D warnings`, `go build ./...`, `go vet ./...` — all exit 0, no warning lines |
 | F2 | a job runs | `run fixtures/ts/hello.ts` → `job.result ok:true` ms 68, exit 0; `throws.ts` → exit 1, `job.error` `loc` `throws.ts:3` |
 | F3 | ES modules | `test fixtures/esm/` → passed 10/10: static, re-export, dynamic, cycle, TLA, `import.meta.url` |
-| F4 | TS strip | `test fixtures/strip/` → 12/12 accepted forms pass; 4/4 refused named — `enum@r01:1`, `namespace@r02:1`, `parameter-property@r03:2`, `decorator@r04:2` |
+| F4 | TypeScript | `test fixtures/strip/` → 16/16 accepted forms pass, 0 refused — `enum`, `namespace`, parameter properties and decorators transform (re-run 9 Dec 2026, `docs/reports/2026-12-09-gap-gates.md`) |
 | F5 | the surface | `test fixtures/api/` → passed 12/12; stdout vs Node 12/12 identical |
 | F6 | permissions | `test fixtures/perm/` → 3 denials named (`denied: env AETOX_SECRET_TOKEN`, `denied: fs /etc/hostname`, `denied: net example.com`), 9–73 ms each, no hang |
 | F7 | budget | `test --max-rss=256MB fixtures/budget/` → 9 pass, `zz-rss-hog` `killed reason:rss`, mechanism `watchdog`, whole-tree peak RSS 272 MB (limit 400) |
@@ -171,6 +281,19 @@ without amaro, so `--experimental-strip-types` is unavailable in it).
 | F11 | real package | `aetox-rt fetch` then `test fixtures/pkg/` → `magic-string` from the store, `pkg: xabc` equals Node's |
 | F12 | parity with Node | every F3–F5 fixture: esm 10/10, strip 12/12, api 12/12 byte-identical to `node --experimental-strip-types` |
 | F13 | svelte parity | `test fixtures/svelte/` via `compile.mjs` → 20/20 identical to `svelte@5.60.2` on Node, digest 11396, exit 0 |
+
+### The gate of 10 Dec 2026
+
+`verify/check.sh` (WSL, Ubuntu 26.04, 16 cores, node v22.22.1) and `verify/windows.ps1`
+(Windows 11, 16 cores) both ran at `be81e03`: `lines: 22 passed, 1 failed (failed: F18 )`,
+WAVE A GREEN, and `WINDOWS GATE GREEN` — 15 PASS, 0 FAIL, 0 SKIP with real startup and
+ai-smoke numbers, `bin\aetox-rt.exe` sha256 `F5048878…`. Four lines were red on the same
+tree in the morning run and none was waived: F1 (three clippy lints), F15 (its fixture
+named `fs.openAsBlob`, implemented in `22c50b7b`, so it names `node:v8`'s `Serializer`
+now), and F23's two halves — the worker (`surface-gap.js` built `worker_threads` inside
+the snapshot, so every worker saw `parentPort = null`) and the inspector (its fixture
+spawned `run` without `--json` after D1). F21 failed once under memory pressure and
+passed on four re-runs of the same binary and in this run.
 
 ### F10 — this machine, 6 Dec 2026
 
@@ -230,7 +353,7 @@ pays for type stripping; ours strips in the same pass as the load.
 
     cmd/aetox-rt/       Go CLI: run | test | build | dev | check | fetch
     internal/           protocol client, runner, RSS watchdog, store
-    rust/src/           V8 host: loader, TS strip, Node surface, permissions
+    rust/src/           V8 host: loader, TS transform, Node surface, permissions
     fixtures/           the corpus each F-line runs (owned by the judge)
     verify/             check.sh, probe.py, numbers.sh, README
     docs/               SPEC.md (source of truth), RUN-01.md (this run)

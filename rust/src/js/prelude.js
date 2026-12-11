@@ -233,24 +233,17 @@
   };
   G.TextEncoder = TextEncoderShim;
 
+  // Decoded on the host: `String::from_utf8_lossy` is the same answer Node gives
+  // (U+FFFD where the bytes are not UTF-8) and one call, against a loop that
+  // built a rope one code point at a time and threw `RangeError: Invalid code
+  // point` on the first non-UTF-8 byte — three binary assets in the harness
+  // frontend hit exactly that.
   function decodeUtf8(buf) {
-    var out = '';
-    var i = 0;
-    while (i < buf.length) {
-      var b = buf[i++];
-      var cp;
-      if (b < 0x80) cp = b;
-      else if (b < 0xe0) cp = ((b & 31) << 6) | (buf[i++] & 63);
-      else if (b < 0xf0) cp = ((b & 15) << 12) | ((buf[i++] & 63) << 6) | (buf[i++] & 63);
-      else
-        cp =
-          ((b & 7) << 18) |
-          ((buf[i++] & 63) << 12) |
-          ((buf[i++] & 63) << 6) |
-          (buf[i++] & 63);
-      out += String.fromCodePoint(cp);
-    }
-    return out;
+    var ab = buf && buf.buffer;
+    if (ab instanceof ArrayBuffer) return N.decodeUtf8(ab, buf.byteOffset | 0, buf.byteLength | 0);
+    var copy = new Uint8Array(buf.length);
+    copy.set(buf);
+    return N.decodeUtf8(copy.buffer, 0, copy.length);
   }
 
   function TextDecoderShim(enc) {
@@ -304,9 +297,13 @@
     for (var i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i) & 0xff;
     return u8;
   }
+  // In 8 K blocks, for the reason `latin1()` gives below: one `+=` per byte is
+  // a cons cell per byte, and a 23 MB payload is 23 M of them.
   function latin1Decode(u8) {
     var s = '';
-    for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+    for (var i = 0; i < u8.length; i += 8192) {
+      s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+    }
     return s;
   }
   function hexEncode(u8) {
@@ -708,6 +705,13 @@
   BufferCtor.prototype.includesUnused = function (value, byteOffset, enc) {
     return this.indexOfUnused(value, byteOffset, enc) !== -1;
   };
+  // `buf.indexOf(string)` searches for the BYTES of a string; the inherited
+  // `%TypedArray%.prototype.indexOf` compares numbers, so a string needle is
+  // -1 however many times it appears. The MCP SDK's stdio reader is built on
+  // exactly that call (`Buffer.concat([...]).indexOf('\n')`), so without this
+  // a server never sees a message — the lane S MCP fixture (K14) hung on it.
+  BufferCtor.prototype.indexOf = BufferCtor.prototype.indexOfUnused;
+  BufferCtor.prototype.includes = BufferCtor.prototype.includesUnused;
   BufferCtor.prototype.toJSON = function () {
     return { type: 'Buffer', data: Array.prototype.slice.call(this) };
   };
@@ -858,22 +862,300 @@
     argvArr = null;
   };
 
-  var stdout = {
-    write: function (s) {
-      N.print(String(s));
+  // ------------------------------------------------------------------ stdio
+  //
+  // `process.stdout` and `process.stderr` are the program's own descriptors,
+  // not a log of what it printed. Node's own note on process I/O is the rule
+  // this follows: a write goes to the fd, and on Windows it is synchronous for
+  // a file, a pipe and a TTY alike, so `process.stdout.write(buf)` of 256
+  // arbitrary bytes comes back out as those 256 bytes and a write cannot be
+  // reordered behind the statement that followed it.
+  //
+  // The host has two ways to do that, and the job says which one is his: in raw
+  // mode (what `run`, `-e`/`-p` and a compiled program get) `N.writeFd` puts the
+  // bytes straight on fd 1/2; under `--json` the same call produces the event
+  // line the gates parse. Nothing above this line can tell the difference.
+  function stdWrite(fd, chunk, enc) {
+    if (typeof enc === 'function') enc = undefined;
+    var v = chunk;
+    if (typeof chunk === 'string' && enc && enc !== 'utf8' && enc !== 'utf-8' && G.Buffer) {
+      // Node encodes with the encoding the caller named; a Buffer is those bytes.
+      try {
+        v = G.Buffer.from(chunk, enc);
+      } catch (e) {
+        v = chunk;
+      }
+    }
+    if (N.writeFd) {
+      N.writeFd(fd, v);
       return true;
-    },
-    isTTY: false,
-    columns: 80,
+    }
+    // A host without the native (an older snapshot) keeps the old path.
+    if (fd === 1) N.print(String(v));
+    else N.eprint(String(v));
+    return true;
+  }
+
+  // The event methods a package calls before it writes — `process.stdout.on(
+  // 'error', fn)`, `once('drain')`, `cork()` — exist so that adding one is not
+  // a TypeError on a stream that can never fail or fill.
+  function stdStream(fd, tty) {
+    var s = {
+      fd: fd,
+      writable: true,
+      readable: false,
+      destroyed: false,
+      writableEnded: false,
+      writableNeedDrain: false,
+      _isStdio: true,
+      // Node's isTTY is `undefined` when the descriptor is not a terminal, not
+      // `false` — `if (process.stdout.isTTY)` is the idiom.
+      isTTY: tty ? true : undefined,
+      columns: tty ? 80 : undefined,
+      rows: tty ? 24 : undefined,
+      write: function (chunk, enc, cb) {
+        if (typeof enc === 'function') {
+          cb = enc;
+          enc = undefined;
+        }
+        var ok = stdWrite(fd, chunk, enc);
+        if (typeof cb === 'function') queueMicrotask(cb);
+        return ok;
+      },
+      end: function (chunk, enc, cb) {
+        if (typeof chunk === 'function') {
+          cb = chunk;
+          chunk = undefined;
+        }
+        if (chunk !== undefined && chunk !== null) this.write(chunk, enc);
+        if (typeof cb === 'function') queueMicrotask(cb);
+        return this;
+      },
+      cork: function () {},
+      uncork: function () {},
+      destroy: function () {
+        this.destroyed = true;
+        return this;
+      },
+      on: function () {
+        return this;
+      },
+      once: function () {
+        return this;
+      },
+      off: function () {
+        return this;
+      },
+      addListener: function () {
+        return this;
+      },
+      removeListener: function () {
+        return this;
+      },
+      removeAllListeners: function () {
+        return this;
+      },
+      emit: function () {
+        return false;
+      },
+      listenerCount: function () {
+        return 0;
+      },
+      getColorDepth: function () {
+        return 1;
+      },
+      hasColors: function () {
+        return false;
+      },
+    };
+    return s;
+  }
+
+  var stdout = stdStream(1, N.ttyFd ? N.ttyFd(1) : false);
+  var stderr = stdStream(2, N.ttyFd ? N.ttyFd(2) : false);
+
+  // ------------------------------------------------------------------ stdin
+  //
+  // Node's stdin is a `Readable` connected to fd 0, and it is *paused* until a
+  // program asks for it (`process.html` #processstdin: "the stdin stream is
+  // paused by default, so one must call process.stdin.resume() to read from
+  // it"). Both halves of that matter: a program that never touches stdin must
+  // not have the loop held open by it, and a program that resumes it is waiting
+  // for input, which is the best reason there is to stay alive.
+  //
+  // One reader thread in the host pushes what it reads onto the job's io queue
+  // (`host.rs` IoState, delivered by `__aetoxIoEvent`); `__aetoxStdinEvent`
+  // below is the one id of that queue that is not a file operation.
+  var stdinStream = null;
+  var stdinId = 0;
+  // fd 0 is one stream: once it has ended, a second reader has nothing to read
+  // and must not be given a thread that would never come back.
+  var stdinEnded = false;
+
+  function stdinEvent(id, kind, data) {
+    if (!stdinStream || id !== stdinId) return false;
+    if (kind === 'data') {
+      var u8 = G.__aetoxToBytes ? G.__aetoxToBytes(data, 'latin1') : data;
+      stdinStream.push(G.__aetoxSetBuf ? G.__aetoxSetBuf(u8) : u8);
+    } else if (kind === 'end') {
+      stdinId = 0;
+      stdinEnded = true;
+      if (N.stdinRef) N.stdinRef(false);
+      stdinStream.push(null);
+    }
+    return true;
+  }
+  G.__aetoxStdinEvent = stdinEvent;
+
+  function stdinStart() {
+    if (stdinId || !stdinStream) return;
+    if (stdinEnded) {
+      stdinStream.push(null);
+      return;
+    }
+    var id = N.stdinStart ? N.stdinStart() : 0;
+    if (!id) {
+      // No fd 0 of this job's own (a `--host` job's stdin is the protocol
+      // channel): the stream ends at once, which is what it did before it was
+      // a stream at all.
+      stdinStream.push(null);
+      return;
+    }
+    stdinId = id;
+  }
+
+  function stdinKeep(on) {
+    if (on && stdinEnded) return;
+    if (N.stdinRef) N.stdinRef(on);
+  }
+
+  function makeStdin() {
+    var Readable =
+      G.__aetoxBuiltins && G.__aetoxBuiltins.stream
+        ? G.__aetoxBuiltins.stream.Readable
+        : null;
+    if (!Readable) {
+      // The stream module is built lazily and nothing builds it before the
+      // program runs; a fallback keeps a broken module graph from turning
+      // `process.stdin` into a TypeError instead of an empty stream.
+      return { isTTY: undefined, fd: 0, on: function () {}, resume: function () {}, pause: function () {} };
+    }
+    var s = new Readable({
+      read: function () {
+        stdinStart();
+      },
+    });
+    s.fd = 0;
+    s.isTTY = N.ttyFd ? (N.ttyFd(0) ? true : undefined) : undefined;
+    var baseOn = Readable.prototype.on;
+    s.on = function (name, fn) {
+      var r = baseOn.call(this, name, fn);
+      if (name === 'data' || name === 'readable') {
+        stdinStart();
+        stdinKeep(true);
+      }
+      return r;
+    };
+    s.once = function (name, fn) {
+      var self = this;
+      var wrapped = function () {
+        self.removeListener(name, wrapped);
+        return fn.apply(self, arguments);
+      };
+      return this.on(name, wrapped);
+    };
+    s.resume = function () {
+      var r = Readable.prototype.resume.call(this);
+      stdinStart();
+      stdinKeep(true);
+      return r;
+    };
+    s.pause = function () {
+      stdinKeep(false);
+      return Readable.prototype.pause.call(this);
+    };
+    s.unref = function () {
+      stdinKeep(false);
+      return this;
+    };
+    s.ref = function () {
+      if (this._readableState && this._readableState.flowing) stdinKeep(true);
+      return this;
+    };
+    s.destroy = function (err) {
+      stdinKeep(false);
+      return Readable.prototype.destroy.call(this, err);
+    };
+    return s;
+  }
+
+  // ------------------------------------------------------------- next tick
+  // Node's tick queue is drained to empty before the promise queue of the same
+  // turn, and the drain is a microtask here because a microtask is the one turn
+  // boundary this runtime shares with it: `nextTick(f)` still runs before a
+  // `Promise.then(g)` queued after it, and a tick queued by a tick runs in the
+  // same drain rather than behind everything else already queued.
+  //
+  // What a throw inside a tick does is the part that was wrong. Node's tick
+  // queue belongs to the loop, so a throw there is an uncaught exception —
+  // printed, and status 1 with no handler — not a rejected promise nobody holds.
+  // `tickFailed` keeps it and the host throws it at the top of the next turn
+  // (`rust/src/module.rs` `tick_error`), which reports it exactly as it reports
+  // a throwing timer callback: same `caught`, same `job.error`, same exit
+  // status. Before this the throw was silent: no line, no event, exit 0.
+  var tickQueue = [];
+  var tickHead = 0;
+  var tickDrainQueued = false;
+  var tickErrors = [];
+
+  function tickDrain() {
+    tickDrainQueued = false;
+    while (tickHead < tickQueue.length) {
+      var t = tickQueue[tickHead];
+      tickQueue[tickHead] = undefined;
+      tickHead++;
+      try {
+        t.fn.apply(undefined, t.args);
+      } catch (e) {
+        // Node ends the process on the first one: the rest of this turn's ticks
+        // are not run, and the error is the job's to report.
+        tickQueue.length = 0;
+        tickHead = 0;
+        tickFailed(e);
+        return;
+      }
+    }
+    tickQueue.length = 0;
+    tickHead = 0;
+  }
+
+  G.__aetoxTickError = function () {
+    if (!tickErrors.length) return undefined;
+    var e = tickErrors[0];
+    tickErrors.length = 0;
+    throw e;
   };
-  var stderr = {
-    write: function (s) {
-      N.eprint(String(s));
-      return true;
-    },
-    isTTY: false,
-    columns: 80,
-  };
+
+  function tickFailed(e) {
+    // One job has one uncaught exception, as in Node: the first one wins and the
+    // rest are moot, because the job is about to end.
+    if (!tickErrors.length) tickErrors.push(e);
+  }
+
+  // Node's own refusal, word for word: the class of the value says what the
+  // caller passed when the value itself would not print.
+  function nextTickArgErr(fn) {
+    var got;
+    if (fn === null) got = 'null';
+    else if (fn === undefined) got = 'undefined';
+    else if (typeof fn === 'object')
+      got = 'an instance of ' + (fn.constructor && fn.constructor.name ? fn.constructor.name : 'Object');
+    else got = 'type ' + typeof fn + ' (' + String(fn) + ')';
+    return argTypeErr('The "callback" argument must be of type function. Received ' + got);
+  }
+
+  // Created on first access, as Node creates it, and not before: a program that
+  // reads nothing from it pays for nothing.
 
   var processObj = {
     get argv() {
@@ -923,12 +1205,13 @@
     exitCode: 0,
     stdout: stdout,
     stderr: stderr,
-    stdin: { isTTY: false, on: function () {}, resume: function () {}, pause: function () {} },
     nextTick: function (fn) {
-      var args = Array.prototype.slice.call(arguments, 1);
-      queueMicrotask(function () {
-        fn.apply(null, args);
-      });
+      if (typeof fn !== 'function') throw nextTickArgErr(fn);
+      tickQueue.push({ fn: fn, args: Array.prototype.slice.call(arguments, 1) });
+      if (!tickDrainQueued) {
+        tickDrainQueued = true;
+        queueMicrotask(tickDrain);
+      }
     },
     hrtime: (function () {
       var f = function (prev) {
@@ -1001,6 +1284,21 @@
     },
     set: function (v) {
       exitCode = Number(v) | 0;
+      // The status a program that ends on its own exits with. Raw mode reads
+      // it at job end (`main.rs` `run_one`): `process.exitCode = 3` is status
+      // 3 without an exception, which is Node's answer.
+      if (N.setExitCode) N.setExitCode(exitCode);
+    },
+  });
+
+  // `process.stdin` is a getter: the stream is made the first time anyone
+  // looks at it, and the reader thread behind it starts only when it is read.
+  Object.defineProperty(processObj, 'stdin', {
+    configurable: true,
+    enumerable: true,
+    get: function () {
+      if (!stdinStream) stdinStream = makeStdin();
+      return stdinStream;
     },
   });
 
@@ -1026,32 +1324,57 @@
   var handles = new Map();
   var nextId = 1;
 
-  function mkHandle(id) {
+  // `_idleTimeout` and `_idleStart` are Node's own names for a timer's delay and
+  // the moment it was last armed. A caller reads them, `timers.enroll` and
+  // friends write `_idleTimeout` (`js/node/surface-gap-2.js`), and `refresh`
+  // reschedules from the value they hold — so they are the timer's state here,
+  // not a copy of it. An `Immediate` has neither in Node.
+  function mkHandle(id, delay, immediate) {
+    var refed = true;
     var h = {
       __aetoxTimer: id,
       ref: function () {
+        refed = true;
         return h;
       },
       unref: function () {
+        refed = false;
         return h;
       },
       hasRef: function () {
-        return true;
+        return refed;
       },
+      // Node's `refresh()`: a timer still in the loop is rescheduled for now
+      // plus its delay, and one already cleared stays cleared (Node's
+      // `_destroyed` guard). The old native timer is cleared before the new one
+      // is armed, so the deadline it had cannot also fire.
       refresh: function () {
+        var t = timers.get(id);
+        if (!t || h._destroyed) return h;
+        var ms = typeof h._idleTimeout === 'number' ? h._idleTimeout : t.delay;
+        if (ms < 0) ms = t.delay;
+        h._idleStart = N.perf();
+        t.delay = ms;
+        N.timerClear(id);
+        N.timerAdd(id, ms, !!t.repeat);
         return h;
       },
       [Symbol.toPrimitive]: function () {
         return id;
       },
     };
+    if (!immediate) {
+      h._idleTimeout = delay;
+      h._idleStart = N.perf();
+    }
     return h;
   }
-  function addTimer(fn, ms, args, repeat) {
+  function addTimer(fn, ms, args, repeat, immediate) {
     var id = nextId++;
-    N.timerAdd(id, Math.max(0, Number(ms) || 0), !!repeat);
-    timers.set(id, { fn: fn, args: args, repeat: repeat });
-    var h = mkHandle(id);
+    var delay = Math.max(0, Number(ms) || 0);
+    N.timerAdd(id, delay, !!repeat);
+    timers.set(id, { fn: fn, args: args, repeat: repeat, delay: delay });
+    var h = mkHandle(id, delay, immediate);
     handles.set(id, h);
     return h;
   }
@@ -1060,19 +1383,23 @@
     if (id === undefined || id === null) return;
     if (timers.has(id)) {
       timers.delete(id);
+      // Node marks the handle when it leaves the loop, which is what stops a
+      // later `refresh()` from arming it again. A caller that passed a bare id
+      // instead of the handle has none to mark.
+      if (typeof h === 'object' && h) h._destroyed = true;
       handles.delete(id);
       N.timerClear(id);
     }
   }
 
   G.setTimeout = function (fn, ms) {
-    return addTimer(fn, ms, Array.prototype.slice.call(arguments, 2), false);
+    return addTimer(fn, ms, Array.prototype.slice.call(arguments, 2), false, false);
   };
   G.setInterval = function (fn, ms) {
-    return addTimer(fn, ms, Array.prototype.slice.call(arguments, 2), true);
+    return addTimer(fn, ms, Array.prototype.slice.call(arguments, 2), true, false);
   };
   G.setImmediate = function (fn) {
-    return addTimer(fn, 0, Array.prototype.slice.call(arguments, 1), false);
+    return addTimer(fn, 0, Array.prototype.slice.call(arguments, 1), false, true);
   };
   G.clearTimeout = clearTimer;
   G.clearInterval = clearTimer;
@@ -1447,21 +1774,24 @@
   Dirent.prototype = DirentProto;
   Object.defineProperty(DirentProto, 'constructor', { value: Dirent, writable: true, configurable: true });
 
+  // Filled on `new Stats()`, not on an object literal with
+  // `Object.setPrototypeOf` after it: changing the prototype of a finished
+  // object moves it to dictionary mode, and the measured cost of that was 9.5 µs
+  // per `statSync` (57 ms over 5992 calls). The four `Date` fields stay own
+  // properties because `etag` and others test `stat.mtime instanceof Date`.
   function mkStat(o) {
-    var s = {
-      size: o.size,
-      mode: o.mode,
-      mtimeMs: o.mtime,
-      atimeMs: o.mtime,
-      ctimeMs: o.mtime,
-      birthtimeMs: o.mtime,
-      mtime: new Date(o.mtime),
-      atime: new Date(o.mtime),
-      ctime: new Date(o.mtime),
-      birthtime: new Date(o.mtime),
-      __t: o.type,
-    };
-    Object.setPrototypeOf(s, StatProto);
+    var s = new Stats();
+    s.size = o.size;
+    s.mode = o.mode;
+    s.mtimeMs = o.mtime;
+    s.atimeMs = o.mtime;
+    s.ctimeMs = o.mtime;
+    s.birthtimeMs = o.mtime;
+    s.mtime = new Date(o.mtime);
+    s.atime = s.mtime;
+    s.ctime = s.mtime;
+    s.birthtime = s.mtime;
+    s.__t = o.type;
     return s;
   }
 
@@ -1511,31 +1841,28 @@
     },
     readdirSync: function (p, opts) {
       var dir = toPath(p);
-      var list = JSON.parse(N.readdir(dir));
       if (opts && (opts.withFileTypes === true)) {
         // A Dirent has to answer what a caller walks a tree with. readdirp
         // (chokidar's walker, and so Vite's) branches on `isDirectory()` and
         // recurses only where it is true: a Dirent that answers "file" for
         // everything is a corpus that watches one level of `src/` and reports
         // every edit below it as no change at all.
-        return list.map(function (n) {
-          var full = path.join(dir, n);
-          var t = 'file';
-          try {
-            t = JSON.parse(N.stat(full)).type;
-          } catch (e) {
-            /* a dangling link: not a file and not a directory */
-            t = 'other';
-          }
+        //
+        // The type comes from the enumeration itself (`readdirTypes`), so a
+        // directory of N entries is one syscall and not one stat per entry.
+        var flat = JSON.parse(N.readdirTypes(dir));
+        var out = [];
+        for (var i = 0; i < flat.length; i += 2) {
           var d = Object.create(DirentProto);
-          d.name = n;
+          d.name = flat[i];
           d.parentPath = dir;
           d.path = dir;
-          d.__t = t;
-          return d;
-        });
+          d.__t = flat[i + 1];
+          out.push(d);
+        }
+        return out;
       }
-      return list;
+      return JSON.parse(N.readdir(dir));
     },
     statSync: function (p) {
       return mkStat(JSON.parse(N.stat(toPath(p))));
@@ -5292,6 +5619,10 @@
     }, 0);
   }
   function ioDispatch(id, kind, data) {
+    // stdin's reader thread shares this queue, and its id is answered first:
+    // it is one stream, not a table of file operations (`prelude.js`
+    // `__aetoxStdinEvent`, part two).
+    if (G.__aetoxStdinEvent && G.__aetoxStdinEvent(id, kind, data)) return;
     if (fetches[id]) {
       onFetchEvent(id, kind, data);
       // A request in flight keeps the loop alive on its own; only its last

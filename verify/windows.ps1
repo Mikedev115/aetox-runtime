@@ -23,9 +23,22 @@ function JsonLines($text) {
 
 function Report($events) { $events | Where-Object { $_.ev -eq 'report' } | Select-Object -Last 1 }
 
+# Compilers, not programs written in Go: `go run` is a server, and only a build
+# verb on go.exe's own command line makes it a compiler. Copied from
+# verify/ai-smoke.ps1 so this gate reads the same rule as the bench scripts
+# (bench/startup.py, bench/install.ps1, bench/http.ps1, ai-smoke.ps1).
+function BuilderProcesses {
+  @(
+    Get-Process cargo, rustc, link -ErrorAction SilentlyContinue
+    Get-CimInstance Win32_Process -Filter "Name='go.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -and $_.CommandLine -match '(?i)\bgo(\.exe)?"?\s+(build|test|vet|install|generate)(\s|$)' } |
+      ForEach-Object { [pscustomobject]@{ Name = 'go'; Id = $_.ProcessId } }
+  )
+}
+
 # ------------------------------------------------------------------ F2
-$hello = & $AETOX run fixtures\ts\hello.ts 2>&1 | Out-String
-$throws = & $AETOX run fixtures\ts\throws.ts 2>&1 | Out-String
+$hello = & $AETOX run --json fixtures\ts\hello.ts 2>&1 | Out-String
+$throws = & $AETOX run --json fixtures\ts\throws.ts 2>&1 | Out-String
 $h = JsonLines $hello | Where-Object { $_.ev -eq 'job.result' }
 $t = JsonLines $throws | Where-Object { $_.ev -eq 'job.error' }
 Record 'F2' ($h.ok -and $t.loc.file -like '*throws.ts' -and $t.loc.line -eq 3) `
@@ -98,7 +111,7 @@ if (-not (Test-Path .aetox-rt\node-svelte)) {
   $root = $PWD
   Push-Location .aetox-rt\node-svelte
   try {
-    $raw = & $AETOX run --allow-fs=$root --timeout=180s $root\fixtures\svelte\compile.mjs 2>&1 | Out-String
+    $raw = & $AETOX run --json --allow-fs=$root --timeout=180s $root\fixtures\svelte\compile.mjs 2>&1 | Out-String
   } finally {
     Pop-Location
   }
@@ -118,12 +131,105 @@ if ($LASTEXITCODE -ne 0) { Write-Output $tlsOut }
 # ------------------------------------------------------------------ F24
 # child_process: stdio, exit codes, and the run grant refusing what it did not
 # name. The grant list is the one the fixture documents.
-$childOut = & $AETOX run --allow-run=node --allow-run=cmd --allow-run=aetox-no-such-program `
+$childOut = & $AETOX run --json --allow-run=node --allow-run=cmd --allow-run=aetox-no-such-program `
   --allow-fs=. --timeout=60s fixtures\child\spawn.mjs 2>&1 | Out-String
 $childText = (JsonLines $childOut | Where-Object { $_.ev -eq 'out' } | ForEach-Object { $_.text }) -join "`n"
 $childSummary = ($childText -split "`r?`n" | Where-Object { $_ -match '^child-spawn ' })
 Record 'F24' ($LASTEXITCODE -eq 0 -and $childSummary -match ' ok ') $childSummary
 if ($LASTEXITCODE -ne 0) { Write-Output $childText }
+
+# ------------------------------------------------------------------ F25
+# K3: stdin, raw stdout, readline, exit statuses, `--json` byte-identity and a
+# compiled program's output (lane S's acceptance script).
+$stdioOut = & pwsh -NoProfile -File verify\stdio.ps1 2>&1 | Out-String
+$stdioLast = ($stdioOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1)
+Record 'F25' ($LASTEXITCODE -eq 0) "stdio: $stdioLast"
+if ($LASTEXITCODE -ne 0) { Write-Output $stdioOut }
+
+# ------------------------------------------------------------------ F26
+# K5: startup, one line per runtime plus the two ratios. A measurement line: it
+# goes red when the bench did not produce its table, not when the ratio misses
+# the target (that is the scoreboard's judgement, and a number in a gate is how
+# a threshold gets quietly changed).
+$startupOut = & python -I verify\bench\startup.py 30 2>&1 | Out-String
+$startupCode = $LASTEXITCODE
+$startupRatios = (($startupOut -split "`r?`n") | Where-Object { $_ -match '^RATIO ' }) -join '; '
+if ($startupCode -eq 0 -and $startupRatios -ne '') {
+  Record 'F26' $true "startup: $startupRatios"
+} elseif ($startupOut -match 'cargo/rustc/go/link is running') {
+  # The bench refuses to produce a number while a build is running (brief §3).
+  # That is the measurement declining, not this line failing: the row is green
+  # in a quiet window, and the refusal is printed rather than hidden. Whether a
+  # build really is running is decided by the bench's own rule, not by the
+  # message: a long-lived `go run ./cmd/modelmux` is a server and used to turn
+  # this row into a SKIP it had no reason to be.
+  if (BuilderProcesses) {
+    'SKIP F26 startup: refused to measure — a cargo/rustc/go/link process is alive (re-run in a quiet window)'
+  } else {
+    Record 'F26' $false "startup: refused to measure but no cargo/rustc/link or go build is alive (exit $startupCode)"
+    Write-Output ($startupOut -split "`r?`n" | Select-Object -Last 25)
+  }
+} else {
+  Record 'F26' $false "startup: no numbers (exit $startupCode)"
+  Write-Output ($startupOut -split "`r?`n" | Select-Object -Last 25)
+}
+
+# ------------------------------------------------------------------ F27
+# K8: the seven-dependency AI project, run on node, aetox-rt and bun with the
+# output blocks compared line for line.
+$smokeOut = & pwsh -NoProfile -File verify\ai-smoke.ps1 2>&1 | Out-String
+$smokeCode = $LASTEXITCODE
+$smokeLast = ($smokeOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1)
+if ($smokeCode -eq 0) {
+  Record 'F27' $true "ai-smoke: $smokeLast"
+} elseif ($smokeOut -match 'cargo/rustc/go/link is running') {
+  # Same rule as F26: the skip belongs to a real compiler, and a `go run`
+  # server is not one.
+  if (BuilderProcesses) {
+    'SKIP F27 ai-smoke: refused to measure — a cargo/rustc/go/link process is alive (re-run in a quiet window)'
+  } else {
+    Record 'F27' $false "ai-smoke: refused to measure but no cargo/rustc/link or go build is alive (exit $smokeCode)"
+    Write-Output ($smokeOut -split "`r?`n" | Select-Object -Last 25)
+  }
+} else {
+  Record 'F27' $false "ai-smoke: $smokeLast"
+  Write-Output ($smokeOut -split "`r?`n" | Select-Object -Last 25)
+}
+
+# ------------------------------------------------------------------ F28
+# N3: one behaviour file, one `check=` line per behaviour, run on node and on
+# aetox-rt and compared line for line. Node is the answer key; the detail
+# names the first line that differs, so a drift says which behaviour moved.
+$nodeExe = (Get-Command node -ErrorAction SilentlyContinue)
+if (-not $nodeExe) {
+  'SKIP F28 n3-behaviour: node is not on PATH'
+} else {
+  $n3Want = @(& $nodeExe.Source verify\fixtures\n3-behaviour.mjs 2>$null)
+  $n3WantCode = $LASTEXITCODE
+  $n3Got = @(& $AETOX run -A verify\fixtures\n3-behaviour.mjs 2>$null)
+  $n3GotCode = $LASTEXITCODE
+  $n3First = $null
+  $n3Lines = [Math]::Max($n3Want.Count, $n3Got.Count)
+  for ($i = 0; $i -lt $n3Lines; $i++) {
+    $want = if ($i -lt $n3Want.Count) { $n3Want[$i] } else { '<missing>' }
+    $got = if ($i -lt $n3Got.Count) { $n3Got[$i] } else { '<missing>' }
+    if ($want -cne $got) {
+      $n3First = "line $($i + 1): node=$want | aetox=$got"
+      break
+    }
+  }
+  if ($n3WantCode -eq 0 -and $n3GotCode -eq 0 -and $n3Want.Count -gt 0 -and $null -eq $n3First) {
+    Record 'F28' $true "n3-behaviour: $($n3Want.Count) lines identical"
+  } else {
+    if ($n3First) { $n3Why = $n3First }
+    elseif ($n3WantCode -ne 0) { $n3Why = "node exited $n3WantCode" }
+    elseif ($n3GotCode -ne 0) { $n3Why = "aetox-rt exited $n3GotCode" }
+    elseif ($n3Want.Count -eq 0) { $n3Why = 'node produced no lines' }
+    else { $n3Why = "line counts differ: node=$($n3Want.Count) aetox=$($n3Got.Count)" }
+    Record 'F28' $false "n3-behaviour: $n3Why"
+    Write-Output ($n3Got | Select-Object -Last 25)
+  }
+}
 
 # ------------------------------------------------------------------ summary
 '---'

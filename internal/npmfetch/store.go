@@ -148,7 +148,7 @@ func (f *Fetcher) install(name, version, wantSHA512, dest string) (string, int, 
 		return "", 0, err
 	}
 	defer os.RemoveAll(tmp)
-	if err := extractTgz(data, tmp); err != nil {
+	if err := extractPackage(data, tmp); err != nil {
 		return "", 0, err
 	}
 	claimed, err := packageVersion(tmp)

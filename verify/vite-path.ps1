@@ -40,7 +40,7 @@ function Get-Stdout([string]$exe, [string[]]$arguments) {
 }
 
 $nodeOut = Get-Stdout $Node @($fixture)
-$rtOut = Get-Stdout $Rtd @('run', '--allow-fs=D:\Aetox', '--allow-env=*', '--timeout=30s', $fixture)
+$rtOut = Get-Stdout $Rtd @('run', '--json', '--allow-fs=D:\Aetox', '--allow-env=*', '--timeout=30s', $fixture)
 
 if ($nodeOut.Count -ne $rtOut.Count) {
   Write-Host "vite-path: line count differs (node $($nodeOut.Count), runtime $($rtOut.Count))"

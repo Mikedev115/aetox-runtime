@@ -72,6 +72,10 @@ pub const PRELUDE: &str = concat!(
     include_str!("js/node/v8.js"),
     include_str!("js/node/console.js"),
     include_str!("js/node/vm.js"),
+    // `repl` is a readline `Interface` plus an evaluator, so it loads after
+    // both `readline.js` (line 40) and `vm.js` above, and before the
+    // registration blocks that publish it.
+    include_str!("js/node/repl.js"),
     include_str!("js/node/timers.js"),
     include_str!("js/node/registrations-late.js"),
     include_str!("js/node/http2.js"),
@@ -86,5 +90,16 @@ pub const PRELUDE: &str = concat!(
     // above, so they load last of all, just before the block that closes the
     // IIFE.
     include_str!("js/node/subpaths.js"),
+    // The names Node exports that this runtime had not, each backed by the
+    // thing above that already does the work. It loads after `subpaths.js`
+    // (it reads `readline/promises`) and before `registrations-final.js`, whose
+    // assignments only publish objects this one has already completed.
+    include_str!("js/node/surface-gap.js"),
+    // The remainder of the same job: the names the fixed conformance metric
+    // still reported missing, each patched onto the module object it belongs to
+    // from outside that module's own file. It loads after `surface-gap.js`
+    // because it reads what that one publishes (`fs`, `url`, `buffer`) and
+    // before `registrations-final.js` for the same reason it does.
+    include_str!("js/node/surface-gap-2.js"),
     include_str!("js/node/registrations-final.js"),
 );

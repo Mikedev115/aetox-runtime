@@ -23,6 +23,8 @@ Thumbs.db
 # Local runtime state
 .aetox-rt/
 *.log
+# Written by `aetox-rt run --coverage=<dir>`; regenerated on every coverage run.
+/coverage/
 
 # Output the gate writes while it runs: a build's dist, the svelte package tree
 # F13 imports from, and a session's artifact folder. Sources, not these.

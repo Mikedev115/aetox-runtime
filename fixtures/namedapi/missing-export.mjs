@@ -1,6 +1,9 @@
-// `fs` is implemented, `openAsBlob` is not. V8 refuses the named import at link
-// time and names the export; the runtime adds the way out. Node runs the same
-// file, so the alternative is testable.
-import { openAsBlob } from 'node:fs';
+// This file used to import `Serializer` from `node:v8`, because that was the
+// missing API: the module shipped and the class did not. The class arrived
+// (`js/node/v8.js`, over the V8 bridge), so the loader no longer refuses it and
+// the case moved to the one API still absent: `node:repl`. The module is
+// refused by name, the message carries the way out, and node runs the same
+// file and prints `repl.start: function`.
+import { start } from 'node:repl';
 
-console.log('fs.openAsBlob:', typeof openAsBlob);
+console.log('repl.start:', typeof start);

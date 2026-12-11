@@ -1,19 +1,35 @@
 //! The startup snapshot: the prelude, built once and restored into every job.
 //!
-//! NOT WIRED YET. `module.rs` still creates a plain isolate and runs the prelude
-//! in every job (`host.rs:PRELUDE`, `module::run_prelude`), so nothing below is
-//! reachable from the host, hence the `dead_code` allowance at the top. The
-//! numbers it makes possible are measured today by
-//! `rust/examples/snap-prelude.rs`, which compiles this file directly.
+//! Wired into the host. `host::snapshot_bytes` builds the blob once per process
+//! with `create_with(host::PRELUDE, native::external_references(),
+//! native::install_bridge)` and memoises it in a `OnceCell`; `host::run_job`
+//! takes it from the second job of a process onwards (`jobs >= 2`), and on every
+//! job when the binary carries the `embedded-snapshot` feature, where the blob
+//! is compiled in from `rust/assets/prelude.snapshot`. The job's isolate is then
+//! `isolate_bytes(&blob, native::external_references(), heap_init)` and its
+//! context comes back from `v8::Context::new` on that isolate, so no later job
+//! runs `module::run_prelude` again: 1.8-2.1 ms per job against 4.6-5.7 ms with
+//! the prelude run from source (docs/reports/2026-12-08-prelude-snapshot.md).
+//! `AETOX_NO_SNAPSHOT` in the environment makes `snapshot_bytes` return `None`
+//! and puts every job back on the prelude-from-source path — that is the A/B the
+//! budget line is measured with, on the same binary.
 //!
-//! Wiring is two calls in a file this module does not own (see the report):
-//! build the blob once per process with `create_with(host::PRELUDE,
-//! native::REFS, native::install_bridge)`, then in `host::run_job` create the
-//! isolate with `isolate(&blob, native::REFS)` and take the context with
-//! `v8::Context::new` instead of running the prelude. `native::install_bridge`
-//! has to be the `setup` because the functions the prelude holds are carried in
-//! the blob, and a callback that travels that way must be listed in the
-//! `ExternalReference` table given to both sides.
+//! `verify/build-windows.ps1` is what puts the blob inside the binary: it builds
+//! once, runs `aetox-rt --make-snapshot rust/assets/prelude.snapshot` (whose
+//! `create_with` call in `main.rs` writes it), then builds again with
+//! `--features embedded-snapshot`, and `host.rs` embeds that file through
+//! `include_bytes!`. The feature-less build leaves job 1 on the old path on
+//! purpose, because a one-file run must not pay the ~26 ms the blob costs to
+//! build; the feature build starts even job 1 from it.
+//!
+//! `native::install_bridge` is the `setup` because the functions the prelude
+//! holds are carried in the blob, and a callback that travels that way must be
+//! listed in the `ExternalReference` table given to both sides — the same table
+//! `create_with` takes and `isolate_bytes` is handed.
+//!
+//! The `dead_code` allowance at the top now covers the pieces the host does not
+//! call: the inert bridge `create` installs, whose only caller is
+//! `rust/examples/snap-prelude.rs`, a file that compiles this module directly.
 //!
 //! Everything here rests on what `docs/reports/2026-12-07-napi-snapshot-spike.md`
 //! measured, and each line is that trap written down:
@@ -240,6 +256,22 @@ pub fn create_with(
         let scope = &mut scope.init();
         let ctx = v8::Local::new(scope, &ctx_global);
         unsafe { (*creator_ptr).set_default_context(ctx) };
+    }
+    // A second context in the same blob: the bare realm `vm.createContext` hands
+    // out. Each vm realm used to come from `Context::new`, which on an isolate
+    // restored from this blob is the *default* context — the prelude's, with
+    // `process`, `Buffer`, `__aetox` and every table it installs copied into
+    // every realm (measured: 610 KB per realm against node's 250 KB, and a
+    // jsdom window that saw 536 globals against node's 488).
+    //
+    // Creating it here, before the blob, costs ~250 KB of snapshot bytes once
+    // per process and saves that copy per realm.
+    {
+        let scope = unsafe { &mut *creator_ptr };
+        let scope = std::pin::pin!(v8::HandleScope::new(scope));
+        let scope = &mut scope.init();
+        let bare = v8::Context::new(scope, Default::default());
+        unsafe { (*creator_ptr).add_context(bare) };
     }
     // The trap: a persistent handle of the context alive at create_blob is
     // "handle not serialized: NativeContext", then a fatal check.

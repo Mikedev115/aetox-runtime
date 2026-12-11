@@ -10,9 +10,31 @@ package pkg
 // package's own, the environment is a short allowlist rather than the caller's
 // (nothing of the shell's secrets reaches a script that was merely installed
 // from a registry), output is kept to a bounded buffer, and every script has a
-// deadline after which its whole process tree is killed. That is the sandbox
-// this installer can honestly promise without a container; --ignore-scripts
-// skips them all.
+// deadline after which its whole process tree is killed.
+//
+// On Linux with bubblewrap the confinement is a real boundary and not only that
+// list: the script runs inside a rebuilt root — its own mount, pid and network
+// namespaces — where the project root and the script's own temporary directory
+// are the only writable paths, the system directories are read-only, and every
+// other host path is absent rather than permission-checked. A postinstall that
+// reads ~/.ssh or $HOME/.npmrc now fails with "No such file or directory", and
+// no argument to it changes that. verify/sandbox.sh measures the same boundary;
+// .aetox-rt/compete/S2 holds the installer's own proof of it, with the
+// unconfined run beside it as the control.
+//
+// The limits of that boundary are internal/sandbox's and are stated there: it
+// is which paths exist, not which files the caller may read (the caller's own
+// uid is the sandbox's uid, so a granted directory is readable as itself); a
+// toolchain a build needs has to live among the system directories or in the
+// project, because anything under $HOME is gone; and the network is off unless
+// AETOX_SANDBOX_NET=1 asks for the host's.
+//
+// Elsewhere — Windows, or a Linux machine without bubblewrap — none of that is
+// available, the paragraph before the boundary is the whole of it, and a script
+// runs there as a guardrail rather than a boundary. The installer says so in one
+// line the first time scripts run that way, naming what the machine lacked.
+// AETOX_SANDBOX_SCRIPTS=0 asks for that behaviour deliberately on a machine
+// that can do better; --ignore-scripts skips scripts altogether.
 
 import (
 	"bytes"
@@ -26,7 +48,10 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/aetox/aetox-runtime/internal/sandbox"
 )
 
 // ScriptOptions says how scripts may run.
@@ -280,14 +305,22 @@ func readScriptManifest(p string) (*scriptManifest, error) {
 func runScript(dir, pkgName, name, body string, opt ScriptOptions) (ScriptRun, error) {
 	run := ScriptRun{Package: pkgName, Script: name, Dir: filepath.ToSlash(dir), Command: body}
 	start := time.Now()
-	shell, args := scriptCommand(body)
-	cmd := exec.Command(shell, args...)
-	cmd.Dir = dir
 	tmp, cleanup := scriptTemp(opt.Root, pkgName)
 	if cleanup != nil {
 		defer cleanup()
 	}
-	cmd.Env = scriptEnv(dir, opt.Root, pkgName, name, body, tmp)
+	env := scriptEnv(dir, opt.Root, pkgName, name, body, tmp)
+	shell, args := scriptCommand(body)
+	argv, wrapErr := confineScript(append([]string{shell}, args...), dir, opt.Root, tmp, env, opt)
+	if wrapErr != nil {
+		run.MS = time.Since(start).Milliseconds()
+		run.Code = -1
+		run.Error = strings.TrimSpace(wrapErr.Error())
+		return run, fmt.Errorf("%s %s %s", pkgName, name, run.Error)
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = dir
+	cmd.Env = env
 	out := &boundedBuffer{limit: scriptOutputCap}
 	cmd.Stdout = out
 	cmd.Stderr = out
@@ -295,9 +328,18 @@ func runScript(dir, pkgName, name, body string, opt ScriptOptions) (ScriptRun, e
 		cmd.Stdout = io.MultiWriter(out, opt.Stderr)
 		cmd.Stderr = cmd.Stdout
 	}
-	timer := time.AfterFunc(opt.Timeout, func() { killTree(cmd) })
-	err := cmd.Run()
-	timer.Stop()
+	ownProcessGroup(cmd)
+	err := cmd.Start()
+	if err == nil {
+		// The deadline fires on a goroutine of its own, so what it ends is
+		// copied out here, by the goroutine that ran Start: exec.Cmd writes its
+		// Process field while it runs and is not safe to read from anywhere
+		// else — the timer's read is a data race -race reports.
+		target := scriptTarget(cmd)
+		timer := time.AfterFunc(opt.Timeout, func() { killTree(target) })
+		err = cmd.Wait()
+		timer.Stop()
+	}
 	run.MS = time.Since(start).Milliseconds()
 	run.Stderr = lastLines(out.String(), stderrLines)
 	if err != nil {
@@ -317,6 +359,103 @@ func runScript(dir, pkgName, name, body string, opt ScriptOptions) (ScriptRun, e
 	run.OK = true
 	opt.logf("ran %s %s (%dms)%s", pkgName, name, run.MS, firstLine(run.Stderr))
 	return run, nil
+}
+
+// confineScript is the command line one lifecycle script runs under: the shell
+// command npm would run, wrapped in the Linux boundary when this machine can
+// build one.
+//
+// The project root and the script's own temporary directory are the only
+// writable paths. The system directories are read-only, and every other host
+// path is absent from the sandbox rather than refused by a permission check, so
+// a postinstall that reaches for ~/.ssh gets "No such file or directory". (When
+// the project's own temporary directory cannot be created, scriptTemp hands the
+// script the machine's temporary directory instead, and that is granted too: a
+// build has to have somewhere to write, and by then the install is failing on
+// its own.) The
+// network is off unless AETOX_SANDBOX_NET=1 asks for the host's: a build that
+// has to fetch something is a decision for the person running install, not one
+// a package makes on their behalf.
+//
+// On a machine with no backend this returns the command line unchanged, and the
+// reason it had to is said in the caller's output once per run. A script has to
+// run either way; what must not happen is that it runs unconfined quietly.
+func confineScript(argv []string, dir, root, tmp string, env []string, opt ScriptOptions) ([]string, error) {
+	backend, why := scriptBackend()
+	if backend != sandbox.Bwrap {
+		sayUnconfined(opt, why)
+		return argv, nil
+	}
+	write := []string{root}
+	if tmp != "" {
+		write = append(write, tmp)
+	}
+	line, wrapped, err := sandbox.Wrap(argv, sandbox.Options{
+		Write: write,
+		Dir:   dir,
+		Env:   env,
+		Net:   os.Getenv("AETOX_SANDBOX_NET") == "1",
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !wrapped {
+		sayUnconfined(opt, fmt.Errorf("%s has no backend that rebuilds a root", runtime.GOOS))
+		return argv, nil
+	}
+	return line, nil
+}
+
+var (
+	scriptBackendOnce sync.Once
+	scriptBackendKind sandbox.Backend
+	scriptBackendWhy  error
+)
+
+// scriptBackend answers, once per process, whether a lifecycle script can be
+// confined here, and why not when it cannot. The probe builds and runs a real
+// sandbox, so it is asked once and remembered rather than once per script.
+//
+// AETOX_SANDBOX_SCRIPTS=0 is an answer of its own: the machine may well be able
+// to confine and the caller said not to. Unshare is not an answer: it takes the
+// network and the process table away but leaves the filesystem whole, so a
+// script would still read every file the caller can read, which is the one thing
+// this is here to stop.
+func scriptBackend() (sandbox.Backend, error) {
+	scriptBackendOnce.Do(func() {
+		if os.Getenv("AETOX_SANDBOX_SCRIPTS") == "0" {
+			scriptBackendKind = sandbox.None
+			scriptBackendWhy = errors.New("AETOX_SANDBOX_SCRIPTS=0")
+			return
+		}
+		kind, err := sandbox.Available()
+		if kind == sandbox.Unshare {
+			kind = sandbox.None
+			err = errors.New("only unshare is available, which rebuilds no filesystem: a script would still read every file the caller can read")
+		}
+		scriptBackendKind, scriptBackendWhy = kind, err
+	})
+	return scriptBackendKind, scriptBackendWhy
+}
+
+var sayUnconfinedOnce sync.Once
+
+// sayUnconfined says it once per process, in the caller's own output: a person
+// who ran install should learn from that run, and not from a document, that the
+// scripts it just ran were unconfined and what the machine lacked.
+func sayUnconfined(opt ScriptOptions, why error) {
+	reason := "the reason is unknown"
+	if why != nil {
+		reason = why.Error()
+	}
+	sayUnconfinedOnce.Do(func() {
+		line := "aetox-rt install: lifecycle scripts run unconfined: " + reason
+		if opt.Stderr != nil {
+			fmt.Fprintln(opt.Stderr, line)
+			return
+		}
+		opt.logf("%s", line)
+	})
 }
 
 // lastLines keeps the end of what a script wrote: the lines a person reads to

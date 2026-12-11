@@ -5,10 +5,13 @@ use crate::host::{
     job, js_str, throw_code, Job, NetState, SockCmd, SockEntry,
 };
 use crate::tls;
+// `v8.serialize`: V8's own `ValueSerializer`/`ValueDeserializer`, and the two
+// helper traits `writeHeader`, the `write*` calls and `readHeader` live on.
+use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -139,8 +142,11 @@ fn cb_rss(
     extern "system" {
         fn GetProcessMemoryInfo(h: *mut std::ffi::c_void, c: *mut Counters, cb: u32) -> i32;
     }
-    let mut c = Counters::default();
-    c.cb = std::mem::size_of::<Counters>() as u32;
+    // `cb` is the size of the struct the call fills; the rest starts zeroed.
+    let mut c = Counters {
+        cb: std::mem::size_of::<Counters>() as u32,
+        ..Counters::default()
+    };
     // `GetCurrentProcess()` is a macro for the constant -1, not an export.
     let me = -1isize as *mut std::ffi::c_void;
     let ok = unsafe { GetProcessMemoryInfo(me, &mut c, c.cb) };
@@ -182,6 +188,9 @@ fn cb_exit(
 ) {
     let code: i32 = js_str(scope, a.get(0)).parse().unwrap_or(0);
     job().exit_code.set(Some(code));
+    // The status the process ends with, next to the signal that stops it: raw
+    // mode exits with this (`process.exit(7)` is status 7, Node's answer).
+    PROCESS_EXIT.store(code, std::sync::atomic::Ordering::SeqCst);
     throw_code(scope, "internal", "process.exit");
 }
 
@@ -427,6 +436,54 @@ fn same_file(f: &std::fs::File, real: &std::path::Path) -> bool {
     }
 }
 
+/// Whether the handle we opened is the file the grant was checked against.
+///
+/// This started as "open the real path a second time and compare file ids",
+/// which made every read two opens (measured: `readFileSync` 818 ms against
+/// node's 420 ms for 5992 files). The handle already knows its own final path,
+/// so ask it: one query, no open. The id comparison stays as the fallback for
+/// the cases the kernel will not answer in a 512-unit buffer.
+#[cfg(windows)]
+fn opened_is(f: &std::fs::File, real: &std::path::Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            h: *mut std::ffi::c_void,
+            buf: *mut u16,
+            len: u32,
+            flags: u32,
+        ) -> u32;
+    }
+    let mut buf = [0u16; 512];
+    let n = unsafe {
+        GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+    } as usize;
+    if n == 0 || n >= buf.len() {
+        return same_file(f, real);
+    }
+    // Both sides come from the kernel, but one is `\\?\D:\…` and the other is
+    // canonicalize's `\\?\D:\…`: strip the verbatim prefix and fold case, no
+    // more. A mismatch is the refusal this check exists for.
+    fn bare(p: &str) -> &str {
+        for prefix in ["\\\\?\\UNC\\", "\\\\?\\"] {
+            if let Some(rest) = p.strip_prefix(prefix) {
+                return rest;
+            }
+        }
+        p
+    }
+    let got = String::from_utf16_lossy(&buf[..n]);
+    let want = real.to_string_lossy();
+    bare(&got).eq_ignore_ascii_case(bare(&want))
+}
+
+#[cfg(unix)]
+fn opened_is(f: &std::fs::File, real: &std::path::Path) -> bool {
+    // `fstat` plus one `stat` on a system where both are ~1 µs: the second open
+    // was the expensive part on Windows, and there is none here to remove.
+    same_file(f, real)
+}
+
 /// (volume serial, file index) of an open handle. std exposes these only
 /// behind the unstable `windows_by_handle` feature, so ask the kernel.
 #[cfg(windows)]
@@ -462,19 +519,28 @@ fn cb_read_file(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let j = job();
-    let Some((disp, real)) = fs_path(scope, &a) else { return };
-    let mut f = match std::fs::File::open(&disp) {
+    let disp = j.resolve_path(&arg(scope, &a, 0));
+    // Open the *resolved* path. The typed one may be a link, and following it
+    // at the open would be a second resolution after the grant was checked;
+    // opening the target directly is both the safe answer and the fast one
+    // (the after-open proof this replaces cost 18 µs per read).
+    let Some(real) = crate::host::real_for_read(&disp) else {
+        let msg = j.denied("fs", &disp.display().to_string());
+        throw_code(scope, &msg, &msg);
+        return;
+    };
+    if !j.allow_real(&real) {
+        let msg = j.denied("fs", &disp.display().to_string());
+        throw_code(scope, &msg, &msg);
+        return;
+    }
+    let mut f = match std::fs::File::open(&real) {
         Ok(f) => f,
         Err(e) => {
             throw_fs(scope, "open", &disp, &e);
             return;
         }
     };
-    if !same_file(&f, &real) {
-        let msg = j.denied("fs", &disp.display().to_string());
-        throw_code(scope, &msg, &msg);
-        return;
-    }
     let mut bytes = Vec::new();
     if let Err(e) = f.read_to_end(&mut bytes) {
         throw_fs(scope, "read", &disp, &e);
@@ -483,6 +549,50 @@ fn cb_read_file(
     let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
     let ab = v8::ArrayBuffer::with_backing_store(scope, &store);
     rv.set(ab.into());
+}
+
+/// The bytes of a buffer handed over as `(arrayBuffer, byteOffset, byteLength)`,
+/// decoded as UTF-8 with U+FFFD where the input is not valid — which is what
+/// Node's `Buffer.toString('utf8')` does.
+///
+/// The JS decoder this replaces built its answer one `+=` per code point (a
+/// 18 MB file made an 18 M-piece rope) and threw `RangeError: Invalid code
+/// point` on the first byte sequence that was not UTF-8: three binary assets in
+/// the harness frontend. `from_utf8_lossy` is both the correct answer and one
+/// call.
+fn cb_decode_utf8(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let bytes = bytes_arg(scope, &a);
+    let s = String::from_utf8_lossy(&bytes);
+    if let Some(v) = v8::String::new(scope, &s) {
+        rv.set(v.into());
+    }
+}
+
+fn bytes_arg(scope: &mut v8::PinScope, a: &v8::FunctionCallbackArguments) -> Vec<u8> {
+    if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(a.get(0)) {
+        let off = a.get(1).uint32_value(scope).unwrap_or(0) as usize;
+        let len = a.get(2).uint32_value(scope).unwrap_or(0) as usize;
+        let store = ab.get_backing_store();
+        let total = store.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        if let Some(data) = store.data() {
+            let end = off.saturating_add(len).min(total);
+            if off < end {
+                // The store is alive for as long as `ab` is, and `ab` is a local
+                // of the callback: no copy escapes past this read.
+                let all = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, total) };
+                return all[off..end].to_vec();
+            }
+        }
+        return Vec::new();
+    }
+    raw_bytes(scope, a.get(0))
 }
 
 fn cb_write_file(
@@ -500,7 +610,7 @@ fn cb_write_file(
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&disp)
+        .open(&real)
     {
         Ok(f) => f,
         Err(e) => {
@@ -508,7 +618,7 @@ fn cb_write_file(
             return;
         }
     };
-    if !same_file(&f, &real) {
+    if !opened_is(&f, &real) {
         let msg = j.denied("fs", &disp.display().to_string());
         throw_code(scope, &msg, &msg);
         return;
@@ -531,9 +641,9 @@ fn cb_append_file(
     let r = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
-        .open(&disp)
+        .open(&real)
         .and_then(|mut f| {
-            if !same_file(&f, &real) {
+            if !opened_is(&f, &real) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "link changed",
@@ -558,8 +668,59 @@ fn cb_exists(
 ) {
     let j = job();
     let p = j.resolve_path(&arg(scope, &a, 0));
-    let ok = j.allow_path(&p) && p.exists();
+    // `Path::exists()` was a second syscall on a path the gate had already
+    // resolved, and it was `metadata` — the open-the-file one. One attribute
+    // query answers both questions: is it allowed, and is it there.
+    let ok = match crate::host::real_path_and_attr(&p) {
+        (Some(real), attr) => {
+            j.allow_real(&real)
+                && attr.or_else(|| crate::host::attr_of(&p)).is_some()
+        }
+        _ => false,
+    };
     rv.set(v8::Boolean::new(scope, ok).into());
+}
+
+/// `readdir` with the type of each entry, as a flat `[name, kind, …]` — the
+/// directory enumeration already carries it (`DirEntry::file_type` on Windows
+/// reads the data `FindNextFile` returned), while the old shape made the caller
+/// stat every entry: one syscall per file for a walk that already had the
+/// answer.
+fn cb_readdir_types(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some((p, _)) = fs_path_probe(scope, &a) else { return };
+    match std::fs::read_dir(&p) {
+        Ok(rd) => {
+            let mut flat: Vec<(String, &str)> = Vec::new();
+            for e in rd.flatten() {
+                let kind = match e.file_type() {
+                    Ok(t) if t.is_dir() => "dir",
+                    Ok(t) if t.is_symlink() => "link",
+                    Ok(_) => "file",
+                    Err(_) => "other",
+                };
+                flat.push((e.file_name().to_string_lossy().to_string(), kind));
+            }
+            flat.sort_by(|x, y| x.0.cmp(&y.0));
+            let mut s = String::with_capacity(flat.len() * 16 + 2);
+            s.push('[');
+            for (i, (name, kind)) in flat.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                s.push_str(&serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into()));
+                s.push_str(",\"");
+                s.push_str(kind);
+                s.push('"');
+            }
+            s.push(']');
+            rv.set(v8::String::new(scope, &s).unwrap().into());
+        }
+        Err(e) => throw_fs(scope, "scandir", &p, &e),
+    }
 }
 
 fn cb_readdir(
@@ -587,27 +748,38 @@ fn cb_stat(
     a: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some((p, _)) = fs_path_probe(scope, &a) else { return };
-    match std::fs::metadata(&p) {
-        Ok(md) => {
-            let kind = if md.is_dir() { "dir" } else { "file" };
-            let mtime = md
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs_f64() * 1000.0)
-                .unwrap_or(0.0);
-            let s = format!(
-                "{{\"size\":{},\"mode\":{},\"mtime\":{},\"type\":\"{}\"}}",
-                md.len(),
-                mode_of(&md),
-                mtime,
-                kind
-            );
-            rv.set(v8::String::new(scope, &s).unwrap().into());
-        }
-        Err(e) => throw_fs(scope, "stat", &p, &e),
-    }
+    let j = job();
+    let p = j.resolve_path(&arg(scope, &a, 0));
+    // Resolving the real path and reading the file's state are one syscall
+    // when the directory is already known: see `host::real_path_and_attr`.
+    let (real, attr) = crate::host::real_path_and_attr(&p);
+    let allowed = match &real {
+        Some(real) => j.allow_real(real),
+        None => false,
+    };
+    // Outside the grant answers like a missing file, which is what a resolver
+    // walking up from a module expects (see `fs_path_probe`).
+    let md = if allowed {
+        attr.or_else(|| crate::host::attr_of(&p))
+    } else {
+        None
+    };
+    let Some(md) = md else {
+        throw_code(
+            scope,
+            "ENOENT",
+            &format!("ENOENT: no such file or directory, stat '{}'", p.display()),
+        );
+        return;
+    };
+    let s = format!(
+        "{{\"size\":{},\"mode\":{},\"mtime\":{},\"type\":\"{}\"}}",
+        md.len,
+        md.mode,
+        md.mtime_ms,
+        if md.dir { "dir" } else { "file" }
+    );
+    rv.set(v8::String::new(scope, &s).unwrap().into());
 }
 
 fn mode_of(md: &std::fs::Metadata) -> u32 {
@@ -871,7 +1043,10 @@ fn fd_open_at(
         return Err(("EINVAL".to_string(), "open".to_string(), msg));
     };
     let append = flags.starts_with('a');
-    let f = match opts.open(&disp) {
+    let writable = flags.contains('w') || flags.contains('a') || flags.contains('+');
+    // The resolved path, not the typed one: see `cb_read_file`.
+    let at = real.as_deref().unwrap_or(&disp);
+    let f = match opts.open(at) {
         Ok(f) => f,
         Err(e) => {
             let (code, _, what) = fs_code(&e);
@@ -879,11 +1054,15 @@ fn fd_open_at(
             return Err((code.to_string(), "open".to_string(), msg));
         }
     };
-    // A write can move what a specifier resolves to.
-    crate::loader::fs_changed();
+    // Only a write can move what a specifier resolves to. This used to fire on
+    // every open, read or write, and each one dropped the whole real-path
+    // cache: `fs.openSync` measured 294 µs against node's 43 µs because of it.
+    if writable {
+        crate::loader::fs_changed();
+    }
     match real {
         Some(real) => {
-            if !same_file(&f, &real) {
+            if writable && !same_file(&f, &real) {
                 let msg = format!(
                     "denied: fs {} (the path is a link to a file outside the grant)",
                     disp.display()
@@ -1050,6 +1229,71 @@ fn cb_fs_open_sync(
     match fd_open_at(target, &flags, job_id, &roots) {
         Ok(fd) => rv.set(v8::Number::new(scope, fd as f64).into()),
         Err((code, _, msg)) => throw_code(scope, &code, &msg),
+    }
+}
+
+/// `fsync`/`fdatasync`: `sync_all` flushes the file, `sync_data` the bytes
+/// alone. One callback for both because the difference is one flag.
+fn cb_fs_fdatasync_sync(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let fd = int_arg(scope, &a, 0) as u32;
+    let full = a.get(1).boolean_value(scope);
+    let Some(e) = fd_get(j.id, fd) else {
+        throw_code(scope, "EBADF", "EBADF: bad file descriptor, fsync");
+        return;
+    };
+    let r = if full { e.file.sync_all() } else { e.file.sync_data() };
+    if let Err(err) = r {
+        throw_fs(scope, "fsync", &e.path, &err);
+    }
+}
+
+fn cb_fs_ftruncate_sync(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let fd = int_arg(scope, &a, 0) as u32;
+    let len = int_arg(scope, &a, 1).max(0) as u64;
+    let Some(e) = fd_get(j.id, fd) else {
+        throw_code(scope, "EBADF", "EBADF: bad file descriptor, ftruncate");
+        return;
+    };
+    if let Err(err) = e.file.set_len(len) {
+        throw_fs(scope, "ftruncate", &e.path, &err);
+    }
+}
+
+/// `fchmod`. On Windows Node's own fchmod does nothing (a file's mode is not a
+/// concept the filesystem keeps), so this one does nothing there too; on unix it
+/// is the descriptor's `set_permissions`.
+fn cb_fs_fchmod_sync(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let fd = int_arg(scope, &a, 0) as u32;
+    let mode = int_arg(scope, &a, 1) as u32;
+    let Some(e) = fd_get(j.id, fd) else {
+        throw_code(scope, "EBADF", "EBADF: bad file descriptor, fchmod");
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = e.file.set_permissions(std::fs::Permissions::from_mode(mode)) {
+            throw_fs(scope, "fchmod", &e.path, &err);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (mode, &e);
     }
 }
 
@@ -3177,14 +3421,43 @@ fn cb_zlib_stream_new(
     };
     match crate::zlib::create(kind, &opts) {
         Ok(id) => rv.set(v8::Number::new(scope, id as f64).into()),
-        Err(e) => throw_code(scope, "Z_STREAM_ERROR", &format!("Z_STREAM_ERROR: {e}")),
+        Err(e) => throw_code(scope, "Z_STREAM_ERROR", &format!("Z_STREAM_ERROR: {}", e.msg)),
     }
 }
 
-fn zlib_throw(scope: &mut v8::PinScope, e: String) {
-    // Node answers a bad stream with Z_DATA_ERROR and a phrase from zlib; the
-    // code is what a caller branches on, so it travels on the error too.
-    throw_code(scope, "Z_DATA_ERROR", &format!("Z_DATA_ERROR: {e}"));
+/// Set one property on an error or result object, ignoring a key V8 will not
+/// intern (which is a failure the caller could do nothing about anyway).
+fn set_prop(
+    scope: &mut v8::PinScope,
+    obj: v8::Local<v8::Object>,
+    key: &str,
+    v: v8::Local<v8::Value>,
+) {
+    if let Some(k) = v8::String::new(scope, key) {
+        let _ = obj.set(scope, k.into(), v);
+    }
+}
+
+/// The error Node's zlib throws: `code` and `errno` are what a caller branches
+/// on, `message` is the phrase. The zlib family has always put the code in
+/// front of the phrase here (`Z_DATA_ERROR: incorrect header check`), and that
+/// stays; a Zstd failure carries the sentence `zstd_errors.h` gives it, which
+/// is the sentence Node prints for the same bytes.
+fn zlib_throw(scope: &mut v8::PinScope, e: crate::zlib::Failure) {
+    let msg = if e.code == "Z_DATA_ERROR" {
+        format!("{}: {}", e.code, e.msg)
+    } else {
+        e.msg
+    };
+    let Some(m) = v8::String::new(scope, &msg) else {
+        return;
+    };
+    let err = v8::Exception::error(scope, m);
+    if let Ok(obj) = v8::Local::<v8::Object>::try_from(err) {
+        set_prop(scope, obj, "code", v8::String::new(scope, e.code).unwrap().into());
+        set_prop(scope, obj, "errno", v8::Number::new(scope, e.errno as f64).into());
+    }
+    scope.throw_exception(err);
 }
 
 fn cb_zlib_stream_write(
@@ -3220,6 +3493,235 @@ fn cb_zlib_stream_free(
 ) {
     let id = int_arg(scope, &a, 0) as u32;
     crate::zlib::free(id);
+}
+
+// ---- v8 serialisation ----------------------------------------------------
+//
+// `v8.serialize`, `v8.deserialize` and the two classes are V8's structured
+// clone over V8's own wire format, so the bytes a value turns into here are the
+// bytes node produces for it: it is the same `ValueSerializer` on the same
+// version. Nothing in this section invents a format.
+//
+// A `ValueSerializer` is tied to the isolate and to the scope it was made in,
+// so it can neither outlive the callback nor be kept for the next one. That is
+// why the JS side keeps the *calls* — `writeHeader()`, `writeValue(v)`, and the
+// `write*` helpers — and replays them in one crossing at `releaseBuffer()`, and
+// why a `Deserializer` re-reads its buffer from the start for each `readValue()`
+// it is asked for instead of holding a V8 object between calls. The cost is one
+// extra pass per call; what it buys is that no V8 handle is ever stored
+// anywhere it could be collected out from under us.
+
+/// The delegate a plain `v8.serialize` needs. V8 asks it only for a value it
+/// cannot clone, and the default `has_custom_host_object` (false) keeps it from
+/// being asked about anything else — which is what makes `serialize` plain
+/// data only, exactly as in Node.
+struct V8SerImpl;
+
+impl v8::ValueSerializerImpl for V8SerImpl {
+    fn throw_data_clone_error<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        message: v8::Local<'s, v8::String>,
+    ) {
+        // V8's own sentence, which is the one Node rethrows.
+        let exc = v8::Exception::error(scope, message);
+        scope.throw_exception(exc);
+    }
+}
+
+/// Deserialisation. `serialize` never writes a host object, so the tag that
+/// reaches `read_host_object` is not one of ours: it is a byte an older V8 used
+/// for something else (see the method).
+struct V8DeImpl;
+
+impl v8::ValueDeserializerImpl for V8DeImpl {
+    /// V8 12 — the V8 in Node 22 — wrote a small typed array inline under tag
+    /// 0x5C; V8 158 reads that byte as `kHostObject` and asks the embedder to
+    /// rebuild it, which nothing here can. Node's own sentence for data it
+    /// cannot read is the honest answer, and not the placeholder the crate's
+    /// default would throw.
+    fn read_host_object<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        _de: &dyn v8::ValueDeserializerHelper,
+    ) -> Option<v8::Local<'s, v8::Object>> {
+        let msg = v8::String::new(scope, "Unable to deserialize cloned data.")?;
+        let exc = v8::Exception::error(scope, msg);
+        scope.throw_exception(exc);
+        None
+    }
+}
+
+/// How many elements an array-like holds. `Object::get_index` reaches the
+/// elements themselves; the count is the object's own `length`, which is what
+/// an array or an arguments-style object answers with.
+fn list_len(scope: &mut v8::PinScope, obj: v8::Local<v8::Object>) -> u32 {
+    let n = crate::host::get_prop(scope, obj, "length").and_then(|v| v.number_value(scope));
+    match n {
+        Some(x) => x.max(0.0) as u32,
+        None => 0,
+    }
+}
+
+/// Re-tie a value from a callback argument's lifetime to the scope it is used
+/// in — `FunctionCallbackArguments::get` and `PinScope` carry independent ones
+/// and the serializer needs both. The same trick `worker.rs` uses.
+fn rebind_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    v: v8::Local<'_, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let g = v8::Global::new(scope, v);
+    v8::Local::new(scope, &g)
+}
+
+/// `v8Serialize([["header"], ["value", v], ["u32", n], ...])` → the bytes.
+///
+/// One op per JS call, in the order the caller made them: the same sequence the
+/// serializer would have run, replayed into one `ValueSerializer` so that the
+/// buffer is V8's, byte for byte.
+fn cb_v8_serialize_ops(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(ops) = a.get(0).to_object(scope) else {
+        throw_code(
+            scope,
+            "ERR_INVALID_ARG_TYPE",
+            "v8.serialize: the operations must be an array",
+        );
+        return;
+    };
+    let context = scope.get_current_context();
+    let ser = v8::ValueSerializer::new(scope, Box::new(V8SerImpl));
+    let n = list_len(scope, ops);
+    for i in 0..n {
+        let Some(op) = ops.get_index(scope, i).and_then(|v| v.to_object(scope)) else {
+            continue;
+        };
+        let tag = match op.get_index(scope, 0) {
+            Some(v) => js_str(scope, v),
+            None => continue,
+        };
+        match tag.as_str() {
+            "header" => ser.write_header(),
+            "value" => {
+                let Some(v) = op.get_index(scope, 1) else {
+                    continue;
+                };
+                let v = rebind_value(scope, v);
+                if ser.write_value(context, v) != Some(true) {
+                    // The delegate above has thrown V8's clone error; the
+                    // buffer is not a buffer any more and must not be returned.
+                    return;
+                }
+            }
+            "u32" => {
+                let x = op.get_index(scope, 1);
+                let x = x.and_then(|v| v.number_value(scope)).unwrap_or(0.0);
+                ser.write_uint32(x as u32);
+            }
+            "u64" => {
+                let x = op.get_index(scope, 1);
+                if let Some(b) = x.and_then(|v| v.to_big_int(scope)) {
+                    let (n, _) = b.u64_value();
+                    ser.write_uint64(n);
+                }
+            }
+            "f64" => {
+                let x = op.get_index(scope, 1);
+                let x = x.and_then(|v| v.number_value(scope)).unwrap_or(0.0);
+                ser.write_double(x);
+            }
+            // Raw bytes, as V8's own `writeRawBytes`: a caller building a
+            // frame by hand (a worker's envelope, say) writes them here.
+            "raw" => {
+                let Some(v) = op.get_index(scope, 1) else {
+                    continue;
+                };
+                let bytes = raw_bytes(scope, v);
+                ser.write_raw_bytes(&bytes);
+            }
+            // A transferred ArrayBuffer: V8 carries the bytes inside the
+            // buffer being written, keyed by this id, and the receiver hands
+            // the same id its own buffer back at `transferArrayBuffer`.
+            "xfer" => {
+                let id = op.get_index(scope, 1);
+                let id = id.and_then(|v| v.number_value(scope)).unwrap_or(0.0) as u32;
+                let ab = op.get_index(scope, 2);
+                if let Some(ab) = ab.and_then(|v| v8::Local::<v8::ArrayBuffer>::try_from(v).ok()) {
+                    ser.transfer_array_buffer(id, ab);
+                }
+            }
+            _ => {}
+        }
+    }
+    rv.set(ab_of(scope, ser.release()).into());
+}
+
+/// `v8DeserializeHeader(bytes)` → the header was one V8 wrote. Only the header
+/// is read, so this is the cheap check a caller can make before reading.
+fn cb_v8_deserialize_header(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let data = raw_bytes(scope, a.get(0));
+    let context = scope.get_current_context();
+    let de = v8::ValueDeserializer::new(scope, Box::new(V8DeImpl), &data);
+    if let Some(ok) = de.read_header(context) {
+        rv.set(v8::Boolean::new(scope, ok).into());
+    }
+}
+
+/// `v8DeserializeAt(bytes, index, transfers)` → the value at `index`.
+///
+/// V8 keeps no "bytes consumed" for a value, so the i-th value of a buffer is
+/// reached by reading the ones before it; the loop stops on the one asked for
+/// and never reads past it. `transfers` is the `transferArrayBuffer` table,
+/// replayed for this reading: `[[id, arrayBuffer], ...]`.
+fn cb_v8_deserialize_at(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let data = raw_bytes(scope, a.get(0));
+    let index = int_arg(scope, &a, 1).max(0) as usize;
+    let context = scope.get_current_context();
+    // Declared after `data`, so it is dropped before it: V8 keeps a pointer
+    // into those bytes for as long as the deserializer lives.
+    let de = v8::ValueDeserializer::new(scope, Box::new(V8DeImpl), &data);
+    if let Some(list) = a.get(2).to_object(scope) {
+        for i in 0..list_len(scope, list) {
+            let Some(pair) = list.get_index(scope, i).and_then(|v| v.to_object(scope)) else {
+                continue;
+            };
+            let id = match pair.get_index(scope, 0) {
+                Some(v) => v.number_value(scope).unwrap_or(0.0) as u32,
+                None => 0,
+            };
+            let ab = pair.get_index(scope, 1);
+            if let Some(ab) = ab.and_then(|v| v8::Local::<v8::ArrayBuffer>::try_from(v).ok()) {
+                de.transfer_array_buffer(id, ab);
+            }
+        }
+    }
+    // A header V8 did not write is its own error, thrown here and left for the
+    // caller: `Unable to deserialize cloned data due to invalid or unsupported
+    // version.` is the sentence Node prints for the same bytes.
+    if de.read_header(context) != Some(true) {
+        return;
+    }
+    let mut seen = 0usize;
+    while let Some(v) = de.read_value(context) {
+        if seen == index {
+            rv.set(v);
+            return;
+        }
+        seen += 1;
+    }
+    // A read past the last value throws `Unable to deserialize cloned data.`
+    // inside V8, which is exactly Node's answer for the same call.
 }
 
 // ---- fs.watch ------------------------------------------------------------
@@ -3627,7 +4129,9 @@ fn cb_fetch(
     };
     let j = job();
     // permission first — no socket work before this
-    if !(j.allow_host(&host) || j.allow_host(&hostport)) {
+    // One decision for one connect, not two: `host` and `host:port` are the
+    // same grant checked twice (`host::allow_connect`).
+    if !j.allow_connect(&host, &hostport) {
         let msg = j.denied("net", &host);
         throw_code(scope, &msg, &msg);
         return;
@@ -3969,7 +4473,9 @@ fn cb_fetch_start(
         throw_code(scope, "error", &format!("Invalid URL: {}", url));
         return;
     };
-    if !(j.allow_host(&host) || j.allow_host(&hostport)) {
+    // One decision for one connect, not two: `host` and `host:port` are the
+    // same grant checked twice (`host::allow_connect`).
+    if !j.allow_connect(&host, &hostport) {
         let msg = j.denied("net", &host);
         throw_code(scope, &msg, &msg);
         return;
@@ -4394,17 +4900,71 @@ fn net_addr(scope: &v8::PinScope, a: &v8::FunctionCallbackArguments) -> (String,
     (host, port)
 }
 
+/// Socket counters for `AETOX_TIMING`. One relaxed atomic add per syscall on
+/// the socket threads, whether or not the variable is set: that is the price of
+/// the measurement, and it is the only price. `SOCK_WRITE_CALLS` is bumped once
+/// per `write_all` and `SOCK_READ_CALLS` once per `read`, so each is the syscall
+/// count and not the number of JS chunks that fed it.
+static SOCK_WRITE_CALLS: AtomicU64 = AtomicU64::new(0);
+static SOCK_WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
+static SOCK_READ_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The one line `main` prints at exit under `AETOX_TIMING`:
+/// `timing sockets <writes> write calls, <bytes> write bytes, <reads> read calls`.
+/// Built only when called, so nothing is formatted for a run that is not timing.
+pub fn socket_report() -> String {
+    format!(
+        "timing sockets {} write calls, {} write bytes, {} read calls",
+        SOCK_WRITE_CALLS.load(Ordering::Relaxed),
+        SOCK_WRITE_BYTES.load(Ordering::Relaxed),
+        SOCK_READ_CALLS.load(Ordering::Relaxed),
+    )
+}
+
 /// The writer half: one thread per socket draining the command channel. It
 /// owns a duplicate handle, so a blocked `write_all` (peer not reading) parks
 /// this thread and not the event loop.
+///
+/// One `write_all` per wake, not per `Data`: a response's head and body are two
+/// commands queued back to back by the same JS turn, and the peer reads them as
+/// one segment whichever way they are written. So the first `recv` is followed
+/// by a drain of everything already queued, concatenated in channel order into
+/// one buffer. `End`/`Close` are not data: the drain stops at one, and it is
+/// handled after the bytes queued before it have gone out, exactly as before.
+/// `SOCK_WRITE_CALLS` still counts `write_all` calls — the syscall count — and
+/// `SOCK_WRITE_BYTES` the bytes those calls carried, so both stay honest.
 fn spawn_writer(mut s: TcpStream, rx: mpsc::Receiver<SockCmd>) {
     std::thread::spawn(move || {
-        while let Ok(cmd) = rx.recv() {
+        let mut buf: Vec<u8> = Vec::new();
+        // A command the drain took off the channel that is not data: it is
+        // handled on the next pass, in its place in the order.
+        let mut held: Option<SockCmd> = None;
+        loop {
+            let cmd = match held.take() {
+                Some(c) => c,
+                None => match rx.recv() {
+                    Ok(c) => c,
+                    Err(_) => break,
+                },
+            };
             match cmd {
                 SockCmd::Data(d) => {
-                    if s.write_all(&d).is_err() {
+                    buf.clear();
+                    buf.extend_from_slice(&d);
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            SockCmd::Data(more) => buf.extend_from_slice(&more),
+                            other => {
+                                held = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    SOCK_WRITE_CALLS.fetch_add(1, Ordering::Relaxed);
+                    if s.write_all(&buf).is_err() {
                         break;
                     }
+                    SOCK_WRITE_BYTES.fetch_add(buf.len() as u64, Ordering::Relaxed);
                 }
                 SockCmd::End => {
                     let _ = s.shutdown(std::net::Shutdown::Write);
@@ -4427,7 +4987,10 @@ fn spawn_reader(st: Arc<NetState>, id: u32, mut s: TcpStream) {
         loop {
             match s.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => st.push(id, "data", buf[..n].to_vec()),
+                Ok(n) => {
+                    SOCK_READ_CALLS.fetch_add(1, Ordering::Relaxed);
+                    st.push(id, "data", buf[..n].to_vec())
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     st.push(id, "error", format!("read {}: {}", e.kind(), e).into_bytes());
@@ -5965,7 +6528,9 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "appendFile", cb_append_file);
     put!(scope, obj, "exists", cb_exists);
     put!(scope, obj, "readdir", cb_readdir);
+    put!(scope, obj, "readdirTypes", cb_readdir_types);
     put!(scope, obj, "stat", cb_stat);
+    put!(scope, obj, "decodeUtf8", cb_decode_utf8);
     put!(scope, obj, "mkdir", cb_mkdir);
     put!(scope, obj, "rm", cb_rm);
     put!(scope, obj, "rename", cb_rename);
@@ -5977,6 +6542,9 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "fsWriteSync", cb_fs_write_sync);
     put!(scope, obj, "fsCloseSync", cb_fs_close_sync);
     put!(scope, obj, "fsFstatSync", cb_fs_fstat_sync);
+    put!(scope, obj, "fsFdatasyncSync", cb_fs_fdatasync_sync);
+    put!(scope, obj, "fsFtruncateSync", cb_fs_ftruncate_sync);
+    put!(scope, obj, "fsFchmodSync", cb_fs_fchmod_sync);
     put!(scope, obj, "fsOpenAsync", cb_fs_open_async);
     put!(scope, obj, "fsReadAsync", cb_fs_read_async);
     put!(scope, obj, "fsWriteAsync", cb_fs_write_async);
@@ -6021,6 +6589,10 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "zlibStreamWrite", cb_zlib_stream_write);
     put!(scope, obj, "zlibStreamFinish", cb_zlib_stream_finish);
     put!(scope, obj, "zlibStreamFree", cb_zlib_stream_free);
+    // `v8.serialize` and the two classes, over V8's own wire format.
+    put!(scope, obj, "v8Serialize", cb_v8_serialize_ops);
+    put!(scope, obj, "v8DeserializeHeader", cb_v8_deserialize_header);
+    put!(scope, obj, "v8DeserializeAt", cb_v8_deserialize_at);
     put!(scope, obj, "timerAdd", cb_timer_add);
     put!(scope, obj, "timerClear", cb_timer_clear);
     put!(scope, obj, "fetch", cb_fetch);
@@ -6034,6 +6606,9 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     // RFC 6455: the client owns its socket on a thread, the server is driven
     // by the JS side that already owns one (`websocket.rs`).
     crate::websocket::install(scope, obj);
+    // `v8.writeHeapSnapshot` / `v8.getHeapSnapshot`: V8's heap profiler, sunk
+    // into a file or a string (`inspector.rs`).
+    crate::inspector::install(scope, obj);
     put!(scope, obj, "rss", cb_rss);
     put!(scope, obj, "osInfo", cb_os_info);
     put!(scope, obj, "netConnect", cb_net_connect);
@@ -6072,6 +6647,16 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "h2Trailers", cb_h2_trailers);
     put!(scope, obj, "h2SessionClose", cb_h2_session_close);
     crate::worker::install(scope, obj);
+    // ---- stdio (lane S) ---------------------------------------------------
+    // The four calls the program's own streams are made of: whether this job
+    // writes raw, one write of bytes to fd 1/2, the exit status
+    // `process.exitCode` leaves behind, and whether an fd is a terminal.
+    put!(scope, obj, "raw", cb_raw);
+    put!(scope, obj, "writeFd", cb_write_fd);
+    put!(scope, obj, "setExitCode", cb_set_exit_code);
+    put!(scope, obj, "ttyFd", cb_tty_fd);
+    put!(scope, obj, "stdinStart", cb_stdin_start);
+    put!(scope, obj, "stdinRef", cb_stdin_ref);
     let _ = global.set(scope, v8::String::new(scope, "__aetox").unwrap().into(), obj.into());
 }
 
@@ -6104,6 +6689,11 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_platform.map_fn_to() },
         v8::ExternalReference { function: cb_versions.map_fn_to() },
         v8::ExternalReference { function: cb_read_file.map_fn_to() },
+        v8::ExternalReference { function: cb_readdir_types.map_fn_to() },
+        v8::ExternalReference { function: cb_fs_fdatasync_sync.map_fn_to() },
+        v8::ExternalReference { function: cb_fs_ftruncate_sync.map_fn_to() },
+        v8::ExternalReference { function: cb_fs_fchmod_sync.map_fn_to() },
+        v8::ExternalReference { function: cb_decode_utf8.map_fn_to() },
         v8::ExternalReference { function: cb_write_file.map_fn_to() },
         v8::ExternalReference { function: cb_append_file.map_fn_to() },
         v8::ExternalReference { function: cb_exists.map_fn_to() },
@@ -6160,6 +6750,9 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_zlib_stream_write.map_fn_to() },
         v8::ExternalReference { function: cb_zlib_stream_finish.map_fn_to() },
         v8::ExternalReference { function: cb_zlib_stream_free.map_fn_to() },
+        v8::ExternalReference { function: cb_v8_serialize_ops.map_fn_to() },
+        v8::ExternalReference { function: cb_v8_deserialize_header.map_fn_to() },
+        v8::ExternalReference { function: cb_v8_deserialize_at.map_fn_to() },
         v8::ExternalReference { function: cb_timer_add.map_fn_to() },
         v8::ExternalReference { function: cb_timer_clear.map_fn_to() },
         v8::ExternalReference { function: cb_fetch.map_fn_to() },
@@ -6172,6 +6765,7 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
     refs.push(v8::ExternalReference { function: cb_fetch_cancel.map_fn_to() });
     refs.push(v8::ExternalReference { function: cb_fetch_take.map_fn_to() });
     refs.extend(crate::websocket::external_references());
+    refs.extend(crate::inspector::external_references());
     refs.push(v8::ExternalReference { function: cb_rss.map_fn_to() });
     refs.extend(vec![
         v8::ExternalReference { function: cb_os_info.map_fn_to() },
@@ -6212,6 +6806,13 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_h2_session_close.map_fn_to() },
     ]);
     refs.extend(crate::worker::external_references());
+    // stdio, in `install_bridge`'s order after the worker's own table.
+    refs.push(v8::ExternalReference { function: cb_raw.map_fn_to() });
+    refs.push(v8::ExternalReference { function: cb_write_fd.map_fn_to() });
+    refs.push(v8::ExternalReference { function: cb_set_exit_code.map_fn_to() });
+    refs.push(v8::ExternalReference { function: cb_tty_fd.map_fn_to() });
+    refs.push(v8::ExternalReference { function: cb_stdin_start.map_fn_to() });
+    refs.push(v8::ExternalReference { function: cb_stdin_ref.map_fn_to() });
     refs
 }
 
@@ -6261,4 +6862,168 @@ fn cb_make_require(
 #[allow(dead_code)]
 fn _unused(j: &Job) {
     let _ = j.cwd.clone();
+}
+
+// ---- stdio ---------------------------------------------------------------
+//
+// `process.stdout`/`process.stderr` are the program's own fds, not a log of
+// what it printed: Node writes the bytes to fd 1/2 (synchronously on Windows,
+// for a file, a pipe and a TTY alike — process.html "A note on process I/O"),
+// and `process.stdout.write(buf)` of 256 arbitrary bytes has to come back out
+// as those 256 bytes. Raw mode is therefore the default for the in-process
+// paths (`run`, `-e`/`-p`, a compiled program) and `--json` is the mode that
+// reproduces the event stream the gates parse.
+
+/// The status the program asked to exit with: `process.exit(n)`, and
+/// `process.exitCode = n` for a program that ends on its own. `-1` means the
+/// program never said, and the terminal event decides.
+pub static PROCESS_EXIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+fn cb_raw(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    rv.set(v8::Boolean::new(scope, job().raw).into());
+}
+
+/// The bytes a value carries: a view's own bytes, an ArrayBuffer's, or the
+/// UTF-8 bytes of a string. One conversion at the boundary, so nothing on the
+/// way to the fd can decode or re-encode what it was given.
+fn value_bytes(scope: &mut v8::PinScope, v: v8::Local<v8::Value>) -> Vec<u8> {
+    if let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(v) {
+        let len = view.byte_length();
+        let mut buf = vec![0u8; len];
+        view.copy_contents(&mut buf);
+        return buf;
+    }
+    if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(v) {
+        return ab
+            .get_backing_store()
+            .to_vec()
+            .into_iter()
+            .map(|c| c.get())
+            .collect();
+    }
+    js_str(scope, v).into_bytes()
+}
+
+/// `__aetox.writeFd(fd, chunk)` — one write of the program's own output.
+fn cb_write_fd(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let fd = a.get(0).int32_value(scope).unwrap_or(1);
+    let bytes = value_bytes(scope, a.get(1));
+    let j = job();
+    if j.raw {
+        crate::host::raw_write(fd, &bytes);
+    } else if fd == 2 {
+        j.err_bytes(&bytes);
+    } else {
+        j.out_bytes(&bytes);
+    }
+    rv.set(v8::Boolean::new(scope, true).into());
+}
+
+/// `__aetox.setExitCode(n)` — `process.exitCode = n`. Kept beside the exit
+/// status because the two are one answer to one question: what status does
+/// this process end with.
+fn cb_set_exit_code(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let code = a.get(0).int32_value(scope).unwrap_or(0);
+    // The status only. `job().exit_code` stays `process.exit`'s own signal —
+    // the one the job loop turns into a terminal event — so setting
+    // `process.exitCode` cannot change what a `--json` consumer is told.
+    PROCESS_EXIT.store(code, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `__aetox.ttyFd(fd)` — whether this fd is a terminal. Node's `isTTY` is a
+/// property of the descriptor (`echo foo | node -p "Boolean(process.stdin.isTTY)"`
+/// is false, a console is true), so it is asked of the OS, not decided here.
+fn cb_tty_fd(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    use std::io::IsTerminal;
+    let fd = a.get(0).int32_value(scope).unwrap_or(0);
+    let tty = if fd == 0 {
+        std::io::stdin().is_terminal()
+    } else if fd == 1 {
+        std::io::stdout().is_terminal()
+    } else {
+        std::io::stderr().is_terminal()
+    };
+    rv.set(v8::Boolean::new(scope, tty).into());
+}
+
+/// `__aetox.stdinStart()` — the one reader thread for fd 0, started the first
+/// time the program asks for input and not before: Node's stdin is a paused
+/// stream, so a program that never reads it must not have a thread sitting on
+/// the fd. Returns the queue id, or 0 when this job has no stdin of its own
+/// (`--host` mode: fd 0 there is the protocol channel).
+fn cb_stdin_start(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    if !j.raw {
+        rv.set(v8::Number::new(scope, 0.0).into());
+        return;
+    }
+    let started = j.stdin_id.get();
+    if started != 0 {
+        rv.set(v8::Number::new(scope, started as f64).into());
+        return;
+    }
+    let id = j.io.new_id();
+    j.stdin_id.set(id);
+    let io = j.io.clone();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut stdin = std::io::stdin();
+        let mut buf = vec![0u8; 65536];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => {
+                    io.push(id, "end", Vec::new());
+                    return;
+                }
+                Ok(n) => io.push(id, "data", buf[..n].to_vec()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    io.push(id, "end", Vec::new());
+                    return;
+                }
+            }
+        }
+    });
+    rv.set(v8::Number::new(scope, id as f64).into());
+}
+
+/// `__aetox.stdinRef(on)` — whether reading stdin is a reason for the loop to
+/// keep turning. A flowing stream holds it open (the program is waiting for
+/// input); a paused or unref'd one does not.
+fn cb_stdin_ref(
+    _scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let on = a.get(0).is_true();
+    let j = job();
+    if j.stdin_id.get() == 0 || j.stdin_ref.get() == on {
+        return;
+    }
+    j.stdin_ref.set(on);
+    if on {
+        j.io.opened();
+    } else {
+        j.io.closed();
+    }
 }

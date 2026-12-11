@@ -79,6 +79,25 @@ pub struct JobSpec {
     pub limits: Option<Limits>,
     #[serde(default)]
     pub deterministic: Option<Deterministic>,
+    /// Where the host writes its grant audit: JSONL, one line per decision
+    /// (`--audit=<path>`). Opened once per process and held; a job cannot write
+    /// the file even when its fs grant covers the path.
+    #[serde(default)]
+    pub audit: Option<String>,
+    /// The program's own bytes on fd 1/2 instead of one JSON event per line
+    /// (D1 of docs/specs/2026-12-10-overnight-brief.md). Default false, so a
+    /// job the Go tools start over `--host` keeps the event stream it reads;
+    /// the in-process `run`/`-e`/`-p`/compiled-program paths set it true.
+    #[serde(default)]
+    pub raw: bool,
+    /// Keep this job's isolate, context and module table for the next job with
+    /// the same `(cwd, allow, heap_max)` — the realm a session runs in.
+    /// `None` (the field not sent) means "the host line decides", which is what
+    /// keeps a caller that knows nothing about realms on today's behaviour: the
+    /// host's default is off unless `--stateful` or `AETOX_STATEFUL` turns it
+    /// on. `Some(false)` is a caller saying "a fresh isolate for this one".
+    #[serde(default)]
+    pub stateful: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,6 +117,17 @@ pub enum InMsg {
         #[allow(dead_code)]
         v: u32,
         id: u64,
+    },
+    /// Make `n` isolates ready before the first job asks for one. The reply is
+    /// `{"v":0,"ev":"prewarmed","n":<k>}` with the count the pool holds, which
+    /// is `n` capped by `--max-pool` and by whatever V8 agreed to build.
+    #[serde(rename = "prewarm")]
+    Prewarm {
+        #[serde(default)]
+        #[allow(dead_code)]
+        v: u32,
+        #[serde(default)]
+        n: usize,
     },
     #[serde(rename = "shutdown")]
     Shutdown {

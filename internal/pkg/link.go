@@ -21,9 +21,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aetox/aetox-runtime/internal/pkg/report"
 )
 
 // Fetcher is the content store as link uses it: hand me name@version's
@@ -126,10 +129,30 @@ type LinkOptions struct {
 	Log func(format string, a ...any)
 }
 
-// defaultFetchWorkers is the size of the fetch pool: enough connections to keep
-// the wire busy without opening a socket per package, in the same range npm
-// uses.
+// defaultFetchWorkers is the size of the fetch pool: how many tarballs are in
+// flight at once. A registry round trip is almost all waiting, so the obvious
+// reading is "more is better" — Bun keeps 64 connections open for exactly that
+// reason (bun.com/blog/behind-the-scenes-of-bun-install).
+//
+// Measured on the audit's 7-dependency project (14,628 files, cold store) it is
+// not: the pool does not stop at the wire, it goes straight into extraction, and
+// extraction is 14,628 file creations, which Windows serialises behind its own
+// scan of each new file. 16 workers were 140.9 s, 64 workers 140.5 s with 745 s
+// of summed extract time against 396 s at 16 — the same wall spent in more
+// parallel waiting — and 8 workers, which is what this was, were 109.6 s. So the
+// pool stays at 8, and the environment variable below is the way to re-measure
+// rather than a knob to turn up.
 const defaultFetchWorkers = 8
+
+// AETOX_INSTALL_WORKERS overrides the pool size, which is how a run tries 16,
+// 32 and 64 against the same binary rather than trusting one guess.
+func envWorkers() int {
+	n, err := strconv.Atoi(os.Getenv("AETOX_INSTALL_WORKERS"))
+	if err != nil || n < 1 || n > 256 {
+		return 0
+	}
+	return n
+}
 
 // LinkStats is what a run did, in the numbers the report carries.
 type LinkStats struct {
@@ -143,6 +166,20 @@ type LinkStats struct {
 	Bins      int
 	Links     int
 	MS        int64
+}
+
+// add folds another pass's tally into st, so a run reports one set of numbers
+// however many workers produced them.
+func (st *LinkStats) add(o LinkStats) {
+	st.Packages += o.Packages
+	st.Skipped += o.Skipped
+	st.Files += o.Files
+	st.Dirs += o.Dirs
+	st.Hardlinks += o.Hardlinks
+	st.Copies += o.Copies
+	st.Bytes += o.Bytes
+	st.Bins += o.Bins
+	st.Links += o.Links
 }
 
 // linkTargetPath is the directory a lockfile's link entry points at. The
@@ -198,6 +235,9 @@ func (o LinkOptions) workers() int {
 	if o.Workers > 0 {
 		return o.Workers
 	}
+	if n := envWorkers(); n > 0 {
+		return n
+	}
 	return defaultFetchWorkers
 }
 
@@ -226,7 +266,46 @@ func Link(lf *Lockfile, f Fetcher, opt LinkOptions) (LinkStats, error) {
 	placed := map[string]bool{}
 	bins := map[string]bool{} // bin dir + "/" + name, so the first package wins as in npm
 	warm(lf, f, opt.Platform, opt.workers(), opt.logf)
-	for _, p := range lf.Paths() {
+	// The link pass is measured from here, once the wire is done: what is left
+	// is the syscalls that build node_modules, which is the number a change to
+	// the write path has to move.
+	linkStart := time.Now()
+
+	// The pass runs in two phases, because only one of them has an order to
+	// keep. Writing a package's files touches no path another package writes,
+	// so those syscalls go on the same pool the warm pass used and the wall is
+	// the slowest worker's instead of the sum of every package's. Bins are the
+	// opposite: they share one directory, npm gives a contested name to the
+	// first package that asks for it, and "first" means lockfile order — so
+	// they are resolved afterwards, one at a time, in exactly the order the
+	// single-pass install met them.
+	paths := lf.Paths()
+	jobs := make([]linkJob, 0, len(paths))
+	for _, p := range paths {
+		pkg := lf.Packages[p]
+		if !installPath(p) || pkg.Link {
+			continue // a workspace directory is described by the lockfile, not installed
+		}
+		if !opt.Platform.Allows(pkg.OS, pkg.CPU, pkg.Libc) {
+			st.Skipped++
+			continue
+		}
+		name := pkg.Name
+		if name == "" {
+			name = pkgDirName(p)
+		}
+		jobs = append(jobs, linkJob{path: p, pkg: pkg, name: name})
+	}
+	linked, fileStats, err := linkFiles(jobs, abs, f, opt)
+	st.add(fileStats)
+	if err != nil {
+		return st, err
+	}
+
+	// Phase B: every name, in lockfile order. A workspace entry is a directory
+	// link and its bins, which writeBins cannot see because the package is not
+	// in the store; everything else that phase A placed gets its shims here.
+	for _, p := range paths {
 		pkg := lf.Packages[p]
 		if !installPath(p) {
 			continue // a workspace directory is described by the lockfile, not installed
@@ -257,31 +336,15 @@ func Link(lf *Lockfile, f Fetcher, opt LinkOptions) (LinkStats, error) {
 			opt.logf("linked %s -> %s", p, filepath.ToSlash(pkg.Resolved))
 			continue
 		}
-		if !opt.Platform.Allows(pkg.OS, pkg.CPU, pkg.Libc) {
-			st.Skipped++
+		if !linked[p] {
+			// Another platform's build (already counted as skipped), or an
+			// optional package the store could not supply (counted where it failed).
 			continue
 		}
 		name := pkg.Name
 		if name == "" {
 			name = pkgDirName(p)
 		}
-		src, cached, err := f.Ensure(name, pkg.Version, pkg.Integrity)
-		if err != nil {
-			if pkg.Optional {
-				st.Skipped++
-				opt.logf("skip optional %s@%s: %v", name, pkg.Version, err)
-				continue
-			}
-			return st, fmt.Errorf("%s: %v", p, err)
-		}
-		if !cached {
-			opt.logf("fetched %s@%s", name, pkg.Version)
-		}
-		dest := filepath.Join(abs, filepath.FromSlash(p))
-		if err := linkTree(src, dest, &st); err != nil {
-			return st, fmt.Errorf("%s: %v", p, err)
-		}
-		st.Packages++
 		placed[p] = true
 		n, err := writeBins(abs, p, name, pkg, bins)
 		if err != nil {
@@ -300,7 +363,108 @@ func Link(lf *Lockfile, f Fetcher, opt LinkOptions) (LinkStats, error) {
 	}
 	st.Files, st.Dirs = files, dirs
 	st.MS = time.Since(start).Milliseconds()
+	report.SetLink(time.Since(linkStart), st.Files, st.Hardlinks)
+	report.WriteIfEnabled(os.Stdout)
 	return st, nil
+}
+
+// linkJob is one package the file pass places: the lockfile path it goes to,
+// the entry the lockfile carries for it, and the name its store directory is
+// filed under.
+type linkJob struct {
+	path string
+	pkg  *LockPackage
+	name string
+}
+
+// linkFiles places every job's store tree — files and directories only — on the
+// pool the warm pass used, and returns the paths it placed.
+//
+// A package's files are its own: no other package writes one of those paths, so
+// the copies have no order to keep and the wall is the slowest worker's. Bins
+// are the opposite and are deliberately not here — they share one directory,
+// the first package to ask for a name keeps it, and that is a rule about
+// lockfile order which phase B honours.
+//
+// Counts are tallied per worker and added up once the pool is done, and so are
+// the placed paths, so nothing is shared while the workers run. A package that
+// fails does not stop the rest; the error returned is the one the lockfile
+// meets first, so a broken install reads the same however the workers interleaved.
+func linkFiles(jobs []linkJob, root string, f Fetcher, opt LinkOptions) (map[string]bool, LinkStats, error) {
+	linked := make(map[string]bool, len(jobs))
+	var st LinkStats
+	if len(jobs) == 0 {
+		return linked, st, nil
+	}
+	workers := opt.workers()
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+	type failure struct {
+		at  int // the job's place in lockfile order
+		err error
+	}
+	var (
+		counts = make([]LinkStats, workers)
+		placed = make([][]string, workers)
+		fails  = make([][]failure, workers)
+		wg     sync.WaitGroup
+	)
+	queue := make(chan int)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			own := &counts[w] // this worker's tally, read after the pool is done
+			for k := range queue {
+				j := jobs[k]
+				src, cached, err := f.Ensure(j.name, j.pkg.Version, j.pkg.Integrity)
+				if err != nil {
+					if j.pkg.Optional {
+						own.Skipped++
+						opt.logf("skip optional %s@%s: %v", j.name, j.pkg.Version, err)
+						continue
+					}
+					fails[w] = append(fails[w], failure{at: k, err: fmt.Errorf("%s: %v", j.path, err)})
+					continue
+				}
+				if !cached {
+					opt.logf("fetched %s@%s", j.name, j.pkg.Version)
+				}
+				dest := filepath.Join(root, filepath.FromSlash(j.path))
+				if err := linkTree(src, dest, own); err != nil {
+					fails[w] = append(fails[w], failure{at: k, err: fmt.Errorf("%s: %v", j.path, err)})
+					continue
+				}
+				own.Packages++
+				placed[w] = append(placed[w], j.path)
+			}
+		}(w)
+	}
+	for k := range jobs {
+		queue <- k
+	}
+	close(queue)
+	wg.Wait()
+
+	for w := 0; w < workers; w++ {
+		st.add(counts[w])
+		for _, p := range placed[w] {
+			linked[p] = true
+		}
+	}
+	var first *failure
+	for w := 0; w < workers; w++ {
+		for i := range fails[w] {
+			if first == nil || fails[w][i].at < first.at {
+				first = &fails[w][i]
+			}
+		}
+	}
+	if first != nil {
+		return linked, st, first.err
+	}
+	return linked, st, nil
 }
 
 // warm fetches what the run will need several at a time. A registry round trip

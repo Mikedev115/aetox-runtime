@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,9 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/aetox/aetox-runtime/internal/pkg/httpx"
+	"github.com/aetox/aetox-runtime/internal/pkg/report"
 )
 
 // DefaultRegistry is the npm registry the lockfile's integrity values come from.
@@ -83,7 +87,7 @@ func OpenStore(cwd string) *Store {
 	return &Store{
 		Root:     filepath.Join(cwd, ".aetox-rt", "store"),
 		Registry: strings.TrimSuffix(reg, "/"),
-		HTTP:     &http.Client{Timeout: 120 * time.Second},
+		HTTP:     &http.Client{Timeout: 120 * time.Second, Transport: httpx.Transport()},
 	}
 }
 
@@ -227,7 +231,7 @@ func (s *Store) install(e LockEntry, dest string) (string, string, error) {
 	}
 	defer os.RemoveAll(tmp)
 
-	if err := extractTgz(data, tmp); err != nil {
+	if err := extractPackage(data, tmp); err != nil {
 		return "", "", err
 	}
 	version, err := packageVersion(tmp)
@@ -262,11 +266,12 @@ func packageVersion(dir string) (string, error) {
 }
 
 func (s *Store) download(url string) ([]byte, error) {
+	start := time.Now()
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "aetox-rt/0.1.0")
+	req.Header.Set("User-Agent", "aetox-rt/0.2.0")
 	req.Header.Set("Accept", "application/octet-stream")
 	resp, err := s.HTTP.Do(req)
 	if err != nil {
@@ -283,6 +288,7 @@ func (s *Store) download(url string) ([]byte, error) {
 	if len(body) > maxTarball {
 		return nil, fmt.Errorf("GET %s: larger than %d MB", url, maxTarball>>20)
 	}
+	report.AddFetch(time.Since(start), len(body))
 	return body, nil
 }
 
@@ -296,57 +302,103 @@ func tarballURL(registry, name, version string) string {
 	return registry + "/" + name + "/-/" + short + "-" + version + ".tgz"
 }
 
-// tarballRoot reports the single top-level directory a package tarball wraps
-// its files in. npm writes "package/"; DefinitelyTyped's @types tarballs wrap
-// the same files in a directory named after the package instead. Both hold one
-// root directory, so the store asks the tarball which one it used rather than
-// assuming, and a tarball that names any other first segment is skipped by the
-// extractor below.
-func tarballRoot(data []byte) (string, error) {
-	gz, err := gzip.NewReader(bytes.NewReader(data))
+// inflateTarball returns a tarball's raw tar bytes.
+//
+// It decompresses into one buffer sized up front from the gzip trailer's ISIZE
+// field — the uncompressed size of the member, which is exact for anything under
+// 4 GB — so the buffer never has to grow and copy what it already holds. Bun
+// does the same (bun.com/blog/behind-the-scenes-of-bun-install: "Last 4 bytes of
+// a gzip-compressed file are the uncompressed size"), and denoland/deno #32511
+// took the same hint for Deno's extractor. A hint outside 16 bytes..64 MB is
+// ignored rather than trusted, which is Bun's bound too: a corrupt trailer must
+// not ask for a 4 GB allocation.
+//
+// Decompressing to a buffer, rather than reading entries straight out of the
+// gzip stream, is what lets each file be written from the bytes already in
+// memory instead of through a second read of the stream (denoland/deno #32541).
+func inflateTarball(data []byte) ([]byte, error) {
+	out := bytes.NewBuffer(make([]byte, 0, isize(data)))
+	zr, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
-		return "", fmt.Errorf("tarball is not gzip: %v", err)
+		return nil, fmt.Errorf("tarball is not gzip: %v", err)
 	}
-	defer gz.Close()
-	tr := tar.NewReader(gz)
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			return "", errors.New("tarball is empty")
-		}
-		if err != nil {
-			return "", fmt.Errorf("read tarball: %v", err)
-		}
-		name := path.Clean(strings.TrimPrefix(hdr.Name, "./"))
-		first := strings.SplitN(strings.TrimPrefix(name, "/"), "/", 2)[0]
-		if first == "" || first == "." || first == ".." {
-			continue
-		}
-		return first, nil
+	defer zr.Close()
+	if _, err := out.ReadFrom(zr); err != nil {
+		return nil, fmt.Errorf("inflate tarball: %v", err)
 	}
+	return out.Bytes(), nil
 }
 
-// extractTgz unpacks a package tarball, stripping the tarball's root directory.
-func extractTgz(data []byte, dest string) error {
-	root, err := tarballRoot(data)
+// isize reads the uncompressed size out of a gzip file's trailer, or 0 when the
+// number is not something worth preallocating.
+func isize(data []byte) int {
+	const min, max = 16, 64 << 20
+	if len(data) < 18 {
+		return 0
+	}
+	n := binary.LittleEndian.Uint32(data[len(data)-4:])
+	if n < min || n > max {
+		return 0
+	}
+	return int(n)
+}
+
+// extractPackage unpacks one package tarball, with the system tar when there is
+// one and extractTgz when there is not, and times whichever ran so
+// extract_wall_ms keeps measuring the same step.
+func extractPackage(data []byte, dest string) error {
+	start := time.Now()
+	ok, err := extractWithTar(data, dest)
+	if err == nil && !ok {
+		err = extractTgz(data, dest)
+	}
 	if err != nil {
 		return err
 	}
-	gz, err := gzip.NewReader(bytes.NewReader(data))
+	report.AddExtract(time.Since(start))
+	return nil
+}
+
+// extractTgz unpacks a package tarball, stripping the tarball's root directory.
+//
+// The root is the first segment of the first usable entry — npm writes
+// "package/", DefinitelyTyped's @types tarballs wrap the same files in a
+// directory named after the package — so it is learned during the one pass
+// rather than by decompressing the tarball twice to ask first. (It used to be
+// asked first: `tarballRoot` inflated the whole tarball to read one name, and
+// then extractTgz inflated it again. Two inflates of every tarball, for a name.
+// denoland/deno #32408 split the same work in Deno's extractor into one
+// decompress and one write phase.)
+//
+// Directories are made once each: a tarball lists every file with its parent
+// path, so asking the filesystem to make the same directory for each of a
+// package's hundred files costs a hundred syscalls that already answered
+// (denoland/deno #32541).
+func extractTgz(data []byte, dest string) error {
+	tarData, err := inflateTarball(data)
 	if err != nil {
-		return fmt.Errorf("tarball is not gzip: %v", err)
+		return err
 	}
-	defer gz.Close()
-	tr := tar.NewReader(gz)
+	root := ""
+	created := make(map[string]bool, 32)
+	var scratch []byte
+	tr := tar.NewReader(bytes.NewReader(tarData))
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
-			return nil
+			break
 		}
 		if err != nil {
 			return fmt.Errorf("read tarball: %v", err)
 		}
 		name := path.Clean(strings.TrimPrefix(hdr.Name, "./"))
+		first := strings.SplitN(strings.TrimPrefix(name, "/"), "/", 2)[0]
+		if root == "" {
+			if first == "" || first == "." || first == ".." {
+				continue
+			}
+			root = first
+		}
 		if name == root {
 			continue
 		}
@@ -364,18 +416,36 @@ func extractTgz(data []byte, dest string) error {
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
+			if created[target] {
+				continue
+			}
+			created[target] = true
 			if err := os.MkdirAll(target, 0o755); err != nil {
 				return err
 			}
 		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
+			dir := filepath.Dir(target)
+			if !created[dir] {
+				created[dir] = true
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					return err
+				}
 			}
 			mode := hdr.FileInfo().Mode().Perm()
 			if mode == 0 {
 				mode = 0o644
 			}
-			if err := os.WriteFile(target, readAllTar(tr), mode); err != nil {
+			// One scratch buffer, resized only when a file is larger than any
+			// before it: the bytes are already in tarData, so this is a copy into
+			// a buffer that exists, not a growing allocation per file.
+			if int64(cap(scratch)) < hdr.Size {
+				scratch = make([]byte, hdr.Size)
+			}
+			body := scratch[:hdr.Size]
+			if _, err := io.ReadFull(tr, body); err != nil {
+				return fmt.Errorf("read tarball entry %s: %v", rel, err)
+			}
+			if err := os.WriteFile(target, body, mode); err != nil {
 				return err
 			}
 		default:
@@ -383,6 +453,10 @@ func extractTgz(data []byte, dest string) error {
 			// rather than let a tarball place a path outside the store.
 		}
 	}
+	if root == "" {
+		return errors.New("tarball is empty")
+	}
+	return nil
 }
 
 // moveIntoPlace publishes the extracted tree at dest. A rename is atomic and
@@ -451,11 +525,6 @@ func copyFile(src, dst string, mode os.FileMode) error {
 		return err
 	}
 	return out.Close()
-}
-
-func readAllTar(tr *tar.Reader) []byte {
-	b, _ := io.ReadAll(tr)
-	return b
 }
 
 func sanitize(name string) string {

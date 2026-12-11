@@ -23,12 +23,14 @@ per failure.
 | script | what it does |
 |---|---|
 | `check.sh` | the gate: builds, serves, then F1–F18 |
+| `arena.ps1` | the arena: one MCP client, the same fixture and the same machine, aetox-rt against a resident node server (both node engines) — rows T1–T6 and T9; `-Rounds 3` is the default, `-AllowNoisy` measures during a build; the client and the node server are in `arena/` |
 | `numbers.sh` | F10: Node beside aetox-rt, same inputs, same machine → `verify/numbers.txt` |
 | `node-golden.sh` | prints / `--write`s / `--check`s `fixtures/golden/` from real Node |
 | `serve.sh start\|stop\|probe` | the one HTTP server (`fixtures/api/httproot` on 127.0.0.1:8787); kills only the PID it owns |
 | `measure.py` | wall time + peak RSS of a whole process tree, sampled every 2 ms |
 | `probe.py` | reads what `aetox-rt` printed and answers one F-line question |
 | `harness-svelte.sh` | F18: every `.svelte` of the harness frontend, preprocessed once on node, compiled by node and by aetox-rt on the same bytes → `fixtures/harness-svelte/golden.txt` |
+| `mcp-agent.ps1` | the MCP surface, measured: two rounds of M1–M7 (call latency, ten sessions' RSS, audit parity, replay, timeout kill) with the command behind each number and a table at the end; fixtures and the SDK driver in `mcp-agent/` |
 | `selftest.sh` | proves `probe.py` discriminates: 24 synthetic cases, known right answers |
 
 `selftest.sh` is the reason to trust the gate: a parser that says yes to
@@ -170,21 +172,25 @@ Two runs of that command were byte-identical (sha256 of the file
 ### F18 — the harness's own components
 
 `docs/SPEC.md:95` asks for every `.svelte` file in the harness to compile
-byte-identical to node. There are 285 of them (`desktop/frontend/src`), and
+byte-identical to node. There are 309 of them (`desktop/frontend/src`), and
 every one carries `<script lang="ts">`, so the comparison needs one shared
 preprocessing step: `harness-svelte-pre.mjs` runs the harness's own
 svelte-preprocess on node once, and both runtimes then compile those bytes.
 Comparing across two different TypeScript strippers would compare strippers.
 
-The work tree lives on ext4 (`$HOME/aetox-harness-svelte`): 285 compiled modules
-are ~10 MB, and writing that to `/mnt/d` took a minute by itself. The golden is
+The work tree lives on ext4 (`$HOME/aetox-harness-svelte`): 309 compiled modules
+are ~11 MB, and writing that to `/mnt/d` took a minute by itself. The golden is
 one line per file — `<path> <bytes> <sha256>` — because the full text is
 megabytes; the live comparison at gate time is still full text, and the golden
 is the tripwire for a changed harness or compiler. It is a Wave B line like
 F13: a machine without the harness tree records the reason instead of a green
-line. The first run (7 Dec) found 284/285 identical; the one difference is a
+line. The first run (7 Dec) found 284/285 identical; the one difference was a
 comment placed after `case` instead of before it — the finding, and what was
-ruled out, is `docs/reports/2026-12-07-f18-harness-svelte.md`.
+ruled out, is `docs/reports/2026-12-07-f18-harness-svelte.md`. The golden was
+re-taken on 12 Dec 2026 and the line is green: `309/309 identical — node
+v22.22.1 and aetox-rt on svelte 5.57.3`. It is pinned to the frontend tree as of
+12 Dec 02:58, and nothing regenerates it automatically — a frontend change shows
+as `GOLDEN-DRIFT` until `--write` is run.
 
 Nothing in `verify/` or `fixtures/` is generated at gate time except
 `.aetox-rt/tmp/**` (logs, measurements, the api scratch dir).

@@ -24,6 +24,11 @@ var driver []byte
 type Failure struct {
 	Name    string `json:"name"`
 	Message string `json:"message"`
+	// File and Line are the place the test threw, when the shim puts the
+	// error's stack in the failure it reports. Both stay empty when it does
+	// not: a guessed line is worse than no line (§6 of the tool contract).
+	File string `json:"file,omitempty"`
+	Line int    `json:"line,omitempty"`
 }
 
 // Report is what one test file did.
@@ -79,6 +84,11 @@ func NewSuite(rtdPath, root string, timeout time.Duration) *Suite {
 
 // Hosts is the number of host processes this suite started, for the report.
 func (s *Suite) Hosts() int { return s.rn.Hosts() }
+
+// PeakRSSMB is the highest resident set the suite's host reached, in MB. It is
+// the same number `aetox-rt test` prints as peak_rss_mb, read after Close —
+// which is where the host's last sample is folded into the total.
+func (s *Suite) PeakRSSMB() int64 { return s.rn.PeakRSSMB() }
 
 // Close shuts the host down and folds its peak RSS into the run total.
 func (s *Suite) Close() { s.rn.Close() }

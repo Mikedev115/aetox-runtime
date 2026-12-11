@@ -121,7 +121,7 @@ fi
 # (ev:"out"), the same reader F12/F13 use, so a difference here is a difference
 # in the compiled bytes and not in how the CLI wraps them.
 [ -x "$AETOX" ] || { printf 'harness-svelte: %s is not executable\n' "$AETOX"; exit 1; }
-timeout 600 "$AETOX" run --allow-fs="$TMP" --allow-fs="$FRONT/node_modules" \
+timeout 600 "$AETOX" run --json --allow-fs="$TMP" --allow-fs="$FRONT/node_modules" \
   --timeout=300s --max-heap=512MB "$TMP/harness-svelte-compile.mjs" "$TMP/pre" \
   >"$TMP/rt.json" 2>"$TMP/rt.err"
 rc=$?

@@ -18,9 +18,9 @@ other people's frameworks can embed. Two goals, in this order:
 The scheduler is not a headline, it is the mechanism: a base that cannot keep
 many agents inside one budget is not a base.
 
-The framework (F1–F3) is a **separate project with its own name.** The runtime
-must not depend on it, and other frameworks must be able to use the runtime
-without ours.
+No framework of ours is planned: on 6 Dec 2026 the decision was to keep the
+stack we already use. The runtime must still not depend on one — other
+frameworks have to be able to use it without the Aetox harness.
 
 ## 2. Non-goals
 
@@ -105,7 +105,8 @@ Node on the same machine).
 | R5 | Package fetch into a content-addressed store | fresh clone → build + test with only our binaries |
 | R6 | Wider Node compatibility | an outside Svelte project runs; repo goes public |
 
-Order: **R1 → A1 → F1 → F2 → A2 → F3** (AI first). R2–R5 run alongside.
+Order: **R1, then A1, then the toolchain (R2–R6)** (AI first). The runtime is
+the only project in this repository.
 
 DOM tests (R3): 372 of 559 files need a DOM. Both routes are measured —
 (a) jsdom inside the runtime, (b) one real headless Edge over CDP.
@@ -115,10 +116,10 @@ DOM tests (R3): 372 of 559 files need a DOM. Both routes are measured —
 | # | Decision | Why |
 |---|---|---|
 | D1 | Build the runtime on V8 in Rust, toolchain in Go | runtime ≠ engine; V8 matches the engine the shipped app already uses |
-| D2 | Embeddable from R1; freeze the extension API at 1.0 only after F1 has used it | a base nobody can call is a slogan |
+| D2 | Embeddable from R1; freeze the extension API at 1.0 only after a real embedder has shipped on it | a base nobody can call is a slogan |
 | D3 | Name: **Aetox Runtime**, npm `aetox-runtime`, CLI `aetox-rt` | borrows the brand's trust; renaming later is cheaper than starting anonymous |
 | D4 | Licence: MIT OR Apache-2.0 | the Rust norm; fits V8 (BSD), the `v8` crate and esbuild (MIT) |
-| D5 | Two repositories; the framework is separate and separately named | other frameworks must not have to adopt ours |
+| D5 | One repository; the runtime is the only project here | the framework was dropped on 6 Dec 2026, so there is no second codebase to name |
 | D6 | QuickJS-ng deferred to P2; own engine research has no date | neither helps "replaces Node"; they cost months |
 | D7 | P0 ships immediately, independent of this project | it is the actual RAM pain, and it is one config line |
 

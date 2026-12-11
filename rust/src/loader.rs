@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-pub const BUILTINS: [&str; 49] = [
+pub const BUILTINS: [&str; 50] = [
     "fs",
     "fs/promises",
     "path",
@@ -27,6 +27,7 @@ pub const BUILTINS: [&str; 49] = [
     "os",
     "tty",
     "readline",
+    "repl",
     "perf_hooks",
     "async_hooks",
     "module",
@@ -292,10 +293,24 @@ fn known_esm(p: &Path) -> bool {
     set.lock().map(|g| g.contains(p)).unwrap_or(false)
 }
 
-/// `.mjs`/`.ts` are ESM, `.cjs` is CJS; a `.js` follows the nearest
-/// package.json `type` (`module` -> ESM, anything else -> CJS). With no
-/// package.json in sight, a file under node_modules is CJS as Node says, and
-/// a file of the project itself keeps the ESM behaviour of this runtime.
+/// Node's `ESM_FILE_FORMAT` rule — <https://nodejs.org/api/esm.html#esm_file_format>
+/// for the algorithm, <https://nodejs.org/api/packages.html#type> for its
+/// wording: `.mjs` is an ES module, `.cjs` is CommonJS whatever the package
+/// says, and a `.js` follows the nearest package.json `type`, where the search
+/// stops at a `node_modules` path segment (`LOOKUP_PACKAGE_SCOPE` answers null
+/// there). `"module"` is an ES module; `"commonjs"`, any other value, a missing
+/// `type` field, and **no package.json in sight are all CommonJS**.
+///
+/// That last case is the one this function used to answer the other way: a
+/// `.js` of the project itself, with no package.json, was loaded as ESM —
+/// "the ESM behaviour of this runtime" — and Node loads that file as
+/// CommonJS. `--experimental-detect-module`, default since v22.7, only retries
+/// a *failed* CommonJS parse as ESM; it never moves the default.
+///
+/// `.ts`, `.mts` and `.tsx` are this runtime's own extensions and stay ESM by
+/// extension, the rule TypeScript itself uses, before any package.json is
+/// read. `known_esm` outranks all of it: a file a resolved `import`-side field
+/// proved to be an ES module is one, whatever its package.json says.
 pub fn format_of(abs: &Path) -> Format {
     if known_esm(abs) {
         return Format::Esm;
@@ -326,11 +341,12 @@ pub fn format_of(abs: &Path) -> Format {
         }
         d = dir.parent();
     }
-    if abs.components().any(|c| c.as_os_str() == "node_modules") {
-        Format::Cjs
-    } else {
-        Format::Esm
-    }
+    // No package.json between this file and the `node_modules` boundary (or
+    // the root): Node's `packageType` is null, and its next step is
+    // `DETECT_MODULE_SYNTAX` — the retry of a failed CommonJS parse as ESM that
+    // this runtime does not make yet. Without that retry the answer is Node's
+    // default one, CommonJS.
+    Format::Cjs
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -611,5 +627,104 @@ pub fn display_name(abs: &Path, cwd: &Path, entry_spelling: Option<&str>, is_ent
     match abs.strip_prefix(cwd) {
         Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
         Err(_) => abs.to_string_lossy().replace('\\', "/"),
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::{format_of, mark_esm, Format};
+    use std::fs;
+    use std::path::PathBuf;
+
+    /// A scratch tree per test, deleted on drop. `pkg_json` caches by absolute
+    /// path for the life of the process, so each test gets a tree of its own.
+    struct Tree(PathBuf);
+
+    impl Tree {
+        fn new(name: &str) -> Tree {
+            let p = std::env::temp_dir().join(format!("aetox-format-{}-{}", name, std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Tree(p)
+        }
+
+        fn write(&self, rel: &str, body: &str) -> PathBuf {
+            let p = self.0.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, body).unwrap();
+            p
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// packages.html#type: "Files with a `.js` extension with no parent
+    /// package.json file or where the nearest parent package.json file lacks a
+    /// type field ... are loaded as CommonJS." This is the case the project's
+    /// own `.js` used to answer the other way.
+    #[test]
+    fn js_with_no_package_json_is_commonjs() {
+        let t = Tree::new("bare");
+        let js = t.write("plain.js", "const path = require('node:path');\n");
+        assert_eq!(format_of(&js), Format::Cjs);
+    }
+
+    #[test]
+    fn package_type_module_applies_to_the_whole_package() {
+        let t = Tree::new("module");
+        t.write("package.json", r#"{"type":"module"}"#);
+        let root = t.write("app.js", "export const a = 1;\n");
+        let nested = t.write("lib/deep/mod.js", "export const b = 2;\n");
+        assert_eq!(format_of(&root), Format::Esm);
+        assert_eq!(format_of(&nested), Format::Esm);
+    }
+
+    #[test]
+    fn commonjs_type_and_a_missing_type_are_commonjs() {
+        let t = Tree::new("cjs");
+        t.write("package.json", r#"{"type":"commonjs"}"#);
+        let explicit = t.write("app.js", "module.exports = 1;\n");
+        assert_eq!(format_of(&explicit), Format::Cjs);
+        let other = t.write("pkg/package.json", r#"{"name":"pkg"}"#);
+        assert!(other.exists());
+        let missing = t.write("pkg/sub/app.js", "module.exports = 2;\n");
+        assert_eq!(format_of(&missing), Format::Cjs);
+    }
+
+    #[test]
+    fn extensions_outrank_the_package_type() {
+        let t = Tree::new("ext");
+        t.write("package.json", r#"{"type":"commonjs"}"#);
+        assert_eq!(format_of(&t.write("a.mjs", "export const a = 1;\n")), Format::Esm);
+        assert_eq!(format_of(&t.write("b.cjs", "module.exports = 1;\n")), Format::Cjs);
+        assert_eq!(format_of(&t.write("c.ts", "export const c: number = 1;\n")), Format::Esm);
+        assert_eq!(format_of(&t.write("d.mts", "export const d: number = 1;\n")), Format::Esm);
+        assert_eq!(format_of(&t.write("e.tsx", "export const e = 1;\n")), Format::Esm);
+    }
+
+    /// LOOKUP_PACKAGE_SCOPE: "If scopeURL ends in a `node_modules` path
+    /// segment, return null." A package's own package.json governs it; the
+    /// project's `type` above `node_modules` does not.
+    #[test]
+    fn the_walk_stops_at_a_node_modules_segment() {
+        let t = Tree::new("nm");
+        t.write("package.json", r#"{"type":"module"}"#);
+        let inside = t.write("node_modules/dep/index.js", "module.exports = 1;\n");
+        let outside = t.write("src/app.js", "export const a = 1;\n");
+        assert_eq!(format_of(&inside), Format::Cjs);
+        assert_eq!(format_of(&outside), Format::Esm);
+    }
+
+    #[test]
+    fn a_mark_outranks_the_package_type() {
+        let t = Tree::new("mark");
+        t.write("package.json", r#"{"type":"commonjs"}"#);
+        let js = t.write("dual.js", "export const a = 1;\n");
+        mark_esm(&js);
+        assert_eq!(format_of(&js), Format::Esm);
     }
 }

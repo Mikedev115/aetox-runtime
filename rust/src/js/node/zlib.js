@@ -39,6 +39,52 @@
       BROTLI_MODE_GENERIC: 0, BROTLI_MODE_TEXT: 1, BROTLI_MODE_FONT: 2,
       BROTLI_DEFAULT_QUALITY: 11, BROTLI_DEFAULT_WINDOW: 22,
       BROTLI_MIN_QUALITY: 0, BROTLI_MAX_QUALITY: 11,
+      // Zstd, whose constants Node publishes as the numbers zstd.h gives them:
+      // a caller builds `params` out of these, so the number is the API.
+      ZSTD_CLEVEL_DEFAULT: 3,
+      ZSTD_COMPRESS: 10, ZSTD_DECOMPRESS: 11,
+      ZSTD_fast: 1, ZSTD_dfast: 2, ZSTD_greedy: 3, ZSTD_lazy: 4, ZSTD_lazy2: 5,
+      ZSTD_btlazy2: 6, ZSTD_btopt: 7, ZSTD_btultra: 8, ZSTD_btultra2: 9,
+      ZSTD_c_compressionLevel: 100, ZSTD_c_windowLog: 101, ZSTD_c_hashLog: 102,
+      ZSTD_c_chainLog: 103, ZSTD_c_searchLog: 104, ZSTD_c_minMatch: 105,
+      ZSTD_c_targetLength: 106, ZSTD_c_strategy: 107,
+      ZSTD_c_enableLongDistanceMatching: 160, ZSTD_c_ldmHashLog: 161,
+      ZSTD_c_ldmMinMatch: 162, ZSTD_c_ldmBucketSizeLog: 163,
+      ZSTD_c_ldmHashRateLog: 164,
+      ZSTD_c_contentSizeFlag: 200, ZSTD_c_checksumFlag: 201,
+      ZSTD_c_dictIDFlag: 202, ZSTD_c_nbWorkers: 400, ZSTD_c_jobSize: 401,
+      ZSTD_c_overlapLog: 402, ZSTD_d_windowLogMax: 100,
+      ZSTD_e_continue: 0, ZSTD_e_flush: 1, ZSTD_e_end: 2,
+      ZSTD_error_no_error: 0, ZSTD_error_GENERIC: 1,
+      ZSTD_error_prefix_unknown: 10, ZSTD_error_version_unsupported: 12,
+      ZSTD_error_frameParameter_unsupported: 14,
+      ZSTD_error_frameParameter_windowTooLarge: 16,
+      ZSTD_error_corruption_detected: 20, ZSTD_error_checksum_wrong: 22,
+      ZSTD_error_literals_headerWrong: 24,
+      ZSTD_error_dictionary_corrupted: 30, ZSTD_error_dictionary_wrong: 32,
+      ZSTD_error_dictionaryCreation_failed: 34,
+      ZSTD_error_parameter_unsupported: 40,
+      ZSTD_error_parameter_combination_unsupported: 41,
+      ZSTD_error_parameter_outOfBound: 42, ZSTD_error_tableLog_tooLarge: 44,
+      ZSTD_error_maxSymbolValue_tooLarge: 46,
+      ZSTD_error_maxSymbolValue_tooSmall: 48,
+      ZSTD_error_stabilityCondition_notRespected: 50,
+      ZSTD_error_stage_wrong: 60, ZSTD_error_init_missing: 62,
+      ZSTD_error_memory_allocation: 64, ZSTD_error_workSpace_tooSmall: 66,
+      ZSTD_error_dstSize_tooSmall: 70, ZSTD_error_srcSize_wrong: 72,
+      ZSTD_error_dstBuffer_null: 74,
+      ZSTD_error_noForwardProgress_destFull: 80,
+      ZSTD_error_noForwardProgress_inputEmpty: 82,
+    };
+    // `zlib.codes` is Node's other table: the `Z_*` return codes, both ways
+    // round, which is the shape its own `codes` object has.
+    var codes = {
+      Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2, Z_ERRNO: -1,
+      Z_STREAM_ERROR: -2, Z_DATA_ERROR: -3, Z_MEM_ERROR: -4,
+      Z_BUF_ERROR: -5, Z_VERSION_ERROR: -6,
+      0: 'Z_OK', 1: 'Z_STREAM_END', 2: 'Z_NEED_DICT', '-1': 'Z_ERRNO',
+      '-2': 'Z_STREAM_ERROR', '-3': 'Z_DATA_ERROR', '-4': 'Z_MEM_ERROR',
+      '-5': 'Z_BUF_ERROR', '-6': 'Z_VERSION_ERROR',
     };
     // crc32 needs no codec, and it is the one zlib export a caller can use
     // without compressing anything.
@@ -82,7 +128,26 @@
           ? params[constants.BROTLI_PARAM_QUALITY] : null,
         lgwin: params && typeof params[constants.BROTLI_PARAM_LGWIN] === 'number'
           ? params[constants.BROTLI_PARAM_LGWIN] : null,
+        zparams: zstdParams(params),
       });
+    }
+    // A Zstd `params` object, as the host reads it: the keys are already the
+    // `ZSTD_c_*` numbers, so the map travels as it was given, minus anything
+    // that is not a number (a caller reading the table from `constants` always
+    // has numbers here).
+    function zstdParams(params) {
+      if (!params || typeof params !== 'object') return null;
+      var out = {};
+      var any = false;
+      for (var k in params) {
+        var n = Number(k);
+        var v = params[k];
+        if (isFinite(n) && typeof v === 'number') {
+          out[n] = v;
+          any = true;
+        }
+      }
+      return any ? out : null;
     }
     function flushName(kind) {
       switch (kind) {
@@ -138,6 +203,14 @@
     }
     function brotliDecompressSync(buf, opts) {
       return oneShot('brotli-decompress', buf, opts);
+    }
+    // Zstd: the same two shapes as the rest — one buffer in, one buffer out,
+    // and a stream that keeps one codec alive across chunks.
+    function zstdCompressSync(buf, opts) {
+      return oneShot('zstd-compress', buf, opts);
+    }
+    function zstdDecompressSync(buf, opts) {
+      return oneShot('zstd-decompress', buf, opts);
     }
     // `unzip` is the one that reads the format off the data: a gzip member
     // starts 1f 8b, anything else is a zlib stream.
@@ -257,6 +330,8 @@
     var InflateRaw = codecClass('InflateRaw', 'inflate-raw');
     var BrotliCompress = codecClass('BrotliCompress', 'brotli-compress');
     var BrotliDecompress = codecClass('BrotliDecompress', 'brotli-decompress');
+    var ZstdCompress = codecClass('ZstdCompress', 'zstd-compress');
+    var ZstdDecompress = codecClass('ZstdDecompress', 'zstd-decompress');
 
     // `createUnzip` is the one stream that reads its format off the data, so it
     // cannot name a codec until the first chunk arrives — and the first chunk
@@ -325,6 +400,7 @@
 
     return {
       constants: constants,
+      codes: codes,
       crc32: crc32,
       deflate: cbPair(deflateSync), deflateSync: deflateSync,
       inflate: cbPair(inflateSync), inflateSync: inflateSync,
@@ -335,6 +411,8 @@
       unzip: cbPair(unzipSync), unzipSync: unzipSync,
       brotliCompress: cbPair(brotliCompressSync), brotliCompressSync: brotliCompressSync,
       brotliDecompress: cbPair(brotliDecompressSync), brotliDecompressSync: brotliDecompressSync,
+      zstdCompress: cbPair(zstdCompressSync), zstdCompressSync: zstdCompressSync,
+      zstdDecompress: cbPair(zstdDecompressSync), zstdDecompressSync: zstdDecompressSync,
       createDeflate: function (o) { return make(Deflate, o); },
       createInflate: function (o) { return make(Inflate, o); },
       createGzip: function (o) { return make(Gzip, o); },
@@ -344,9 +422,12 @@
       createUnzip: function (o) { return make(Unzip, o); },
       createBrotliCompress: function (o) { return make(BrotliCompress, o); },
       createBrotliDecompress: function (o) { return make(BrotliDecompress, o); },
+      createZstdCompress: function (o) { return make(ZstdCompress, o); },
+      createZstdDecompress: function (o) { return make(ZstdDecompress, o); },
       Zlib: Zlib,
       Deflate: Deflate, Inflate: Inflate, Gzip: Gzip, Gunzip: Gunzip,
       DeflateRaw: DeflateRaw, InflateRaw: InflateRaw, Unzip: Unzip,
       BrotliCompress: BrotliCompress, BrotliDecompress: BrotliDecompress,
+      ZstdCompress: ZstdCompress, ZstdDecompress: ZstdDecompress,
     };
   }

@@ -40,6 +40,25 @@ pub fn clear() {
     NEXT_ID.with(|c| c.set(1));
 }
 
+/// The realm a `vm` context starts from: index 1 of the startup blob, which
+/// `snapshot::create_with` fills with an empty context (no prelude).
+///
+/// `Context::new` here would restore the blob's *default* context instead — the
+/// prelude's — and every realm would carry `process`, `Buffer`, `__aetox` and
+/// the whole node:* table with it. `from_snapshot` answers `None` when the blob
+/// has no second context (an older snapshot), and a full realm is wrong in the
+/// way this module documents but better than no realm at all.
+fn bare_context<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Context> {
+    // Index 0 is the first context `add_context` added — the bare one. The
+    // blob's *default* context (the prelude's) is not reachable this way at all;
+    // `Context::new` is what restores it, which is why the fallback below is the
+    // old behaviour rather than a different realm.
+    match v8::Context::from_snapshot(scope, 0, Default::default()) {
+        Some(ctx) => ctx,
+        None => v8::Context::new(scope, Default::default()),
+    }
+}
+
 /// Create a context and answer its id. The sandbox's own property names are
 /// read once and kept: they are also the list a run copies back.
 pub fn create(scope: &mut v8::PinScope, sandbox: v8::Local<v8::Value>) -> Option<u64> {
@@ -48,7 +67,7 @@ pub fn create(scope: &mut v8::PinScope, sandbox: v8::Local<v8::Value>) -> Option
     } else {
         v8::Object::new(scope)
     };
-    let ctx = v8::Context::new(scope, Default::default());
+    let ctx = bare_context(scope);
     // A fresh context gets a security token of its own, and a global property
     // written from the caller's realm then reads as "no access" inside it.
     // Sharing the caller's token is what makes the sandbox reachable; the
@@ -100,7 +119,7 @@ pub fn create(scope: &mut v8::PinScope, sandbox: v8::Local<v8::Value>) -> Option
 /// global object is handed to the caller (jsdom 29 builds its window on it).
 /// Answers the global and the id; the JS wrapper keys its WeakMap by object.
 pub fn create_raw<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<(v8::Local<'s, v8::Object>, u64)> {
-    let ctx = v8::Context::new(scope, Default::default());
+    let ctx = bare_context(scope);
     let token = scope.get_current_context().get_security_token(scope);
     ctx.set_security_token(token);
     let id = NEXT_ID.with(|c| {

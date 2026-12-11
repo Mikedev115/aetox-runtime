@@ -40,7 +40,7 @@ function Invoke-Pair($serverName, $clientName) {
   Remove-Item $out, $err -ErrorAction SilentlyContinue
   $sargs = @()
   if ($serverName -eq 'aetox') {
-    $sargs = @('run', '--allow-net=127.0.0.1', 'fixtures/ws/roundtrip.mjs', 'server', "$port")
+    $sargs = @('run', '--json', '--allow-net=127.0.0.1', 'fixtures/ws/roundtrip.mjs', 'server', "$port")
     $proc = Start-Process -FilePath $Exe -ArgumentList $sargs -WorkingDirectory $root -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
   } else {
     $proc = Start-Process -FilePath 'node' -ArgumentList @('fixtures/ws/roundtrip.mjs', 'server', "$port") -WorkingDirectory $root -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
@@ -63,7 +63,7 @@ function Invoke-Pair($serverName, $clientName) {
     return
   }
   if ($clientName -eq 'aetox') {
-    & $Exe run --allow-net=127.0.0.1 fixtures/ws/roundtrip.mjs client "$port" 2>&1 |
+    & $Exe run --json --allow-net=127.0.0.1 fixtures/ws/roundtrip.mjs client "$port" 2>&1 |
       ForEach-Object { if ($_ -match '"ev":"out".*"text":"(.*)"\}') { "client $($matches[1])" } elseif ($_ -match '"ev":"(job\.error|job\.killed)".*') { "client $($matches[0])" } }
     $code = $LASTEXITCODE
   } else {

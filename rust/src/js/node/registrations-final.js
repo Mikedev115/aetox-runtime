@@ -8,6 +8,7 @@
   G.__aetoxBuiltins.os = os;
   G.__aetoxBuiltins.tty = tty;
   G.__aetoxBuiltins.readline = readline;
+  G.__aetoxBuiltins.repl = repl;
   G.__aetoxBuiltins.perf_hooks = perf_hooks;
   G.__aetoxBuiltins['fs/promises'] = fsPromises;
   G.__aetoxBuiltins.assert = assertMod;
