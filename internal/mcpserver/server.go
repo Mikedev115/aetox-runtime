@@ -20,7 +20,7 @@ import (
 )
 
 // Version is this server's own version in serverInfo.
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 // ProtocolVersion is what initialize answers when the client names none.
 const ProtocolVersion = "2024-11-05"

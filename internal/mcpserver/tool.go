@@ -11,7 +11,7 @@ import (
 
 // Runtime is the string every result carries: the same one `aetox-rt run`
 // prints, so a log says who ran the file (docs/A1-TOOL-CONTRACT.md §4).
-const Runtime = "aetox-rt 0.1.0"
+const Runtime = "aetox-rt 0.2.0"
 
 func runtimeTag() string { return Runtime }
 

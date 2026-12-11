@@ -151,7 +151,7 @@ func (s *Supervisor) handle(line []byte) {
 		s.reply(in.ID, map[string]any{
 			"protocolVersion": version,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "aetox-supervisor", "version": "0.1.0"},
+			"serverInfo":      map[string]any{"name": "aetox-supervisor", "version": "0.2.0"},
 		})
 	case "notifications/initialized", "initialized":
 	case "ping":

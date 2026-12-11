@@ -153,7 +153,7 @@ func (a *agent) handshake(gen int) error {
 	params := map[string]any{
 		"protocolVersion": "2024-11-05",
 		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "aetox-rt-supervisor", "version": "0.1.0"},
+		"clientInfo":      map[string]any{"name": "aetox-rt-supervisor", "version": "0.2.0"},
 	}
 	res, err := a.request(gen, "initialize", params, handshakeTimeout)
 	if err != nil {

@@ -40,7 +40,7 @@ const (
 	// what makes one request per package affordable.
 	packumentAccept = "application/vnd.npm.install-v1+json"
 
-	userAgent = "aetox-rt/0.1.0"
+	userAgent = "aetox-rt/0.2.0"
 
 	// maxPackument caps one metadata response so a registry cannot fill the
 	// disk or the heap. The largest install documents published are a few MB.

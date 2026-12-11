@@ -271,7 +271,7 @@ func (s *Store) download(url string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "aetox-rt/0.1.0")
+	req.Header.Set("User-Agent", "aetox-rt/0.2.0")
 	req.Header.Set("Accept", "application/octet-stream")
 	resp, err := s.HTTP.Do(req)
 	if err != nil {
