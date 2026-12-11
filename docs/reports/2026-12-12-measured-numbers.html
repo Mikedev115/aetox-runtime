@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>ติดตั้งเย็นเหลือ 16.1 วินาที — บันทึกการวัด aetox-rt 12 ธ.ค. 2026</title>
+<style>
+*,*::before,*::after{box-sizing:border-box}
+:root{
+  color-scheme:light dark;
+  --bg:#fbf9f4; --panel:#f3efe6; --ink:#1b1a17; --muted:#5f594f;
+  --rule:#d8d2c4; --grid:#ddd7c9; --accent:#8a3a12;
+  --good:#1e5c39; --bad:#8c1c1c;
+  --bar-before:#c6bfb1; --bar-npm:#7b746a; --bar-after:#1b1a17;
+}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#131210;--panel:#1d1b18;--ink:#efeae1;--muted:#a9a294;--rule:#39352f;--grid:#2b2823;
+  --accent:#e2a878;--good:#84bd9c;--bad:#e39494;
+  --bar-before:#5f5a51;--bar-npm:#968e82;--bar-after:#efeae1}
+}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);
+ font-family:"Sarabun","IBM Plex Sans Thai","Noto Sans Thai","Leelawadee UI","Tahoma",system-ui,-apple-system,"Segoe UI",sans-serif;
+ font-size:17px;line-height:1.85;letter-spacing:normal;font-kerning:normal}
+.wrap{max-width:880px;margin:0 auto;padding:40px 24px 72px}
+.eyebrow{font-size:14px;color:var(--muted);margin:0 0 10px}
+h1{font-size:30px;line-height:1.5;margin:0 0 18px;font-weight:700}
+h2{font-size:21px;line-height:1.55;font-weight:700;margin:52px 0 14px;padding-top:14px;border-top:1px solid var(--rule)}
+p{margin:0 0 14px}
+code{font-family:"Cascadia Mono","Consolas",ui-monospace,monospace;font-size:.86em;background:var(--panel);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+.lead{font-size:18.5px;margin:0 0 10px}
+.answer{font-size:18px;font-weight:600;margin:0 0 14px}
+.tw{overflow-x:auto;margin:6px 0 10px}
+table{width:100%;border-collapse:collapse;font-size:15.5px;line-height:1.65;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--rule);vertical-align:top}
+th{font-weight:600;color:var(--muted);font-size:14px;white-space:nowrap}
+tr:last-child td{border-bottom:none}
+td.n,th.n{white-space:nowrap}
+.src{font-size:13.5px;line-height:1.75;color:var(--muted);margin:6px 0 0}
+figure{margin:20px 0 8px}
+figure svg{display:block;width:100%;height:auto}
+figcaption{font-size:14.5px;line-height:1.75;color:var(--muted);margin-top:8px}
+.callout{background:var(--panel);border-left:4px solid var(--accent);padding:16px 18px;margin:22px 0;border-radius:0 6px 6px 0}
+.callout p{margin:0}
+.callout .tag{display:block;font-size:13.5px;color:var(--muted);margin-bottom:6px}
+ul{margin:0 0 14px;padding-left:22px}
+li{margin:0 0 8px}
+.win{color:var(--good);font-weight:600}
+.loss{color:var(--bad);font-weight:600}
+footer{margin-top:56px;padding-top:16px;border-top:1px solid var(--rule);font-size:13.5px;color:var(--muted);line-height:1.8}
+@media (max-width:520px){
+ .wrap{padding:28px 16px 56px}
+ h1{font-size:24px}
+ .lead{font-size:17px}
+ h2{font-size:19px;margin-top:40px}
+ table{font-size:13.5px}
+ th,td{padding:7px 8px}
+ td:first-child,th:first-child{width:32%}
+ td:nth-child(2),th:nth-child(2){width:20%}
+ td:last-child,th:last-child{width:36%}
+ td code{font-size:.82em}
+}
+@media print{
+ :root{color-scheme:light;--bg:#fff;--ink:#000;--muted:#333;--rule:#999;--grid:#bbb;
+ --panel:#f2f2f2;--accent:#000;--bar-before:#c9c9c9;--bar-npm:#7d7d7d;--bar-after:#000}
+ body{font-size:11pt;line-height:1.6}
+ .wrap{max-width:none;padding:0}
+ h2{break-after:avoid}
+ table,.callout,figure{break-inside:avoid}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+<p class="eyebrow">บันทึกการวัด · 12 ธันวาคม 2026 · commit <code>821c891</code> · เครื่อง MIKEDEV 16 logical cores</p>
+<h1>ติดตั้งเย็นเหลือ 16.1 วินาที เร็วกว่า npm 1.28 เท่า แต่ AI-SDK, node:http และ node suite ยังไม่ผ่านเป้า</h1>
+<p class="lead">รอบนี้วัดของ aetox-rt หกด้านบนเครื่องเดียวกัน — ติดตั้งเย็น, startup, AI-SDK smoke, node:http, พื้นผิว Node กับ repl, และพฤติกรรมเทียบ node — แล้วปิดด้วย arena, gate R1 และ gate ของ Windows กับ MCP. คำตอบสั้น ๆ: ติดตั้งเร็วขึ้น 6.7 เท่าและชนะ npm, startup ผ่านเป้าและใกล้ bun, แต่ AI-SDK ยังขาดเป้า 51 ms, node:http ยังได้ 0.62–0.66 เท่าของ node และ node suite ยังอยู่ที่ 45.4%</p>
+</header>
+
+<h2>ติดตั้งเย็นจบที่ 16.1 วินาที เร็วขึ้น 6.7 เท่า และเร็วกว่า npm 1.28 เท่า</h2>
+<p class="answer">จาก 107,193 ms เหลือ 16,067 ms บนโปรเจกต์ AI 7 dependency เดียวกัน — npm บนเครื่องเดียวกันใช้ 20,513 ms</p>
+
+<figure>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="chartTitle">
+  <title id="chartTitle">เวลาติดตั้งเย็น: ก่อน 107.2 วินาที, npm 20.5 วินาที, หลัง 16.1 วินาที</title>
+  <g stroke="var(--grid)" stroke-width="1">
+    <line x1="150" y1="40" x2="150" y2="240"></line>
+    <line x1="323.3" y1="40" x2="323.3" y2="240" stroke-dasharray="3 4"></line>
+    <line x1="496.7" y1="40" x2="496.7" y2="240" stroke-dasharray="3 4"></line>
+    <line x1="670" y1="40" x2="670" y2="240" stroke-dasharray="3 4"></line>
+  </g>
+  <line x1="150" y1="240" x2="670" y2="240" stroke="var(--ink)" stroke-width="1.2"></line>
+  <rect x="150" y="56" width="464.5" height="38" rx="2" fill="var(--bar-before)"></rect>
+  <rect x="150" y="116" width="88.9" height="38" rx="2" fill="var(--bar-npm)"></rect>
+  <rect x="150" y="176" width="69.6" height="38" rx="2" fill="var(--bar-after)"></rect>
+  <g fill="var(--ink)" font-size="15" font-family="inherit">
+    <text x="138" y="81" text-anchor="end">ก่อน</text>
+    <text x="138" y="141" text-anchor="end">npm</text>
+    <text x="138" y="201" text-anchor="end" font-weight="700">หลัง</text>
+  </g>
+  <g fill="var(--muted)" font-size="15" font-family="inherit" font-variant-numeric="tabular-nums">
+    <text x="622.5" y="81">107.2</text>
+    <text x="246.9" y="141">20.5</text>
+    <text x="227.6" y="201" fill="var(--ink)" font-weight="700">16.1</text>
+  </g>
+  <g fill="var(--muted)" font-size="14" font-family="inherit">
+    <text x="150" y="262" text-anchor="middle">0</text>
+    <text x="323.3" y="262" text-anchor="middle">40</text>
+    <text x="496.7" y="262" text-anchor="middle">80</text>
+    <text x="670" y="262" text-anchor="end">120 วินาที</text>
+  </g>
+</svg>
+<figcaption>แท่งเรียงจากมากไปน้อยและเริ่มที่ศูนย์ · หน่วยบนแกนคือวินาที · สังเกต: หลัง (16.1) สั้นกว่า npm (20.5) อยู่ 4.4 วินาที และสั้นกว่าก่อน (107.2) อยู่ 91.1 วินาที</figcaption>
+</figure>
+
+<div class="tw">
+<table>
+<thead><tr><th>สถานะ</th><th class="n">เวลา</th><th class="n">เทียบ npm</th><th>ที่มา</th></tr></thead>
+<tbody>
+<tr><td>ก่อน — extractor เดิมที่เขียนทีละไฟล์</td><td class="n">107,193 ms</td><td class="n">5.22×</td><td><code>install-next-k7.log</code></td></tr>
+<tr><td>npm (cold, arm ของตัวเอง)</td><td class="n">20,513 ms</td><td class="n">1.00×</td><td><code>.aetox-rt/arena/after/K7.log</code></td></tr>
+<tr><td>หลัง — แตกไฟล์ด้วย <code>tar</code> ของระบบ</td><td class="n">16,067 ms</td><td class="n">0.78×</td><td><code>A2-install-tar-cold.log</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>วิธีที่ทำให้ได้ 16,067 ms: แตกไฟล์ผ่าน <code>tar.exe</code> ของระบบ (<code>--strip-components=1</code>, ไบต์ผ่าน stdin) แทน extractor เดิมที่เขียนทีละไฟล์ — commit <code>821c891</code>; เก็บ extractor เดิมไว้เป็น fallback และตรวจต้นไม้หลังแตกแล้วว่าที่เขียนออกมามีแต่ภายใน dest และไม่มี symlink. ปลายทางมี <code>node_modules</code> 14,878 ไฟล์ / 14,856 hardlink และ lockfile sha256 <code>6465c977…</code> ไม่เปลี่ยนจากรอบก่อน</p>
+<p>warm บนวิธีใหม่ <strong>ยังไม่วัด</strong> — ตัวเลขล่าสุดคือ 13,166 ms เทียบ npm 8,632 ms = 1.53× ซึ่งวัดบน extractor เดิม (<code>K7.log</code>)</p>
+<p class="src">ที่มา: <code>.aetox-rt/arena/next/A2-install-tar-cold.log</code>, <code>install-next-k7.log</code>, <code>.aetox-rt/arena/after/K7.log</code> — คำสั่ง <code>pwsh -File verify/bench/install.ps1 -Only aetox-rt -Phase cold -Runs 1</code> (และ arm npm ในสคริปต์เดียวกัน)</p>
+
+<h2>การแตกไฟล์คือ 5.5 วินาทีของ 16 วินาที และ tar เร็วกว่าลูปเขียนไฟล์ของเรา 16.4 เท่า</h2>
+<p class="answer">extract ใช้ 5,466 ms = 0.37 ms ต่อไฟล์ บน 14,979 ไฟล์ — งานเดียวกันที่ tar ทำคือ 378 µs ต่อไฟล์</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>ระยะ</th><th class="n">ms</th><th>รายละเอียดจาก <code>install.report</code></th></tr></thead>
+<tbody>
+<tr><td>resolve</td><td class="n">4,451</td><td>185 packument รวม 30.6 MB</td></tr>
+<tr><td>fetch (wall)</td><td class="n">5,496</td><td>144 tarball รวม 37.4 MB</td></tr>
+<tr><td>extract (wall)</td><td class="n">5,466</td><td>14,878 ไฟล์ → 0.37 ms/ไฟล์</td></tr>
+<tr><td>link</td><td class="n">4,806</td><td>14,856 hardlink</td></tr>
+</tbody>
+</table>
+</div>
+<p class="src">ที่มา: บรรทัด <code>install.report</code> ใน <code>A2-install-tar-cold.log</code> — สี่ระยะทับกันอยู่ (fetch กับ extract ทำงานซ้อน) ผลรวมจึงมากกว่า wall 16,067 ms; 0.37 ms/ไฟล์คิดจาก extract_wall ÷ 14,979 ไฟล์ของต้นไม้ทดสอบ</p>
+
+<p>การทดลองสามทางบนต้นไม้ 14,979 ไฟล์ชุดเดียวกัน ชี้ว่าเวลาอยู่ที่ตัวเขียนไฟล์ ไม่ใช่ที่ดิสก์:</p>
+<div class="tw">
+<table>
+<thead><tr><th>วิธี</th><th class="n">µs/ไฟล์</th><th class="n">เวลารวม</th><th>ที่มา</th></tr></thead>
+<tbody>
+<tr><td><code>tar.exe -xf</code></td><td class="n">378</td><td class="n">5,662 ms</td><td><code>three-way.log</code></td></tr>
+<tr><td>ลูป Go <code>os.WriteFile</code> 1 worker</td><td class="n">6,210</td><td class="n">93,032 ms</td><td><code>three-way.log</code></td></tr>
+<tr><td>ลูป Go <code>os.WriteFile</code> 8 workers</td><td class="n">5,985</td><td class="n">89,650 ms</td><td><code>three-way.log</code></td></tr>
+<tr><td>extractor เดิมของเรา</td><td class="n">6,238 *</td><td class="n">—</td><td>บันทึกเซสชัน</td></tr>
+</tbody>
+</table>
+</div>
+<p>ทดสอบซ้ำบนไดรฟ์ C: ด้วยลูปเดียวกันได้ 5,350 และ 5,353 µs/ไฟล์ เทียบกับ D: ที่ 4,991 และ 5,282 — ต่างกัน 1–7% ดังนั้นไดรฟ์ไม่ใช่คำอธิบาย (tar บน C: 600 µs/ไฟล์ เทียบ D: 365)</p>
+<p class="src">ที่มา: <code>.aetox-rt/arena/next/three-way.log</code> (14979 ไฟล์ 141,127,289 ไบต์) และ <code>K7-volume.log</code> — * ตัวเลข extractor เดิม 6,238 µs/ไฟล์มาจากบันทึกของเซสชันนี้ ไม่พบไฟล์ log แยกให้ตรวจซ้ำ; ตัวเลขลูป Go ข้างบนยืนยันแนวเดียวกัน</p>
+
+<h2>startup 23.2 ms ผ่านเป้า ≤36 ms — 0.44 เท่าของ node และ 1.06 เท่าของ bun</h2>
+<p class="answer">hello.mjs เปิดใน 23.2 ms (median, N=30) เทียบ node 52.6 ms และ bun 22.0 ms — เป้าคือ ≤36 ms จึงผ่าน</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>ตัวรัน</th><th class="n">median</th><th class="n">p10–p90</th><th class="n">เทียบ aetox-rt</th></tr></thead>
+<tbody>
+<tr><td>aetox-rt <code>run hello.mjs</code></td><td class="n">23.2 ms</td><td class="n">21.4–77.7</td><td class="n">—</td></tr>
+<tr><td>bun</td><td class="n">22.0 ms</td><td class="n">19.4–80.8</td><td class="n">1.06×</td></tr>
+<tr><td>node</td><td class="n">52.6 ms</td><td class="n">47.8–111.3</td><td class="n">0.44×</td></tr>
+<tr><td>deno</td><td class="n">51.7 ms</td><td class="n">48.1–115.3</td><td class="n">0.45×</td></tr>
+</tbody>
+</table>
+</div>
+<p>hello.ts อยู่ที่ 27.2 ms เทียบ node 76.6 ms และ bun 20.4 ms; เวลาส่วนใหญ่ก่อนถึง V8 คือ process start กับ CLI — วัดแยกได้ 12.8 ms (<code>--print-module node:fs</code>) และอีก 12.7 ms เป็น V8 platform + init + snapshot + งานบนบิลด์ที่วัดแยกนั้น</p>
+<p class="src">ที่มา: <code>K5-startup-final.log</code> (N=30, warmup 3, คำสั่ง <code>aetox-rt run --json hello.mjs</code>) และ <code>K5-split-after-strip.log</code> (run-hello 25.48 ms, print-mod 12.75 ms, delta 12.73 ms)</p>
+
+<h2>AI-SDK ยังไม่ถึงเป้า: 352.8 ms เทียบเป้า 302 ms — พื้นของ cache ทุกนโยบายคือ 321 ms</h2>
+<p class="answer">หลังแก้เหลือ 352.8 ms (median 3 รัน: 351.0 / 352.8 / 393.5) เร็วกว่าเดิมแต่ยังขาดเป้า 50.8 ms และใกล้พื้นของต้นไม้ที่ 321 ms</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>จุด</th><th class="n">ms</th><th>ที่มา</th></tr></thead>
+<tbody>
+<tr><td>ก่อน (stage sum / warm median)</td><td class="n">474.9 / 516.2</td><td><code>K8-wall.log</code></td></tr>
+<tr><td>หลัง</td><td class="n">352.8</td><td><code>K8-floor.log</code></td></tr>
+<tr><td>เป้า</td><td class="n">302</td><td>—</td></tr>
+<tr><td>พื้นของ cache (cache ปิด)</td><td class="n">321.6 / 321.1</td><td><code>K8-cache-probe.log</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>ในรัน 351.0 ms เวลาไปอยู่ที่:</p>
+<div class="tw">
+<table>
+<thead><tr><th>ขั้น</th><th class="n">ms</th><th>หมายเหตุ</th></tr></thead>
+<tbody>
+<tr><td>instantiate</td><td class="n">218.6</td><td>752 โมดูล → ~0.29 ms/โมดูล</td></tr>
+<tr><td>compile / read</td><td class="n">54.0 / 56.0</td><td>read คือการอ่านซอร์สจากดิสก์</td></tr>
+<tr><td>load</td><td class="n">184.7</td><td>รวม graph ทั้งหมด</td></tr>
+<tr><td>evaluate</td><td class="n">23.7</td><td>—</td></tr>
+<tr><td>program body</td><td class="n">81.8</td><td>ตัวสคริปต์เอง</td></tr>
+</tbody>
+</table>
+</div>
+<p>คานที่ทำให้ได้ 352.8 ms: ซอร์สที่เล็กกว่า 32 KB ถูกคอมไพล์แทนการเก็บ cache (<code>rust/src/codecache.rs:44</code>) ทำให้ cache hit ลดจาก 827 เหลือ 24 ครั้ง — เพราะ entry หนึ่งครั้งแพงกว่าการคอมไพล์โมดูลเล็ก ๆ. heap 256 MB ช่วยได้ 3.8–4.2% และ <code>typescript</code> เป็น stub โมดูลเดียว ต้นทุนนี้จึงเป็นต่อโมดูล ไม่ใช่โมดูลใหญ่โมดูลเดียว</p>
+<p class="src">ที่มา: <code>K8-floor.log</code> (argv ในไฟล์: <code>aetox-rt run --json --allow-fs=… --timeout=120s ai-smoke.mjs</code>), <code>K8-cache-probe.log</code> (827 hit), <code>K8-wall.log</code>, <code>K8-heap.log</code> (401.7 vs 417.6/419.3 ms)</p>
+<h2>node:http ยังได้ 0.62–0.66 เท่าของ node แม้ write syscall ลดจาก 2.00 เหลือ 1.03 ต่อ request</h2>
+<p class="answer">สามรันได้ 20,304 / 19,693 / 20,935 req/s เทียบ node 31,806 / 31,657 / 31,638 ในรันเดียวกัน — ratio อยู่ที่ 0.62–0.66 และไม่ขยับจาก 0.64 เดิม</p>
+
+<div class="tw">
+<table>
+<thead><tr><th class="n">รัน</th><th class="n">aetox-rt</th><th class="n">node</th><th class="n">bun</th><th class="n">ratio</th><th>ที่มา</th></tr></thead>
+<tbody>
+<tr><td class="n">1 (ก่อน coalescing)</td><td class="n">20,304</td><td class="n">31,806</td><td class="n">42,087</td><td class="n">0.64</td><td><code>K6-http.log</code></td></tr>
+<tr><td class="n">2</td><td class="n">19,693</td><td class="n">31,657</td><td class="n">40,115</td><td class="n">0.62</td><td><code>K6-http-after.log</code></td></tr>
+<tr><td class="n">3</td><td class="n">20,935</td><td class="n">31,638</td><td class="n">39,295</td><td class="n">0.66</td><td><code>K6-http-after2.log</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>หลังรวม head+body เป็น write เดียวใน writer thread: write 1.03 ครั้ง/request (จาก 2.00) read 1.00 ครั้ง 130 ไบต์/request และ 122 เธรดที่ 50 keep-alive connection (22 เธรดตอนยังไม่มีโหลด) — syscall ที่ลดครึ่งไม่ได้ขยับ ratio แปลว่า write path ไม่ใช่คอขวด จึงไม่ได้เขียน reactor เพิ่ม</p>
+<p class="src">ที่มา: <code>K6-http.log</code>, <code>K6-http-after.log</code>, <code>K6-http-after2.log</code> — คำสั่ง <code>pwsh -File verify/bench/http.ps1</code> (50 conns, 3 รัน × 8 วินาที, server cores 0–7 / load 8–15); ตัวนับ syscall จาก <code>K6-sockets.log</code> (306,010 write / 153,005 read) และ <code>K6-sockets2.log</code> (155,395 / 150,914) ที่ <code>AETOX_TIMING=1</code></p>
+
+<h2>พื้นผิว Node ครบ 1,073 ชื่อแล้ว และ repl ผ่านจาก 11 เป็น 30 จาก 70</h2>
+<p class="answer">export name ไม่ขาดสักชื่อ (1,073/1,073, missing 0) และเทสต์ repl เพิ่มจาก 11/70 เป็น 30/70 — ส่วน node suite ทั้งชุดยังอยู่ที่ 45.4%</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>ตัวชี้วัด</th><th class="n">ก่อน</th><th class="n">หลัง</th><th>ที่มา</th></tr></thead>
+<tbody>
+<tr><td>export names (39 โมดูล)</td><td class="n">1,066 / 1,073</td><td class="n">1,073 / 1,073</td><td><code>surface-after.txt</code></td></tr>
+<tr><td>เทสต์ <code>test-repl-*</code></td><td class="n">11 / 70</td><td class="n">30 / 70</td><td><code>repl-suite-before/</code>, <code>repl-suite/</code></td></tr>
+<tr><td>node suite ทั้งชุด</td><td class="n">—</td><td class="n">1,585 / 3,492 = 45.4%</td><td><code>docs/reports/2026-12-10-node-suite.md</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>7 ชื่อที่ขาดก่อนหน้านี้เป็นของ <code>node:repl</code> ทั้งหมด ตอนนี้เหลือส่วนเกิน 31 ชื่อ ไม่มีชื่อขาด. node suite ไม่ได้วัดซ้ำในรอบนี้ — ตัวเลข 1,585/3,492 มาจากการรัน 10 ธ.ค. และ floor gate ที่คุมไว้คือ 1,583/1,583</p>
+<p class="src">ที่มา: <code>.aetox-rt/arena/next/surface-after.txt</code> (คำสั่ง <code>verify/node-surface.ps1</code>), <code>repl-suite-before/aetox.md</code> และ <code>repl-suite/aetox.md</code> (คำสั่ง <code>verify/node-suite.ps1 --only=test-repl-*</code>), <code>docs/reports/2026-12-11-compete-verify-tools.md</code> (1,066/1,073 ก่อน), <code>docs/reports/2026-12-10-node-suite.md</code></p>
+
+<h2>N3 และ svelte harness ตรงกับ node ทุกบรรทัด</h2>
+<p class="answer">N3 พิมพ์ 0 ไบต์ก่อนแก้ ตอนนี้ได้ 17/17 บรรทัดเหมือน node ทุกไบต์ (sha256 <code>768BEABB…</code>) และ svelte harness เทียบได้ 309/309 เหมือนกัน</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>ชุดทดสอบ</th><th class="n">ก่อน</th><th class="n">หลัง</th><th>ที่มา</th></tr></thead>
+<tbody>
+<tr><td>N3 behaviour fixture</td><td class="n">0 ไบต์</td><td class="n">17/17 บรรทัด, sha256 เท่ากัน</td><td><code>n3b-aetox-before.txt</code>, <code>n3b-diff.txt</code></td></tr>
+<tr><td>svelte harness (node ↔ aetox-rt)</td><td class="n">292 entry</td><td class="n">309/309 เหมือนกัน</td><td><code>F18c-run.log</code>, <code>F18c-write.log</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>N3 วัดด้วย sha256 ของไฟล์ผลลัพธ์ทั้งไฟล์: ทั้ง <code>n3b-node.txt</code> และ <code>n3b-aetox.txt</code> ได้ <code>768BEABBCC39D4C890A0C942047ED339CB4857999FF6A6907E4C0C1399BA3D36</code> ขนาด 2,043 ไบต์เท่ากัน และ <code>n3b-diff.txt</code> ว่างเปล่า. svelte harness รันบน node v22.22.1 กับ aetox-rt, svelte 5.57.3 และ golden ถูกสร้างใหม่จาก 292 เป็น 309 entry</p>
+<p class="src">ที่มา: <code>.aetox-rt/arena/next/n3b-node.txt</code>, <code>n3b-aetox.txt</code>, <code>n3b-diff.txt</code> (ตรวจด้วย <code>Get-FileHash -Algorithm SHA256</code>), <code>F18c-run.log</code> บรรทัดเดียว: “harness-svelte: 309/309 identical — node v22.22.1 and aetox-rt on svelte 5.57.3”</p>
+
+<h2>R1 เขียว 6/6 สามรอบติด หลังใส่ floor 0.2 ms เฉพาะแถวมิลลิวินาที</h2>
+<p class="answer">ก่อนแก้ สามรอบได้ 6/6, 4/6, 5/6 เพราะแถว ms แกว่ง 16–75% — หลังใส่กติกา <code>max(20%, ±0.2 ms)</code> เฉพาะแถวหน่วย ms ได้ 6/6 ทั้งสามรอบ</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>ช่วง</th><th class="n">ผลสามรอบ</th><th>แถวที่ตก</th></tr></thead>
+<tbody>
+<tr><td>ก่อน</td><td class="n">6/6 · 4/6 · 5/6</td><td>M1 fresh spawn 20.7–31.6% · M2 zod 52.6–75.0% · M1 p50 16.2%</td></tr>
+<tr><td>หลัง (floor)</td><td class="n">6/6 · 6/6 · 6/6</td><td>ไม่มี</td></tr>
+</tbody>
+</table>
+</div>
+<p>floor ทำงาน 3 จาก 24 คู่แถว และทุกคู่เป็นแถว ms ที่ delta ≤0.13 ms — ที่ยังแดงคือ delta 0.23 / 0.30 / 0.35 / 5.47 ms และแถว MB ที่หน่วยไม่ใช่ ms จึงไม่เข้าเงื่อนไข. ค่าที่วัดได้ของแถว p50 ในเซสชันอยู่ที่ 0.33–0.76 ms</p>
+<p class="src">ที่มา: <code>R1-spread.log</code> (6 ค่าต่อแถวจาก <code>R1-run1..3.log</code>, คำสั่ง <code>pwsh -File verify/mcp-agent.ps1</code>) และ <code>B1-r1-run1..3.log</code>, <code>B1-floor-replay.log</code> (กติกาเดิม/ใหม่บนคู่ที่บันทึกไว้)</p>
+
+<h2>สองบั๊กที่เจอแก้แล้ว ทั้งคู่ทำให้ผลลัพธ์หายไปเงียบ ๆ</h2>
+<p class="answer">บั๊กหนึ่งกลืนทุก chunk ของ <code>compose</code> อีกบั๊กกลืน exception ใน <code>process.nextTick</code> — ทั้งคู่แก้แล้วและมี suite คุม</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>อาการ</th><th>สาเหตุ</th><th>หลังแก้</th></tr></thead>
+<tbody>
+<tr><td><code>compose</code> กลืนทุก chunk</td><td><code>Duplex</code> ไม่ได้เรียก <code>Writable.call</code> เพราะเช็ค <code>instanceof</code> ไม่ผ่าน</td><td>writable half ถูก initialise, ท่อส่งข้อมูลครบ</td></tr>
+<tr><td>throw ใน <code>process.nextTick</code> หายเงียบ</td><td>ไม่มีใครเก็บ exception จาก tick</td><td>exit 1 พร้อม stack เหมือน node</td></tr>
+<tr><td><code>refresh()</code> ไม่ต่อ native timer</td><td>ไม่ได้ re-arm ตัว timer</td><td>301 → 501 ms (node 515 ms) *</td></tr>
+</tbody>
+</table>
+</div>
+<p class="src">ที่มา: บันทึกเซสชันนี้ — * ตัวเลข <code>refresh()</code> 301/501/515 ms ไม่พบไฟล์ log ใน <code>.aetox-rt/arena/next</code> ให้ตรวจซ้ำ; สองบั๊กแรกยืนยันด้วย suite ที่รันในรอบนี้</p>
+
+<h2>arena: หน่วยความจำนิ่งที่สุด เวลาขึ้นกับภาระของเครื่อง</h2>
+<p class="answer">แถวหน่วยความจำเท่าเดิมทุกไบต์ (6.70 MB / 66.50 MB) ส่วนเวลาขยับตามโหลดของเครื่อง — T9 378 ms ในรอบหนึ่งและ 401 ms อีกรอบ</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>แถว</th><th class="n">aetox-rt</th><th class="n">node (best)</th><th>ผล</th></tr></thead>
+<tbody>
+<tr><td>T3a peak RSS หนึ่งเซสชัน</td><td class="n">6.70 MB</td><td class="n">67.30 / 67.50 MB</td><td>เล็กกว่า ~10×</td></tr>
+<tr><td>T3b peak summed RSS 10 เซสชัน</td><td class="n">66.50 MB</td><td class="n">632.00 / 632.40 MB</td><td>เล็กกว่า ~9.5×</td></tr>
+<tr><td>T9 ai-smoke บนทุก runtime</td><td class="n">378 / 401 ms</td><td class="n">691 / 628 ms</td><td>parity ไม่ใช่การแข่ง</td></tr>
+<tr><td>T5 job ที่ไม่ยอมจบ (timeout 500 ms)</td><td class="n">หยุดที่ 594 / 589 ms</td><td class="n">node-vm 513 / 516 ms</td><td>เสมอ node-vm, ชนะ node-import</td></tr>
+</tbody>
+</table>
+</div>
+<p>ระหว่างรันมีโปรเซสอื่นกิน CPU อยู่ (LoadPercentage 38% และ 42% ก่อนเริ่ม, 10% และ 57% หลังจบ) ตัวเลข absolute จึงขยับได้ทุกครั้งที่วัด — ที่เทียบกันได้คือ ratio ภายในรันเดียวกัน. แถว A2/A3/A5 วัดเทียบค่าก่อนหน้าได้ A2 +4.7% (node +7.0% ทิศเดียวกัน), A3 −15.5% (ดีขึ้น), A5 +3.8% (node +21.7%)</p>
+<p class="src">ที่มา: <code>arena-b1.log</code> และ <code>arena-b2.log</code> (คำสั่ง <code>pwsh -File verify/arena.ps1</code>, 3 รอบต่อแถว) — ตัวเลข A2/A3/A5 มาจากบันทึกเซสชัน ไม่พบ log A-row แยกในโฟลเดอร์ arena ของรอบนี้</p>
+
+<h2>gate สองตัวเขียว แต่ <code>test-repl-null-thrown</code> ยังแดง</h2>
+<p class="answer">Windows gate เขียวโดยมี F28 อยู่ในการรันนี้ และ MCP gate เขียว 50 PASS — เหลือเทสต์ repl ตัวหนึ่งที่ยังตกเพราะยังไม่มี async-resource domain</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>gate</th><th class="n">ผล</th><th>ที่มา</th></tr></thead>
+<tbody>
+<tr><td>Windows (<code>verify/windows.ps1</code>)</td><td class="n">GREEN · PASS 16 บรรทัด (F2–F28, รวม F28)</td><td><code>K6-windows.log</code></td></tr>
+<tr><td>MCP (<code>verify/mcp-server.ps1</code>)</td><td class="n">GREEN · PASS 50</td><td><code>K6-mcp-server.log</code></td></tr>
+<tr><td><code>test-repl-null-thrown</code></td><td class="n">FAIL (0/1)</td><td><code>nexttick-suite/aetox.md</code></td></tr>
+</tbody>
+</table>
+</div>
+<p class="src">ที่มา: <code>.aetox-rt/arena/next/K6-windows.log</code> บรรทัด 1–18, <code>K6-mcp-server.log</code> บรรทัด 73, <code>nexttick-suite/</code> — บันทึกของเซสชันสรุปว่า “17 PASS” แต่ log มี 16 บรรทัด PASS หน้านี้นับตาม log</p>
+<h2>แถวที่ยังแพ้อยู่ และตัวเลขที่ยังไม่ได้วัด</h2>
+<p class="answer">ยังมีสามแถวที่แพ้เป้า และมีสองความสามารถที่ยังไม่มี — ตัวเลขที่ดีขึ้นข้างบนไม่ใช่ชัยชนะทั้งกระดาน</p>
+
+<div class="callout">
+<p class="tag">อย่าพลาด</p>
+<p><strong>สามแถวยังไม่ผ่าน:</strong> AI-SDK 352.8 ms (เป้า 302), node:http 0.62–0.66× node, node suite 45.4% — ที่ชนะจริงคือ install กับ startup ไม่ใช่ทั้งหมด</p>
+</div>
+
+<ul>
+<li><span class="loss">AI-SDK ยังขาดเป้า 50.8 ms</span> — 352.8 ms เทียบ 302 ms และพื้นของต้นไม้คือ 321 ms (<code>K8-floor.log</code>, <code>K8-cache-probe.log</code>)</li>
+<li><span class="loss">node:http ยังได้ 0.62–0.66× node</span> — write syscall ลดครึ่งแล้วแต่ ratio ไม่ขยับ (<code>K6-http*.log</code>)</li>
+<li><span class="loss">node suite 45.4%</span> — 1,585 จาก 3,492 เทสต์ ยังไม่ผ่าน 1,907 และตัวเลขนี้ยังไม่ได้วัดซ้ำในรอบนี้ (<code>docs/reports/2026-12-10-node-suite.md</code>)</li>
+<li>ยังไม่มี <code>fork</code> และ <code>fs.cp</code> — พื้นผิวชื่อครบแต่พฤติกรรมยังไม่ครบ</li>
+<li>Windows lifecycle scripts ยังไม่ถูกจำกัด (unconfined) — งานที่ติดตั้งแพ็กเกจยังรันสคริปต์ได้เต็มที่</li>
+<li><code>test-repl-null-thrown</code> ยังแดง เพราะ runtime ยังไม่มี async-resource domain (<code>nexttick-suite/</code>)</li>
+<li><span class="loss">arena:</span> ตัวเลข absolute ขึ้นกับภาระของเครื่อง (โหลด 38–57% จากโปรเซสอื่น) — เทียบได้เฉพาะ ratio; T9 378 กับ 401 ms คือค่าเดียวกันในสองรอบ (<code>arena-b1.log</code>, <code>arena-b2.log</code>)</li>
+<li>warm install บนวิธี tar <strong>ยังไม่วัด</strong> — ตัวเลข 1.53× ที่มีอยู่มาจาก extractor เดิม (<code>.aetox-rt/arena/after/K7.log</code>)</li>
+</ul>
+
+<footer>
+<p>วัดเมื่อ 11–12 ธันวาคม 2026 บน MIKEDEV (16 logical cores, Windows) · aetox-rt sha256 <code>e79fda62…</code> (install) และ <code>923791d5…</code> (startup) · commit <code>821c891</code> สำหรับวิธีแตกไฟล์ด้วย tar</p>
+<p>log ทั้งหมดอยู่ใน <code>.aetox-rt/arena/next/</code> ของรอบนี้ และ baseline ของ npm อยู่ใน <code>.aetox-rt/arena/after/K7.log</code> — ตัวเลขที่ไม่มี log กำกับถูกทำเครื่องหมาย * หรือระบุว่า “ยังไม่วัด” ไว้แล้ว</p>
+</footer>
+
+</div>
+</body>
+</html>
