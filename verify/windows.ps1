@@ -23,6 +23,19 @@ function JsonLines($text) {
 
 function Report($events) { $events | Where-Object { $_.ev -eq 'report' } | Select-Object -Last 1 }
 
+# Compilers, not programs written in Go: `go run` is a server, and only a build
+# verb on go.exe's own command line makes it a compiler. Copied from
+# verify/ai-smoke.ps1 so this gate reads the same rule as the bench scripts
+# (bench/startup.py, bench/install.ps1, bench/http.ps1, ai-smoke.ps1).
+function BuilderProcesses {
+  @(
+    Get-Process cargo, rustc, link -ErrorAction SilentlyContinue
+    Get-CimInstance Win32_Process -Filter "Name='go.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -and $_.CommandLine -match '(?i)\bgo(\.exe)?"?\s+(build|test|vet|install|generate)(\s|$)' } |
+      ForEach-Object { [pscustomobject]@{ Name = 'go'; Id = $_.ProcessId } }
+  )
+}
+
 # ------------------------------------------------------------------ F2
 $hello = & $AETOX run --json fixtures\ts\hello.ts 2>&1 | Out-String
 $throws = & $AETOX run --json fixtures\ts\throws.ts 2>&1 | Out-String
@@ -146,8 +159,16 @@ if ($startupCode -eq 0 -and $startupRatios -ne '') {
 } elseif ($startupOut -match 'cargo/rustc/go/link is running') {
   # The bench refuses to produce a number while a build is running (brief §3).
   # That is the measurement declining, not this line failing: the row is green
-  # in a quiet window, and the refusal is printed rather than hidden.
-  'SKIP F26 startup: refused to measure — a cargo/rustc/go/link process is alive (re-run in a quiet window)'
+  # in a quiet window, and the refusal is printed rather than hidden. Whether a
+  # build really is running is decided by the bench's own rule, not by the
+  # message: a long-lived `go run ./cmd/modelmux` is a server and used to turn
+  # this row into a SKIP it had no reason to be.
+  if (BuilderProcesses) {
+    'SKIP F26 startup: refused to measure — a cargo/rustc/go/link process is alive (re-run in a quiet window)'
+  } else {
+    Record 'F26' $false "startup: refused to measure but no cargo/rustc/link or go build is alive (exit $startupCode)"
+    Write-Output ($startupOut -split "`r?`n" | Select-Object -Last 25)
+  }
 } else {
   Record 'F26' $false "startup: no numbers (exit $startupCode)"
   Write-Output ($startupOut -split "`r?`n" | Select-Object -Last 25)
@@ -162,7 +183,14 @@ $smokeLast = ($smokeOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Obj
 if ($smokeCode -eq 0) {
   Record 'F27' $true "ai-smoke: $smokeLast"
 } elseif ($smokeOut -match 'cargo/rustc/go/link is running') {
-  'SKIP F27 ai-smoke: refused to measure — a cargo/rustc/go/link process is alive (re-run in a quiet window)'
+  # Same rule as F26: the skip belongs to a real compiler, and a `go run`
+  # server is not one.
+  if (BuilderProcesses) {
+    'SKIP F27 ai-smoke: refused to measure — a cargo/rustc/go/link process is alive (re-run in a quiet window)'
+  } else {
+    Record 'F27' $false "ai-smoke: refused to measure but no cargo/rustc/link or go build is alive (exit $smokeCode)"
+    Write-Output ($smokeOut -split "`r?`n" | Select-Object -Last 25)
+  }
 } else {
   Record 'F27' $false "ai-smoke: $smokeLast"
   Write-Output ($smokeOut -split "`r?`n" | Select-Object -Last 25)
