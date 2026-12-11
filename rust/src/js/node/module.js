@@ -8,7 +8,7 @@
     'dns', 'dns/promises', 'domain', 'events', 'fs', 'fs/promises', 'http',
     'http2', 'https', 'module', 'net', 'os', 'path', 'path/posix',
     'path/win32', 'perf_hooks', 'process', 'punycode', 'querystring',
-    'readline', 'readline/promises', 'stream', 'stream/promises',
+    'readline', 'readline/promises', 'repl', 'stream', 'stream/promises',
     'string_decoder', 'test', 'test/reporters', 'timers', 'timers/promises',
     'tls', 'tty', 'url', 'util', 'util/types', 'v8', 'vm', 'worker_threads',
     'zlib',

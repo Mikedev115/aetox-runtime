@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-pub const BUILTINS: [&str; 49] = [
+pub const BUILTINS: [&str; 50] = [
     "fs",
     "fs/promises",
     "path",
@@ -27,6 +27,7 @@ pub const BUILTINS: [&str; 49] = [
     "os",
     "tty",
     "readline",
+    "repl",
     "perf_hooks",
     "async_hooks",
     "module",

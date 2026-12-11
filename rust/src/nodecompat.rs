@@ -72,6 +72,10 @@ pub const PRELUDE: &str = concat!(
     include_str!("js/node/v8.js"),
     include_str!("js/node/console.js"),
     include_str!("js/node/vm.js"),
+    // `repl` is a readline `Interface` plus an evaluator, so it loads after
+    // both `readline.js` (line 40) and `vm.js` above, and before the
+    // registration blocks that publish it.
+    include_str!("js/node/repl.js"),
     include_str!("js/node/timers.js"),
     include_str!("js/node/registrations-late.js"),
     include_str!("js/node/http2.js"),
