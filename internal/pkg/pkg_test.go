@@ -440,6 +440,46 @@ func TestLinkFetchesSeveralAtOnceAndStillBuildsTheTree(t *testing.T) {
 	}
 }
 
+// Two packages can ask for the same bin name. npm keeps the one it meets first
+// in lockfile order, and moving the file pass onto a worker pool must not let
+// whichever package finished first take the name instead.
+func TestLinkGivesAContestedBinNameToTheFirstPackageInLockfileOrder(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "package.json"), `{"name":"proj"}`)
+	store := t.TempDir()
+	dirs := map[string]string{}
+	pkgs := map[string]*LockPackage{"": {Name: "proj"}}
+	for _, n := range []string{"a", "b"} {
+		dirs[n+"@1.0.0"] = makePackage(t, store, n, "1.0.0", map[string]string{
+			"cli.js":       "#!/usr/bin/env node\n",
+			"package.json": `{"name":"` + n + `","version":"1.0.0","bin":{"tool":"./cli.js"}}`,
+		})
+		pkgs["node_modules/"+n] = &LockPackage{Name: n, Version: "1.0.0", Bin: json.RawMessage(`{"tool":"./cli.js"}`)}
+	}
+	lf := &Lockfile{LockfileVersion: LockfileVersion, Packages: pkgs}
+	if _, err := Link(lf, &fakeFetcher{dirs: dirs}, LinkOptions{Root: root, Workers: 4}); err != nil {
+		t.Fatal(err)
+	}
+	var shim string
+	if runtime.GOOS == "windows" {
+		b, err := os.ReadFile(filepath.Join(root, "node_modules", ".bin", "tool.cmd"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		shim = string(b)
+	} else {
+		target, err := os.Readlink(filepath.Join(root, "node_modules", ".bin", "tool"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		shim = target
+	}
+	shim = strings.ReplaceAll(shim, `\`, "/")
+	if !strings.Contains(shim, "../a/cli.js") {
+		t.Errorf(".bin/tool points at %q, want ../a/cli.js: the first package in lockfile order owns the name", shim)
+	}
+}
+
 func TestLinkPointsAWorkspaceEntryAtItsDirectory(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "package.json"), `{"name":"proj"}`)

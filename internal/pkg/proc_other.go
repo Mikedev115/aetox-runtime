@@ -7,6 +7,7 @@ package pkg
 // reaches the build tools it spawned.
 
 import (
+	"os"
 	"os/exec"
 	"syscall"
 )
@@ -22,9 +23,25 @@ func ownProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-// killTree ends cmd and everything it started.
-func killTree(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
+// scriptKill is what the deadline ends: the started process, and whether this
+// process put it at the head of a group of its own. It holds no exec.Cmd: that
+// is written by Start and Wait, and the deadline runs on another goroutine.
+type scriptKill struct {
+	proc     *os.Process
+	ownGroup bool
+}
+
+// scriptTarget copies out what killTree needs, in the goroutine that ran Start.
+func scriptTarget(cmd *exec.Cmd) scriptKill {
+	if cmd == nil {
+		return scriptKill{}
+	}
+	return scriptKill{proc: cmd.Process, ownGroup: cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid}
+}
+
+// killTree ends the script and everything it started.
+func killTree(k scriptKill) {
+	if k.proc == nil {
 		return
 	}
 	// Only a group this process put the child into is one it may signal, and
@@ -32,10 +49,10 @@ func killTree(cmd *exec.Cmd) {
 	// of a group this process does not own reaches the caller itself: on Linux
 	// SIGKILL to -pid of the shared group takes the installer down with the
 	// script it meant to end.
-	if cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid {
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err == nil {
+	if k.ownGroup {
+		if err := syscall.Kill(-k.proc.Pid, syscall.SIGKILL); err == nil {
 			return
 		}
 	}
-	_ = cmd.Process.Kill()
+	_ = k.proc.Kill()
 }

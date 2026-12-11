@@ -114,7 +114,7 @@ func TestEndingAScriptWithoutItsOwnGroupLeavesTheCallerAlone(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	killTree(cmd)
+	killTree(scriptTarget(cmd))
 	_ = cmd.Wait()
 
 	select {
@@ -156,7 +156,7 @@ func TestKillingTheGroupEndsWhatTheScriptStarted(t *testing.T) {
 	if runtime.GOOS == "linux" {
 		awaitSleepers(t, "1360", 2, 5*time.Second)
 	}
-	killTree(cmd)
+	killTree(scriptTarget(cmd))
 	_ = cmd.Wait()
 	if runtime.GOOS != "linux" {
 		return

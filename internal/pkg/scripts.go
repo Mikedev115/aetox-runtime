@@ -329,9 +329,17 @@ func runScript(dir, pkgName, name, body string, opt ScriptOptions) (ScriptRun, e
 		cmd.Stderr = cmd.Stdout
 	}
 	ownProcessGroup(cmd)
-	timer := time.AfterFunc(opt.Timeout, func() { killTree(cmd) })
-	err := cmd.Run()
-	timer.Stop()
+	err := cmd.Start()
+	if err == nil {
+		// The deadline fires on a goroutine of its own, so what it ends is
+		// copied out here, by the goroutine that ran Start: exec.Cmd writes its
+		// Process field while it runs and is not safe to read from anywhere
+		// else — the timer's read is a data race -race reports.
+		target := scriptTarget(cmd)
+		timer := time.AfterFunc(opt.Timeout, func() { killTree(target) })
+		err = cmd.Wait()
+		timer.Stop()
+	}
 	run.MS = time.Since(start).Milliseconds()
 	run.Stderr = lastLines(out.String(), stderrLines)
 	if err != nil {
