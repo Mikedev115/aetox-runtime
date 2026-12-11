@@ -269,3 +269,86 @@ fn loadavg() -> [f64; 3] {
     // Windows has no load average; Node returns zeros there too.
     [0.0, 0.0, 0.0]
 }
+
+// ---- process.report -------------------------------------------------------
+
+/// The `header` of `process.report.getReport()`, in Node's shape and from this
+/// machine's own facts.
+///
+/// The fields are the process's (`reportVersion`, `event`, `trigger`,
+/// `processId`, `cwd`, `commandLine`), the build's (`nodejsVersion`,
+/// `nodeVersion`, `wordSize`, `arch`, `platform`) and the operating system's
+/// (`osName`, `osRelease`, `osVersion`, `osMachine`). One more is the C
+/// library's: `glibcVersionRuntime` is there when the process is linked against
+/// glibc and **absent** when it is not — musl, and Windows, which has no glibc
+/// at all. Node answers the same way, and the absence is load-bearing rather
+/// than tidy: rollup chooses its native binding with that key
+/// (`'glibcVersionRuntime' in header`), so a header that answers nothing makes
+/// it load the musl build on a glibc machine, where it cannot run.
+pub fn report_header() -> Value {
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let mut h = serde_json::Map::new();
+    h.insert("reportVersion".into(), json!(5));
+    h.insert("event".into(), json!("JavaScript API"));
+    h.insert("trigger".into(), json!("GetReport"));
+    h.insert("filename".into(), Value::Null);
+    h.insert("processId".into(), json!(std::process::id()));
+    h.insert("threadId".into(), json!(0));
+    h.insert("cwd".into(), json!(cwd));
+    h.insert(
+        "commandLine".into(),
+        json!(std::env::args().collect::<Vec<String>>()),
+    );
+    // `process.version` answers v22.22.1, which is the Node API level this
+    // runtime answers as. The two must not disagree: a package compares them.
+    h.insert(
+        "nodejsVersion".into(),
+        json!(format!("v{}", crate::native::NODE_VERSION)),
+    );
+    // The runtime's own release, which is not that number: `aetox-rt --version`
+    // prints this one.
+    h.insert("nodeVersion".into(), json!(env!("CARGO_PKG_VERSION")));
+    h.insert("wordSize".into(), json!(std::mem::size_of::<usize>() * 8));
+    h.insert("arch".into(), json!(arch()));
+    h.insert("platform".into(), json!(crate::native::PLATFORM));
+    h.insert("osName".into(), json!(os_type()));
+    h.insert("osRelease".into(), json!(release()));
+    h.insert("osVersion".into(), json!(version()));
+    h.insert("osMachine".into(), json!(machine()));
+    if let Some(v) = glibc_version() {
+        h.insert("glibcVersionRuntime".into(), json!(v));
+    }
+    Value::Object(h)
+}
+
+/// The glibc the process is linked against, as `gnu_get_libc_version` spells it
+/// ("2.43"), or nothing where there is no glibc to ask: a musl build has no
+/// such symbol, and Windows has no such library. Nothing is assumed from the
+/// target name that the C library does not itself answer.
+#[cfg(all(unix, target_env = "gnu"))]
+fn glibc_version() -> Option<String> {
+    extern "C" {
+        fn gnu_get_libc_version() -> *const std::os::raw::c_char;
+    }
+    // SAFETY: the call returns a pointer to a NUL-terminated string the C
+    // library owns for the life of the process, and never null on glibc.
+    let p = unsafe { gnu_get_libc_version() };
+    if p.is_null() {
+        return None;
+    }
+    let s = unsafe { std::ffi::CStr::from_ptr(p) }
+        .to_string_lossy()
+        .into_owned();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+#[cfg(not(all(unix, target_env = "gnu")))]
+fn glibc_version() -> Option<String> {
+    None
+}

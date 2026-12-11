@@ -284,9 +284,14 @@ fn cb_exec_path(
 // Node names the platform win32 on Windows; a runtime that answers "windows"
 // would make every `process.platform === 'win32'` check in the wild fail.
 #[cfg(windows)]
-const PLATFORM: &str = "win32";
+pub(crate) const PLATFORM: &str = "win32";
 #[cfg(not(windows))]
-const PLATFORM: &str = "linux";
+pub(crate) const PLATFORM: &str = "linux";
+
+/// The Node API level this runtime answers as: `process.version` says it, and
+/// `process.report.getReport().header.nodejsVersion` has to say the same thing,
+/// because a package comparing the two is asking about one runtime.
+pub(crate) const NODE_VERSION: &str = "22.22.1";
 
 fn cb_platform(
     scope: &mut v8::PinScope,
@@ -303,8 +308,8 @@ fn cb_versions(
 ) {
     let v8v = v8::V8::get_version();
     let s = format!(
-        "{{\"node\":\"22.22.1\",\"aetox\":\"0.1.0\",\"v8\":\"{}\"}}",
-        v8v
+        "{{\"node\":\"{}\",\"aetox\":\"0.1.0\",\"v8\":\"{}\"}}",
+        NODE_VERSION, v8v
     );
     rv.set(v8::String::new(scope, &s).unwrap().into());
 }
@@ -6611,6 +6616,7 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     crate::inspector::install(scope, obj);
     put!(scope, obj, "rss", cb_rss);
     put!(scope, obj, "osInfo", cb_os_info);
+    put!(scope, obj, "reportHeader", cb_report_header);
     put!(scope, obj, "netConnect", cb_net_connect);
     put!(scope, obj, "netConnectTls", cb_net_connect_tls);
     put!(scope, obj, "netListenTls", cb_net_listen_tls);
@@ -6769,6 +6775,7 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
     refs.push(v8::ExternalReference { function: cb_rss.map_fn_to() });
     refs.extend(vec![
         v8::ExternalReference { function: cb_os_info.map_fn_to() },
+        v8::ExternalReference { function: cb_report_header.map_fn_to() },
         v8::ExternalReference { function: cb_net_connect.map_fn_to() },
         v8::ExternalReference { function: cb_net_connect_tls.map_fn_to() },
         v8::ExternalReference { function: cb_net_listen_tls.map_fn_to() },
@@ -6824,6 +6831,21 @@ fn cb_os_info(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let text = crate::osinfo::info().to_string();
+    if let Some(s) = v8::String::new(scope, &text) {
+        rv.set(s.into());
+    }
+}
+
+/// `process.report.getReport().header`, as one JSON object. The facts are the
+/// machine's, so they are read here rather than guessed in JavaScript — and
+/// `glibcVersionRuntime` has to be absent on Windows rather than empty, which
+/// only the host knows.
+fn cb_report_header(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let text = crate::osinfo::report_header().to_string();
     if let Some(s) = v8::String::new(scope, &text) {
         rv.set(s.into());
     }

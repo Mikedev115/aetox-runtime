@@ -748,7 +748,14 @@
   // always speaks for the job that is running. The two machine facts (the
   // versions, the platform) cannot change between jobs and are kept.
   var versions = JSON.parse(N.versionsJson());
-  var exitCode = 0;
+  // Node's `process.exitCode` is undefined until something sets it, and
+  // packages test it exactly that way: `if (process.exitCode == null)
+  // process.exitCode = 1` is how vitest decides its own startup failure is a
+  // failure, and a runtime that answered 0 made that guard false — so its
+  // `process.exit()` left status 0 and a run that failed looked green.
+  // `process.exit()` with no argument still means 0 when nothing was set,
+  // which is the `exitCode || 0` below.
+  var exitCode;
 
   // ---- platform
   var platformName = null;
@@ -1188,11 +1195,40 @@
     execArgv: [],
     // typescript reads this while loading; a job is not record-replaying.
     recordreplay: undefined,
+    // Node's diagnostic report. The header is the machine's own facts, read by
+    // the host (`rust/src/osinfo.rs` `reportHeader`): rollup picks which native
+    // binding to load from `header.glibcVersionRuntime`, so a stub that answered
+    // nothing made it load the musl build on a glibc machine — a binary that
+    // cannot run there. The heap figures are the isolate's own, the same ones
+    // `v8.getHeapStatistics()` reads, and every field Node's report carries is
+    // here with the value this process really has.
     report: {
       directory: '',
       compact: false,
       getReport: function () {
-        return {header: {event: 'report', processId: 1}, javascriptStack: {}};
+        var header = JSON.parse(N.reportHeader());
+        var h = N.heap();
+        return {
+          header: header,
+          javascriptHeap: {
+            totalMemory: h.total,
+            executableMemory: 0,
+            totalCommittedMemory: h.total,
+            availableMemory: Math.max(0, h.limit - h.used),
+            totalGlobalHandlesMemory: 0,
+            usedGlobalHandlesMemory: 0,
+            usedMemory: h.used,
+            memoryLimit: h.limit,
+            mallocedMemory: 0,
+            externalMemory: 0,
+            peakMallocedMemory: 0,
+            nativeContextCount: 1,
+            detachedContextCount: 0,
+            doesZapGarbage: 0,
+          },
+          javascriptStack: {},
+          pid: header.processId,
+        };
       },
       writeReport: function () {
         return '';
