@@ -190,16 +190,16 @@ func TestAScriptsDeadlineEndsItsOwnGroupAndNotTheCaller(t *testing.T) {
 	canary := callerCanary(t, "1400")
 
 	start := time.Now()
-	runs, err := RunScripts(lf, ScriptOptions{Root: root, Timeout: 500 * time.Millisecond})
+	rep, err := RunScripts(lf, ScriptOptions{Root: root, Timeout: 500 * time.Millisecond, Allow: []string{"slow"}})
 	took := time.Since(start)
 	if err == nil {
-		t.Fatalf("a script that never ends was reported as done: %+v", runs)
+		t.Fatalf("a script that never ends was reported as done: %+v", rep.Ran)
 	}
 	if took > 10*time.Second {
 		t.Fatalf("the deadline did not end the script; it took %s", took)
 	}
-	if len(runs) != 1 || runs[0].OK {
-		t.Errorf("runs are %+v", runs)
+	if len(rep.Ran) != 1 || rep.Ran[0].OK {
+		t.Errorf("runs are %+v", rep.Ran)
 	}
 
 	// The caller and the child it started in its own group are both still here.

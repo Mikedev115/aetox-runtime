@@ -123,13 +123,14 @@ footer{margin-top:56px;padding-top:16px;border-top:1px solid var(--rule);font-si
 <tr><td>ก่อน — extractor เดิมที่เขียนทีละไฟล์</td><td class="n">107,193 ms</td><td class="n">5.22×</td><td><code>install-next-k7.log</code></td></tr>
 <tr><td>npm (cold, arm ของตัวเอง)</td><td class="n">20,513 ms</td><td class="n">1.00×</td><td><code>.aetox-rt/arena/after/K7.log</code></td></tr>
 <tr><td>หลัง — แตกไฟล์ด้วย <code>tar</code> ของระบบ</td><td class="n">16,067 ms</td><td class="n">0.78×</td><td><code>A2-install-tar-cold.log</code></td></tr>
+<tr><td>หลัง — วิธีเดียวกัน แบบ warm (ลบ <code>node_modules</code> เก็บ store)</td><td class="n">7,364 ms</td><td class="n">0.85×</td><td><code>bench/install/scripts/</code></td></tr>
 </tbody>
 </table>
 </div>
 
 <p>วิธีที่ทำให้ได้ 16,067 ms: แตกไฟล์ผ่าน <code>tar.exe</code> ของระบบ (<code>--strip-components=1</code>, ไบต์ผ่าน stdin) แทน extractor เดิมที่เขียนทีละไฟล์ — commit <code>821c891</code>; เก็บ extractor เดิมไว้เป็น fallback และตรวจต้นไม้หลังแตกแล้วว่าที่เขียนออกมามีแต่ภายใน dest และไม่มี symlink. ปลายทางมี <code>node_modules</code> 14,878 ไฟล์ / 14,856 hardlink และ lockfile sha256 <code>6465c977…</code> ไม่เปลี่ยนจากรอบก่อน</p>
-<p>warm บนวิธีใหม่ <strong>ยังไม่วัด</strong> — ตัวเลขล่าสุดคือ 13,166 ms เทียบ npm 8,632 ms = 1.53× ซึ่งวัดบน extractor เดิม (<code>K7.log</code>)</p>
-<p class="src">ที่มา: <code>.aetox-rt/arena/next/A2-install-tar-cold.log</code>, <code>install-next-k7.log</code>, <code>.aetox-rt/arena/after/K7.log</code> — คำสั่ง <code>pwsh -File verify/bench/install.ps1 -Only aetox-rt -Phase cold -Runs 1</code> (และ arm npm ในสคริปต์เดียวกัน)</p>
+<p>warm บนวิธีใหม่ (ลบ <code>node_modules</code> เก็บ store ไว้) = <strong>7,364 ms เทียบ npm 8,632 ms = 0.85× npm</strong> บน commit <code>6db8a28</code> — จาก 13,166 ms = 1.53× ของ extractor เดิม คือลดไป 5,802 ms (44.1%) และแทบทั้งหมดคือ link pass (<code>link_ms</code> 7,252 จาก 7,364 ms; resolve/fetch/extract เป็น 0)</p>
+<p class="src">ที่มา: <code>.aetox-rt/arena/next/A2-install-tar-cold.log</code>, <code>install-next-k7.log</code>, <code>.aetox-rt/arena/after/K7.log</code> (arm npm warm 8,632 ms) — คำสั่ง <code>pwsh -File verify/bench/install.ps1 -Only aetox-rt -Phase cold -Runs 1</code> (และ arm npm ในสคริปต์เดียวกัน) · warm วัดเมื่อ 12 ธ.ค. ด้วย <code>pwsh -File verify/bench/install.ps1 -Runs 1 -Phase warm -Only aetox-rt -Tag scripts</code> บน commit <code>6db8a28</code> (<code>.aetox-rt/bench/install/scripts/</code>) เทียบ npm arm เดิมจาก K7 · ต้นไม้ของวันนี้ resolve ได้ 14,914 ไฟล์ เทียบ npm arm ของ K7 ที่ 14,833</p>
 
 <h2>การแตกไฟล์คือ 5.5 วินาทีของ 16 วินาที และ tar เร็วกว่าลูปเขียนไฟล์ของเรา 16.4 เท่า</h2>
 <p class="answer">extract ใช้ 5,466 ms = 0.37 ms ต่อไฟล์ บน 14,979 ไฟล์ — งานเดียวกันที่ tar ทำคือ 378 µs ต่อไฟล์</p>
@@ -330,10 +331,9 @@ footer{margin-top:56px;padding-top:16px;border-top:1px solid var(--rule);font-si
 <li><span class="loss">node:http ยังได้ 0.62–0.66× node</span> — write syscall ลดครึ่งแล้วแต่ ratio ไม่ขยับ (<code>K6-http*.log</code>)</li>
 <li><span class="loss">node suite 45.4%</span> — 1,585 จาก 3,492 เทสต์ ยังไม่ผ่าน 1,907 และตัวเลขนี้ยังไม่ได้วัดซ้ำในรอบนี้ (<code>docs/reports/2026-12-10-node-suite.md</code>)</li>
 <li>ยังไม่มี <code>fork</code> และ <code>fs.cp</code> — พื้นผิวชื่อครบแต่พฤติกรรมยังไม่ครบ</li>
-<li>Windows lifecycle scripts ยังไม่ถูกจำกัด (unconfined) — งานที่ติดตั้งแพ็กเกจยังรันสคริปต์ได้เต็มที่</li>
+<li>Windows lifecycle scripts ยังไม่ถูกจำกัด (unconfined) เมื่อสั่งให้รัน — ตั้งแต่ commit <code>6db8a28</code> ไม่มีสคริปต์ติดตั้งใดรัน เว้นแต่ <code>--allow-scripts</code> ระบุชื่อแพ็กเกจ และสคริปต์ที่ระบุแล้วยังรันแบบ unconfined บน Windows</li>
 <li><code>test-repl-null-thrown</code> ยังแดง เพราะ runtime ยังไม่มี async-resource domain (<code>nexttick-suite/</code>)</li>
 <li><span class="loss">arena:</span> ตัวเลข absolute ขึ้นกับภาระของเครื่อง (โหลด 38–57% จากโปรเซสอื่น) — เทียบได้เฉพาะ ratio; T9 378 กับ 401 ms คือค่าเดียวกันในสองรอบ (<code>arena-b1.log</code>, <code>arena-b2.log</code>)</li>
-<li>warm install บนวิธี tar <strong>ยังไม่วัด</strong> — ตัวเลข 1.53× ที่มีอยู่มาจาก extractor เดิม (<code>.aetox-rt/arena/after/K7.log</code>)</li>
 </ul>
 
 <footer>

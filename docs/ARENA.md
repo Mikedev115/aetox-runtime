@@ -31,6 +31,8 @@ The old kill row (a call that will not stop at a 500 ms limit, session kept) did
 
 Inside the 16,067 ms: resolve 4,451 ms, fetch 5,496 ms wall, extraction 5,466 ms (0.37 ms/file over 14,979 files), link 4,806 ms; 14,878 files and 14,856 hardlinks in `node_modules`; the lockfile is sha256 `6465c977…`, 90,100 bytes, the same bytes the previous method wrote. The method is `821c891`: extraction runs the system `tar` (`--strip-components=1`, the bytes on stdin) and then verifies the tree — nothing written outside dest, no symlinks — with the old per-file Go extractor kept as fallback. On the tree before it the same install was 107,193 ms, 92,809 ms of it in extraction (`.aetox-rt/arena/next/install-next-k7.log:12`), and the scoreboard's earlier N=1 figure of 130,370 ms against npm's 51,255 ms (`docs/reports/2026-12-10-overnight.md:255`) is superseded by this row rather than dropped.
 
+**A8, warm — the same method with the store kept.** `node_modules` deleted and `.aetox-rt/store` left where it is: **7,364 ms against npm's 8,632 ms**, npm's own warm arm from the same harness and the same project (`.aetox-rt/arena/after/K7.log:15`) — **0.85× npm**, 1.17× faster. On the per-file extractor the same log's warm arm was 13,166 ms, **1.53× npm** (`.aetox-rt/arena/after/K7.log:16`): the tar method took 5,802 ms, 44.1%, off the warm number. Warm is the link pass and nothing else — `link_ms` 7,252 of the 7,364 ms, `files` 14,914, `hardlinks` 14,892, with resolve, fetch and extraction all at 0 — which is the one phase a warm install has left to be slow in. The command is `pwsh -File verify/bench/install.ps1 -Runs 1 -Phase warm -Only aetox-rt -Tag scripts` on `6db8a28`, harness and `--ignore-scripts` as in the row above, log `.aetox-rt/bench/install/scripts/install-aetox-rt-1-warm.out`; the harness records one run (`N=1`), so this enters as the same kind of sample rather than a median. Two things bound it and both are said rather than smoothed: npm's 8,632 ms is K7's tree of 11 Dec (14,833 files) where today's registry resolved 14,914, and cold on this build and this network was 20,845 ms — resolve 3,792, fetch wall 5,275, extraction wall 7,571, link 7,945, 185 packuments over 30.6 MB — which against K7's npm cold arm of 20,513 ms is 1.02× npm, network-bound and on a different day of registry round trips. The lifecycle-script gate shipped in the same commit is not in either number: the harness passes `--ignore-scripts` and this tree declares no install script at all, `scripts_skipped: []` and `scripts_ran: []` on both runs, so an esbuild-style postinstall is not among the 7 dependencies.
+
 ## 3. Do not enter — with the number that says why
 
 | row | number | command | why |
@@ -59,7 +61,7 @@ namespace on Linux around the runtime's own jobs or the Rust host's `run`-grant 
 a grant is a **guardrail, not a boundary**, and an allowed job can read what the process can
 read: `run_node` is the system node with the machine's own permissions
 (`docs/A1-TOOL-CONTRACT.md:277-279`), and `internal/sandbox` is reached from one file only,
-`internal/pkg/scripts.go:54`. The boundary that does exist confines **install lifecycle
+`internal/pkg/scripts.go:70`. The boundary that does exist confines **install lifecycle
 scripts**: on Linux with bubblewrap 0.11.1 (`.aetox-rt/compete/S1/sandbox-run.txt:4`) a script
 runs in a rebuilt root where a host path it was not granted is absent rather than refused — a
 postinstall reading `$HOME/.aetox-outside-secret` answers `cat: /home/mikedev/.aetox-outside-secret: No such file or directory` (`.aetox-rt/compete/S2/outside/final-confined.log:2`)
@@ -68,8 +70,10 @@ while the same script prints `S2-OUTSIDE-SECRET-do-not-read` under `AETOX_SANDBO
 one-line postinstall ran 87 ms confined against 15 ms unconfined (`script_runs[].ms` in the
 same two logs). Its limit is the mount namespace's, not an identity's: a file the caller owns
 inside a granted directory still reads (`FINDING S1-a2`, `docs/notes/2026-12-11-S-sandbox.md`
-§6). Windows, and a Linux without bubblewrap, run scripts unconfined and say so in one line
-naming what the machine lacked (`internal/pkg/scripts.go:32-35`). An unelevated AppContainer
+§6). That boundary only ever wraps a script the caller asked for: no lifecycle script runs at
+all unless `--allow-scripts` names its package, and a named one runs unconfined on Windows and
+on a Linux without bubblewrap, in one line that names the package, says `--allow-scripts` is why
+it ran, and says what the machine lacked (`internal/pkg/scripts.go:47-53`). An unelevated AppContainer
 is reachable on this machine — profile created, child launched at Low integrity, profile and
 ACL denials observed, with no UAC prompt, verdict `reachable-unelevated`
 (`docs/notes/2026-12-11-S3-appcontainer.md` §2, §3) — and nothing in `aetox-rt` calls it, so it

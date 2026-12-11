@@ -127,6 +127,11 @@ type LinkOptions struct {
 	// Log receives one line per event worth telling a person about; nil is
 	// silent.
 	Log func(format string, a ...any)
+	// SkipReport leaves the install.report line to the caller. It carries what
+	// the link pass spends and also what the install decided about lifecycle
+	// scripts, and those run after the tree is placed; install sets this and
+	// prints the one line itself when it is done.
+	SkipReport bool
 }
 
 // defaultFetchWorkers is the size of the fetch pool: how many tarballs are in
@@ -364,7 +369,9 @@ func Link(lf *Lockfile, f Fetcher, opt LinkOptions) (LinkStats, error) {
 	st.Files, st.Dirs = files, dirs
 	st.MS = time.Since(start).Milliseconds()
 	report.SetLink(time.Since(linkStart), st.Files, st.Hardlinks)
-	report.WriteIfEnabled(os.Stdout)
+	if !opt.SkipReport {
+		report.WriteIfEnabled(os.Stdout)
+	}
 	return st, nil
 }
 
