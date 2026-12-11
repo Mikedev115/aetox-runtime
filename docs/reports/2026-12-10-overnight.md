@@ -240,6 +240,8 @@ reason.
 
 ## Scoreboard — the Final column
 
+superseded by ARENA A8 (12 Dec 2026): cold install 16,067 ms vs npm 20,513 ms
+
 `Baseline` is this file's §Baseline column (Phase 0). A cell that is not a
 number from a log this step wrote says `not measured` and names the reason; no
 cell borrows a number from §1.2 or from the audit.
@@ -404,6 +406,8 @@ reader should know.
    Neither was staged, edited, committed or restored by this step.
 
 ## Not done / risks
+
+superseded by ARENA A8 (12 Dec 2026): cold install 16,067 ms vs npm 20,513 ms
 
 Ordered by how much each blocks replacing `node` and `bun`.
 

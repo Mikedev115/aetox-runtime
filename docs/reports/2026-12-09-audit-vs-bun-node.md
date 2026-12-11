@@ -11,6 +11,8 @@ report อื่นจะบอกที่มาและวันที่ ส
 
 ## 0. สรุปสั้น
 
+superseded by ARENA A8 (12 Dec 2026): cold install 16,067 ms vs npm 20,513 ms
+
 - **Core engine ดีกว่าที่ report เก่าบอก**: startup เท่า Bun แล้ว (22.2 vs 20.8 ms), เร็วกว่า Node 2.4× และ Deno 2.2×.
   AI SDKs (Anthropic, OpenAI, MCP SDK, zod, typescript 7) รัน output ตรงกับ Node ทุกบรรทัด
 - **แต่ยัง "แทน Node/Bun" ไม่ได้** เพราะ blocker ระดับ I/O พื้นฐาน: `process.stdin` เป็น stub, stdout ถูกห่อเป็น JSON
@@ -68,6 +70,8 @@ report อื่นจะบอกที่มาและวันที่ ส
 
 ### 2.3 Install — 7 deps (`@anthropic-ai/sdk openai @modelcontextprotocol/sdk zod vite typescript svelte`), `--ignore-scripts`, cache แยกต่อตัว
 
+superseded by ARENA A8 (12 Dec 2026): cold install 16,067 ms vs npm 20,513 ms
+
 | | npm | bun | aetox-rt |
 |---|---|---|---|
 | cold (cache ว่าง) | **31.7 s** | 67.1 s | 98.4 s (**3.1× npm**) |
@@ -120,6 +124,8 @@ report อื่นจะบอกที่มาและวันที่ ส
 ---
 
 ## 3. คะแนนรวม: "แทนได้แค่ไหน" ตอนนี้
+
+superseded by ARENA A8 (12 Dec 2026): cold install 16,067 ms vs npm 20,513 ms
 
 | มิติ | สถานะ | evidence |
 |---|---|---|
@@ -220,6 +226,8 @@ report อื่นจะบอกที่มาและวันที่ ส
 | P0.6 | `node:sqlite` | Rust crate (rusqlite bundled) หลัง grant `fs`; API ตาม `DatabaseSync` ของ Node | test ไฟล์ `sqlite` ของ Node suite ผ่านเท่า Bun (18/18 ตาม Bun 1.4) | throw ❌ |
 
 ### P1 — ระดับ Bun ด้านความเร็ว
+
+superseded by ARENA A8 (12 Dec 2026): cold install 16,067 ms vs npm 20,513 ms
 
 | # | งาน | วิธีที่ถูก (อ้างอิง) | เกณฑ์ผ่าน | ตอนนี้ |
 |---|---|---|---|---|

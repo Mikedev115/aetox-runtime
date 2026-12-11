@@ -4,6 +4,8 @@
 
 ## 0. The two questions this run answered
 
+superseded by ARENA A8 (12 Dec 2026): cold install 16,067 ms vs npm 20,513 ms
+
 The brief (`docs/specs/2026-12-10-compete-brief.md`, absent when the run began — the text pasted into the session is now that file, `796ad35`) asked for one verdict object per tool, an isolate lane and a node lane, an honest sandbox, and a scoreboard that stops lying. Mid-run the owner changed the target: win in the arena we compete in, rebuild what blocks a win, and end with numbers.
 
 Both are answered below. In the arena's §2 — the rows this runtime enters — **all seven rows win on this tree**. Outside it, **one row was taken (K2)**, one improved but still lost (K7), and the rest were not won; each carries its number and the wall that stops it.
@@ -25,6 +27,8 @@ Both are answered below. In the arena's §2 — the rows this runtime enters —
 T5 (the kill row, §3 by the doc) on the same run: aetox stopped the job at 594 ms and answered the next call in 6.2 ms; node-vm 515 ms / 2.7 ms; node-import never stopped. A DRAW against node-vm, a win against the shape that cannot stop.
 
 ## 2. Outside §2 — what was attacked, and what it now costs
+
+superseded by ARENA A8 (12 Dec 2026): cold install 16,067 ms vs npm 20,513 ms
 
 | row | before (this session, quiet) | after | verdict |
 |---|---|---|---|
@@ -78,6 +82,8 @@ R1's failures are sub-millisecond jitter whose direction flips between runs (M2 
 
 ## 5. What is not won
 
+superseded by ARENA A8 (12 Dec 2026): cold install 16,067 ms vs npm 20,513 ms
+
 1. K7 needs an extraction architecture, not a tuning pass: 14,766 files written on Windows cost ~53 s of wall (424,643 ms summed over 8 workers) against npm's 20.5 s total. A content-addressed store with hardlinks is the candidate.
 2. K8 needs an engine answer: V8 at 473 ms vs bun's JSC at 274 ms on the same five-line program, with the code cache already on.
 3. K5/K6/K1 were not attacked: K6's reactor (lane R's R2) was never written; K1 is a compatibility program.
@@ -87,6 +93,8 @@ R1's failures are sub-millisecond jitter whose direction flips between runs (M2 
 7. R1 as above.
 
 ## 6. For the owner
+
+superseded by ARENA A8 (12 Dec 2026): cold install 16,067 ms vs npm 20,513 ms
 
 - The honest claim: **7/7 arena rows won; K2 won; K7 improved 8.5% but lost; K8/K5/K6/K1 lost with the numbers above.** Nothing else should be said in public.
 - Decisions: (a) win K7 with a hardlink store, or leave install to npm/bun as ARENA §3 argues; (b) write the reactor for K6; (c) keep `run_js`'s result frozen (no digest) — the brief's §5; (d) install scripts are confined by default on Linux with the network off unless `AETOX_SANDBOX_NET=1`.

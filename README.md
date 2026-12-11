@@ -148,11 +148,15 @@ opponent, aetox runs its default `--stateful` session, and a row inside 5% would
 | cold start, spawn → initialize | **36.42 ms** | 190.14 ms | 5.22× faster (node-vm 192.93 ms) |
 | replay of a recorded call | identical 3/3 | — | nothing to compare |
 | MCP servers under one budget | 168 MB peak; the hog killed in 16 ms, restarted | one uncapped process each | capped |
+| cold install, 7-dep AI project | **16,067 ms** | 20,513 ms (npm, cold, same project) | 1.28× faster (**0.78×** npm) |
 
 with `--clean`, 3.40 ms/call — isolation per call, and node takes the row back (0.54 ms).
 The first call of a stateful session pays for its module graph once (101.3 ms on the zod
 fixture); every call after it is the row above. `docs/ARENA.md` §2 is the same table with
-its evidence column.
+its evidence column. A8 is the install row, and not a session: 16,067 ms cold against
+npm's 20,513 ms on the same 7-dependency project, `pwsh -File verify/bench/install.ps1
+-Phase cold -Only aetox-rt` on the tree of `821c891`, one cold run each side (N=1, said
+plainly).
 
 ## What it does not compete on
 

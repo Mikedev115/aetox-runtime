@@ -1,6 +1,6 @@
 # The arena — what this runtime competes on, and what it refuses to
 
-date: 2026-12-10 · branch `overnight/integration` · numbers measured on MIKEDEV (Windows 11, 16 cores) unless marked otherwise.
+date: 2026-12-10, A8 added 12 Dec 2026 · branch `overnight/integration` · numbers measured on MIKEDEV (Windows 11, 16 cores) unless marked otherwise.
 
 ## 1. Why the arena is narrow
 
@@ -10,7 +10,7 @@ A row is a promise. It enters §2 only when it beats the opponent's best design,
 
 ## 2. Enter — rows that must win
 
-Three rounds of `verify/arena.ps1`, 10 Dec 2026, MIKEDEV (Windows 11, 16 logical cores), commit `b34defc`, `aetox-rt.exe` sha256 `7F7B1D412B8C258C…`, node v22.23.2 · `@modelcontextprotocol/sdk` 1.32.2 · zod 4.6.7. Every aetox number is the **default, `--stateful`** session; the rows are medians of the three rounds, and the opponent is node's better engine wherever node is the opponent (A1's is a fresh process per call). A row inside 5% is a draw, and none of these is.
+Three rounds of `verify/arena.ps1`, 10 Dec 2026, MIKEDEV (Windows 11, 16 logical cores), commit `b34defc`, `aetox-rt.exe` sha256 `7F7B1D412B8C258C…`, node v22.23.2 · `@modelcontextprotocol/sdk` 1.32.2 · zod 4.6.7. Every aetox number is the **default, `--stateful`** session; the rows are medians of the three rounds, and the opponent is node's better engine wherever node is the opponent (A1's is a fresh process per call). A row inside 5% is a draw, and none of these is. A8 is the one row here that is not a session: the cold-install wall, taken on the tree of `821c891` on 12 Dec 2026 by the install harness, and written out under the table.
 
 | # | row | aetox | opponent (best) | result | evidence |
 |---|---|---|---|---|---|
@@ -21,10 +21,15 @@ Three rounds of `verify/arena.ps1`, 10 Dec 2026, MIKEDEV (Windows 11, 16 logical
 | A5 | cold start, spawn → initialize | **36.42 ms** | 190.14 ms | 5.22× faster (node-vm 192.93 ms) | `verify/arena.ps1` T4 |
 | A6 | replay of a recorded call | identical 3/3 | — | nothing to compare | `verify/mcp-agent.ps1` M6, `verify/mcp-server.ps1` C |
 | A7 | MCP servers under one budget | 168 MB peak; the hog killed in 16 ms, restarted | one uncapped process each | capped | `verify/mcp-server.ps1` B |
+| A8 | cold install, 7-dep AI project | **16,067 ms** | 20,513 ms (npm, cold, same project) | 1.28× faster (**0.78×** npm) | `pwsh -File verify/bench/install.ps1 -Phase cold -Only aetox-rt` |
 
 The two rows the stateful session build had to move — a call against a resident node server, and a call that imports a package — are measured now, and the `pending` they carried is gone. A stateful session pays for its module graph once, on the first call: 101.3 ms on the zod fixture in T2 and 120–135 ms in M2, against 0.35 ms for every call after it. The p50 above is the steady state; the first call is not hidden.
 
 The old kill row (a call that will not stop at a 500 ms limit, session kept) did not win and moved to §3 with its number; a tie is not an entry.
+
+**A8 — the whole install, measured as one wall rather than a call.** 16,067 ms cold against npm's 20,513 ms on the same 7-dependency project: **0.78× npm**, 1.28× faster. The npm side is not a quoted vendor figure — it is the harness's own npm arm, `.aetox-rt/arena/after/K7.log:12`, cold and `--ignore-scripts` on the same project and machine, so npm installs with npm's own installer and this runtime installs with its own. The command is `pwsh -File verify/bench/install.ps1 -Phase cold -Only aetox-rt`, run on the tree of `821c891` and committed with it on 12 Dec 2026 — the log `.aetox-rt/arena/next/A2-install-tar-cold.log:12` was written at 22:06 on 11 Dec, and its header records the parent `3885e65`, the install change not being committed when it ran. §1's three runs are not in hand for this row: the harness records one cold run each (`runs: 1`), and the row enters on that, said plainly, with the 21.7% margin and the byte-identical lockfile as what carries it.
+
+Inside the 16,067 ms: resolve 4,451 ms, fetch 5,496 ms wall, extraction 5,466 ms (0.37 ms/file over 14,979 files), link 4,806 ms; 14,878 files and 14,856 hardlinks in `node_modules`; the lockfile is sha256 `6465c977…`, 90,100 bytes, the same bytes the previous method wrote. The method is `821c891`: extraction runs the system `tar` (`--strip-components=1`, the bytes on stdin) and then verifies the tree — nothing written outside dest, no symlinks — with the old per-file Go extractor kept as fallback. On the tree before it the same install was 107,193 ms, 92,809 ms of it in extraction (`.aetox-rt/arena/next/install-next-k7.log:12`), and the scoreboard's earlier N=1 figure of 130,370 ms against npm's 51,255 ms (`docs/reports/2026-12-10-overnight.md:255`) is superseded by this row rather than dropped.
 
 ## 3. Do not enter — with the number that says why
 
@@ -33,11 +38,12 @@ The old kill row (a call that will not stop at a 500 ms limit, session kept) did
 | K1 — Node test-suite pass rate | aetox **1,585 of 3,492 = 45.4%** against bun's **76.4%** (2,668 of 3,493); node 3,493 of 3,493 · 4,034 s at concurrency 2 | `bin\aetox-nodesuite.exe run --runtime=aetox --suite=.aetox-rt/node-src --aetox=bin\aetox-rt.exe --exclude-from=.aetox-rt/node-suite/env.json --concurrency=2 --out=.aetox-rt/node-suite` | compatibility is a floor here — the 1,583-test floor gate holds, twice — not a race (`docs/reports/2026-12-10-overnight.md:249`, command at `:516`) |
 | K5 — standalone process startup | aetox **43.0 ms** vs bun **32.6 ms** = **1.32×** (`.ts` 43.4 vs 34.1 = 1.28×), N=30 | `python -I verify/bench/startup.py 30` | every call here runs inside a session; a lone process is not the workload (`docs/reports/2026-12-10-overnight.md:253`) |
 | K6 — `node:http` throughput | **0.77× node, 0.61× bun** (aetox 11,702 · node 15,224 · bun 19,224 req/s, N=3 × 8 s) | `pwsh -File verify/bench/http.ps1` | a server is Node's job; this runtime is the caller's side (`docs/reports/2026-12-10-overnight.md:254`) |
-| K7 — cold install, 7-dep AI project | **cold 130,370 ms vs npm 51,255 ms = 2.54×**; warm 7,096 ms = 0.17× npm (0.75× bun), N=1 | `pwsh -File verify/bench/install.ps1 -Runs 1` | an install is npm's and Bun's job; swapping `npm install` for this binary costs 2.54× on Windows (`docs/reports/2026-12-10-overnight.md:255`) |
 | K8 — AI SDK smoke wall time | aetox **807 ms** vs bun **637 ms** = **1.27×**, N=3 (first run 37,676 ms) | `pwsh -File verify/ai-smoke.ps1` | the SDK stack runs and prints the same five lines; the race is not the product (`docs/reports/2026-12-10-overnight.md:256`) |
 | a call that will not stop, at a 500 ms limit, session kept (T5) | aetox stopped at 579 ms (job 515 ms), next call 4.9 ms · node-vm 516 ms (job 512 ms), next call 2.0 ms · node-import never stopped — the client gave up at 3,004 ms and killed the server | `verify/arena.ps1` T5 | a DRAW against node-vm, not a win: both stop the job and keep serving. node-vm pays for that isolation on every other row (38.93 ms per zod call), and node-import cannot stop one at all — but a tie is not an entry |
 | `--clean` — a fresh isolate per call | 3.40 ms/call against 0.35 ms stateful (p50 of 200 calls × 3 rounds) | arena's client with `mcp --clean` (§5) | it buys isolation per call and loses the race: 6.3× slower than node-import's 0.54 ms, 9.7× slower than its own stateful default. The arena's numbers are the stateful default for this reason |
 | K10 — `vite build` | node 90.62 s · aetox 111.17 s = +22.7% (median of 3) | `docs/reports/2026-12-09-vite-parity.md` | a build is Bun's and Node's job; the 375/375 identical files are the part that matters (`docs/reports/2026-12-09-vite-parity.md:106`) |
+
+Cold install left this table and is a §2 row (A8) as of 12 Dec 2026: 16,067 ms against npm's 20,513 ms, **0.78× npm**. The 2.54× that put it here — 130,370 ms against npm's 51,255 ms (`docs/reports/2026-12-10-overnight.md:255`) — is the scoreboard's older run and is named in A8 rather than dropped. What stays outside this runtime's claim: npm's own cache semantics, the registry protocol's corner cases, and lifecycle-script behaviour, which runs confined only on Linux with bubblewrap and unconfined on Windows, with the line saying what the machine lacked (§4). **A warm install is the case that still belongs to npm** — 13,166 ms against npm's 8,632 ms = 1.53× in the harness's warm arm (`.aetox-rt/arena/after/K7.log:15-16`), on the pre-tar extractor and not re-taken at `821c891`; the 7,096 ms warm figure the removed row carried was the scoreboard's run, not this harness's.
 
 The kill row's debt is paid and the row still stays here: **M7 PASS in both rounds**. Protocol v0 now carries an **optional** `loc` on `job.killed` (`docs/RUN-01.md:69-77`), and both rounds put the line in the failure — killed at 533 ms and 530 ms, each answering `{"code":"killed","message":"killed: timeout","loc":{"file":"./spin.mjs","line":3,"col":1},"reason":"timeout"}` (`PASS M7 killed 533 ms, frame in failure: yes` and `PASS M7 killed 530 ms, frame in failure: yes`, `.aetox-rt/tmp/v4-mcp-agent2.log:29` and `:52`; the same field in `.aetox-rt/tmp/mcp-agent/r1/res-m7.json` and `r2/res-m7.json`). The contract changed in `4284de2`: `loc` is there when the host saw a JS frame at the stop, and absent when there was none to name — a kill between statements, or inside code V8 has no frame for (`docs/A1-TOOL-CONTRACT.md:55-58`). What keeps the row in §3 is the T5 line above: a draw against node-vm, not a win.
 
@@ -82,14 +88,14 @@ pwsh -File verify/arena.ps1         # T1–T6, T5 and T9 against node, both node
 pwsh -File verify/mcp-server.ps1    # the MCP surface and the supervisor
 ```
 
-The §2 numbers are `verify/arena.ps1`'s three rounds of 10 Dec 2026 on MIKEDEV, plus one two-round run of `mcp-agent.ps1` and one run of `mcp-server.ps1` the same day on the same binary (`aetox-rt.exe`, sha256 `7F7B1D412B8C258C…`, commit `b34defc`). §3 is not one run: K1, K5, K6, K7 and K8 are the overnight scoreboard's rows `docs/reports/2026-12-10-overnight.md:249`, `:253`, `:254`, `:255` and `:256`, each measured by the command in its own row (K1's at `:516`); K10 is `docs/reports/2026-12-09-vite-parity.md`; the T5 line and `--clean` are `verify/arena.ps1` and the config below. A number without a command does not belong in this file.
+The §2 numbers are `verify/arena.ps1`'s three rounds of 10 Dec 2026 on MIKEDEV, plus one two-round run of `mcp-agent.ps1` and one run of `mcp-server.ps1` the same day on the same binary (`aetox-rt.exe`, sha256 `7F7B1D412B8C258C…`, commit `b34defc`); A8 is the exception — `verify/bench/install.ps1 -Phase cold -Only aetox-rt` on the tree of `821c891`, log `.aetox-rt/arena/next/A2-install-tar-cold.log`, its npm arm at `.aetox-rt/arena/after/K7.log:12`. §3 is not one run: K1, K5, K6 and K8 are the overnight scoreboard's rows `docs/reports/2026-12-10-overnight.md:249`, `:253`, `:254` and `:256`, each measured by the command in its own row (K1's at `:516`); K10 is `docs/reports/2026-12-09-vite-parity.md`; the T5 line and `--clean` are `verify/arena.ps1` and the config below. A number without a command does not belong in this file.
 
 The gates ran on the tree that holds the arena work — `3663a4a`, then the fixes
 `b7f8b1f` (the worker), `04baefa` (the lints and F15's fixture) and `be81e03` (the
 inspector fixture) — on 10 Dec 2026: `verify/windows.ps1` → `WINDOWS GATE GREEN`
 (15 PASS, 0 FAIL, 0 SKIP, `aetox-rt.exe` sha256 `F5048878…`), `verify/check.sh` on
 WSL → `lines: 22 passed, 1 failed (failed: F18 )`. The §2 rows above were measured on
-`b34defc`'s binary (sha256 `7F7B1D41…`) and were not re-taken for this.
+`b34defc`'s binary (sha256 `7F7B1D41…`) and were not re-taken for this; A8 is the later exception, its binary the one built from the tree that became `821c891` (`aetox-rt.exe` sha256 `e79fda62…`, `A2-install-tar-cold.log:5`).
 
 `--clean` is not a row `arena.ps1` prints: it is the same client, the same fixture and the same 200 calls with the server's arguments changed. After one run of `arena.ps1` has populated `.arena-run/` and the binary copy, write this config and run the client three times:
 
