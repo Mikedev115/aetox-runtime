@@ -231,11 +231,9 @@ func (s *Store) install(e LockEntry, dest string) (string, string, error) {
 	}
 	defer os.RemoveAll(tmp)
 
-	extractStart := time.Now()
-	if err := extractTgz(data, tmp); err != nil {
+	if err := extractPackage(data, tmp); err != nil {
 		return "", "", err
 	}
-	report.AddExtract(time.Since(extractStart))
 	version, err := packageVersion(tmp)
 	if err != nil {
 		return "", "", fmt.Errorf("%s: %v", e.Name, err)
@@ -343,6 +341,22 @@ func isize(data []byte) int {
 		return 0
 	}
 	return int(n)
+}
+
+// extractPackage unpacks one package tarball, with the system tar when there is
+// one and extractTgz when there is not, and times whichever ran so
+// extract_wall_ms keeps measuring the same step.
+func extractPackage(data []byte, dest string) error {
+	start := time.Now()
+	ok, err := extractWithTar(data, dest)
+	if err == nil && !ok {
+		err = extractTgz(data, dest)
+	}
+	if err != nil {
+		return err
+	}
+	report.AddExtract(time.Since(start))
+	return nil
 }
 
 // extractTgz unpacks a package tarball, stripping the tarball's root directory.

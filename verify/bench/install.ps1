@@ -72,8 +72,15 @@ function Head {
   Write-Host ("aetox-rt {0} sha256 {1}" -f $Rtd, (Get-FileHash $Rtd -Algorithm SHA256).Hash.ToLower())
   $tools = Join-Path (Split-Path -Parent $Rtd) 'aetox-rt-tools.exe'
   if (Test-Path $tools) { Write-Host ("aetox-rt-tools {0} sha256 {1}" -f $tools, (Get-FileHash $tools -Algorithm SHA256).Hash.ToLower()) }
-  # A benchmark run while a compiler is alive is invalid (brief §3).
-  $alive = @(Get-Process cargo, rustc, go, link -ErrorAction SilentlyContinue)
+  # A benchmark run while a compiler is alive is invalid (brief §3). A
+  # long-lived `go run ./cmd/modelmux` is a server written in Go, not a compiler,
+  # so go.exe counts only when its own command line carries a build verb.
+  $alive = @(
+    Get-Process cargo, rustc, link -ErrorAction SilentlyContinue
+    Get-CimInstance Win32_Process -Filter "Name='go.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -and $_.CommandLine -match '(?i)\bgo(\.exe)?"?\s+(build|test|vet|install|generate)(\s|$)' } |
+      ForEach-Object { [pscustomobject]@{ Name = 'go'; Id = $_.ProcessId } }
+  )
   if ($alive.Count) {
     Write-Host ('builders alive: ' + (($alive | ForEach-Object { "$($_.Name)#$($_.Id)" }) -join ','))
   } else {

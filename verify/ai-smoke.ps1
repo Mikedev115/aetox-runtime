@@ -120,7 +120,14 @@ Copy-Item $fixture (Join-Path $proj 'ai-smoke.mjs') -Force
 $sha = (& git -C $root rev-parse HEAD) 2>$null
 Write-Host "commit $sha"
 Write-Host "project $proj"
-$alive = @(Get-Process cargo, rustc, go, link -ErrorAction SilentlyContinue)
+# Compilers, not programs written in Go: `go run` is a server, and only a
+# build verb on go.exe's own command line makes it a compiler.
+$alive = @(
+  Get-Process cargo, rustc, link -ErrorAction SilentlyContinue
+  Get-CimInstance Win32_Process -Filter "Name='go.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine -match '(?i)\bgo(\.exe)?"?\s+(build|test|vet|install|generate)(\s|$)' } |
+    ForEach-Object { [pscustomobject]@{ Name = 'go'; Id = $_.ProcessId } }
+)
 if ($alive) { Write-Host ('builders alive: ' + (($alive | ForEach-Object { $_.Name }) -join ',')) }
 else { Write-Host 'builders alive: (none)' }
 if ($alive -and -not $AllowNoisy) {

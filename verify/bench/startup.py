@@ -73,10 +73,19 @@ def cli(argv):
     return n, noisy, rtd
 
 
+# What makes a process a build. A go.exe whose command line carries one of
+# these is compiling; `go run ./cmd/modelmux`, the editor's long-lived server,
+# is not, and must not stop a benchmark from measuring.
+GO_BUILD_MATCH = r"""(?i)\bgo(\.exe)?"?\s+(build|test|vet|install|generate)(\s|$)"""
+
+
 def builder_processes():
-    """Names of any cargo/rustc/go/link process, or None if the probe failed."""
+    """Names of any cargo/rustc/link process, or a go.exe running a build verb; None if the probe failed."""
     shell = "pwsh"
-    cmd = "Get-Process cargo,rustc,go,link -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }"
+    cmd = ("Get-Process cargo,rustc,link -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }; "
+           "Get-CimInstance Win32_Process -Filter \"Name='go.exe'\" -ErrorAction SilentlyContinue | "
+           "Where-Object { $_.CommandLine -and $_.CommandLine -match '" + GO_BUILD_MATCH + "' } | "
+           "ForEach-Object { 'go' }")
     for candidate in (shell, "powershell"):
         try:
             p = subprocess.run([candidate, "-NoProfile", "-Command", cmd],

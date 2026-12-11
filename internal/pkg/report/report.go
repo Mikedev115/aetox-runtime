@@ -9,6 +9,14 @@
 // that place: every phase adds its own share, and the end of the link pass
 // prints the total as one line.
 //
+// Two of the phases run on a pool of goroutines, so each is counted twice and
+// the two numbers answer different questions. FetchMS and ExtractMS add up every
+// worker's own duration: they say how much work there was, and with eight
+// workers they can be eight times the clock. FetchWallMS and ExtractWallMS are
+// the clock — from the first worker's start to the last worker's end — and are
+// the only ones a rate can be taken from. Reading the sum as a wall is a mistake
+// this package made once; the pair is here so it cannot be made again.
+//
 // It is off unless AETOX_INSTALL_REPORT is set in the environment, so an
 // ordinary install costs one getenv and prints nothing new.
 package report
@@ -30,9 +38,11 @@ type Report struct {
 	Packuments     int   `json:"packuments"`
 	PackumentBytes int64 `json:"packument_bytes"`
 	FetchMS        int64 `json:"fetch_ms"`
+	FetchWallMS    int64 `json:"fetch_wall_ms"`
 	Tarballs       int   `json:"tarballs"`
 	TarballBytes   int64 `json:"tarball_bytes"`
 	ExtractMS      int64 `json:"extract_ms"`
+	ExtractWallMS  int64 `json:"extract_wall_ms"`
 	LinkMS         int64 `json:"link_ms"`
 	Files          int   `json:"files"`
 	Hardlinks      int   `json:"hardlinks"`
@@ -44,6 +54,12 @@ type Report struct {
 var (
 	mu  sync.Mutex
 	cur Report
+
+	// The span each pooled phase covered: the earliest start any worker reported
+	// and the latest end. A worker's start is derived at its call site as now-d,
+	// so it only has to say how long its own slice took.
+	fetchFirst, fetchLast     time.Time
+	extractFirst, extractLast time.Time
 )
 
 // Enabled reports whether this run should carry and print numbers.
@@ -72,24 +88,49 @@ func AddPackument(n int) {
 
 // AddFetch records the download part of one tarball: the bytes off the wire,
 // not the inflate that follows.
+//
+// FetchMS is the sum over workers, FetchWallMS the span they covered together.
+// d goes into the sum; the span falls out of when this call must have begun and
+// ended, so a worker held up behind seven others widens the span and not the sum.
 func AddFetch(d time.Duration, n int) {
 	if !Enabled() {
 		return
 	}
+	end := time.Now()
+	start := end.Add(-d)
 	mu.Lock()
 	cur.FetchMS += d.Milliseconds()
 	cur.Tarballs++
 	cur.TarballBytes += int64(n)
+	if fetchFirst.IsZero() || start.Before(fetchFirst) {
+		fetchFirst = start
+	}
+	if end.After(fetchLast) {
+		fetchLast = end
+	}
 	mu.Unlock()
 }
 
 // AddExtract records how long one tarball took to inflate and write out.
+//
+// ExtractMS is the sum over workers, ExtractWallMS the span they covered
+// together. The two agree for one worker and diverge as the pool widens, which
+// is the point: only the wall can be divided by a file count and set beside
+// another tool's.
 func AddExtract(d time.Duration) {
 	if !Enabled() {
 		return
 	}
+	end := time.Now()
+	start := end.Add(-d)
 	mu.Lock()
 	cur.ExtractMS += d.Milliseconds()
+	if extractFirst.IsZero() || start.Before(extractFirst) {
+		extractFirst = start
+	}
+	if end.After(extractLast) {
+		extractLast = end
+	}
 	mu.Unlock()
 }
 
@@ -117,11 +158,20 @@ func SetProtocol(proto string) {
 	mu.Unlock()
 }
 
-// Snapshot returns the numbers so far.
+// Snapshot returns the numbers so far. The two wall spans are worked out here,
+// from the first start and last end seen, so they are right whatever order the
+// workers finished in.
 func Snapshot() Report {
 	mu.Lock()
 	defer mu.Unlock()
-	return cur
+	r := cur
+	if !fetchFirst.IsZero() {
+		r.FetchWallMS = fetchLast.Sub(fetchFirst).Milliseconds()
+	}
+	if !extractFirst.IsZero() {
+		r.ExtractWallMS = extractLast.Sub(extractFirst).Milliseconds()
+	}
+	return r
 }
 
 // Write prints the report as the one line an install ends with:
