@@ -73,21 +73,24 @@ jobs:
           if [ -n "${CARGO_TARGET_DIR:-}" ] && command -v cygpath >/dev/null 2>&1; then
             troot="$(cygpath -u "$CARGO_TARGET_DIR")"
           fi
-          host="$troot/${{ matrix.target }}/release/aetox-rtd$ext"
+          # The front door moved into the host (a4272aa): one binary is both the
+          # command a person types and the protocol loop the tools spawn.
+          host="$troot/${{ matrix.target }}/release/aetox-rt$ext"
           if [ ! -f "$host" ]; then
             echo "the host was not built: $host" >&2
             exit 1
           fi
           # dist/ is what the release attaches, so only archives and their
-          # checksums land there; the CLI is built into build/.
+          # checksums land there; the tools binary is built into build/ under
+          # its own name, so the host keeps aetox-rt for itself.
           mkdir -p build dist
           CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
-            go build -trimpath -ldflags "-s -w" -o "build/aetox-rt$ext" ./cmd/aetox-rt
+            go build -trimpath -ldflags "-s -w" -o "build/aetox-rt-tools$ext" ./cmd/aetox-rt
           # The binary is run only where it is native: an x86_64 archive built on
           # an arm64 runner would need Rosetta to answer, and the source it was
           # built from is the same one the native job checked.
           if [ "${{ matrix.goos }}/${{ matrix.goarch }}" = "$(go env GOOS)/$(go env GOARCH)" ]; then
-            got=$("build/aetox-rt$ext" version | sed -E 's/.*"version":"([^"]+)".*/\1/')
+            got=$("build/aetox-rt-tools$ext" version | sed -E 's/.*"version":"([^"]+)".*/\1/')
             if [ "${{ github.event_name }}" = "push" ] && [ "$got" != "$ver" ]; then
               echo "the tag says $ver but the binary says $got" >&2
               exit 1
@@ -97,7 +100,9 @@ jobs:
           fi
           name="aetox-rt-$ver-${{ matrix.name }}"
           mkdir -p "$name"
-          cp "build/aetox-rt$ext" "$host" LICENSE NOTICE README.md "$name/"
+          # Both land under their own names: the host as aetox-rt, the tools
+          # beside it, which is what internal/rtd looks for.
+          cp "build/aetox-rt-tools$ext" "$host" LICENSE NOTICE README.md "$name/"
           case "${{ matrix.name }}" in
             macos-*)
               # A bare Mach-O has nowhere to keep an icon: Finder, the Dock and
@@ -106,12 +111,12 @@ jobs:
               # them, so the host is found beside the real file inside the app.
               app="$name/Aetox Runtime.app"
               mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-              mv "$name/aetox-rt" "$name/aetox-rtd" "$app/Contents/MacOS/"
+              mv "$name/aetox-rt" "$name/aetox-rt-tools" "$app/Contents/MacOS/"
               cp rust/assets/aetox.icns "$app/Contents/Resources/aetox.icns"
               sed "s/@@VERSION@@/$ver/g" packaging/macos/Info.plist >"$app/Contents/Info.plist"
-              chmod 755 "$app/Contents/MacOS/aetox-rt" "$app/Contents/MacOS/aetox-rtd"
+              chmod 755 "$app/Contents/MacOS/aetox-rt" "$app/Contents/MacOS/aetox-rt-tools"
               ln -s "Aetox Runtime.app/Contents/MacOS/aetox-rt" "$name/aetox-rt"
-              ln -s "Aetox Runtime.app/Contents/MacOS/aetox-rtd" "$name/aetox-rtd"
+              ln -s "Aetox Runtime.app/Contents/MacOS/aetox-rt-tools" "$name/aetox-rt-tools"
               ;;
             linux-*)
               # An ELF carries no icon either: the entry and the themed icons are

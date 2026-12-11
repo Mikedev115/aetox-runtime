@@ -212,16 +212,17 @@ Unpack it and run from that directory — no Node, no Rust toolchain, no install
     ./aetox-rt run hello.ts
     ./aetox-rt test --dom=auto .
 
-The CLI finds `aetox-rtd` beside itself, which is the archive's layout; a
-`target/release` build tree works too, and `AETOX_RTD=/path/to/aetox-rtd`
-overrides both. Each archive has a `.sha256` beside it on the release page. The
+One binary is both the front door and the host — `aetox-rt` — and
+`aetox-rt-tools` sits beside it; the tools find the host by that name, which is
+the archive's layout. A `target/release` build tree works too, and
+`AETOX_RTD=/path/to/aetox-rt` overrides both. Each archive has a `.sha256` beside it on the release page. The
 npm name `aetox-runtime` is reserved and carries no binaries yet.
 
 Where each platform keeps the icon and the display name:
 
 | platform | what carries it |
 |---|---|
-| Windows | inside `aetox-rtd.exe`: Explorer, Task Manager and the file's Properties read the icon and `Aetox Runtime` out of the exe |
+| Windows | inside `aetox-rt.exe`: Explorer, Task Manager and the file's Properties read the icon and `Aetox Runtime` out of the exe |
 | macOS | `Aetox Runtime.app` in the archive holds both binaries and `aetox.icns`; `./aetox-rt` beside it is a symlink into the bundle, and the CLI resolves it |
 | Linux | `./install.sh` puts `share/applications/aetox-runtime.desktop` and the `hicolor` icons under `$PREFIX`, which is what the app menu and the dock draw; a bare ELF carries no icon |
 

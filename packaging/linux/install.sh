@@ -15,7 +15,7 @@ share="$prefix/share"
 
 mkdir -p "$bindir" "$share/applications" "$share/icons"
 install -m 0755 "$here/aetox-rt" "$bindir/aetox-rt"
-install -m 0755 "$here/aetox-rtd" "$bindir/aetox-rtd"
+install -m 0755 "$here/aetox-rt-tools" "$bindir/aetox-rt-tools"
 install -m 0644 "$here/share/applications/aetox-runtime.desktop" "$share/applications/"
 cp -R "$here/share/icons/hicolor" "$share/icons/"
 
