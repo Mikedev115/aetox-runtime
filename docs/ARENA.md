@@ -59,7 +59,7 @@ namespace on Linux around the runtime's own jobs or the Rust host's `run`-grant 
 a grant is a **guardrail, not a boundary**, and an allowed job can read what the process can
 read: `run_node` is the system node with the machine's own permissions
 (`docs/A1-TOOL-CONTRACT.md:277-279`), and `internal/sandbox` is reached from one file only,
-`internal/pkg/scripts.go:54`. The boundary that does exist confines **install lifecycle
+`internal/pkg/scripts.go:70`. The boundary that does exist confines **install lifecycle
 scripts**: on Linux with bubblewrap 0.11.1 (`.aetox-rt/compete/S1/sandbox-run.txt:4`) a script
 runs in a rebuilt root where a host path it was not granted is absent rather than refused — a
 postinstall reading `$HOME/.aetox-outside-secret` answers `cat: /home/mikedev/.aetox-outside-secret: No such file or directory` (`.aetox-rt/compete/S2/outside/final-confined.log:2`)
@@ -68,8 +68,10 @@ while the same script prints `S2-OUTSIDE-SECRET-do-not-read` under `AETOX_SANDBO
 one-line postinstall ran 87 ms confined against 15 ms unconfined (`script_runs[].ms` in the
 same two logs). Its limit is the mount namespace's, not an identity's: a file the caller owns
 inside a granted directory still reads (`FINDING S1-a2`, `docs/notes/2026-12-11-S-sandbox.md`
-§6). Windows, and a Linux without bubblewrap, run scripts unconfined and say so in one line
-naming what the machine lacked (`internal/pkg/scripts.go:32-35`). An unelevated AppContainer
+§6). That boundary only ever wraps a script the caller asked for: no lifecycle script runs at
+all unless `--allow-scripts` names its package, and a named one runs unconfined on Windows and
+on a Linux without bubblewrap, in one line that names the package, says `--allow-scripts` is why
+it ran, and says what the machine lacked (`internal/pkg/scripts.go:47-53`). An unelevated AppContainer
 is reachable on this machine — profile created, child launched at Low integrity, profile and
 ACL denials observed, with no UAC prompt, verdict `reachable-unelevated`
 (`docs/notes/2026-12-11-S3-appcontainer.md` §2, §3) — and nothing in `aetox-rt` calls it, so it

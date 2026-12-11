@@ -21,6 +21,7 @@ import (
 	"github.com/aetox/aetox-runtime/internal/dev"
 	"github.com/aetox/aetox-runtime/internal/npmfetch"
 	"github.com/aetox/aetox-runtime/internal/pkg"
+	"github.com/aetox/aetox-runtime/internal/pkg/report"
 	"github.com/aetox/aetox-runtime/internal/protocol"
 	"github.com/aetox/aetox-runtime/internal/rtd"
 	"github.com/aetox/aetox-runtime/internal/runner"
@@ -170,10 +171,12 @@ func usage(w io.Writer) {
                 process.pid) may not
   aetox-rt fetch [--lock=aetox.lock.json] [--refresh]
   aetox-rt install [--frozen] [--lock=FILE] [--store=DIR] [--refresh] [--verbose]
-                [--ignore-scripts] [--script-timeout=300s]
+                [--allow-scripts=NAME[,NAME...]|*] [--ignore-scripts]
+                [--script-timeout=300s]
                 install the dependencies package.json names, from the registry,
                 without npm; --frozen installs exactly what the lockfile records;
-                workspaces and file: directories are linked, not copied
+                workspaces and file: directories are linked, not copied; no
+                lifecycle script runs unless --allow-scripts names its package
   aetox-rt version
 
 Without an allow flag nothing is granted. The host is found via $AETOX_RTD, else
@@ -929,6 +932,11 @@ type installResult struct {
 	Scripts    int             `json:"scripts"`
 	ScriptsErr int             `json:"scripts_failed"`
 	ScriptRuns []pkg.ScriptRun `json:"script_runs,omitempty"`
+	// ScriptsRan and ScriptsSkipped are the packages whose lifecycle scripts
+	// ran because --allow-scripts named them, and those left unrun because it
+	// did not. Both are always on the line: an install says what it did not do.
+	ScriptsRan     []string `json:"scripts_ran"`
+	ScriptsSkipped []string `json:"scripts_skipped"`
 	Bytes      int64           `json:"bytes"`
 	Tarballs   int             `json:"tarballs"`
 	Registry   int             `json:"registry_requests"`
@@ -943,8 +951,10 @@ type installResult struct {
 // npm: resolve package.json against the registry (or take the lockfile exactly
 // as written, with --frozen), fetch every tarball once into the store's content
 // directory, hardlink node_modules out of it, link the project's workspaces and
-// file: directories in place, and run the install scripts the packages ask for
-// unless --ignore-scripts says not to.
+// file: directories in place, and run the install scripts of the packages
+// --allow-scripts names. A package it does not name keeps its scripts unrun and
+// is reported as skipped: an agent installing from a registry must not thereby
+// execute that registry's code on the machine.
 func cmdInstall(args []string) int {
 	for _, a := range args {
 		if a == "--help" || a == "-h" {
@@ -958,11 +968,20 @@ func cmdInstall(args []string) int {
 	store := fs.String("store", "", "project whose store holds the packages (default: this project)")
 	refresh := fs.Bool("refresh", false, "refetch packuments and tarballs even when the store has them")
 	verbose := fs.Bool("verbose", false, "also report each fetch and skip on stderr")
-	ignoreScripts := fs.Bool("ignore-scripts", false, "do not run preinstall/install/postinstall/prepare")
+	allowScripts := fs.String("allow-scripts", "", "run the lifecycle scripts of these packages (comma-separated exact names, or * for every one); none run without it")
+	ignoreScripts := fs.Bool("ignore-scripts", false, "run no lifecycle scripts at all, which is the default (npm's flag, kept accepted)")
 	scriptTimeout := fs.String("script-timeout", "300s", "how long one lifecycle script may take before it is killed")
 	if err := fs.Parse(args); err != nil {
 		failf("install: %v", err)
 		return 2
+	}
+	allow, allowAll, err := parseAllowScripts(*allowScripts)
+	if err != nil {
+		failf("install: --allow-scripts: %v", err)
+		return 2
+	}
+	if *ignoreScripts && *allowScripts != "" {
+		fmt.Fprintln(os.Stderr, "aetox-rt install: --ignore-scripts wins over --allow-scripts: no lifecycle script will run")
 	}
 	scriptDeadline, err := units.Duration(*scriptTimeout)
 	if err != nil {
@@ -1022,6 +1041,9 @@ func cmdInstall(args []string) int {
 		Root:     cwd,
 		Platform: pkg.CurrentPlatform(),
 		Log:      logf,
+		// The report line is printed once, after the scripts, so it carries
+		// what this install decided about them as well as what it spent.
+		SkipReport: true,
 	})
 	tarballs, _ := fetcher.Stats()
 	line := installResult{
@@ -1041,34 +1063,99 @@ func cmdInstall(args []string) int {
 		failf("install: %v", err)
 		return 1
 	}
-	runs, scriptErr := pkg.RunScripts(lf, pkg.ScriptOptions{
-		Root:    cwd,
-		Timeout: scriptDeadline,
-		Ignore:  *ignoreScripts,
-		Log:     logf,
-		Stderr:  os.Stderr,
-		Verbose: *verbose,
+	rep, scriptErr := pkg.RunScripts(lf, pkg.ScriptOptions{
+		Root:     cwd,
+		Timeout:  scriptDeadline,
+		Allow:    allow,
+		AllowAll: allowAll,
+		Ignore:   *ignoreScripts,
+		Log:      logf,
+		Stderr:   os.Stderr,
+		Verbose:  *verbose,
 	})
-	for _, run := range runs {
+	for _, run := range rep.Ran {
 		if !run.OK {
 			line.ScriptsErr++
 		}
 	}
-	line.Scripts = len(runs)
-	line.ScriptRuns = runs
+	line.Scripts = len(rep.Ran)
+	line.ScriptRuns = rep.Ran
+	line.ScriptsRan = rep.RanIDs()
+	line.ScriptsSkipped = rep.SkippedIDs()
+	report.SetScripts(line.ScriptsRan, line.ScriptsSkipped)
 	if scriptErr != nil {
 		line.OK = false
 		line.Error = scriptErr.Error()
 		line.MS = time.Since(start).Milliseconds()
 		printInstall(line)
+		report.WriteIfEnabled(os.Stdout)
 		failf("install: %v", scriptErr)
 		return 1
 	}
 	line.MS = time.Since(start).Milliseconds()
 	printInstall(line)
-	fmt.Fprintf(os.Stderr, "aetox-rt install: %d packages, %d files linked from the store, %d linked directories, %d scripts in %dms (%d tarballs, %d registry requests)\n",
-		res.Packages, res.Files, res.Links, len(runs), line.MS, tarballs, client.Requests)
+	if s := skippedLine(rep, *ignoreScripts); s != "" {
+		fmt.Fprintln(os.Stdout, s)
+	}
+	report.WriteIfEnabled(os.Stdout)
+	fmt.Fprintf(os.Stderr, "aetox-rt install: %d packages, %d files linked from the store, %d linked directories, %d scripts%s in %dms (%d tarballs, %d registry requests)\n",
+		res.Packages, res.Files, res.Links, len(rep.Ran), skippedNote(len(rep.Skipped)), line.MS, tarballs, client.Requests)
 	return 0
+}
+
+// parseAllowScripts reads --allow-scripts: a comma-separated list of package
+// names, matched exactly and case for case, or `*` on its own for every package.
+// A name that is empty is a mistake worth refusing rather than a package that
+// silently never matches.
+func parseAllowScripts(s string) (names []string, all bool, err error) {
+	if strings.TrimSpace(s) == "" {
+		return nil, false, nil
+	}
+	parts := strings.Split(s, ",")
+	for _, part := range parts {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			return nil, false, fmt.Errorf("%q names no package", s)
+		}
+		if name == "*" {
+			if len(parts) != 1 {
+				return nil, false, fmt.Errorf("* runs every package's scripts and cannot be combined with a name")
+			}
+			return nil, true, nil
+		}
+		names = append(names, name)
+	}
+	return names, false, nil
+}
+
+// skippedLine is the one line a run says when lifecycle scripts were left
+// unrun: every package, with the events it declared, so a tree that cannot
+// build itself is not a mystery. It is empty when nothing was skipped.
+func skippedLine(rep pkg.ScriptReport, ignored bool) string {
+	if len(rep.Skipped) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(rep.Skipped))
+	for _, s := range rep.Skipped {
+		parts = append(parts, fmt.Sprintf("%s (%s)", s.ID(), strings.Join(s.Scripts, ", ")))
+	}
+	cause := "not named by --allow-scripts; name a package, or *, to run them"
+	if ignored {
+		cause = "--ignore-scripts was given, which is the default"
+	}
+	return fmt.Sprintf("aetox-rt install: no lifecycle scripts run for %s — %s", strings.Join(parts, ", "), cause)
+}
+
+// skippedNote annotates the closing summary with how many packages kept their
+// scripts unrun, so "0 scripts" is not mistaken for "nothing to do".
+func skippedNote(n int) string {
+	switch n {
+	case 0:
+		return ""
+	case 1:
+		return " (1 package skipped)"
+	}
+	return fmt.Sprintf(" (%d packages skipped)", n)
 }
 
 // installLock produces the lockfile install will link.

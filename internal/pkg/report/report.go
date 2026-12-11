@@ -6,8 +6,9 @@
 // and extract, and the hardlink pass that builds node_modules — and they happen
 // in two different packages. Without one place that adds them up, "the install
 // takes 98 seconds" says nothing about which of the four to work on, so this is
-// that place: every phase adds its own share, and the end of the link pass
-// prints the total as one line.
+// that place: every phase adds its own share, and the end of the install prints
+// the total as one line, with the install's decision about lifecycle scripts
+// beside it.
 //
 // Two of the phases run on a pool of goroutines, so each is counted twice and
 // the two numbers answer different questions. FetchMS and ExtractMS add up every
@@ -49,6 +50,12 @@ type Report struct {
 	// Protocol is the HTTP version the registry answered on ("HTTP/2.0"), so a
 	// claim that the client negotiated h2 is checkable from the same line.
 	Protocol string `json:"protocol,omitempty"`
+	// ScriptsRan and ScriptsSkipped are the packages whose lifecycle scripts
+	// ran because the caller named them, and those left unrun because it did
+	// not, as "name@version". They are on this line so a benchmark log shows
+	// what an install did not execute as plainly as what it spent.
+	ScriptsRan     []string `json:"scripts_ran"`
+	ScriptsSkipped []string `json:"scripts_skipped"`
 }
 
 var (
@@ -158,6 +165,18 @@ func SetProtocol(proto string) {
 	mu.Unlock()
 }
 
+// SetScripts records the install's decision about lifecycle scripts: which
+// packages ran theirs because they were named, and which were left unrun.
+func SetScripts(ran, skipped []string) {
+	if !Enabled() {
+		return
+	}
+	mu.Lock()
+	cur.ScriptsRan = ran
+	cur.ScriptsSkipped = skipped
+	mu.Unlock()
+}
+
 // Snapshot returns the numbers so far. The two wall spans are worked out here,
 // from the first start and last end seen, so they are right whatever order the
 // workers finished in.
@@ -165,6 +184,14 @@ func Snapshot() Report {
 	mu.Lock()
 	defer mu.Unlock()
 	r := cur
+	// The two script keys are always lists on the line, empty when nothing was
+	// decided, so a reader never has to tell null from "none".
+	if r.ScriptsRan == nil {
+		r.ScriptsRan = []string{}
+	}
+	if r.ScriptsSkipped == nil {
+		r.ScriptsSkipped = []string{}
+	}
 	if !fetchFirst.IsZero() {
 		r.FetchWallMS = fetchLast.Sub(fetchFirst).Milliseconds()
 	}

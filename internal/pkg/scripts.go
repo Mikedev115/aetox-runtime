@@ -6,7 +6,22 @@ package pkg
 // project itself runs those plus prepare; a linked directory — a workspace or a
 // `file:` package — runs prepare, which is where a workspace builds itself.
 //
-// They are run confined to what they need: the working directory is the
+// None of them runs unless the caller names the package. This is an agent
+// runtime: an install an agent performs from a registry must not become that
+// registry's code running on the machine. So the default is no lifecycle
+// scripts at all — install succeeds, the tree is placed, nothing executes — and
+// running them takes an explicit allowlist, --allow-scripts, which names
+// packages exactly as their package.json names them (or `*` for every one).
+// --ignore-scripts is npm's spelling of the default and stays accepted.
+//
+// What was skipped is never silent. The report lists every package whose
+// scripts were left unrun, with the events it declared, and install prints one
+// line naming them; a tree that cannot build itself is explained rather than
+// mysterious. The lockfile does not record the decision: npm's v3 shape has no
+// place for an install-time choice, and whether scripts run belongs to the
+// caller who typed the command, not to the tree under them.
+//
+// A named script runs confined to what it needs: the working directory is the
 // package's own, the environment is a short allowlist rather than the caller's
 // (nothing of the shell's secrets reaches a script that was merely installed
 // from a registry), output is kept to a bounded buffer, and every script has a
@@ -30,11 +45,12 @@ package pkg
 // AETOX_SANDBOX_NET=1 asks for the host's.
 //
 // Elsewhere — Windows, or a Linux machine without bubblewrap — none of that is
-// available, the paragraph before the boundary is the whole of it, and a script
-// runs there as a guardrail rather than a boundary. The installer says so in one
-// line the first time scripts run that way, naming what the machine lacked.
+// available, the paragraph before the boundary is the whole of it, and a named
+// script runs there as a guardrail rather than a boundary. The installer says so
+// in one line the first time a named script runs that way, naming the package,
+// that --allow-scripts is why it ran, and what the machine lacked.
 // AETOX_SANDBOX_SCRIPTS=0 asks for that behaviour deliberately on a machine
-// that can do better; --ignore-scripts skips scripts altogether.
+// that can do better.
 
 import (
 	"bytes"
@@ -60,7 +76,16 @@ type ScriptOptions struct {
 	Root string
 	// Timeout bounds one script; zero takes the default.
 	Timeout time.Duration
-	// Ignore skips every script, leaving the package as it was unpacked.
+	// Allow names the packages whose lifecycle scripts may run, exactly as
+	// each package.json names it and case for case. A package that is not
+	// named keeps its scripts unrun: an install is not permission to execute
+	// a registry's code.
+	Allow []string
+	// AllowAll runs every package's scripts, which is what `*` asks for.
+	AllowAll bool
+	// Ignore leaves every package as it was unpacked, and stands above Allow:
+	// it is npm's --ignore-scripts, which is now the default and is kept
+	// accepted and harmless.
 	Ignore bool
 	// Log receives one line per script that runs; nil is silent.
 	Log func(format string, a ...any)
@@ -74,6 +99,7 @@ type ScriptOptions struct {
 // which lifecycle event, how long, the exit code, and the end of what it said.
 type ScriptRun struct {
 	Package string `json:"package"`
+	Version string `json:"version,omitempty"`
 	Script  string `json:"script"`
 	Dir     string `json:"dir"`
 	Command string `json:"command,omitempty"`
@@ -85,6 +111,77 @@ type ScriptRun struct {
 	// explained. It is kept for a passing script too, in case a warning there
 	// matters later.
 	Stderr string `json:"stderr,omitempty"`
+}
+
+// ScriptSkip is one package whose lifecycle scripts were left unrun, and the
+// events it declared: what a person needs to know that a step was missing and
+// which one it was.
+type ScriptSkip struct {
+	Package string   `json:"package"`
+	Version string   `json:"version,omitempty"`
+	Scripts []string `json:"scripts"`
+}
+
+// ID is the package as the report names it, "name@version".
+func (s ScriptSkip) ID() string { return packageID(s.Package, s.Version) }
+
+// ScriptReport is what one install decided and did about lifecycle scripts:
+// what ran because the caller named it, and what it left unrun.
+type ScriptReport struct {
+	Ran     []ScriptRun  `json:"ran,omitempty"`
+	Skipped []ScriptSkip `json:"skipped,omitempty"`
+}
+
+// RanIDs and SkippedIDs are the packages as install's report names them,
+// "name@version", once each and in the order the installer reached them.
+func (r ScriptReport) RanIDs() []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, run := range r.Ran {
+		id := packageID(run.Package, run.Version)
+		if seen[id] {
+			continue // one package may run three events; it is still one package
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+func (r ScriptReport) SkippedIDs() []string {
+	out := make([]string, 0, len(r.Skipped))
+	for _, s := range r.Skipped {
+		out = append(out, s.ID())
+	}
+	return out
+}
+
+// packageID is how a package is named in the report and in install's own line.
+// The project itself may have no name; it is still named rather than blank.
+func packageID(name, version string) string {
+	if name == "" {
+		name = "(the project)"
+	}
+	if version == "" {
+		return name
+	}
+	return name + "@" + version
+}
+
+// allows answers whether this package may run its lifecycle scripts.
+func (o ScriptOptions) allows(name string) bool {
+	if o.Ignore {
+		return false
+	}
+	if o.AllowAll {
+		return true
+	}
+	for _, a := range o.Allow {
+		if a == name {
+			return true
+		}
+	}
+	return false
 }
 
 // stderrLines is how much of a script's own words the report keeps: npm shows
@@ -101,10 +198,11 @@ const scriptOutputCap = 64 << 10
 
 // scriptPkg is one package that may have scripts to run.
 type scriptPkg struct {
-	Path string // lockfile key it is known by
-	Dir  string // slash path from the project root
-	Name string
-	Kind scriptKind
+	Path    string // lockfile key it is known by
+	Dir     string // slash path from the project root
+	Name    string
+	Version string
+	Kind    scriptKind
 }
 
 type scriptKind int
@@ -122,50 +220,71 @@ type scriptManifest struct {
 	Scripts map[string]string `json:"scripts"`
 }
 
-// RunScripts runs the lifecycle scripts the installed packages ask for, in
-// dependency order, and returns one result per script that ran.
+// RunScripts runs the lifecycle scripts of the packages the caller named, in
+// dependency order, and reports both what ran and what it left unrun.
+//
+// A package nobody named is not an error and not a silence: its scripts are
+// listed as skipped, with the events it declared, so the caller can see what a
+// tree it placed will not have done for itself.
 //
 // The whole run stops at the first failure, as npm does: a package whose build
 // did not happen leaves a tree that does not work, and carrying on would only
 // make the failure harder to find.
-func RunScripts(lf *Lockfile, opt ScriptOptions) ([]ScriptRun, error) {
-	if opt.Ignore {
-		return nil, nil
-	}
+func RunScripts(lf *Lockfile, opt ScriptOptions) (ScriptReport, error) {
+	var rep ScriptReport
 	if opt.Timeout <= 0 {
 		opt.Timeout = defaultScriptTimeout
 	}
 	if opt.Root == "" {
-		return nil, fmt.Errorf("scripts: no project directory")
+		return rep, fmt.Errorf("scripts: no project directory")
 	}
-	pkgs := scriptPackages(lf, opt.Root)
-	var runs []ScriptRun
-	for _, p := range pkgs {
+	for _, p := range scriptPackages(lf, opt.Root) {
 		dir := filepath.Join(opt.Root, filepath.FromSlash(p.Dir))
 		m, err := readScriptManifest(filepath.Join(dir, "package.json"))
 		if err != nil {
 			if p.Kind == scriptRoot {
-				return runs, err
+				return rep, err
 			}
 			opt.logf("skip scripts for %s: %v", p.Path, err)
 			continue
 		}
-		if m.Name == "" {
-			m.Name = p.Name
+		name, version := m.Name, m.Version
+		if name == "" {
+			name = p.Name
 		}
-		for _, name := range scriptsFor(p.Kind) {
-			body := strings.TrimSpace(m.Scripts[name])
-			if body == "" {
-				continue
-			}
-			run, err := runScript(dir, m.Name, name, body, opt)
-			runs = append(runs, run)
+		if version == "" {
+			version = p.Version
+		}
+		events := declaredScripts(scriptsFor(p.Kind), m)
+		if len(events) == 0 {
+			continue
+		}
+		if !opt.allows(name) {
+			rep.Skipped = append(rep.Skipped, ScriptSkip{Package: name, Version: version, Scripts: events})
+			opt.logf("scripts of %s not run: --allow-scripts does not name it", packageID(name, version))
+			continue
+		}
+		for _, event := range events {
+			run, err := runScript(dir, name, version, event, strings.TrimSpace(m.Scripts[event]), opt)
+			rep.Ran = append(rep.Ran, run)
 			if err != nil {
-				return runs, fmt.Errorf("%s %s: %v", m.Name, name, err)
+				return rep, fmt.Errorf("%s %s: %v", name, event, err)
 			}
 		}
 	}
-	return runs, nil
+	return rep, nil
+}
+
+// declaredScripts is the events a package actually declares, in the order npm
+// runs them.
+func declaredScripts(events []string, m *scriptManifest) []string {
+	var out []string
+	for _, event := range events {
+		if strings.TrimSpace(m.Scripts[event]) != "" {
+			out = append(out, event)
+		}
+	}
+	return out
 }
 
 func (o ScriptOptions) logf(format string, a ...any) {
@@ -203,7 +322,7 @@ func scriptPackages(lf *Lockfile, root string) []scriptPkg {
 				continue
 			}
 			seenDir[p] = true
-			pkgs = append(pkgs, scriptPkg{Path: p, Dir: p, Name: entry.Name, Kind: scriptLink})
+			pkgs = append(pkgs, scriptPkg{Path: p, Dir: p, Name: entry.Name, Version: entry.Version, Kind: scriptLink})
 			continue
 		}
 		if entry.Link {
@@ -212,10 +331,10 @@ func scriptPackages(lf *Lockfile, root string) []scriptPkg {
 		if entry.Name == "" {
 			continue
 		}
-		pkgs = append(pkgs, scriptPkg{Path: p, Dir: p, Name: entry.Name, Kind: scriptRegistry})
+		pkgs = append(pkgs, scriptPkg{Path: p, Dir: p, Name: entry.Name, Version: entry.Version, Kind: scriptRegistry})
 	}
 	pkgs = orderByDependency(lf, pkgs)
-	pkgs = append(pkgs, scriptPkg{Path: "", Dir: "", Name: lf.Name, Kind: scriptRoot})
+	pkgs = append(pkgs, scriptPkg{Path: "", Dir: "", Name: lf.Name, Version: lf.Version, Kind: scriptRoot})
 	return pkgs
 }
 
@@ -302,8 +421,8 @@ func readScriptManifest(p string) (*scriptManifest, error) {
 
 // runScript runs one script in its package's directory and reports what
 // happened. A non-zero exit is an error; the output is kept for the message.
-func runScript(dir, pkgName, name, body string, opt ScriptOptions) (ScriptRun, error) {
-	run := ScriptRun{Package: pkgName, Script: name, Dir: filepath.ToSlash(dir), Command: body}
+func runScript(dir, pkgName, version, name, body string, opt ScriptOptions) (ScriptRun, error) {
+	run := ScriptRun{Package: pkgName, Version: version, Script: name, Dir: filepath.ToSlash(dir), Command: body}
 	start := time.Now()
 	tmp, cleanup := scriptTemp(opt.Root, pkgName)
 	if cleanup != nil {
@@ -311,7 +430,7 @@ func runScript(dir, pkgName, name, body string, opt ScriptOptions) (ScriptRun, e
 	}
 	env := scriptEnv(dir, opt.Root, pkgName, name, body, tmp)
 	shell, args := scriptCommand(body)
-	argv, wrapErr := confineScript(append([]string{shell}, args...), dir, opt.Root, tmp, env, opt)
+	argv, wrapErr := confineScript(append([]string{shell}, args...), pkgName, dir, opt.Root, tmp, env, opt)
 	if wrapErr != nil {
 		run.MS = time.Since(start).Milliseconds()
 		run.Code = -1
@@ -378,12 +497,13 @@ func runScript(dir, pkgName, name, body string, opt ScriptOptions) (ScriptRun, e
 // a package makes on their behalf.
 //
 // On a machine with no backend this returns the command line unchanged, and the
-// reason it had to is said in the caller's output once per run. A script has to
-// run either way; what must not happen is that it runs unconfined quietly.
-func confineScript(argv []string, dir, root, tmp string, env []string, opt ScriptOptions) ([]string, error) {
+// reason it had to is said in the caller's output once per run. A named script
+// has to run either way; what must not happen is that it runs unconfined
+// quietly.
+func confineScript(argv []string, pkgName, dir, root, tmp string, env []string, opt ScriptOptions) ([]string, error) {
 	backend, why := scriptBackend()
 	if backend != sandbox.Bwrap {
-		sayUnconfined(opt, why)
+		sayUnconfined(opt, pkgName, why)
 		return argv, nil
 	}
 	write := []string{root}
@@ -400,7 +520,7 @@ func confineScript(argv []string, dir, root, tmp string, env []string, opt Scrip
 		return nil, err
 	}
 	if !wrapped {
-		sayUnconfined(opt, fmt.Errorf("%s has no backend that rebuilds a root", runtime.GOOS))
+		sayUnconfined(opt, pkgName, fmt.Errorf("%s has no backend that rebuilds a root", runtime.GOOS))
 		return argv, nil
 	}
 	return line, nil
@@ -442,14 +562,19 @@ var sayUnconfinedOnce sync.Once
 
 // sayUnconfined says it once per process, in the caller's own output: a person
 // who ran install should learn from that run, and not from a document, that the
-// scripts it just ran were unconfined and what the machine lacked.
-func sayUnconfined(opt ScriptOptions, why error) {
+// script a package was allowed to run was unconfined and what the machine
+// lacked. Nothing reaches this function unless the caller named the package, so
+// the line says that too: this is not a general warning about install.
+func sayUnconfined(opt ScriptOptions, pkgName string, why error) {
 	reason := "the reason is unknown"
 	if why != nil {
 		reason = why.Error()
 	}
+	if pkgName == "" {
+		pkgName = "the project"
+	}
 	sayUnconfinedOnce.Do(func() {
-		line := "aetox-rt install: lifecycle scripts run unconfined: " + reason
+		line := fmt.Sprintf("aetox-rt install: %s ran its lifecycle script unconfined, because --allow-scripts named it; this machine gives no boundary: %s", pkgName, reason)
 		if opt.Stderr != nil {
 			fmt.Fprintln(opt.Stderr, line)
 			return

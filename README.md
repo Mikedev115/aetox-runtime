@@ -58,13 +58,15 @@
 > The runtime and its toolchain are the only things this repository holds.
 
 > **Known gap, stated first.** A job has no OS sandbox around it: a grant is a guardrail,
-> not a boundary, and an allowed job can read what the process can read. An install
-> lifecycle script runs with its own working directory, environment and temp, and its
-> whole tree is killed at the deadline; on Linux with bubblewrap it also runs in a
-> rebuilt root where a host path it was not granted is absent rather than refused. The
-> Windows AppContainer is a reachable route that nothing calls yet, and Windows, and a
-> Linux without bubblewrap, run scripts unconfined — one line names what the machine
-> lacked. Measured in `docs/ARENA.md` §4 and `docs/notes/2026-12-11-S3-appcontainer.md`.
+> not a boundary, and an allowed job can read what the process can read. Install lifecycle
+> scripts do not run at all unless `--allow-scripts` names their package; a named one runs
+> with its own working directory, environment and temp, and its whole tree is killed at
+> the deadline; on Linux with bubblewrap it also runs in a rebuilt root where a host path
+> it was not granted is absent rather than refused. The Windows AppContainer is a reachable
+> route that nothing calls yet, and Windows, and a Linux without bubblewrap, run an
+> **allowed** script unconfined — one line says so, naming the package and that
+> `--allow-scripts` is why it ran. Measured in `docs/ARENA.md` §4 and
+> `docs/notes/2026-12-11-S3-appcontainer.md`.
 > Everything else claimed below is enforced by the runtime itself.
 
 ## What runs today
@@ -101,7 +103,7 @@
   `.aetox-rt/store/node_modules`, sha512 verified, idempotent. Proven with
   `magic-string` (F11) and the 19-package `svelte@5.60.2` tree (F13), including
   the CommonJS packages on the compiler's path (`aria-query`, `axobject-query`).
-- `aetox-rt install [--frozen] [--ignore-scripts]` — package.json →
+- `aetox-rt install [--frozen] [--allow-scripts=NAME[,NAME...]|*] [--ignore-scripts]` — package.json →
   `node_modules`, the job `npm ci` does, without npm: packuments from the
   registry (`internal/pkg`), npm's semver selection and hoisting, a lockfile in
   npm's own v3 shape, and every file a hardlink into the store's per-version
@@ -110,20 +112,26 @@
   symlink elsewhere — with their own dependencies hoisted into the same tree;
   the lockfile records them as `"link": true` beside the directory entry, as
   npm does.
-- Install scripts run by default, as in npm and Bun — `preinstall`, `install`
-  and `postinstall` for a registry package, `prepare` for a linked directory,
-  and all four for the project itself, each in its package, with an allowlisted
-  environment, a temporary directory of its own, a deadline (`--script-timeout`,
-  300s) and its whole process tree killed when it passes it; `--ignore-scripts`
-  turns them off, and a failure names the package and prints the end of what it
-  said. Deno blocks install scripts by default; we do not, because a package
-  such as esbuild or rollup installs its platform binary from one, and an
-  install that skips it produces a tree that cannot run. On Linux with bubblewrap
-  the child is confined to a rebuilt root, where a host path it was not granted is
-  absent rather than refused; the script gets its own working directory,
-  environment and temp either way. Windows, and a Linux without bubblewrap, run
-  scripts unconfined and say so in one line naming what the machine lacked, and the
-  Windows AppContainer is a reachable route nothing calls yet (`docs/ARENA.md` §4,
+- **No lifecycle script runs unless it is named.** `preinstall`, `install` and
+  `postinstall` for a registry package, `prepare` for a linked directory, and all
+  four for the project itself are gated the same way: `--allow-scripts` takes
+  package names, matched exactly as each `package.json` spells them, or `*` for
+  every one, and every other package keeps its scripts unrun — install places the
+  tree and succeeds. That is where this differs from npm and Bun, which run them
+  by default: this is an agent runtime, and an install an agent performs from a
+  registry must not become that registry's code executing on the machine. Nothing
+  is skipped quietly — `install` prints one line naming each package with the
+  `preinstall`/`install`/`postinstall` it declared, and the report carries
+  `scripts_skipped` and `scripts_ran` beside its numbers. A named script runs in
+  its package, with an allowlisted environment, a temporary directory of its own,
+  a deadline (`--script-timeout`, 300s) and its whole process tree killed when it
+  passes it; a failure names the package and prints the end of what it said.
+  `--ignore-scripts` stays accepted for npm compatibility and means the default.
+  On Linux with bubblewrap the child is confined to a rebuilt root, where a host
+  path it was not granted is absent rather than refused. Windows, and a Linux
+  without bubblewrap, run an **allowed** script unconfined and say so in one line,
+  naming the package and that `--allow-scripts` is why it ran; the Windows
+  AppContainer is a reachable route nothing calls yet (`docs/ARENA.md` §4,
   `docs/notes/2026-12-11-S3-appcontainer.md`).
 - The surface: `process`, `console`, `Buffer`, `fs`, `path`, `URL`/`url`,
   timers, `crypto`, `TextEncoder`/`TextDecoder`, `structuredClone`, `atob`/`btoa`,
