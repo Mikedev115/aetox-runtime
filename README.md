@@ -27,8 +27,8 @@
   <img alt="CLI Go" src="https://img.shields.io/badge/CLI-Go-00ADD8?style=flat-square&labelColor=16212b">
   <img alt="host Rust + V8" src="https://img.shields.io/badge/host-Rust%20%2B%20V8-b7410e?style=flat-square&labelColor=16212b">
   <img alt="license MIT" src="https://img.shields.io/badge/license-MIT-4cc4f7?style=flat-square&labelColor=16212b">
-  <a href="verify/check.sh"><img alt="verify F1–F17, F19–F23 PASS; F18 open" src="https://img.shields.io/badge/verify-F1--F17%20%C2%B7%20F19--F23%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
-  <a href="docs/reports/2026-12-07-f18-harness-svelte.md"><img alt="F18 284/285" src="https://img.shields.io/badge/F18-284%2F285-d29922?style=flat-square&labelColor=16212b"></a>
+  <a href="verify/check.sh"><img alt="verify F1–F23 PASS" src="https://img.shields.io/badge/verify-F1--F23%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
+  <a href="fixtures/harness-svelte/golden.txt"><img alt="F18 309/309" src="https://img.shields.io/badge/F18-309%2F309-3fb950?style=flat-square&labelColor=16212b"></a>
 </p>
 
 <p align="center">
@@ -44,9 +44,12 @@
   (failed: F18 )</code>, WAVE A GREEN — and <code>verify/windows.ps1</code> on the same tree is
   <b>WINDOWS GATE GREEN</b>: 15 PASS, 0 FAIL, 0 SKIP, startup and ai-smoke measured
   (<code>bin\aetox-rt.exe</code> sha256 <code>F5048878…</code>).<br>
-  <b>F18 is open</b> (Wave B, decision D4): the harness frontend has changed since the golden was
-  taken — first difference <code>OfficeApp.svelte 42931</code>
-  (<code>docs/reports/2026-12-07-f18-harness-svelte.md</code>).<br>
+  <b>F18 is green</b> (Wave B): the golden was re-taken on the harness frontend as it stands,
+  <b>309 components</b>, and the node-versus-runtime leg agrees on all of them —
+  <code>309/309 identical — node v22.22.1 and aetox-rt on svelte 5.57.3</code>
+  (<code>fixtures/harness-svelte/golden.txt</code>). The 10 Dec red was that stale fixture, not a
+  runtime difference; the fixture is pinned to the frontend of 12 Dec 02:58 and nothing
+  regenerates it by itself.<br>
   CLI <code>aetox-rt</code> · npm <code>aetox-runtime</code> · protocol v0 (<code>docs/RUN-01.md</code> §4)
 </p>
 
