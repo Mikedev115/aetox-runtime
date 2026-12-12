@@ -449,7 +449,7 @@ func cmdTest(args []string) int {
 	c.bind(fs)
 	verbose := fs.Bool("verbose", false, "also print the host's event lines")
 	include := fs.String("include", "", "only files whose name matches this glob, e.g. '*.test.ts'")
-	dom := fs.String("dom", "auto", "where a test that needs a DOM runs: auto|always|never|host|hybrid")
+	dom := fs.String("dom", "auto", "where a test that needs a DOM runs: auto|always|never|host|hybrid|browser")
 	var cov covFlag
 	fs.Var(&cov, "coverage", "write V8 precise coverage as lcov.info into DIR (default ./coverage)")
 	if err := fs.Parse(args); err != nil {
@@ -602,10 +602,12 @@ func cmdTest(args []string) int {
 				isDOM[f] = true
 			case "never":
 			default:
-				// auto, host and hybrid: the docblock wins, then the
-				// project's environment, then the file's own imports. The
-				// three differ in where such a file runs, never in whether
-				// it needs a page.
+				// auto, host, hybrid and browser: the docblock wins, then the
+				// project's environment, then the file's own imports. They
+				// differ in where such a file runs, never in whether it needs
+				// a page. browser names the same set of files as auto and
+				// sends every one of them to a real browser page — it is the
+				// explicit way to ask for the route Track A tuned.
 				isDOM[f], _ = tests.NeedsDOMFor(raw, projectEnv)
 			}
 			continue
