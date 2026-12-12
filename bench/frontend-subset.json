@@ -1,0 +1,169 @@
+{
+  "what": "Gate 1 benchmark subset: 30 of the 584 *.test.ts under src/test in the aetox frontend.",
+  "source": "D:\\Aetox\\Aetox\\desktop\\frontend",
+  "run": "D:\\Aetox\\aetox-runtime\\bin\\aetox-rt-tools.exe test --workers=4 --include=*.test.ts <the file list>",
+  "selection": "Deterministic, recomputed from the corpus: group 1 takes @testing-library/svelte files ranked by fireEvent calls, group 2 the files with the most vi.mock calls, group 3 the files with the most storage/cookie references, group 4 the @vitest-environment node files by name. A file already chosen is not chosen twice.",
+  "deviations": [
+    "@testing-library/user-event is imported by 0 of the 584 files, so the DOM group is @testing-library/svelte ranked by fireEvent calls instead of by user-event.",
+    "No file in the corpus is host-only on the plain path: all 584 import vitest, so the fourth group is @vitest-environment node (137 files) and the \"host-only\" wording is read as \"runs without a page\"."
+  ],
+  "counts": {
+    "total": 584,
+    "dom": 10,
+    "mock": 8,
+    "storage": 6,
+    "node": 6
+  },
+  "files": [
+    {
+      "file": "src\\test\\Settings.test.ts",
+      "group": "dom",
+      "why": "@testing-library/svelte, 171 fireEvent calls over 3291 lines"
+    },
+    {
+      "file": "src\\test\\capabilityRoom.test.ts",
+      "group": "dom",
+      "why": "@testing-library/svelte, 134 fireEvent calls over 1717 lines"
+    },
+    {
+      "file": "src\\test\\Chat.tools.test.ts",
+      "group": "dom",
+      "why": "@testing-library/svelte, 70 fireEvent calls over 2653 lines"
+    },
+    {
+      "file": "src\\test\\gitPane.test.ts",
+      "group": "dom",
+      "why": "@testing-library/svelte, 66 fireEvent calls over 993 lines"
+    },
+    {
+      "file": "src\\test\\externalAdapters.test.ts",
+      "group": "dom",
+      "why": "@testing-library/svelte, 63 fireEvent calls over 770 lines"
+    },
+    {
+      "file": "src\\test\\codeRuntimeOptions.test.ts",
+      "group": "dom",
+      "why": "@testing-library/svelte, 45 fireEvent calls over 514 lines"
+    },
+    {
+      "file": "src\\test\\connectionsPage.test.ts",
+      "group": "dom",
+      "why": "@testing-library/svelte, 42 fireEvent calls over 993 lines"
+    },
+    {
+      "file": "src\\test\\sheetPreview.test.ts",
+      "group": "dom",
+      "why": "@testing-library/svelte, 36 fireEvent calls over 539 lines"
+    },
+    {
+      "file": "src\\test\\lifePanes.test.ts",
+      "group": "dom",
+      "why": "@testing-library/svelte, 36 fireEvent calls over 363 lines"
+    },
+    {
+      "file": "src\\test\\meetingOptions.test.ts",
+      "group": "dom",
+      "why": "@testing-library/svelte, 36 fireEvent calls over 270 lines"
+    },
+    {
+      "file": "src\\test\\devServerCard.test.ts",
+      "group": "mock",
+      "why": "3 vi.mock call(s): own build, not the shared batch"
+    },
+    {
+      "file": "src\\test\\terminalRendering.test.ts",
+      "group": "mock",
+      "why": "3 vi.mock call(s): own build, not the shared batch"
+    },
+    {
+      "file": "src\\test\\gatewayPage.test.ts",
+      "group": "mock",
+      "why": "2 vi.mock call(s): own build, not the shared batch"
+    },
+    {
+      "file": "src\\test\\modelsOverview.test.ts",
+      "group": "mock",
+      "why": "2 vi.mock call(s): own build, not the shared batch"
+    },
+    {
+      "file": "src\\test\\providerAccounts.test.ts",
+      "group": "mock",
+      "why": "2 vi.mock call(s): own build, not the shared batch"
+    },
+    {
+      "file": "src\\test\\quotaNotice.test.ts",
+      "group": "mock",
+      "why": "2 vi.mock call(s): own build, not the shared batch"
+    },
+    {
+      "file": "src\\test\\studioBrowser.test.ts",
+      "group": "mock",
+      "why": "2 vi.mock call(s): own build, not the shared batch"
+    },
+    {
+      "file": "src\\test\\workbenchStart.test.ts",
+      "group": "mock",
+      "why": "2 vi.mock call(s): own build, not the shared batch"
+    },
+    {
+      "file": "src\\test\\firstRun.test.ts",
+      "group": "storage",
+      "why": "20 storage/cookie reference(s): state that can leak between files"
+    },
+    {
+      "file": "src\\test\\secondWindowPrefs.test.ts",
+      "group": "storage",
+      "why": "16 storage/cookie reference(s): state that can leak between files"
+    },
+    {
+      "file": "src\\test\\avatarSettings.test.ts",
+      "group": "storage",
+      "why": "14 storage/cookie reference(s): state that can leak between files"
+    },
+    {
+      "file": "src\\test\\Companion.test.ts",
+      "group": "storage",
+      "why": "11 storage/cookie reference(s): state that can leak between files"
+    },
+    {
+      "file": "src\\test\\providerPins.test.ts",
+      "group": "storage",
+      "why": "10 storage/cookie reference(s): state that can leak between files"
+    },
+    {
+      "file": "src\\test\\doorViews.test.ts",
+      "group": "storage",
+      "why": "8 storage/cookie reference(s): state that can leak between files"
+    },
+    {
+      "file": "src\\test\\agentGallery.test.ts",
+      "group": "node",
+      "why": "@vitest-environment node: must run without a page"
+    },
+    {
+      "file": "src\\test\\askAnswerAttachments.test.ts",
+      "group": "node",
+      "why": "@vitest-environment node: must run without a page"
+    },
+    {
+      "file": "src\\test\\audioDevices.test.ts",
+      "group": "node",
+      "why": "@vitest-environment node: must run without a page"
+    },
+    {
+      "file": "src\\test\\brainLayout.test.ts",
+      "group": "node",
+      "why": "@vitest-environment node: must run without a page"
+    },
+    {
+      "file": "src\\test\\busySignal.test.ts",
+      "group": "node",
+      "why": "@vitest-environment node: must run without a page"
+    },
+    {
+      "file": "src\\test\\chatMeasure.test.ts",
+      "group": "node",
+      "why": "@vitest-environment node: must run without a page"
+    }
+  ]
+}
