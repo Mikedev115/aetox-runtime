@@ -85,6 +85,20 @@ func NewSvelteCache(root, store, rtd string) *SvelteCache {
 	return &svelteCache{root: root, store: store, rtd: rtd, disk: disk, comps: map[string]SvelteOut{}, seen: map[string]time.Time{}}
 }
 
+// Trim drops the in-memory copies of compiled components and keeps what the
+// disk cache holds. A batch build compiles every component of the project into
+// this map and then keeps the code in memory for a reuse only the next chunk
+// can ask for; the disk copy answers that at the cost of one read per
+// component, and the high-water mark of the process is what a run pays for.
+func (c *svelteCache) Trim() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.comps = map[string]SvelteOut{}
+	c.mu.Unlock()
+}
+
 // get reads the cache under its own lock, the way put writes it.
 func (c *svelteCache) get(path string) (SvelteOut, bool) {
 	c.mu.Lock()

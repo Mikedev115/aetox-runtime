@@ -226,12 +226,29 @@ func BuildEntries(opt Options, entries []string, outDir string) (map[string]stri
 		OutExtension:     map[string]string{".js": ".mjs"},
 		Bundle:           true,
 		Format:           api.FormatESModule,
+		// Every entry imports the same Svelte runtime, the same testing library
+		// and the same components. Split, those become chunks with a content
+		// hash in the name, so the page can serve one copy with a cache header
+		// that outlives a navigation, and a file pays for its own code only.
+		// Splitting is off, and measured off: it cut the batch build's memory and
+		// a fifth of a DOM corpus's wall, but two files that pass without it fail
+		// with it — editorGitFormat and roomInspector read a binding that a chunk
+		// boundary left undefined, which is the import cycle esbuild's code
+		// splitting does not support. The app has cycles; until they are gone,
+		// one file per entry is the only correct shape. AETOX_SPLITTING=1 turns
+		// it back on for the next experiment.
+		Splitting:  os.Getenv("AETOX_SPLITTING") != "",
+		ChunkNames: "chunk-[hash]",
+		// Relative, not rooted at "/": a chunk import is read by two different
+		// loaders — the page, where "/chunk-….mjs" is its own server, and the
+		// host, where the bundle is a file on disk and a rooted path resolves to
+		// C:\chunk-….mjs. "./chunk-….mjs" is the one spelling both find.
+		PublicPath: "",
 		Platform:         api.PlatformBrowser,
 		Target:           api.ES2022,
 		EntryNames:       "[name]",
 		AssetNames:       "assets/[name]-[hash]",
 		Metafile:         true,
-		PublicPath:       "/",
 		Loader:           assetLoaders,
 		Plugins:          []api.Plugin{resolvePlugin(root, cfg.Test.Resolve), loaders.barePlugin(), globPlugin{}.plugin(), loaders.plugin(), katexPlugin(), sveltePlugin(cache)},
 		NodePaths:        []string{filepath.Join(store, ".aetox-rt", "store", "node_modules")},

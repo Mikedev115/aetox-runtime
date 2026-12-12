@@ -13,6 +13,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -642,13 +644,32 @@ func cmdTest(args []string) int {
 			entries, eerr := tests.EntryFiles(cwd, batchable)
 			if eerr == nil {
 				// Chunked on purpose: one pass over hundreds of entries held 11 GB,
-				// because esbuild keeps every entry's graph until the build ends. At
-				// 64 a pass stays near a gigabyte, and the svelte cache still serves
-				// the next chunk its components.
-				// AETOX_BATCH_CHUNK moves the size when a measurement needs it:
-				// the peak is esbuild's per-chunk graph, so this is the one
-				// number that decides how much memory a build pass holds.
-				chunk := 64
+				// because esbuild keeps every entry's graph until the build ends. The
+				// chunk is the memory dial: measured on this machine, sixty-four
+				// entries held 3.3 GB and sixteen held far less, while the svelte
+				// cache still serves the next chunk its components.
+				batchCache := bundle.NewSvelteCache(cwd, cwd, rtdPath)
+				// The batch build is the one phase that holds a project's whole
+				// graph: esbuild allocates for a living and Go is happy to keep
+				// the heap it grew. A soft limit makes the collector work before
+				// the resident set does, and costs time only while building.
+				limit := 400
+				if v := os.Getenv("AETOX_MEMLIMIT_MB"); v != "" {
+					if n, cerr := strconv.Atoi(v); cerr == nil && n > 0 {
+						limit = n
+					}
+				}
+				prev := debug.SetMemoryLimit(int64(limit) << 20)
+				defer debug.SetMemoryLimit(prev)
+				// One directory per process: two runs in one project — a track
+				// beside a track, or a person's own run — otherwise write their
+				// entries into one folder, and an entry name derived from a path
+				// is the same name for both.
+				batchDir := filepath.Join(cwd, ".aetox-rt", "tmp", "tests-batch", strconv.Itoa(os.Getpid()))
+				// Measured on the full corpus: sixteen entries a pass held 1053 MB
+				// and eight held 531 MB, at the same wall clock — the build is
+				// dominated by compiling components, not by the entry count.
+				chunk := 8
 				if v := os.Getenv("AETOX_BATCH_CHUNK"); v != "" {
 					if n, cerr := strconv.Atoi(v); cerr == nil && n > 0 {
 						chunk = n
@@ -660,7 +681,7 @@ func cmdTest(args []string) int {
 					if end > len(entries) {
 						end = len(entries)
 					}
-					built, berr := bundle.BuildEntries(bundle.Options{Root: cwd, Store: cwd, Rtd: rtdPath}, entries[start:end], filepath.Join(cwd, ".aetox-rt", "tmp", "tests-batch"))
+					built, berr := bundle.BuildEntries(bundle.Options{Root: cwd, Store: cwd, Rtd: rtdPath, Cache: batchCache}, entries[start:end], batchDir)
 					if berr != nil {
 						if *verbose {
 							fmt.Fprintf(os.Stderr, "batch build: %v\n", berr)
@@ -672,6 +693,12 @@ func cmdTest(args []string) int {
 							prebuilt[batchable[i]] = p
 						}
 					}
+					// esbuild's graph and the compiled components of the chunk just
+					// built are garbage the moment the files are written; dropping them
+					// here keeps the process's high-water mark at one chunk instead of
+					// the sum of every chunk.
+					batchCache.Trim()
+					runtime.GC()
 				}
 				batchMS = time.Since(batchStart).Milliseconds()
 			}
@@ -711,6 +738,11 @@ func cmdTest(args []string) int {
 	resultsByIndex := make([]runner.TestResult, len(files))
 	var mu sync.Mutex
 	suiteHosts := 0
+	// suitePeak is the highest resident set any worker's suite host reached. The
+	// CLI's own runner only sees the host it started for plain files; a run whose
+	// files all import vitest starts its hosts here, and its peak used to be the
+	// zero the sampler never wrote.
+	var suitePeak int64
 	work := make(chan int)
 	var wg sync.WaitGroup
 	workers := c.workers
@@ -746,6 +778,13 @@ func cmdTest(args []string) int {
 			defer func() {
 				if su != nil {
 					su.Close()
+					// The last sample lands in the peak when the host is closed, so
+					// the number is read after Close and not before it.
+					mu.Lock()
+					if p := su.PeakRSSMB(); p > suitePeak {
+						suitePeak = p
+					}
+					mu.Unlock()
 				}
 				if page != nil {
 					page.Close()
@@ -854,6 +893,10 @@ func cmdTest(args []string) int {
 		fmt.Fprintf(os.Stderr, "timing test-batch build=%d ms loop=%d ms\n", batchMS, wall-batchMS)
 	}
 	hosts := rn.Hosts() + suiteHosts
+	peakHost := rn.PeakRSSMB()
+	if suitePeak > peakHost {
+		peakHost = suitePeak
+	}
 
 	var passed, failed, timeouts, killed, internal int
 	for _, res := range results {
@@ -919,7 +962,7 @@ func cmdTest(args []string) int {
 		V: protocolV, Ev: "report",
 		Total: len(results), Passed: passed, Failed: failed,
 		Timeouts: timeouts, Killed: killed, Hosts: hosts,
-		PeakRSSMB: rn.PeakRSSMB(), Mechanism: mechanism, WallMS: wall,
+		PeakRSSMB: peakHost, Mechanism: mechanism, WallMS: wall,
 		Workers: c.workers, Internal: internal, Kills: rn.Kills(),
 		MaxRSSMB: c.maxRSSMB, RunnerPeak: rn.SelfPeakRSSMB(),
 		Execution: executionMode(c.workers),
