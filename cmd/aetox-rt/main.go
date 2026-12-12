@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aetox/aetox-runtime/internal/browser"
@@ -226,7 +227,7 @@ func (c *common) bind(fs *flag.FlagSet) {
 	fs.String("timeout", "30s", "per job timeout")
 	fs.String("max-heap", "64MB", "per job V8 heap cap")
 	fs.String("max-rss", "0", "per process RSS cap, 0 disables")
-	fs.IntVar(&c.workers, "workers", 1, "recorded for the report; Slice 1 runs jobs one at a time")
+	fs.IntVar(&c.workers, "workers", 4, "test files run at once; each worker owns one host and one page")
 	fs.Var(&c.allowFS, "allow-fs", "grant fs access to PATH (repeatable)")
 	fs.Var(&c.allowNet, "allow-net", "grant net access to HOST[:PORT] (repeatable)")
 	fs.Var(&c.allowEnv, "allow-env", "grant reading env NAME (repeatable)")
@@ -418,6 +419,26 @@ func jobExit(verb string, term runner.Terminal) int {
 	return 2
 }
 
+// testLine is the NDJSON line one finished test file becomes. It is written the
+// moment that file ends — or, under --deterministic, in file order after the
+// last one — and keeps the schema a caller already parses.
+type testLine struct {
+	V       int           `json:"v"`
+	Ev      string        `json:"ev"`
+	File    string        `json:"file"`
+	OK      bool          `json:"ok"`
+	MS      int64         `json:"ms"`
+	Code    string        `json:"code,omitempty"`
+	Reason  string        `json:"reason,omitempty"`
+	Message string        `json:"message,omitempty"`
+	Loc     *protocol.Loc `json:"loc,omitempty"`
+	Runtime string        `json:"runtime"`
+}
+
+func newTestLine(res runner.TestResult) testLine {
+	return testLine{protocolV, "test", res.File, res.OK, res.MS, res.Code, res.Reason, res.Internal, res.Loc, runtimeTag()}
+}
+
 func cmdTest(args []string) int {
 	fs := newFlagSet("test")
 	var c common
@@ -500,7 +521,32 @@ func cmdTest(args []string) int {
 			os.Stdout.Write([]byte("\n"))
 		}
 	}
-	rn := runner.New(runner.Options{
+	// Each file's line goes out the moment that file ends, so a run measured in
+	// minutes shows which files are still to come instead of staying silent
+	// until the last one. --deterministic keeps the old buffered order: its
+	// whole output is compared between runs (F8), and the order workers finish
+	// in is not stable. One mutex, because the plain phase and every suite
+	// worker emit on their own goroutine.
+	stream := !c.deterministic
+	var outMu sync.Mutex
+	var writeErr error
+	emit := func(res runner.TestResult) {
+		b, err := json.Marshal(newTestLine(res))
+		outMu.Lock()
+		defer outMu.Unlock()
+		if err != nil {
+			if writeErr == nil {
+				writeErr = err
+			}
+			return
+		}
+		if writeErr == nil {
+			if _, werr := fmt.Fprintln(os.Stdout, string(b)); werr != nil {
+				writeErr = werr
+			}
+		}
+	}
+	opts := runner.Options{
 		RtdPath:       rtdPath,
 		Cwd:           cwd,
 		Timeout:       c.timeout,
@@ -516,7 +562,15 @@ func cmdTest(args []string) int {
 		Stdout:        os.Stdout,
 		Stderr:        os.Stderr,
 		OnEvent:       event,
-	})
+	}
+	if stream {
+		opts.OnResult = emit
+	}
+	rn := runner.New(opts)
+	// The environment the project declares is what --dom=auto starts from:
+	// aetox.config.json's test.environment, else the text of
+	// vite.config.{ts,js,mjs}. A file's @vitest-environment docblock wins.
+	projectEnv := tests.ProjectEnvironment(cwd)
 	// A file that imports 'vitest' is run by the test runner: the host answers
 	// 'vitest' itself and the driver reports every test. Everything else keeps
 	// the plain path — run the file, read the exit.
@@ -532,8 +586,9 @@ func cmdTest(args []string) int {
 				isDOM[f] = true
 			case "never":
 			default:
-				// auto: the import that asks for a document is the signal.
-				isDOM[f] = tests.NeedsDOM(raw)
+				// auto: the docblock wins, then the project's environment,
+				// then the file's own imports.
+				isDOM[f], _ = tests.NeedsDOMFor(raw, projectEnv)
 			}
 			continue
 		}
@@ -541,75 +596,198 @@ func cmdTest(args []string) int {
 	}
 
 	start := time.Now()
+	batchMS := int64(0)
 	plainResults, testErr := rn.Test(plain)
 	rn.Close()
 
 	results := make([]runner.TestResult, 0, len(files))
 	next := 0
-	var suite *tests.Suite
-	var domRunner *browser.Runner
 	var browserPath string
+	// One esbuild pass for every suite file that declares no vi.mock: hundreds of
+	// test files import the same components, and building that graph once instead
+	// of once a file is most of a suite's wall time. A file with a mock keeps its
+	// own build — the mock plugin answers a specifier by name for the whole build
+	// (internal/bundle/mocks.go). AETOX_NO_BATCH=1 takes the old path, and a batch
+	// that fails falls back to it.
+	prebuilt := map[string]string{}
+	if os.Getenv("AETOX_NO_BATCH") == "" {
+		var batchable []string
+		for _, f := range files {
+			if !isSuite[f] {
+				continue
+			}
+			raw, rerr := os.ReadFile(f)
+			if rerr != nil || len(bundle.ScanMocks(raw)) > 0 {
+				continue
+			}
+			batchable = append(batchable, f)
+		}
+		if len(batchable) > 0 {
+			entries, eerr := tests.EntryFiles(cwd, batchable)
+			if eerr == nil {
+				// Chunked on purpose: one pass over hundreds of entries held 11 GB,
+				// because esbuild keeps every entry's graph until the build ends. At
+				// 64 a pass stays near a gigabyte, and the svelte cache still serves
+				// the next chunk its components.
+				const chunk = 64
+				batchStart := time.Now()
+				for start := 0; start < len(entries); start += chunk {
+					end := start + chunk
+					if end > len(entries) {
+						end = len(entries)
+					}
+					built, berr := bundle.BuildEntries(bundle.Options{Root: cwd, Store: cwd, Rtd: rtdPath}, entries[start:end], filepath.Join(cwd, ".aetox-rt", "tmp", "tests-batch"))
+					if berr != nil {
+						if *verbose {
+							fmt.Fprintf(os.Stderr, "batch build: %v\n", berr)
+						}
+						break
+					}
+					for i := start; i < end; i++ {
+						if p, ok := built[entries[i]]; ok {
+							prebuilt[batchable[i]] = p
+						}
+					}
+				}
+				batchMS = time.Since(batchStart).Milliseconds()
+			}
+		}
+	}
+	// Suite files run across --workers pools: every worker owns one host and, for
+	// DOM files, one browser page, so a file waits only on that worker's own
+	// previous file. Node runs test files in child processes up to
+	// availableParallelism()-1 (`lib/internal/test_runner/test.js`) and vitest in
+	// worker_threads; a suite of 581 files at 0.9 s a file one at a time is the
+	// whole wall clock.
+	// One browser for the whole run, a page per worker: every page is its own
+	// realm, and a browser per worker cost five gigabytes for eight of them.
+	var sharedBrowser *browser.Browser
 	for _, f := range files {
+		if isDOM[f] {
+			if b, berr := browser.Start(); berr == nil {
+				sharedBrowser = b
+			} else {
+				fmt.Fprintf(os.Stderr, "test: %v\n", berr)
+			}
+			break
+		}
+	}
+	resultsByIndex := make([]runner.TestResult, len(files))
+	var mu sync.Mutex
+	suiteHosts := 0
+	work := make(chan int)
+	var wg sync.WaitGroup
+	workers := c.workers
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(files) {
+		workers = len(files)
+	}
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var su *tests.Suite
+			var dom *browser.Runner
+			defer func() {
+				if su != nil {
+					su.Close()
+				}
+				if dom != nil {
+					dom.Close()
+				}
+			}()
+			for i := range work {
+				f := files[i]
+				if isDOM[f] {
+					if dom == nil {
+						var derr error
+						dom, derr = browser.NewRunner(browser.Options{Root: cwd, Rtd: rtdPath, Shared: sharedBrowser})
+						if derr != nil {
+							resultsByIndex[i] = reportResult(f, tests.Report{}, derr)
+							if stream {
+								emit(resultsByIndex[i])
+							}
+							continue
+						}
+						mu.Lock()
+						if browserPath == "" {
+							browserPath = dom.Browser()
+						}
+						mu.Unlock()
+					}
+					var raw json.RawMessage
+					var berr error
+					if p, ok := prebuilt[f]; ok {
+						raw, berr = dom.RunBundled(f, p)
+					} else {
+						raw, berr = dom.RunFile(f)
+					}
+					var rep tests.Report
+					if berr == nil {
+						berr = json.Unmarshal(raw, &rep)
+					}
+					resultsByIndex[i] = reportResult(f, rep, berr)
+					if stream {
+						emit(resultsByIndex[i])
+					}
+					continue
+				}
+				if su == nil {
+					su = tests.NewSuite(rtdPath, cwd, c.timeout)
+				}
+				var rep tests.Report
+				var serr error
+				if p, ok := prebuilt[f]; ok {
+					rep, serr = su.RunBundled(f, p)
+				} else {
+					rep, serr = su.RunFile(f)
+				}
+				resultsByIndex[i] = reportResult(f, rep, serr)
+				if stream {
+					emit(resultsByIndex[i])
+				}
+			}
+			if su != nil {
+				mu.Lock()
+				suiteHosts += su.Hosts()
+				mu.Unlock()
+			}
+		}()
+	}
+	for i, f := range files {
 		if !isSuite[f] {
-			results = append(results, plainResults[next])
+			resultsByIndex[i] = plainResults[next]
 			next++
 			continue
 		}
-		if isDOM[f] {
-			if domRunner == nil {
-				domRunner, err = browser.NewRunner(browser.Options{Root: cwd, Rtd: rtdPath})
-				if err != nil {
-					failf("test: %v", err)
-					return 2
-				}
-				browserPath = domRunner.Browser()
-			}
-			raw, berr := domRunner.RunFile(f)
-			var rep tests.Report
-			if berr == nil {
-				berr = json.Unmarshal(raw, &rep)
-			}
-			results = append(results, reportResult(f, rep, berr))
-			continue
-		}
-		if suite == nil {
-			suite = tests.NewSuite(rtdPath, cwd, c.timeout)
-		}
-		rep, serr := suite.RunFile(f)
-		results = append(results, reportResult(f, rep, serr))
+		work <- i
 	}
-	if suite != nil {
-		suite.Close()
+	close(work)
+	wg.Wait()
+	if sharedBrowser != nil {
+		sharedBrowser.Kill()
 	}
-	if domRunner != nil {
-		domRunner.Close()
-	}
+	results = append(results, resultsByIndex...)
 	wall := time.Since(start).Milliseconds()
-	hosts := rn.Hosts()
-	if suite != nil {
-		hosts += suite.Hosts()
+	if os.Getenv("AETOX_TIMING") != "" {
+		fmt.Fprintf(os.Stderr, "timing test-batch build=%d ms loop=%d ms\n", batchMS, wall-batchMS)
 	}
+	hosts := rn.Hosts() + suiteHosts
 
 	var passed, failed, timeouts, killed, internal int
 	for _, res := range results {
-		line := struct {
-			V       int           `json:"v"`
-			Ev      string        `json:"ev"`
-			File    string        `json:"file"`
-			OK      bool          `json:"ok"`
-			MS      int64         `json:"ms"`
-			Code    string        `json:"code,omitempty"`
-			Reason  string        `json:"reason,omitempty"`
-			Message string        `json:"message,omitempty"`
-			Loc     *protocol.Loc `json:"loc,omitempty"`
-			Runtime string        `json:"runtime"`
-		}{protocolV, "test", res.File, res.OK, res.MS, res.Code, res.Reason, res.Internal, res.Loc, runtimeTag()}
-		b, err := json.Marshal(line)
-		if err != nil {
-			failf("test: %v", err)
-			return 2
+		// Under --deterministic nothing was streamed: the whole output is
+		// compared between runs, so it is written here in file order.
+		if !stream {
+			b, err := json.Marshal(newTestLine(res))
+			if err != nil {
+				failf("test: %v", err)
+				return 2
+			}
+			fmt.Fprintln(os.Stdout, string(b))
 		}
-		fmt.Fprintln(os.Stdout, string(b))
 
 		switch {
 		case res.OK:
@@ -623,6 +801,11 @@ func cmdTest(args []string) int {
 		default:
 			failed++
 		}
+	}
+
+	if writeErr != nil {
+		failf("test: %v", writeErr)
+		return 2
 	}
 
 	mechanism := "none"
@@ -937,14 +1120,14 @@ type installResult struct {
 	// did not. Both are always on the line: an install says what it did not do.
 	ScriptsRan     []string `json:"scripts_ran"`
 	ScriptsSkipped []string `json:"scripts_skipped"`
-	Bytes      int64           `json:"bytes"`
-	Tarballs   int             `json:"tarballs"`
-	Registry   int             `json:"registry_requests"`
-	Reval      int             `json:"revalidated"`
-	Cached     int             `json:"packuments_cached"`
-	MS         int64           `json:"ms"`
-	Error      string          `json:"error,omitempty"`
-	Runtime    string          `json:"runtime"`
+	Bytes          int64    `json:"bytes"`
+	Tarballs       int      `json:"tarballs"`
+	Registry       int      `json:"registry_requests"`
+	Reval          int      `json:"revalidated"`
+	Cached         int      `json:"packuments_cached"`
+	MS             int64    `json:"ms"`
+	Error          string   `json:"error,omitempty"`
+	Runtime        string   `json:"runtime"`
 }
 
 // cmdInstall installs a project's dependencies the way `npm ci` does, without

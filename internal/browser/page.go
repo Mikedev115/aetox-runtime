@@ -30,12 +30,39 @@ const pageHTML = `<!doctype html>
   }
   window.go = window.go || aetoxStub()
   window.runtime = window.runtime || aetoxStub()
+  // A vitest jsdom test has process, and libraries read it before they do
+  // anything else: @testing-library/svelte registers its beforeEach/afterEach
+  // cleanup only when typeof process is not undefined (src/index.js:7), so a
+  // page without one keeps every test's DOM and the next getByText finds two.
+  // Only the shape those checks read is here; nothing in the page needs the
+  // real thing, and a project that wants more can set it in a setup file.
+  window.process = window.process || {
+    env: {},
+    argv: [],
+    version: '',
+    versions: {},
+    platform: 'browser',
+    cwd: function () { return '/' },
+    nextTick: function (fn) { return Promise.resolve().then(fn) },
+  }
 </script>
 <script type="importmap">{"imports":{"vitest":"/shim.js","node:fs":"/fs.js","node:path":"/path.js"}}</script>
 <script type="module">
   window.__aetoxDone = new Promise(function (resolve) { window.__aetoxResolve = resolve })
 </script>
 <script type="module" src="/run.js"></script>
+`
+
+// globalsJS puts the test API on globalThis before anything else is imported.
+// A library that registers its cleanup by looking for a global afterEach —
+// testing-library among them — asks while it loads, so this has to run first.
+const globalsJS = `{
+  const vitest = await import('/shim.js')
+  const names = ['describe', 'it', 'test', 'expect', 'beforeEach', 'afterEach', 'beforeAll', 'afterAll', 'vi']
+  for (const name of names) {
+    if (vitest[name] !== undefined && globalThis[name] === undefined) globalThis[name] = vitest[name]
+  }
+}
 `
 
 // runJS imports the bundle and hands back what the shim collected. A bundle
@@ -71,12 +98,26 @@ type Page struct {
 	// rest of the disk.
 	root string
 
-	mu     sync.Mutex
-	bundle []byte
-	shim   []byte
+	mu      sync.Mutex
+	bundle  []byte
+	shim    []byte
+	globals bool
+	// ctx is this page's browser context, so its cookies and storage are its
+	// own. Empty when the browser refused to make one.
+	ctx string
 }
 
-// Open starts the browser, serves the page and attaches the tab.
+// Start launches the browser this process will share between its workers: one
+// process, a page each, instead of a browser each.
+func Start() (*Browser, error) {
+	bin, err := Find()
+	if err != nil {
+		return nil, err
+	}
+	return Launch(bin)
+}
+
+// Open starts a browser, serves one page and attaches a tab to it.
 func Open(browserPath, rtdPath, root string) (*Page, error) {
 	bin := browserPath
 	if bin == "" {
@@ -85,28 +126,45 @@ func Open(browserPath, rtdPath, root string) (*Page, error) {
 			return nil, err
 		}
 	}
-	shim, err := moduleSource(rtdPath, "vitest")
+	b, err := Launch(bin)
 	if err != nil {
 		return nil, err
 	}
-	b, err := Launch(bin)
+	p, err := OpenOn(b, rtdPath, root)
+	if err != nil {
+		b.Kill()
+		return nil, err
+	}
+	return p, nil
+}
+
+// OpenOn starts a page on a browser already running in this process. One browser
+// holds several pages, and every page is its own realm, so a worker gets the
+// isolation of a fresh realm without the memory of a second browser — eight
+// browsers cost five gigabytes where eight pages cost one.
+func OpenOn(b *Browser, rtdPath, root string) (*Page, error) {
+	shim, err := moduleSource(rtdPath, "vitest")
 	if err != nil {
 		return nil, err
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		b.Kill()
 		return nil, err
 	}
 	p := &Page{b: b, ln: ln, shim: shim, root: root, base: "http://" + ln.Addr().String()}
 	p.srv = &http.Server{Handler: p}
 	go p.srv.Serve(ln)
-	if p.sess, err = b.NewPage(); err != nil {
+	sess, ctxID, err := b.NewPageInContext()
+	if err != nil {
 		p.Close()
 		return nil, err
 	}
+	p.sess, p.ctx = sess, ctxID
 	return p, nil
 }
+
+// Browser is the process this page talks to, for a caller that owns it.
+func (p *Page) Process() *Browser { return p.b }
 
 // Browser is the binary this page drives, for the report.
 func (p *Page) Browser() string { return p.b.cmd.Path }
@@ -116,7 +174,7 @@ func (p *Page) Browser() string { return p.b.cmd.Path }
 func (p *Page) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	p.mu.Lock()
-	bundle, shim := p.bundle, p.shim
+	bundle, shim, globals := p.bundle, p.shim, p.globals
 	p.mu.Unlock()
 	switch r.URL.Path {
 	case "/":
@@ -124,7 +182,11 @@ func (p *Page) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, pageHTML)
 	case "/run.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-		fmt.Fprint(w, runJS)
+		if globals {
+			fmt.Fprint(w, globalsJS+runJS)
+		} else {
+			fmt.Fprint(w, runJS)
+		}
 	case "/shim.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		w.Write(shim)
@@ -147,9 +209,10 @@ func (p *Page) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // Run navigates to the page with bundle as the test and returns what the shim
 // reported. The bundle travels before the navigation, so the page that loads is
 // the one that asks for it.
-func (p *Page) Run(bundle []byte) (json.RawMessage, error) {
+func (p *Page) Run(bundle []byte, globals bool) (json.RawMessage, error) {
 	p.mu.Lock()
 	p.bundle = bundle
+	p.globals = globals
 	p.mu.Unlock()
 	url := fmt.Sprintf("%s/?t=%d", p.base, time.Now().UnixNano())
 	if err := p.b.Navigate(p.sess, url); err != nil {
@@ -162,13 +225,16 @@ func (p *Page) Run(bundle []byte) (json.RawMessage, error) {
 	return out, nil
 }
 
-// Close shuts the server and the browser down.
+// Close shuts this page's server and its tab down, and disposes of the browser
+// context it opened so nothing it stored outlives it. The browser itself
+// belongs to whoever launched it: a shared one outlives every page on it.
 func (p *Page) Close() {
 	if p.srv != nil {
 		p.srv.Close()
 	}
-	if p.b != nil {
-		p.b.Kill()
+	if p.ctx != "" && p.b != nil {
+		p.b.Call("", "Target.disposeBrowserContext", map[string]any{"browserContextId": p.ctx}, nil)
+		p.ctx = ""
 	}
 }
 

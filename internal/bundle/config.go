@@ -31,6 +31,20 @@ type ResolveRule struct {
 type Config struct {
 	Test struct {
 		Resolve []ResolveRule `json:"resolve"`
+		// Globals puts the shim's describe/it/expect/beforeEach/afterEach on
+		// globalThis, which is what vitest's `globals: true` buys a project:
+		// @testing-library/svelte registers its afterEach cleanup only when a
+		// global afterEach exists when it is imported, and without it the
+		// previous test's DOM is still in the document for the next one.
+		Globals bool `json:"globals"`
+		// SetupFiles are project files evaluated before every test file, in
+		// this order, in that test's own realm — vite's setupFiles.
+		SetupFiles []string `json:"setupFiles"`
+		// Environment is vite's test.environment: the environment every test
+		// file runs in unless the file's own @vitest-environment docblock says
+		// otherwise. Empty means the project did not say, and the caller falls
+		// back to vite.config and then to the file's imports.
+		Environment string `json:"environment"`
 	} `json:"test"`
 }
 

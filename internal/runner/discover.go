@@ -20,8 +20,24 @@ var testExts = map[string]bool{
 	".mjs": true,
 }
 
-// Discover walks root for test files, skipping directories whose name starts
-// with "." and node_modules, and returns them sorted by path in byte order.
+// skipDirs are directory names Discover never walks into. They hold generated
+// or installed code — a built dist/assets is .js files that look exactly like
+// tests — and walking them made a run report 1139 files where the project had
+// 581. A dot-prefixed directory is skipped as well, which is why .svelte-kit,
+// .aetox-rt and .git are both listed here and covered by that rule.
+var skipDirs = map[string]bool{
+	"node_modules": true,
+	"dist":         true,
+	"build":        true,
+	".svelte-kit":  true,
+	".aetox-rt":    true,
+	".git":         true,
+}
+
+// Discover walks root for test files, skipping skipDirs and any directory whose
+// name starts with ".", and returns them sorted by path in byte order. The skip
+// list governs the walk only: a file named on the command line is run whatever
+// directory it lives in.
 func Discover(root string) ([]string, error) {
 	st, err := os.Stat(root)
 	if err != nil {
@@ -43,7 +59,7 @@ func Discover(root string) ([]string, error) {
 				return nil
 			}
 			name := d.Name()
-			if strings.HasPrefix(name, ".") || name == "node_modules" {
+			if strings.HasPrefix(name, ".") || skipDirs[name] {
 				return fs.SkipDir
 			}
 			return nil
@@ -58,6 +74,13 @@ func Discover(root string) ([]string, error) {
 	}
 	sort.Strings(files)
 	return files, nil
+}
+
+// emitResult hands one finished file to Options.OnResult, when one is set.
+func (r *Runner) emitResult(res TestResult) {
+	if r.opts.OnResult != nil {
+		r.opts.OnResult(res)
+	}
 }
 
 // TestResult is one file's outcome.
@@ -124,6 +147,7 @@ func (r *Runner) Test(files []string) ([]TestResult, error) {
 		out := make([]TestResult, 0, len(files))
 		for _, f := range files {
 			res, err := r.testFile(f)
+			r.emitResult(res)
 			out = append(out, res)
 			if err != nil {
 				return out, err
@@ -167,6 +191,7 @@ func (r *Runner) testParallel(files []string, n int) ([]TestResult, error) {
 				mu.Unlock()
 				res, err := rn.testFile(files[i])
 				out[i] = res
+				r.emitResult(res)
 				if err != nil {
 					mu.Lock()
 					if firstErr == nil {

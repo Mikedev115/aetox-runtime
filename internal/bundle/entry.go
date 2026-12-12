@@ -1,10 +1,16 @@
 package bundle
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/evanw/esbuild/pkg/api"
 )
@@ -13,6 +19,9 @@ import (
 // for a caller that has to run it rather than serve it — a test file. The
 // runtime's own modules stay imports: 'vitest' and 'node:*' are answered by the
 // host, not by anything on disk, so esbuild must not try to resolve them.
+//
+// The file it returns is beside outFile and belongs to this build alone; see
+// scratchOut for why outFile itself is not written.
 func BuildEntry(opt Options, entry, outFile string) (string, error) {
 	root, err := filepath.Abs(opt.Root)
 	if err != nil {
@@ -41,10 +50,11 @@ func BuildEntry(opt Options, entry, outFile string) (string, error) {
 	mocks := ScanMocks(entrySrc)
 	plugins := []api.Plugin{mockPlugin(mocks), resolvePlugin(root, cfg.Test.Resolve), loaders.barePlugin(), globPlugin{}.plugin(), loaders.plugin(), katexPlugin(), sveltePlugin(cache)}
 
+	out := scratchOut(outFile)
 	res := api.Build(api.BuildOptions{
 		AbsWorkingDir:    root,
 		EntryPoints:      []string{entry},
-		Outfile:          outFile,
+		Outfile:          out,
 		Bundle:           true,
 		Format:           api.FormatESModule,
 		Platform:         api.PlatformBrowser,
@@ -76,11 +86,193 @@ func BuildEntry(opt Options, entry, outFile string) (string, error) {
 		return "", fmt.Errorf("%s", formatMessages(res.Errors))
 	}
 	if res.Metafile != "" && os.Getenv("AETOX_METAFILE") != "" {
-		if err := os.WriteFile(outFile+".meta.json", []byte(res.Metafile), 0o644); err != nil {
+		if err := os.WriteFile(out+".meta.json", []byte(res.Metafile), 0o644); err != nil {
 			return "", err
 		}
 	}
-	return outFile, nil
+	return out, nil
+}
+
+// buildSeq orders this process's entry builds, so two of them never share a
+// path. A run gives every worker its own Suite (internal/tests) and its own
+// page (internal/browser), and both ask this package for a bundle under a name
+// that is about the project rather than about the worker.
+var buildSeq atomic.Uint64
+
+// scratchTTL is how long a file this package wrote for one build stays on disk.
+// The caller reads it the moment the build returns and runs it straight away,
+// so what the window has to survive is a slow reader, not a whole run.
+const scratchTTL = time.Minute
+
+// scratchOut claims a path beside outFile that only this build writes, and
+// sweeps this package's older files there.
+//
+// outFile is the caller's idea of where the bundle goes, and every caller
+// reuses it: a suite builds each file into <root>/.aetox-rt/tmp/tests/bundle.mjs
+// while --workers runs several of those suites in one process, and a page builds
+// into <root>/.aetox-rt/tmp/browser/test-<n>.mjs where n restarts at 1 in every
+// page. Two builds holding one path is a race with no error message of its own:
+// one esbuild pass truncates and writes 8 MB while the other reads it back, so a
+// test runs whatever the file held at that moment — nothing at all, half of one
+// bundle and half of another, or another test file's bundle complete. V8 calls
+// the middle one "Unexpected token '}'", "Illegal return statement" or
+// "Invalid or unexpected token" and points at a file that is valid on its own.
+func scratchOut(outFile string) string {
+	ext := filepath.Ext(outFile)
+	base := strings.TrimSuffix(outFile, ext)
+	seq := buildSeq.Add(1)
+	out := fmt.Sprintf("%s.aetox-%d-%d%s", base, os.Getpid(), seq, ext)
+	if seq%32 == 0 {
+		sweepScratch(filepath.Dir(outFile), filepath.Base(base)+".aetox-", ext, scratchTTL)
+	}
+	return out
+}
+
+// sweepScratch removes this package's own leftover files in dir: names that
+// start with prefix and end with ext, last written more than ttl ago. A file a
+// live build has just written is always younger than ttl, in this process and
+// in any other.
+func sweepScratch(dir, prefix, ext string, ttl time.Duration) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-ttl)
+	for _, e := range ents {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, prefix) || filepath.Ext(name) != ext {
+			continue
+		}
+		info, ierr := e.Info()
+		if ierr != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		os.Remove(filepath.Join(dir, name))
+	}
+}
+
+// BuildEntries bundles many entries in one esbuild pass and returns the file
+// each one was written to. The point is the shared graph: a suite of hundreds
+// of test files imports the same components, and one build compiles them once
+// instead of once per file.
+//
+// No entry may declare a vi.mock: the mock plugin answers a specifier by name
+// for the whole build, so two entries in one pass would share one answer and a
+// mock one file wrote would leak into the next (mocks.go).
+func BuildEntries(opt Options, entries []string, outDir string) (map[string]string, error) {
+	if len(entries) == 0 {
+		return map[string]string{}, nil
+	}
+	root, err := filepath.Abs(opt.Root)
+	if err != nil {
+		return nil, err
+	}
+	store := opt.Store
+	if store == "" {
+		store = root
+	}
+	cache := opt.Cache
+	if cache == nil {
+		cache = NewSvelteCache(root, store, opt.Rtd)
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return nil, err
+	}
+	loaders := newLoaderPlugin(root, outDir, store, opt.Minify)
+	cfg, err := ReadConfig(root)
+	if err != nil {
+		return nil, err
+	}
+	// Every entry is built through a wrapper this call writes, so no two entries
+	// can land on one output path. esbuild lays several entries out relative to
+	// their common base directory, and that base moves with the chunk: a project
+	// with no setup files hands over the test files themselves, so a/dup.test.ts
+	// in one chunk and b/dup.test.ts in the next both come out as dup.test.mjs
+	// and the later chunk replaces the earlier file's bundle. The test that runs
+	// then is the other file's, and nothing reports it.
+	// The wrappers live in a subdirectory so their names are the outputs' names:
+	// esbuild lays every entry out relative to the entries' common base, which is
+	// this directory for every chunk, and refuses to write an output over an
+	// input.
+	wrapDir := filepath.Join(outDir, ".aetox-entries")
+	if err := os.MkdirAll(wrapDir, 0o755); err != nil {
+		return nil, err
+	}
+	byWrapper := make(map[string]string, len(entries))
+	points := make([]string, len(entries))
+	for i, e := range entries {
+		abs, aerr := filepath.Abs(e)
+		if aerr != nil {
+			return nil, aerr
+		}
+		key := filepath.ToSlash(abs)
+		sum := sha256.Sum256([]byte(key))
+		w := filepath.Join(wrapDir, "entry-"+hex.EncodeToString(sum[:8])+".mjs")
+		if prev, dup := byWrapper[filepath.ToSlash(w)]; dup && prev != e {
+			return nil, fmt.Errorf("entries %q and %q want one output name", prev, e)
+		}
+		byWrapper[filepath.ToSlash(w)] = e
+		// Same bytes every time, so two processes sharing an outDir write the same
+		// wrapper rather than racing over different contents.
+		if err := os.WriteFile(w, []byte("import "+strconv.Quote(key)+"\n"), 0o644); err != nil {
+			return nil, err
+		}
+		points[i] = w
+	}
+	res := api.Build(api.BuildOptions{
+		AbsWorkingDir:    root,
+		EntryPoints:      points,
+		Outdir:           outDir,
+		OutExtension:     map[string]string{".js": ".mjs"},
+		Bundle:           true,
+		Format:           api.FormatESModule,
+		Platform:         api.PlatformBrowser,
+		Target:           api.ES2022,
+		EntryNames:       "[name]",
+		AssetNames:       "assets/[name]-[hash]",
+		Metafile:         true,
+		PublicPath:       "/",
+		Loader:           assetLoaders,
+		Plugins:          []api.Plugin{resolvePlugin(root, cfg.Test.Resolve), loaders.barePlugin(), globPlugin{}.plugin(), loaders.plugin(), katexPlugin(), sveltePlugin(cache)},
+		NodePaths:        []string{filepath.Join(store, ".aetox-rt", "store", "node_modules")},
+		External:         []string{"vitest", "node:*"},
+		Define:           bundleDefines,
+		Write:            true,
+		LogLevel:         api.LogLevelSilent,
+		PreserveSymlinks: true,
+		LogOverride:      map[string]api.LogLevel{"import-is-undefined": api.LogLevelSilent},
+	})
+	if len(res.Errors) > 0 {
+		return nil, fmt.Errorf("%s", formatMessages(res.Errors))
+	}
+	var meta struct {
+		Outputs map[string]struct {
+			EntryPoint string `json:"entryPoint"`
+		} `json:"outputs"`
+	}
+	if err := json.Unmarshal([]byte(res.Metafile), &meta); err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(entries))
+	for path, o := range meta.Outputs {
+		if o.EntryPoint == "" || strings.HasSuffix(path, ".css") || strings.HasSuffix(path, ".map") {
+			continue
+		}
+		abs := o.EntryPoint
+		if !filepath.IsAbs(abs) {
+			abs = filepath.Join(root, filepath.FromSlash(abs))
+		}
+		key, ok := byWrapper[filepath.ToSlash(abs)]
+		if !ok {
+			continue
+		}
+		written := path
+		if !filepath.IsAbs(written) {
+			written = filepath.Join(root, filepath.FromSlash(written))
+		}
+		out[key] = written
+	}
+	return out, nil
 }
 
 // isRuntimeModule reports a specifier the host answers itself.

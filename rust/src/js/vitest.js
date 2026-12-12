@@ -71,6 +71,23 @@ const afterEach = hook('after')
 const beforeAll = hook('beforeAll')
 const afterAll = hook('afterAll')
 
+// onTestFinished registers a callback on the test that is running; runSuite
+// calls it when that test ends, whatever the outcome. onTestFailed is the same
+// registration but only fires on a failure. Both are per-test (the real runner
+// keeps them on the test task, @vitest/runner chunk-artifact.js:772-801) and
+// calling either outside a test is an error there too.
+let activeTest = null
+
+function testHook(name, list) {
+  return (fn, timeout) => {
+    if (typeof fn !== 'function') throw new Error(name + ' needs a function')
+    if (!activeTest) throw new Error('Hook ' + name + '() can only be called inside a test')
+    activeTest[list].push({ fn, timeout })
+  }
+}
+const onTestFinished = testHook('onTestFinished', 'finished')
+const onTestFailed = testHook('onTestFailed', 'failed')
+
 // ---------------------------------------------------------------- expect
 
 function show(v) {
@@ -114,7 +131,8 @@ function hasAsym(v) {
   return !!(
     v &&
     typeof v === 'object' &&
-    (v.__any ||
+    (v.__custom ||
+      v.__any ||
       v.__anything ||
       v.__arrayContaining ||
       v.__objectContaining ||
@@ -124,6 +142,14 @@ function hasAsym(v) {
 }
 
 function matchesAsym(actual, want) {
+  if (want.__custom) {
+    const fn = customMatchers[want.__custom]
+    if (typeof fn !== 'function') return false
+    const result = fn.call(matcherState(false, ''), actual, ...(want.__sample || []))
+    if (result && typeof result.then === 'function') return false
+    const pass = !!(result && result.pass)
+    return want.__not ? !pass : pass
+  }
   if (want.__anything) return actual !== null && actual !== undefined
   if (want.__any) {
     const C = want.__any
@@ -199,6 +225,91 @@ function propPath(path) {
     .filter((s) => s !== '')
 }
 
+// ------------------------------------------------------- custom matchers
+//
+// expect.extend is what @testing-library/jest-dom calls while it loads: it
+// hands over a name -> function map, and each function is called with the
+// actual value and its own arguments, `this` being the state it reads. The
+// contract is @vitest/expect/dist/index.js:1821-1949 (getMatcherState and
+// JestExtendPlugin): the matcher returns { pass, message }, `pass` is the
+// positive verdict, and the runner inverts it for .not.
+const customMatchers = Object.create(null)
+
+function matcherHint(name, received, expected, options) {
+  const n = String(name || '')
+  const call = n.indexOf('(') >= 0 ? n : n + '()'
+  const recv = received === undefined || received === '' ? 'received' : String(received)
+  const exp = expected === undefined || expected === '' ? '' : ', ' + String(expected)
+  let hint = 'expect(' + recv + exp + ')' + call
+  if (options && options.isNot) hint += ' // not'
+  return hint
+}
+
+function printWithType(name, value, print) {
+  const type = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value
+  const hasType = type !== 'null' && type !== 'undefined' ? name + ' has type:  ' + type + '\n' : ''
+  return hasType + name + ' has value: ' + print(value)
+}
+
+// matcherState is the `this` a custom matcher reads. The names are the ones
+// getMatcherState puts on its state; jest-dom touches isNot, equals and utils
+// (matcherHint, printExpected, printReceived, printWithType, RECEIVED_COLOR,
+// EXPECTED_COLOR, stringify, diff).
+function matcherState(negated, promise) {
+  const plain = (v) => String(v)
+  return {
+    isNot: negated,
+    promise: promise || '',
+    equals: (a, b) => deepEqual(a, b),
+    currentTestName: '',
+    testPath: '',
+    customTesters: [],
+    utils: {
+      EXPECTED_COLOR: plain,
+      RECEIVED_COLOR: plain,
+      INVERTED_COLOR: plain,
+      BOLD_WEIGHT: plain,
+      DIM_COLOR: plain,
+      diff: (a, b) => show(a) + ' !== ' + show(b),
+      matcherHint,
+      printExpected: show,
+      printReceived: show,
+      printWithType,
+      stringify: show,
+      iterableEquality: (a, b) => deepEqual(a, b),
+      subsetEquality: (a, b) => subset(a, b),
+    },
+  }
+}
+
+// settleCustom is the source's rule (JestExtendPlugin): throw when the pass
+// verdict disagrees with the polarity. A matcher that returns a thenable is
+// awaited first; the source does the same.
+function settleCustom(actual, negated, result) {
+  const pass = !!(result && result.pass)
+  if (negated ? pass : !pass) {
+    const message =
+      result && typeof result.message === 'function'
+        ? result.message()
+        : result && result.message !== undefined
+          ? String(result.message)
+          : 'expected ' + show(actual) + (negated ? ' not to match' : ' to match')
+    throw new Error(String(message || 'the matcher failed'))
+  }
+}
+
+function addCustomMatchers(api, actual, negated) {
+  for (const name of Object.keys(customMatchers)) {
+    api[name] = (...args) => {
+      const result = customMatchers[name].call(matcherState(negated, ''), actual, ...args)
+      if (result && typeof result.then === 'function') {
+        return result.then((settled) => settleCustom(actual, negated, settled))
+      }
+      settleCustom(actual, negated, result)
+    }
+  }
+}
+
 function matchers(actual, negated) {
   const verdict = (ok, message) => {
     if (negated ? ok : !ok) {
@@ -213,7 +324,7 @@ function matchers(actual, negated) {
       return e
     }
   }
-  return {
+  const api = {
     toBe: (want) => verdict(Object.is(actual, want), 'expected ' + show(actual) + ' to be ' + show(want)),
     toEqual: (want) => verdict(deepEqual(actual, want), 'expected ' + show(actual) + ' to equal ' + show(want)),
     toBeTruthy: () => verdict(!!actual, 'expected ' + show(actual) + ' to be truthy'),
@@ -316,6 +427,8 @@ function matchers(actual, negated) {
       return asyncMatchers(actual, negated, true)
     },
   }
+  addCustomMatchers(api, actual, negated)
+  return api
 }
 
 // resolves/rejects settle the promise first and hand the value — or the
@@ -364,17 +477,56 @@ expect.objectContaining = (obj) => ({ __objectContaining: obj })
 expect.arrayContaining = (arr) => ({ __arrayContaining: arr })
 expect.stringContaining = (s) => ({ __stringContaining: String(s) })
 expect.stringMatching = (re) => ({ __stringMatching: re })
+expect.not = {}
+
+// extend installs a custom matcher under its own name, and beside it the
+// asymmetric form the source also installs (expect.toBeFoo(sample) inside
+// toEqual, and expect.not.toBeFoo).
+function extend(extensions) {
+  if (!extensions || typeof extensions !== 'object') {
+    throw new Error('expect.extend needs an object of matchers')
+  }
+  for (const name of Object.keys(extensions)) {
+    const fn = extensions[name]
+    if (typeof fn !== 'function') {
+      throw new Error('expect.extend: ' + JSON.stringify(name) + ' is not a function')
+    }
+    customMatchers[name] = fn
+    Object.defineProperty(expect, name, {
+      configurable: true,
+      enumerable: true,
+      value: (...sample) => ({ __custom: name, __sample: sample, __not: false }),
+      writable: true,
+    })
+    expect.not[name] = (...sample) => ({ __custom: name, __sample: sample, __not: true })
+  }
+}
+expect.extend = extend
 
 // ---------------------------------------------------------------- mocks
+
+// Every mock this file hands out, which is what makes the three all-mocks
+// calls in vi possible: @vitest/spy registers each one the same way (:36-37)
+// and walks the set (:467-477).
+const registeredMocks = new Set()
+
+// The restore callbacks spyOn registers, which is what vi.restoreAllMocks walks
+// (@vitest/spy/dist/index.js:12-14, 467-472). It puts the method back and leaves
+// the spy's history alone — unlike mockRestore on the mock itself.
+const MOCK_RESTORE = new Set()
 
 function makeSpy(impl) {
   const calls = []
   const results = []
+  // once is the queue mockImplementationOnce fills: one implementation, used by
+  // the next call and dropped (@vitest/spy/dist/index.js:90-97, 118-125).
+  const once = []
   let current = impl
   const spy = function (...args) {
     calls.push(args)
+    const next = once.length ? once.shift() : current
     try {
-      const value = current ? current.apply(this, args) : undefined
+      const value = next ? next.apply(this, args) : undefined
       results.push({ type: 'return', value })
       return value
     } catch (e) {
@@ -383,25 +535,37 @@ function makeSpy(impl) {
     }
   }
   spy.mock = { calls, results }
+  spy._isMockFunction = true
+  registeredMocks.add(spy)
   spy.mockImplementation = (fn) => {
     current = fn
     return spy
   }
-  spy.mockReturnValue = (v) => {
-    current = () => v
+  spy.mockImplementationOnce = (fn) => {
+    once.push(fn)
     return spy
   }
-  spy.mockResolvedValue = (v) => {
-    current = () => Promise.resolve(v)
-    return spy
-  }
+  spy.mockReturnValue = (v) => spy.mockImplementation(() => v)
+  spy.mockReturnValueOnce = (v) => spy.mockImplementationOnce(() => v)
+  spy.mockResolvedValue = (v) => spy.mockImplementation(() => Promise.resolve(v))
+  spy.mockResolvedValueOnce = (v) => spy.mockImplementationOnce(() => Promise.resolve(v))
+  // Rejected takes the value as it stands, the way the source does: an Error
+  // stays an Error and anything else is the rejection reason.
+  spy.mockRejectedValue = (v) => spy.mockImplementation(() => Promise.reject(v))
+  spy.mockRejectedValueOnce = (v) => spy.mockImplementationOnce(() => Promise.reject(v))
+  spy.mockReturnThis = () => spy.mockImplementation(function () { return this })
   spy.mockClear = () => {
     calls.length = 0
     results.length = 0
     return spy
   }
+  // vitest keeps a vi.fn(impl)'s implementation through a reset: measured on
+  // vitest 4.1.12, a vi.fn(() => 7) still answers 7 after resetAllMocks, which
+  // is what @vitest/spy/dist/index.js:151-157 decides through
+  // resetToMockImplementation. Clearing it here made the suite's resets a lie.
   spy.mockReset = () => {
     spy.mockClear()
+    once.length = 0
     current = impl
     return spy
   }
@@ -411,9 +575,17 @@ function makeSpy(impl) {
 function spyOn(obj, key) {
   const original = obj[key]
   const spy = makeSpy(original)
+  // mockRestore is mockReset first, then the original back in place
+  // (@vitest/spy/dist/index.js:158-161). vi.restoreAllMocks() is a different
+  // path: it runs the restore callback alone (:467-472), so a spy keeps the
+  // call history it collected — measured on vitest 4.1.12.
   spy.mockRestore = () => {
+    spy.mockReset()
     obj[key] = original
   }
+  MOCK_RESTORE.add(() => {
+    obj[key] = original
+  })
   obj[key] = spy
   return spy
 }
@@ -425,6 +597,10 @@ function spyOn(obj, key) {
 // swapped for the duration and put back by useRealTimers.
 
 let clock = null
+
+// fakeDate is set by setSystemTime when only Date is faked; useRealTimers puts
+// the real Date.now back and clears it.
+let fakeDate = null
 
 function installFakeTimers() {
   if (clock) return
@@ -464,12 +640,53 @@ function advanceTimers(ms) {
   clock.write(target)
 }
 
+// advanceTimersByTimeAsync is not a faster advanceTimers: the real vitest runs
+// each callback and then waits on originalSetTimeout before the next one
+// (vitest/dist/chunks/test.DNmyFkvJ.js:2541-2553, 3273-3275), so a promise a
+// callback awaited settles before the following timer fires.
+async function advanceTimersAsync(ms) {
+  if (!clock) throw new Error('vi.advanceTimersByTimeAsync needs vi.useFakeTimers first')
+  const target = clock.read() + ms
+  const yieldTurn = () => new Promise((resolve) => clock.real.setTimeout(resolve, 0))
+  for (;;) {
+    let next = null
+    for (const t of clock.queue.values()) {
+      if (t.at <= target && (!next || t.at < next.at || (t.at === next.at && t.id < next.id))) next = t
+    }
+    if (!next) break
+    clock.queue.delete(next.id)
+    clock.write(next.at)
+    next.fn(...next.args)
+    await yieldTurn()
+  }
+  clock.write(target)
+}
+
+// setSystemTime moves the clock when time is faked, and otherwise fakes Date
+// alone (vitest/dist/chunks/test.DNmyFkvJ.js:3316-3322): measured, Date.now()
+// answers the fixed date after a bare setSystemTime with real timers.
+function setSystemTime(value) {
+  const ms = value instanceof Date ? value.getTime() : Number(value)
+  if (!Number.isFinite(ms)) return
+  if (clock) {
+    clock.write(ms)
+    return
+  }
+  if (!fakeDate) fakeDate = { real: Date.now }
+  Date.now = () => ms
+}
+
 function useRealTimers() {
-  if (!clock) return
-  globalThis.setTimeout = clock.real.setTimeout
-  globalThis.clearTimeout = clock.real.clearTimeout
-  Date.now = clock.real.now
-  clock = null
+  if (clock) {
+    globalThis.setTimeout = clock.real.setTimeout
+    globalThis.clearTimeout = clock.real.clearTimeout
+    Date.now = clock.real.now
+    clock = null
+  }
+  if (fakeDate) {
+    Date.now = fakeDate.real
+    fakeDate = null
+  }
 }
 
 // vi.mock replaces a module before it is imported. Our loader is static, so a
@@ -529,10 +746,22 @@ const vi = {
     mockRegistry.delete(spec)
   },
   mocked: (v) => v,
-  clearAllMocks: () => {},
-  resetAllMocks: () => {},
+  isMockFunction: (fn) => typeof fn === 'function' && fn._isMockFunction === true,
+  clearAllMocks: () => {
+    for (const m of registeredMocks) m.mockClear()
+  },
+  resetAllMocks: () => {
+    for (const m of registeredMocks) m.mockReset()
+  },
+  restoreAllMocks: () => {
+    for (const restore of MOCK_RESTORE) restore()
+    MOCK_RESTORE.clear()
+  },
+  importActual: (path) => import(path),
+  setSystemTime,
   useFakeTimers: installFakeTimers,
   advanceTimersByTime: advanceTimers,
+  advanceTimersByTimeAsync: advanceTimersAsync,
   runOnlyPendingTimers: () => advanceTimers(0),
   useRealTimers,
   stubGlobal: (name, value) => {
@@ -595,25 +824,66 @@ function withTimeout(fn, ms) {
   })
 }
 
-async function runSuite(suite, inherited, out) {
+// runSuite carries both hook chains down: beforeEach outermost first, afterEach
+// innermost first, which is the order vitest runs them in. The before chain used
+// to be inherited and the after chain not, so a hook registered at the top of a
+// file — @testing-library/svelte's cleanup is one — never ran inside a describe:
+// the previous test's DOM stayed in the document and the next getByText found two.
+// afterEach also runs when the test failed, or a cleanup hook is skipped exactly
+// when the DOM is already dirty.
+async function runSuite(suite, inheritedBefore, inheritedAfter, out) {
   for (const fn of suite.beforeAll) await fn()
-  const before = inherited.concat(suite.before)
+  const before = inheritedBefore.concat(suite.before)
+  const after = suite.after.concat(inheritedAfter)
   for (const t of suite.tests) {
     const name = fullName(suite, t.name)
+    let failure = null
+    // The test's own end hooks: onTestFinished runs after afterEach whatever
+    // the outcome, onTestFailed only when the test failed, and both newest
+    // first ("stack") — @vitest/runner chunk-artifact.js:2939-2990, 2573-2605.
+    const hooks = { finished: [], failed: [] }
+    activeTest = hooks
     try {
       for (const fn of before) await fn()
       await withTimeout(t.fn, t.timeout)
-      for (const fn of suite.after) await fn()
+    } catch (e) {
+      failure = String((e && e.message) || e)
+    }
+    for (const fn of after) {
+      try {
+        await fn()
+      } catch (e) {
+        if (!failure) failure = 'afterEach: ' + String((e && e.message) || e)
+      }
+    }
+    for (const h of hooks.finished.slice().reverse()) {
+      try {
+        await withTimeout(h.fn, h.timeout || 5000)
+      } catch (e) {
+        if (!failure) failure = 'onTestFinished: ' + String((e && e.message) || e)
+      }
+    }
+    if (failure) {
+      for (const h of hooks.failed.slice().reverse()) {
+        try {
+          await withTimeout(h.fn, h.timeout || 5000)
+        } catch (e) {
+          // the test has already failed; a throwing onTestFailed must not
+          // replace the reason the test failed
+        }
+      }
+    }
+    activeTest = null
+    if (failure) {
+      out.failed++
+      out.failures.push({ name, message: failure })
+      out.flat.push({ name, ok: false, message: failure })
+    } else {
       out.passed++
       out.flat.push({ name, ok: true })
-    } catch (e) {
-      out.failed++
-      const message = String((e && e.message) || e)
-      out.failures.push({ name, message })
-      out.flat.push({ name, ok: false, message })
     }
   }
-  for (const child of suite.children) await runSuite(child, before, out)
+  for (const child of suite.children) await runSuite(child, before, after, out)
   for (const fn of suite.afterAll) await fn()
 }
 
@@ -625,10 +895,34 @@ globalThis.__aetoxVi = { vi }
 globalThis.__aetoxVitest = {
   run: async () => {
     const out = { passed: 0, failed: 0, failures: [], flat: [] }
-    await runSuite(root, [], out)
+    await runSuite(root, [], [], out)
     return out
   },
 }
 
-export { describe, it, test, expect, beforeEach, afterEach, beforeAll, afterAll, vi }
-export default { describe, it, test, expect, beforeEach, afterEach, beforeAll, afterAll, vi }
+export {
+  describe,
+  it,
+  test,
+  expect,
+  beforeEach,
+  afterEach,
+  beforeAll,
+  afterAll,
+  vi,
+  onTestFinished,
+  onTestFailed,
+}
+export default {
+  describe,
+  it,
+  test,
+  expect,
+  beforeEach,
+  afterEach,
+  beforeAll,
+  afterAll,
+  vi,
+  onTestFinished,
+  onTestFailed,
+}

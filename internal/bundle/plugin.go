@@ -1,6 +1,9 @@
 package bundle
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -14,6 +17,23 @@ import (
 	"github.com/evanw/esbuild/pkg/api"
 )
 
+// svelteCacheFormat versions the entries on disk. Bump it when the shape of an
+// entry or of the transform's output changes, and every stored component is
+// compiled again rather than served stale.
+const svelteCacheFormat = 1
+
+// diskEntry is one compiled component, kept beside its source's stamp: a
+// component that changed its mtime or size is compiled again and overwrites it.
+type diskEntry struct {
+	Format   int      `json:"format"`
+	Path     string   `json:"path"`
+	ModUnixN int64    `json:"modUnixN"`
+	Size     int64    `json:"size"`
+	Code     string   `json:"code"`
+	CSS      string   `json:"css"`
+	Warnings []string `json:"warnings,omitempty"`
+}
+
 // batchSize is how many components one host job compiles. The compiler and its
 // packages are re-read into every fresh isolate, which costs far more than the
 // compile itself, so a build pays it as few times as possible.
@@ -25,6 +45,10 @@ type svelteCache struct {
 	root  string
 	store string
 	rtd   string
+	// disk is where compiled components outlive the process. Empty when the
+	// cache is memory-only (AETOX_NO_SVELTE_CACHE), which is how a cold build is
+	// measured.
+	disk  string
 	comps map[string]SvelteOut
 	// seen remembers when each component was compiled, so a dev rebuild redoes
 	// only what changed instead of compiling the project again.
@@ -54,15 +78,92 @@ func NewSvelteCache(root, store, rtd string) *SvelteCache {
 	} else if abs, err := filepath.Abs(store); err == nil {
 		store = abs
 	}
-	return &svelteCache{root: root, store: store, rtd: rtd, comps: map[string]SvelteOut{}, seen: map[string]time.Time{}}
+	disk := ""
+	if os.Getenv("AETOX_NO_SVELTE_CACHE") == "" {
+		disk = filepath.Join(root, ".aetox-rt", "svelte-cache")
+	}
+	return &svelteCache{root: root, store: store, rtd: rtd, disk: disk, comps: map[string]SvelteOut{}, seen: map[string]time.Time{}}
 }
 
 // get reads the cache under its own lock, the way put writes it.
 func (c *svelteCache) get(path string) (SvelteOut, bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	out, ok := c.comps[filepath.ToSlash(path)]
-	return out, ok
+	c.mu.Unlock()
+	if ok {
+		return out, true
+	}
+	if out, ok := c.readDisk(path); ok {
+		c.mu.Lock()
+		c.comps[filepath.ToSlash(path)] = out
+		c.mu.Unlock()
+		return out, true
+	}
+	return SvelteOut{}, false
+}
+
+// diskFile is where one component's compiled output is kept: a hash of its
+// absolute path, so a project can hold thousands without a directory tree.
+func (c *svelteCache) diskFile(path string) string {
+	sum := sha256.Sum256([]byte(filepath.ToSlash(path)))
+	return filepath.Join(c.disk, hex.EncodeToString(sum[:16])+".json")
+}
+
+// readDiskAt reads a stored component and answers only when the source still
+// has the mtime and size it was compiled from.
+func (c *svelteCache) readDiskAt(path string, info fs.FileInfo) (SvelteOut, bool) {
+	if c.disk == "" {
+		return SvelteOut{}, false
+	}
+	b, err := os.ReadFile(c.diskFile(path))
+	if err != nil {
+		return SvelteOut{}, false
+	}
+	var e diskEntry
+	if json.Unmarshal(b, &e) != nil || e.Format != svelteCacheFormat || e.Path != filepath.ToSlash(path) {
+		return SvelteOut{}, false
+	}
+	if e.ModUnixN != info.ModTime().UnixNano() || e.Size != info.Size() {
+		return SvelteOut{}, false
+	}
+	return SvelteOut{File: path, Code: e.Code, CSS: e.CSS, Warnings: e.Warnings}, true
+}
+
+func (c *svelteCache) readDisk(path string) (SvelteOut, bool) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return SvelteOut{}, false
+	}
+	return c.readDiskAt(path, info)
+}
+
+// writeDisk stores one compiled component. A failure here costs a recompile in
+// a later run and nothing in this one, so it is never an error a build reports.
+func (c *svelteCache) writeDisk(o SvelteOut) {
+	if c.disk == "" || o.Err != "" {
+		return
+	}
+	info, err := os.Stat(o.File)
+	if err != nil {
+		return
+	}
+	e := diskEntry{Format: svelteCacheFormat, Path: filepath.ToSlash(o.File), ModUnixN: info.ModTime().UnixNano(),
+		Size: info.Size(), Code: o.Code, CSS: o.CSS, Warnings: o.Warnings}
+	b, err := json.Marshal(e)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(c.disk, 0o755); err != nil {
+		return
+	}
+	final := c.diskFile(o.File)
+	tmp := final + "." + strconv.Itoa(os.Getpid()) + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, final); err != nil {
+		os.Remove(tmp)
+	}
 }
 
 // compileOne compiles a component the pre-pass did not see — the entry build
@@ -119,6 +220,7 @@ func (c *svelteCache) put(o SvelteOut) {
 		c.seen[filepath.ToSlash(o.File)] = info.ModTime()
 	}
 	c.mu.Unlock()
+	c.writeDisk(o)
 }
 
 // compileAll walks the project for .svelte files and compiles them in batches.
@@ -155,9 +257,17 @@ func (c *svelteCache) compileAll() error {
 			return nil
 		}
 		if info, serr := d.Info(); serr == nil {
-			stamps[filepath.ToSlash(p)] = info.ModTime()
-			if _, done := c.comps[filepath.ToSlash(p)]; done && c.seen[filepath.ToSlash(p)].Equal(info.ModTime()) {
+			key := filepath.ToSlash(p)
+			stamps[key] = info.ModTime()
+			if _, done := c.comps[key]; done && c.seen[key].Equal(info.ModTime()) {
 				return nil // already compiled from this exact file
+			}
+			// Compiled in an earlier run: the store on disk is read before any host
+			// is paid for, and only for a file whose mtime and size still match.
+			if out, hit := c.readDiskAt(p, info); hit {
+				c.comps[key] = out
+				c.seen[key] = info.ModTime()
+				return nil
 			}
 		}
 		files = append(files, p)
@@ -221,6 +331,7 @@ func (c *svelteCache) compileAll() error {
 			if t, ok := stamps[filepath.ToSlash(o.File)]; ok {
 				c.seen[filepath.ToSlash(o.File)] = t
 			}
+			c.writeDisk(o)
 		}
 	}
 	return nil
@@ -259,7 +370,10 @@ func sveltePlugin(c *svelteCache) api.Plugin {
 			})
 
 			build.OnLoad(api.OnLoadOptions{Filter: `.*`, Namespace: "svelte"}, func(args api.OnLoadArgs) (api.OnLoadResult, error) {
-				comp, ok := c.comps[filepath.ToSlash(args.Path)]
+				// Read under the cache's own lock: OnLoad runs from several
+				// goroutines, and a batch build has hundreds of entries loading at
+				// once, so an unprotected map read is a data race with compileOne.
+				comp, ok := c.get(args.Path)
 				if !ok {
 					var err error
 					comp, err = c.compileOne(args.Path)
@@ -291,7 +405,10 @@ func sveltePlugin(c *svelteCache) api.Plugin {
 			})
 
 			build.OnLoad(api.OnLoadOptions{Filter: `.*`, Namespace: "svelte-css"}, func(args api.OnLoadArgs) (api.OnLoadResult, error) {
-				comp, ok := c.comps[filepath.ToSlash(args.Path)]
+				// Read under the cache's own lock: OnLoad runs from several
+				// goroutines, and a batch build has hundreds of entries loading at
+				// once, so an unprotected map read is a data race with compileOne.
+				comp, ok := c.get(args.Path)
 				if !ok {
 					var err error
 					comp, err = c.compileOne(args.Path)

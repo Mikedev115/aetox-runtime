@@ -27,7 +27,7 @@
   <img alt="CLI Go" src="https://img.shields.io/badge/CLI-Go-00ADD8?style=flat-square&labelColor=16212b">
   <img alt="host Rust + V8" src="https://img.shields.io/badge/host-Rust%20%2B%20V8-b7410e?style=flat-square&labelColor=16212b">
   <img alt="license MIT" src="https://img.shields.io/badge/license-MIT-4cc4f7?style=flat-square&labelColor=16212b">
-  <a href="verify/check.sh"><img alt="verify F1–F23 PASS" src="https://img.shields.io/badge/verify-F1--F23%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
+  <a href="verify/windows.ps1"><img alt="windows gate F2–F28 16/16 PASS" src="https://img.shields.io/badge/windows%20gate-F2--F28%2016%2F16%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
   <a href="fixtures/harness-svelte/golden.txt"><img alt="F18 309/309" src="https://img.shields.io/badge/F18-309%2F309-3fb950?style=flat-square&labelColor=16212b"></a>
 </p>
 
@@ -39,9 +39,12 @@
 </p>
 
 <p align="center">
-  <b>Status: Slice 1 and its toolchain run — witnessed.</b> <code>verify/check.sh</code> passes
+  <b>Status: Slice 1 and its toolchain run — witnessed.</b> <code>verify/windows.ps1</code> on
+  12 Dec 2026 is <b>WINDOWS GATE GREEN, 16 of 16 lines</b> (F2–F28; F26 and F27 measured in a
+  quiet re-run with <code>-Only F26,F27</code>), <code>bin\aetox-rt.exe</code> sha256 <code>52c2af6a…</code>.<br>
+  Earlier, <code>verify/check.sh</code> passed
   <b>22 of 23 lines</b> at <code>be81e03</code> on 10 Dec 2026 — <code>lines: 22 passed, 1 failed
-  (failed: F18 )</code>, WAVE A GREEN — and <code>verify/windows.ps1</code> on the same tree is
+  (failed: F18 )</code>, WAVE A GREEN — and <code>verify/windows.ps1</code> on the same tree was
   <b>WINDOWS GATE GREEN</b>: 15 PASS, 0 FAIL, 0 SKIP, startup and ai-smoke measured
   (<code>bin\aetox-rt.exe</code> sha256 <code>F5048878…</code>).<br>
   <b>F18 is green</b> (Wave B): the golden was re-taken on the harness frontend as it stands,

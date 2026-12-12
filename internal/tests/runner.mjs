@@ -3,7 +3,19 @@
 // asks the shim what it collected and what happened when it ran it.
 import { } from 'vitest'
 
-const file = process.argv[process.argv.length - 1]
+const args = process.argv.slice(2)
+const file = args[args.length - 1]
+
+// globals before anything else is imported: a library that registers its
+// cleanup by looking for a global afterEach (testing-library among them) asks
+// while it loads, so setting these after the file is imported is too late.
+if (args.includes('--globals')) {
+  const vitest = await import('vitest')
+  const names = ['describe', 'it', 'test', 'expect', 'beforeEach', 'afterEach', 'beforeAll', 'afterAll', 'vi']
+  for (const name of names) {
+    if (vitest[name] !== undefined && globalThis[name] === undefined) globalThis[name] = vitest[name]
+  }
+}
 
 // A file that cannot be loaded is a failure of the run, not an empty suite:
 // printing a 0/0 result here would make a broken import look like a pass.

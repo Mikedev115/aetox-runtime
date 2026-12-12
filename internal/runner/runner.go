@@ -49,6 +49,13 @@ type Options struct {
 	// OnEvent receives every host event line (verbatim) that is not the
 	// terminal event of the job being waited for.
 	OnEvent func(raw []byte)
+	// OnResult, when set, is called once for every test file as that file
+	// finishes, from the worker goroutine that ran it — so a caller can print
+	// one line per file while the rest of the run continues instead of going
+	// silent until the last file ends. It may be called from several
+	// goroutines at once and must be safe for that. Test still returns every
+	// result in file order, whatever order they finished in.
+	OnResult func(TestResult)
 }
 
 // Terminal is how one job ended. Ev is a protocol event name or "internal"

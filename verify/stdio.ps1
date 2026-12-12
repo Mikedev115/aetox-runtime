@@ -190,6 +190,7 @@ if (-not (Test-Path $before)) {
   Case 'S1.json-identity' $false "the pre-change binary $before is missing: it is the reference for D1"
 } else {
   $diffCases = @()
+  $brokenRef = $null
   $identical = 0
   foreach ($c in $cases) {
     $newOut = Join-Path $work 'new.json'
@@ -205,15 +206,29 @@ if (-not (Test-Path $before)) {
       param($p)
       $t = Get-Content $p -Raw
       if ($null -eq $t) { return '' }
-      $t = $t -replace '"ms":\d+', '"ms":N' -replace '"peak_heap_mb":\d+', '"peak_heap_mb":N'
+      # The version string is a value of the build, not of the event shape: the
+      # reference is 0.1.0 and today's binary carries whatever Cargo.toml says,
+      # so comparing it would make this case fail on every release.
+      $t = $t -replace '"ms":\d+', '"ms":N' -replace '"peak_heap_mb":\d+', '"peak_heap_mb":N' `
+        -replace '"runtime":"aetox-rt [^"]*"', '"runtime":"aetox-rt V"'
       return ($t -replace "`r`n", "`n")
     }
     $a = & $norm $newOut
     $b = & $norm $oldOut
+    # A reference that cannot run prints an error, not events. Say so, instead
+    # of counting it as a case where today's runtime differs.
+    if ($b -notmatch '^\{"v":') {
+      $brokenRef = (($b -split "`n") | Where-Object { $_.Trim() } | Select-Object -First 1)
+      break
+    }
     if ($a -ceq $b -and $newCode -eq $oldCode) { $identical++ } else { $diffCases += $c }
   }
-  Case 'S1.json-identity' ($diffCases.Count -eq 0) `
-    "$identical/$($cases.Count) cases byte-identical to aetox-rt-before.exe (ms and peak_heap_mb normalised)$(if ($diffCases.Count) { '; differ: ' + ($diffCases -join ', ') })"
+  if ($brokenRef) {
+    Case 'S1.json-identity' $false "the reference aetox-rt-before.exe cannot run (exit $oldCode): $brokenRef"
+  } else {
+    Case 'S1.json-identity' ($diffCases.Count -eq 0) `
+      "$identical/$($cases.Count) cases byte-identical to aetox-rt-before.exe (ms, peak_heap_mb and runtime version normalised)$(if ($diffCases.Count) { '; differ: ' + ($diffCases -join ', ') })"
+  }
 }
 
 # -------------------------------------------------------------------- summary

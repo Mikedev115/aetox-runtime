@@ -223,6 +223,42 @@ func (b *Browser) Call(sessionID, method string, params any, out any) error {
 }
 
 // NewPage opens a tab and returns the session that talks to it.
+// NewPageInContext opens a tab inside a browser context of its own. A context
+// is what a separate profile would have been: its own cookies, localStorage and
+// IndexedDB. Pages in one context share those — cookies ignore the port — and a
+// suite that writes storage in one file then saw it in another. The context id
+// comes back so the caller can dispose of it.
+func (b *Browser) NewPageInContext() (session, contextID string, err error) {
+	var ctx struct {
+		BrowserContextID string `json:"browserContextId"`
+	}
+	if cerr := b.Call("", "Target.createBrowserContext", nil, &ctx); cerr != nil || ctx.BrowserContextID == "" {
+		// An older browser without contexts still gets a page; the caller decides
+		// whether isolation matters more than the speed.
+		s, nerr := b.NewPage()
+		return s, "", nerr
+	}
+	var created struct {
+		TargetID string `json:"targetId"`
+	}
+	if err := b.Call("", "Target.createTarget", map[string]any{"url": "about:blank", "browserContextId": ctx.BrowserContextID}, &created); err != nil {
+		return "", "", err
+	}
+	var attached struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := b.Call("", "Target.attachToTarget", map[string]any{"targetId": created.TargetID, "flatten": true}, &attached); err != nil {
+		return "", "", err
+	}
+	if attached.SessionID == "" {
+		return "", "", errors.New("browser: the tab was created but not attached")
+	}
+	if err := b.Call(attached.SessionID, "Page.enable", nil, nil); err != nil {
+		return "", "", err
+	}
+	return attached.SessionID, ctx.BrowserContextID, nil
+}
+
 func (b *Browser) NewPage() (session string, err error) {
 	var created struct {
 		TargetID string `json:"targetId"`
