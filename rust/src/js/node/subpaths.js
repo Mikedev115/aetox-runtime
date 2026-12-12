@@ -108,3 +108,44 @@
     enumerable: true,
     get: readlinePromisesModule,
   });
+
+  // `stream/web` is a module in Node and a set of globals here: the prelude
+  // installs `ReadableStream`, `WritableStream`, `TransformStream` and the two
+  // queuing strategies on the global object, and a package that imports the
+  // module reaches for the same constructors. The view is built from what the
+  // prelude actually defines, so a stream class this runtime does not ship is
+  // absent from it rather than a stub that fails later with a different error.
+  var streamWebBuilt = null;
+  function streamWebModule() {
+    if (streamWebBuilt !== null) return streamWebBuilt;
+    var names = [
+      'ReadableStream',
+      'ReadableStreamDefaultReader',
+      'ReadableStreamDefaultController',
+      'ReadableStreamBYOBReader',
+      'ReadableStreamBYOBRequest',
+      'ReadableByteStreamController',
+      'WritableStream',
+      'WritableStreamDefaultWriter',
+      'WritableStreamDefaultController',
+      'TransformStream',
+      'TransformStreamDefaultController',
+      'ByteLengthQueuingStrategy',
+      'CountQueuingStrategy',
+      'TextEncoderStream',
+      'TextDecoderStream',
+      'CompressionStream',
+      'DecompressionStream',
+    ];
+    var mod = {};
+    for (var i = 0; i < names.length; i++) {
+      if (typeof G[names[i]] === 'function') mod[names[i]] = G[names[i]];
+    }
+    streamWebBuilt = mod;
+    return mod;
+  }
+  Object.defineProperty(G.__aetoxBuiltins, 'stream/web', {
+    configurable: true,
+    enumerable: true,
+    get: streamWebModule,
+  });

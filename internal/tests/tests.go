@@ -20,6 +20,9 @@ import (
 //go:embed runner.mjs
 var driver []byte
 
+//go:embed dom.mjs
+var domInstaller []byte
+
 // Failure is one test that did not pass, named by its suite path.
 type Failure struct {
 	Name    string `json:"name"`
@@ -37,6 +40,18 @@ type Report struct {
 	Failed    int       `json:"failed"`
 	Failures  []Failure `json:"failures"`
 	LoadError string    `json:"loadError"`
+	// DOM names the library this file ran against inside the host and what
+	// installing it cost. Empty when the file ran with no DOM at all, which is
+	// both the plain path and a node-environment file.
+	DOM *DOMReport `json:"dom,omitempty"`
+}
+
+// DOMReport is the installation a file paid for: which library, how long it
+// took to import and build a window, and how many globals it put in scope.
+type DOMReport struct {
+	Library string `json:"library"`
+	MS      int    `json:"ms"`
+	Globals int    `json:"globals"`
 }
 
 // OK reports whether the file passed: it loaded and every test in it passed.
@@ -58,12 +73,43 @@ type Suite struct {
 	globals bool
 	setup   []string
 	seq     int
+	// dom is the specifier of the DOM library a file that needs a page gets,
+	// installed by the driver before the test's module graph is imported.
+	// Empty means this suite has no DOM to give and such a file will fail on
+	// `document is not defined` — which is what `--dom=never` asks for.
+	dom string
 }
 
 // NewSuite starts a suite over root. A test reads its project's environment the
 // way it does under vitest, so the grant is the ambient set in one token ("*");
 // the host answers undefined for a name that is not set, as Node does.
 func NewSuite(rtdPath, root string, timeout time.Duration) *Suite {
+	return NewSuiteWith(SuiteOptions{RtdPath: rtdPath, Root: root, Timeout: timeout})
+}
+
+// SuiteOptions is what a suite is made of. It exists for Dom: a suite that can
+// give a file a page inside the host supplies the library's specifier, and one
+// that cannot leaves it empty.
+type SuiteOptions struct {
+	RtdPath string
+	Root    string
+	Timeout time.Duration
+	// Dom is the DOM library's specifier as the driver imports it (a file: URL
+	// or a package name). Empty: no DOM.
+	Dom string
+	// DomRoot is the directory the host needs granted besides Root to read that
+	// library and its dependencies — a library installed outside the project
+	// lives nowhere the root grant reaches.
+	DomRoot string
+	// HeapMB is the per-job V8 heap cap. A file that renders a page needs more
+	// than one that only runs, so this is the caller's to raise (--max-heap)
+	// rather than a constant here. 0 keeps 256 MB.
+	HeapMB int64
+}
+
+// NewSuiteWith starts a suite from SuiteOptions.
+func NewSuiteWith(o SuiteOptions) *Suite {
+	rtdPath, root, timeout := o.RtdPath, o.Root, o.Timeout
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
@@ -71,14 +117,22 @@ func NewSuite(rtdPath, root string, timeout time.Duration) *Suite {
 	// components, and compiling them once per file is what made a 40-file chunk
 	// run for half an hour.
 	cfg, _ := bundle.ReadConfig(root)
+	heap := o.HeapMB
+	if heap <= 0 {
+		heap = 256
+	}
 	s := &Suite{root: root, rtd: rtdPath, cache: bundle.NewSvelteCache(root, "", rtdPath),
-		globals: cfg.Test.Globals, setup: cfg.Test.SetupFiles}
+		globals: cfg.Test.Globals, setup: cfg.Test.SetupFiles, dom: o.Dom}
+	grant := []string{root}
+	if o.DomRoot != "" && !strings.HasPrefix(o.DomRoot, root) {
+		grant = append(grant, o.DomRoot)
+	}
 	s.rn = runner.New(runner.Options{
 		RtdPath:  rtdPath,
 		Cwd:      root,
 		Timeout:  timeout,
-		HeapMB:   256,
-		AllowFS:  []string{root},
+		HeapMB:   heap,
+		AllowFS:  grant,
 		AllowEnv: []string{"*"},
 		OnEvent: func(line []byte) {
 			var ev protocol.Event
@@ -103,7 +157,13 @@ func (s *Suite) Close() { s.rn.Close() }
 
 // RunFile runs one test file in the suite's host. The file keeps its own
 // isolate, so a global one file writes cannot reach the next.
-func (s *Suite) RunFile(file string) (Report, error) {
+func (s *Suite) RunFile(file string) (Report, error) { return s.RunFileDOM(file, false) }
+
+// RunFileDOM runs one file and, when needDOM is set, gives it the suite's DOM
+// on the host's global object before its module graph is imported. A file that
+// declares @vitest-environment node is run with needDOM false and never sees
+// one.
+func (s *Suite) RunFileDOM(file string, needDOM bool) (Report, error) {
 	abs, err := filepath.Abs(file)
 	if err != nil {
 		return Report{}, err
@@ -112,8 +172,8 @@ func (s *Suite) RunFile(file string) (Report, error) {
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		return Report{}, err
 	}
-	drv := filepath.Join(tmp, "runner.mjs")
-	if err := os.WriteFile(drv, driver, 0o644); err != nil {
+	drv, err := writeDriver(s.root)
+	if err != nil {
 		return Report{}, err
 	}
 
@@ -136,32 +196,58 @@ func (s *Suite) RunFile(file string) (Report, error) {
 		return Report{LoadError: err.Error()}, nil
 	}
 
-	return s.run(drv, bundled)
+	return s.run(drv, bundled, needDOM)
 }
 
 // RunBundled runs a file whose bundle a batch build already wrote. The graph is
 // shared with the rest of the suite, so this file does not pay to build it
 // again — a suite of hundreds of files builds its shared components once.
 func (s *Suite) RunBundled(file, bundled string) (Report, error) {
-	tmp := filepath.Join(s.root, ".aetox-rt", "tmp", "tests")
-	if err := os.MkdirAll(tmp, 0o755); err != nil {
+	return s.RunBundledDOM(file, bundled, false)
+}
+
+// RunBundledDOM is RunBundled with the same per-file DOM choice RunFileDOM
+// makes.
+func (s *Suite) RunBundledDOM(file, bundled string, needDOM bool) (Report, error) {
+	drv, err := writeDriver(s.root)
+	if err != nil {
 		return Report{}, err
+	}
+	return s.run(drv, bundled, needDOM)
+}
+
+// writeDriver writes the driver and the DOM installer beside it, where the
+// driver's `import('./dom.mjs')` finds it, and returns the driver's path.
+func writeDriver(root string) (string, error) {
+	tmp := filepath.Join(root, ".aetox-rt", "tmp", "tests")
+	if err := os.MkdirAll(tmp, 0o755); err != nil {
+		return "", err
+	}
+	dom := filepath.Join(tmp, "dom.mjs")
+	if err := os.WriteFile(dom, domInstaller, 0o644); err != nil {
+		return "", err
 	}
 	drv := filepath.Join(tmp, "runner.mjs")
 	if err := os.WriteFile(drv, driver, 0o644); err != nil {
-		return Report{}, err
+		return "", err
 	}
-	return s.run(drv, bundled)
+	return drv, nil
 }
 
 // run is the tail both entry points share: one job in the suite's host, one
 // report out of it.
-func (s *Suite) run(drv, bundled string) (Report, error) {
+func (s *Suite) run(drv, bundled string, needDOM bool) (Report, error) {
 	s.out = s.out[:0]
-	argv := []string{bundled}
+	argv := []string{}
 	if s.globals {
-		argv = []string{"--globals", bundled}
+		argv = append(argv, "--globals")
 	}
+	// The suite's own DOM, never the caller's: a file cannot ask for a library
+	// this suite was not built with, and `--dom=never` is a suite with none.
+	if needDOM && s.dom != "" {
+		argv = append(argv, "--dom="+s.dom)
+	}
+	argv = append(argv, bundled)
 	term := s.rn.Job(drv, argv)
 	out := s.out
 
@@ -423,6 +509,145 @@ func identByte(b byte) bool {
 
 func isSpaceByte(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// DOMLookup is the DOM library a file gets when it runs inside the host
+// instead of in a browser page.
+type DOMLookup struct {
+	// Spec is what the driver imports: a file: URL to the library's entry.
+	Spec string
+	// Dir is the library's own directory and Root the node_modules it lives
+	// under. The host is granted Root, because a library installed outside the
+	// project reads its dependencies from there.
+	Dir  string
+	Root string
+	// Name and Version are what the run reports, e.g. happy-dom@21.0.4.
+	Name    string
+	Version string
+}
+
+// DOMLibrary answers which DOM library an in-host page is built from.
+//
+// The order is the one a project and its runtime can both satisfy:
+//
+//  1. AETOX_DOM_MODULE, an explicit answer — a package directory or the entry
+//     file itself — for a run that has to pin one;
+//  2. the project's own node_modules, which is where vitest's
+//     `environment: 'happy-dom'` takes it from, so a project that already has
+//     the library needs no new setting;
+//  3. the project's package store (.aetox-rt/store/node_modules), which is what
+//     `aetox-rt fetch` fills;
+//  4. the runtime's own store under the user's cache directory, which is where
+//     a runtime-provided library lives so that no project has to be changed to
+//     run its tests.
+//
+// A library that is in none of them is an error naming the one command that
+// puts it in the last: a run that quietly used a different DOM than asked for
+// would be measuring something else.
+func DOMLibrary(root string) (DOMLookup, error) {
+	if explicit := strings.TrimSpace(os.Getenv("AETOX_DOM_MODULE")); explicit != "" {
+		l, err := lookupPackage(explicit)
+		if err != nil {
+			return DOMLookup{}, fmt.Errorf("AETOX_DOM_MODULE: %w", err)
+		}
+		return l, nil
+	}
+	var candidates []string
+	candidates = append(candidates, filepath.Join(root, "node_modules", "happy-dom"))
+	candidates = append(candidates, filepath.Join(root, ".aetox-rt", "store", "node_modules", "happy-dom"))
+	if cache, err := os.UserCacheDir(); err == nil {
+		candidates = append(candidates, filepath.Join(cache, "aetox-rt", "dom", "node_modules", "happy-dom"))
+	}
+	for _, dir := range candidates {
+		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+			continue
+		}
+		l, err := lookupPackage(dir)
+		if err != nil {
+			continue // a directory that is not a loadable package is a miss
+		}
+		return l, nil
+	}
+	return DOMLookup{}, fmt.Errorf("no DOM library for the host: %s",
+		"install happy-dom (aetox-rt fetch, or npm i -D happy-dom), or point AETOX_DOM_MODULE at one")
+}
+
+// lookupPackage turns a package directory into the entry the driver imports.
+// The entry is the package.json's own answer — main, then module — because a
+// library that changes its layout is still the library, and guessing a file
+// name would break on the next version.
+func lookupPackage(dir string) (DOMLookup, error) {
+	st, err := os.Stat(dir)
+	if err != nil {
+		return DOMLookup{}, err
+	}
+	if !st.IsDir() {
+		// an entry file: the package around it still decides the name and the
+		// directory the host has to read.
+		pkgDir := filepath.Dir(filepath.Dir(dir))
+		return finishLookup(dir, pkgDir)
+	}
+	var pj struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
+		Main    string `json:"main"`
+		Module  string `json:"module"`
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err != nil {
+		return DOMLookup{}, err
+	}
+	if err := json.Unmarshal(raw, &pj); err != nil {
+		return DOMLookup{}, fmt.Errorf("%s/package.json: %w", dir, err)
+	}
+	entry := pj.Module
+	if entry == "" {
+		entry = pj.Main
+	}
+	if entry == "" {
+		entry = "index.js"
+	}
+	if !strings.HasPrefix(entry, "./") {
+		entry = "./" + entry
+	}
+	return finishLookup(filepath.Join(dir, filepath.FromSlash(entry)), dir)
+}
+
+// finishLookup fills in the file URL and the directory that has to be granted:
+// the node_modules holding the package, so a dependency installed beside it is
+// readable too.
+func finishLookup(entry, dir string) (DOMLookup, error) {
+	abs, err := filepath.Abs(entry)
+	if err != nil {
+		return DOMLookup{}, err
+	}
+	if _, err := os.Stat(abs); err != nil {
+		return DOMLookup{}, err
+	}
+	l := DOMLookup{Spec: fileURL(abs), Dir: dir, Root: filepath.Dir(filepath.Dir(dir))}
+	if raw, err := os.ReadFile(filepath.Join(dir, "package.json")); err == nil {
+		var pj struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		}
+		if json.Unmarshal(raw, &pj) == nil {
+			l.Name, l.Version = pj.Name, pj.Version
+		}
+	}
+	if l.Name == "" {
+		l.Name = filepath.Base(dir)
+	}
+	return l, nil
+}
+
+// fileURL is the form `import()` takes a path in. The runtime's own loader
+// strips file:// and reads the rest as a path, and so does Node.
+func fileURL(p string) string {
+	s := strings.ReplaceAll(p, "\\", "/")
+	if !strings.HasPrefix(s, "/") {
+		s = "/" + s
+	}
+	return "file://" + s
 }
 
 // HasVitestImport reports whether a file asks for the test API, which is the

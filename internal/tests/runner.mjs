@@ -17,6 +17,25 @@ if (args.includes('--globals')) {
   }
 }
 
+// A file that needs a page gets one on the global object, before the module
+// graph is imported: a component's module scope reads `document` while it is
+// being evaluated, so a DOM installed after the import is a DOM too late.
+// `--dom=` carries the library's specifier; no flag means the file runs with
+// nothing installed, which is what a `@vitest-environment node` file expects.
+let dom = null
+const domArg = args.find((a) => a.startsWith('--dom='))
+if (domArg !== undefined) {
+  try {
+    const installer = await import('./dom.mjs')
+    dom = await installer.install(domArg.slice('--dom='.length))
+  } catch (e) {
+    // A DOM that could not be installed is this file failing to load, not a
+    // test that failed: there is no run to report on.
+    console.log(JSON.stringify({ loadError: 'dom: ' + String((e && e.message) || e) }))
+    process.exit(0)
+  }
+}
+
 // A file that cannot be loaded is a failure of the run, not an empty suite:
 // printing a 0/0 result here would make a broken import look like a pass.
 try {
@@ -50,7 +69,21 @@ if (!runner) {
       f.line = at.line
     }
   }
+  // Which DOM this file ran against and what installing it cost, so a run can
+  // report the library and its price instead of only the tests' verdicts.
+  if (dom) {
+    out.dom = { library: dom.library, ms: dom.ms, globals: dom.globals }
+  }
   console.log(JSON.stringify(out))
+  if (dom) {
+    // The page is done and this job has its answer. A DOM library is the one
+    // thing in this driver that keeps a clock of its own running — observers,
+    // an animation frame, a task manager — and a host that waited for those to
+    // run out would be waiting on a page nobody is looking at any more. In a
+    // browser that costs nothing; here it is the job's whole wall time.
+    await dom.close()
+    process.exit(0)
+  }
 }
 
 // place is one failure's file and line, or null when nothing named them.
