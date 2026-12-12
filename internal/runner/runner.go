@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -129,28 +128,6 @@ func (r *Runner) PeakRSSMB() int64 { return r.peak / (1024 * 1024) }
 // reported next to the host peak so "runner ≤ 400 MB" can be checked either
 // way: the CLI that a shell times, and the host it drove.
 func (r *Runner) SelfPeakRSSMB() int64 { return selfPeakRSSMB() }
-
-func selfPeakRSSMB() int64 {
-	b, err := os.ReadFile("/proc/self/status")
-	if err != nil {
-		return 0
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		if !strings.HasPrefix(line, "VmHWM:") {
-			continue
-		}
-		f := strings.Fields(line)
-		if len(f) < 2 {
-			break
-		}
-		kb, err := strconv.ParseInt(f[1], 10, 64)
-		if err != nil {
-			break
-		}
-		return kb / 1024
-	}
-	return 0
-}
 
 func (r *Runner) ensureHost() error {
 	if r.host != nil {

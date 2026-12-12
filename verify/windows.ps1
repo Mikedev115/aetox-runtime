@@ -109,7 +109,10 @@ if (Want 'F8') {
   $det = @()
   for ($i = 0; $i -lt 3; $i++) {
     $t8 = & $AETOX test --deterministic fixtures\det\ 2>&1 | Out-String
-    $det += ($t8 -replace '"ms":\d+', '"ms":N' -replace '"wall_ms":\d+', '"wall_ms":N' -replace '"peak_rss_mb":\d+', '"peak_rss_mb":N')
+    # Every measurement field, not a list of three: runner_peak_rss_mb used to
+    # be a constant 0 on Windows and is now the kernel's own high-water mark, so
+    # it varies run to run the way wall_ms does — and this line compares bytes.
+    $det += ($t8 -replace '"(ms|wall_ms|peak_rss_mb|runner_peak_rss_mb)":\d+', '"$1":N')
   }
   $same = ($det[0] -eq $det[1]) -and ($det[1] -eq $det[2])
   Record 'F8' $same "test --deterministic x3 identical=$same"

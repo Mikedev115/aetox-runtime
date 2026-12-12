@@ -90,13 +90,57 @@ func Launch(bin string) (*Browser, error) {
 	args := []string{
 		"--headless=new",
 		"--disable-gpu",
+		// Compositing, the network service and the crash reporter each run in a
+		// process of their own by default; measured here, they were 46 + 60 + 19
+		// MB of a run that has no window, no page load from the network and
+		// nothing to report.
+		"--in-process-gpu",
+		"--enable-features=NetworkServiceInProcess2",
+		"--disable-breakpad",
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--disable-extensions",
+		// The browser ships component extensions whose background pages each
+		// own a renderer: measured on this machine, ten of them, forty-odd
+		// megabytes apiece, before the first test runs. Nothing in a test can
+		// reach them, so they are the first thing to go.
+		"--disable-component-extensions-with-background-pages",
+		"--disable-component-update",
+		"--disable-default-apps",
 		"--disable-background-networking",
+		"--disable-sync",
+		"--disable-domain-reliability",
+		"--disable-client-side-phishing-detection",
+		"--disable-hang-monitor",
+		"--disable-ipc-flooding-protection",
+		"--disable-popup-blocking",
+		"--disable-prompt-on-repost",
+		"--disable-dev-shm-usage",
+		"--disable-renderer-backgrounding",
+		"--disable-background-timer-throttling",
+		"--disable-backgrounding-occluded-windows",
+		"--metrics-recording-only",
+		"--mute-audio",
+		"--password-store=basic",
+		"--use-mock-keychain",
+		// A test page is navigated once per file and never goes back. Keeping
+		// the document it left in the back/forward cache holds the whole realm
+		// — the test's DOM and its module graph — alive for a navigation that
+		// cannot happen.
+		"--disable-features=BackForwardCache,AudioServiceOutOfProcess,MediaRouter,OptimizationHints,Translate,CalculateNativeWinOcclusion",
+		// One test file does not need a browser's default heap, and the heap a
+		// renderer is allowed to grow to is the heap it keeps: measured, a page
+		// that ran sixty files held 600 MB of working set on a 50 MB live heap.
+		"--js-flags=--max-old-space-size=96 --max-semi-space-size=2",
 		"--remote-debugging-port=0",
 		"--user-data-dir=" + filepath.Join(dir, "profile"),
 		"about:blank",
+	}
+	// AETOX_BROWSER_ARGS adds flags to the launch without a rebuild, which is
+	// how a flag is measured before it is kept: the numbers that decide are
+	// taken from the same binary that runs the suite.
+	if extra := strings.Fields(os.Getenv("AETOX_BROWSER_ARGS")); len(extra) > 0 {
+		args = append(append(args[:len(args)-1:len(args)-1], extra...), args[len(args)-1])
 	}
 	cmd := exec.Command(bin, args...)
 	stderr, err := cmd.StderrPipe()
@@ -165,7 +209,17 @@ func (b *Browser) readLoop() {
 			} `json:"error"`
 		}
 		if json.Unmarshal(msg, &head) != nil || head.ID == 0 {
-			continue // an event, not a reply: nothing here waits on one
+			// An event, not a reply: nothing here waits on one. AETOX_CDP_EVENTS
+			// prints them, which is the only way to see why a page's own module
+			// fetch failed — the driver's answer says it failed, never what the
+			// browser said about it.
+			if os.Getenv("AETOX_CDP_EVENTS") != "" && len(msg) > 0 {
+				if len(msg) > 400 {
+					msg = msg[:400]
+				}
+				fmt.Fprintf(os.Stderr, "cdp-event %s\n", msg)
+			}
+			continue
 		}
 		b.mu.Lock()
 		ch := b.pending[head.ID]
@@ -228,20 +282,32 @@ func (b *Browser) Call(sessionID, method string, params any, out any) error {
 // IndexedDB. Pages in one context share those — cookies ignore the port — and a
 // suite that writes storage in one file then saw it in another. The context id
 // comes back so the caller can dispose of it.
-func (b *Browser) NewPageInContext() (session, contextID string, err error) {
+func (b *Browser) NewPageInContext() (session, contextID, targetID string, err error) {
 	var ctx struct {
 		BrowserContextID string `json:"browserContextId"`
 	}
 	if cerr := b.Call("", "Target.createBrowserContext", nil, &ctx); cerr != nil || ctx.BrowserContextID == "" {
 		// An older browser without contexts still gets a page; the caller decides
 		// whether isolation matters more than the speed.
-		s, nerr := b.NewPage()
-		return s, "", nerr
+		s, t, nerr := b.NewTargetInContext("")
+		return s, "", t, nerr
+	}
+	s, t, err := b.NewTargetInContext(ctx.BrowserContextID)
+	return s, ctx.BrowserContextID, t, err
+}
+
+// NewTargetInContext opens a tab in ctx (the default context when ctx is empty)
+// and returns the session that talks to it and the tab's own id, which is what
+// closes it again.
+func (b *Browser) NewTargetInContext(ctx string) (session, targetID string, err error) {
+	params := map[string]any{"url": "about:blank"}
+	if ctx != "" {
+		params["browserContextId"] = ctx
 	}
 	var created struct {
 		TargetID string `json:"targetId"`
 	}
-	if err := b.Call("", "Target.createTarget", map[string]any{"url": "about:blank", "browserContextId": ctx.BrowserContextID}, &created); err != nil {
+	if err := b.Call("", "Target.createTarget", params, &created); err != nil {
 		return "", "", err
 	}
 	var attached struct {
@@ -256,29 +322,17 @@ func (b *Browser) NewPageInContext() (session, contextID string, err error) {
 	if err := b.Call(attached.SessionID, "Page.enable", nil, nil); err != nil {
 		return "", "", err
 	}
-	return attached.SessionID, ctx.BrowserContextID, nil
+	if os.Getenv("AETOX_CDP_EVENTS") != "" {
+		for _, domain := range []string{"Runtime.enable", "Log.enable", "Network.enable"} {
+			b.Call(attached.SessionID, domain, nil, nil)
+		}
+	}
+	return attached.SessionID, created.TargetID, nil
 }
 
 func (b *Browser) NewPage() (session string, err error) {
-	var created struct {
-		TargetID string `json:"targetId"`
-	}
-	if err := b.Call("", "Target.createTarget", map[string]any{"url": "about:blank"}, &created); err != nil {
-		return "", err
-	}
-	var attached struct {
-		SessionID string `json:"sessionId"`
-	}
-	if err := b.Call("", "Target.attachToTarget", map[string]any{"targetId": created.TargetID, "flatten": true}, &attached); err != nil {
-		return "", err
-	}
-	if attached.SessionID == "" {
-		return "", errors.New("browser: the tab was created but not attached")
-	}
-	if err := b.Call(attached.SessionID, "Page.enable", nil, nil); err != nil {
-		return "", err
-	}
-	return attached.SessionID, nil
+	session, _, err = b.NewTargetInContext("")
+	return session, err
 }
 
 // Navigate loads url in the session's tab and waits until the document reports

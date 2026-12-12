@@ -30,6 +30,13 @@ type Options struct {
 	// page is a fresh realm either way, and a browser per worker was five
 	// gigabytes for eight of them.
 	Shared *Browser
+	// RecycleEvery is how many files one tab may run before it is replaced by a
+	// fresh tab in a fresh context, and HeapCapMB is the heap size that forces
+	// the same replacement early. Both bound what one renderer can hold: a tab
+	// keeps every realm it ever ran, so its working set is a function of how
+	// many files it has seen, not of the file in front of it.
+	RecycleEvery int
+	HeapCapMB    float64
 }
 
 // Runner owns one page for a whole run. Every file navigates the same tab, so
@@ -45,6 +52,10 @@ type Runner struct {
 	// own is set when this runner launched the browser and must end it. A shared
 	// browser is the caller's to close.
 	own *Browser
+	// files counts what this runner's tab has run, for the recycle policy.
+	files        int
+	recycleEvery int
+	heapCapMB    float64
 }
 
 // NewRunner starts the browser and the page it serves.
@@ -87,10 +98,21 @@ func NewRunner(opt Options) (*Runner, error) {
 			globals, setup = cfg.Test.Globals, cfg.Test.SetupFiles
 		}
 	}
+	recycle, capMB := opt.RecycleEvery, opt.HeapCapMB
+	if recycle == 0 {
+		// One file a tab: measured on the same corpus, a tab that ran sixty
+		// files held 600 MB of working set, a tab that ran one held sixty, and
+		// the fresh tab costs about 30 ms — the cheapest memory a run can buy.
+		recycle = envInt("AETOX_PAGE_FILES", 1)
+	}
+	if capMB == 0 {
+		capMB = float64(envInt("AETOX_PAGE_HEAP_MB", 192))
+	}
 	if os.Getenv("AETOX_TIMING") != "" {
 		fmt.Fprintf(os.Stderr, "timing browser-open %d ms\n", time.Since(start).Milliseconds())
 	}
-	return &Runner{p: p, root: opt.Root, rtd: opt.Rtd, cache: cache, globals: globals, setup: setup, own: own}, nil
+	return &Runner{p: p, root: opt.Root, rtd: opt.Rtd, cache: cache, globals: globals, setup: setup, own: own,
+		recycleEvery: recycle, heapCapMB: capMB}, nil
 }
 
 // Browser is the binary the run used, for the report.
@@ -105,6 +127,44 @@ func (r *Runner) Close() {
 	if r.own != nil {
 		r.own.Kill()
 	}
+}
+
+// envInt reads a positive integer setting, or the default when unset or unusable.
+func envInt(name string, def int) int {
+	if v := os.Getenv(name); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return def
+}
+
+// run navigates the page and applies the recycle policy afterwards: a page that
+// failed is replaced so it cannot poison the next file, and one that has seen
+// its share of files (or grown past the heap cap) is replaced before its
+// renderer keeps the memory.
+func (r *Runner) run(data []byte) (json.RawMessage, error) {
+	raw, err := r.p.Run(data, r.globals)
+	if r.p == nil {
+		return raw, err
+	}
+	r.files++
+	recycle := err != nil || (r.recycleEvery > 0 && r.files%r.recycleEvery == 0)
+	if !recycle && r.heapCapMB > 0 && r.p.HeapMB() > r.heapCapMB {
+		recycle = true
+	}
+	if recycle {
+		refreshStart := time.Now()
+		if rerr := r.p.Refresh(); rerr != nil {
+			// A browser that cannot make a tab is the browser's problem; the file
+			// that just ran keeps its own answer either way.
+			fmt.Fprintf(os.Stderr, "browser: refresh: %v\n", rerr)
+		}
+		if os.Getenv("AETOX_TIMING") != "" {
+			fmt.Fprintf(os.Stderr, "timing browser-refresh files=%d %d ms\n", r.files, time.Since(refreshStart).Milliseconds())
+		}
+	}
+	return raw, err
 }
 
 // RunFile bundles one test file for the page and runs it there. The bundle is a
@@ -139,9 +199,11 @@ func (r *Runner) RunFile(file string) (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
+	r.p.setLabel(filepath.Base(file))
+	r.p.setAssets(filepath.Dir(bundled))
 	bundleMS := time.Since(bundleStart).Milliseconds()
 	runStart := time.Now()
-	res, err := r.p.Run(data, r.globals)
+	res, err := r.run(data)
 	if os.Getenv("AETOX_TIMING") != "" {
 		fmt.Fprintf(os.Stderr, "timing browser-file %s bundle=%d ms run=%d ms\n", filepath.Base(file), bundleMS, time.Since(runStart).Milliseconds())
 	}
@@ -155,5 +217,7 @@ func (r *Runner) RunBundled(file, bundled string) (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	return r.p.Run(data, r.globals)
+	r.p.setLabel(filepath.Base(file))
+	r.p.setAssets(filepath.Dir(bundled))
+	return r.run(data)
 }
