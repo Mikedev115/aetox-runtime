@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -432,11 +433,12 @@ type testLine struct {
 	Reason  string        `json:"reason,omitempty"`
 	Message string        `json:"message,omitempty"`
 	Loc     *protocol.Loc `json:"loc,omitempty"`
+	Via     string        `json:"via,omitempty"`
 	Runtime string        `json:"runtime"`
 }
 
 func newTestLine(res runner.TestResult) testLine {
-	return testLine{protocolV, "test", res.File, res.OK, res.MS, res.Code, res.Reason, res.Internal, res.Loc, runtimeTag()}
+	return testLine{protocolV, "test", res.File, res.OK, res.MS, res.Code, res.Reason, res.Internal, res.Loc, res.Via, runtimeTag()}
 }
 
 func cmdTest(args []string) int {
@@ -445,7 +447,7 @@ func cmdTest(args []string) int {
 	c.bind(fs)
 	verbose := fs.Bool("verbose", false, "also print the host's event lines")
 	include := fs.String("include", "", "only files whose name matches this glob, e.g. '*.test.ts'")
-	dom := fs.String("dom", "auto", "send a test that needs a DOM to a real browser: auto|always|never")
+	dom := fs.String("dom", "auto", "where a test that needs a DOM runs: auto|always|never|host|hybrid")
 	var cov covFlag
 	fs.Var(&cov, "coverage", "write V8 precise coverage as lcov.info into DIR (default ./coverage)")
 	if err := fs.Parse(args); err != nil {
@@ -496,6 +498,18 @@ func cmdTest(args []string) int {
 	if err != nil {
 		failf("test: %v", err)
 		return 2
+	}
+	// --dom=host and --dom=hybrid give a DOM-needing file a page inside the
+	// host instead of a browser page. The library is found once, before the
+	// run: a run that cannot find one fails here rather than 584 times.
+	var domLib tests.DOMLookup
+	inHostDOM := *dom == "host" || *dom == "hybrid"
+	if inHostDOM {
+		domLib, err = tests.DOMLibrary(cwd)
+		if err != nil {
+			failf("test: --dom=%s: %v", *dom, err)
+			return 2
+		}
 	}
 	rtdPath, err := rtd.Discover()
 	if err != nil {
@@ -586,8 +600,10 @@ func cmdTest(args []string) int {
 				isDOM[f] = true
 			case "never":
 			default:
-				// auto: the docblock wins, then the project's environment,
-				// then the file's own imports.
+				// auto, host and hybrid: the docblock wins, then the
+				// project's environment, then the file's own imports. The
+				// three differ in where such a file runs, never in whether
+				// it needs a page.
 				isDOM[f], _ = tests.NeedsDOMFor(raw, projectEnv)
 			}
 			continue
@@ -629,7 +645,15 @@ func cmdTest(args []string) int {
 				// because esbuild keeps every entry's graph until the build ends. At
 				// 64 a pass stays near a gigabyte, and the svelte cache still serves
 				// the next chunk its components.
-				const chunk = 64
+				// AETOX_BATCH_CHUNK moves the size when a measurement needs it:
+				// the peak is esbuild's per-chunk graph, so this is the one
+				// number that decides how much memory a build pass holds.
+				chunk := 64
+				if v := os.Getenv("AETOX_BATCH_CHUNK"); v != "" {
+					if n, cerr := strconv.Atoi(v); cerr == nil && n > 0 {
+						chunk = n
+					}
+				}
 				batchStart := time.Now()
 				for start := 0; start < len(entries); start += chunk {
 					end := start + chunk
@@ -661,9 +685,21 @@ func cmdTest(args []string) int {
 	// whole wall clock.
 	// One browser for the whole run, a page per worker: every page is its own
 	// realm, and a browser per worker cost five gigabytes for eight of them.
+	// A browser is started only when some file will actually be sent to one:
+	// --dom=host has no page anywhere, and that is the whole point of it.
+	needsBrowser := false
+	for _, f := range files {
+		if !isDOM[f] {
+			continue
+		}
+		if !inHostDOM || *dom == "hybrid" {
+			needsBrowser = true
+			break
+		}
+	}
 	var sharedBrowser *browser.Browser
 	for _, f := range files {
-		if isDOM[f] {
+		if isDOM[f] && needsBrowser {
 			if b, berr := browser.Start(); berr == nil {
 				sharedBrowser = b
 			} else {
@@ -684,69 +720,112 @@ func cmdTest(args []string) int {
 	if workers > len(files) {
 		workers = len(files)
 	}
+	// The DOM every in-host DOM file is given, and the directory the host must
+	// be allowed to read to load it. Empty outside --dom=host|hybrid.
+	domSpec, domRoot := "", ""
+	if inHostDOM {
+		domSpec, domRoot = domLib.Spec, domLib.Root
+	}
+	// A suite file gets the suite's heap, which is larger than a plain run's:
+	// --max-heap is 64 MB for a script, and a test file that renders a page is
+	// not one. An explicit --max-heap is still the caller's to raise or lower.
+	suiteHeap := int64(0)
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "max-heap" {
+			suiteHeap = c.heapMB
+		}
+	})
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			var su *tests.Suite
-			var dom *browser.Runner
+			// page, not dom: the --dom flag is this function's own name for the
+			// route, and two meanings behind one name is how a run reads wrong.
+			var page *browser.Runner
 			defer func() {
 				if su != nil {
 					su.Close()
 				}
-				if dom != nil {
-					dom.Close()
+				if page != nil {
+					page.Close()
 				}
 			}()
-			for i := range work {
-				f := files[i]
-				if isDOM[f] {
-					if dom == nil {
-						var derr error
-						dom, derr = browser.NewRunner(browser.Options{Root: cwd, Rtd: rtdPath, Shared: sharedBrowser})
-						if derr != nil {
-							resultsByIndex[i] = reportResult(f, tests.Report{}, derr)
-							if stream {
-								emit(resultsByIndex[i])
-							}
-							continue
-						}
-						mu.Lock()
-						if browserPath == "" {
-							browserPath = dom.Browser()
-						}
-						mu.Unlock()
-					}
-					var raw json.RawMessage
-					var berr error
-					if p, ok := prebuilt[f]; ok {
-						raw, berr = dom.RunBundled(f, p)
-					} else {
-						raw, berr = dom.RunFile(f)
-					}
-					var rep tests.Report
-					if berr == nil {
-						berr = json.Unmarshal(raw, &rep)
-					}
-					resultsByIndex[i] = reportResult(f, rep, berr)
-					if stream {
-						emit(resultsByIndex[i])
-					}
-					continue
-				}
+			// suite is this worker's host, started on first use. One host per
+			// worker, whichever route a file takes: the DOM is chosen per job,
+			// not per host, so a node-environment file in a DOM run still gets
+			// no DOM.
+			suite := func() *tests.Suite {
 				if su == nil {
-					su = tests.NewSuite(rtdPath, cwd, c.timeout)
+					su = tests.NewSuiteWith(tests.SuiteOptions{
+						RtdPath: rtdPath, Root: cwd, Timeout: c.timeout,
+						Dom: domSpec, DomRoot: domRoot, HeapMB: suiteHeap,
+					})
+				}
+				return su
+			}
+			runHost := func(f string, needDOM bool) (tests.Report, error) {
+				s := suite()
+				if p, ok := prebuilt[f]; ok {
+					return s.RunBundledDOM(f, p, needDOM)
+				}
+				return s.RunFileDOM(f, needDOM)
+			}
+			runBrowser := func(f string) (tests.Report, error) {
+				if page == nil {
+					var derr error
+					page, derr = browser.NewRunner(browser.Options{Root: cwd, Rtd: rtdPath, Shared: sharedBrowser})
+					if derr != nil {
+						return tests.Report{}, derr
+					}
+					mu.Lock()
+					if browserPath == "" {
+						browserPath = page.Browser()
+					}
+					mu.Unlock()
+				}
+				var raw json.RawMessage
+				var berr error
+				if p, ok := prebuilt[f]; ok {
+					raw, berr = page.RunBundled(f, p)
+				} else {
+					raw, berr = page.RunFile(f)
 				}
 				var rep tests.Report
-				var serr error
-				if p, ok := prebuilt[f]; ok {
-					rep, serr = su.RunBundled(f, p)
-				} else {
-					rep, serr = su.RunFile(f)
+				if berr == nil {
+					berr = json.Unmarshal(raw, &rep)
 				}
-				resultsByIndex[i] = reportResult(f, rep, serr)
+				return rep, berr
+			}
+			for i := range work {
+				f := files[i]
+				var rep tests.Report
+				var err error
+				via := ""
+				switch {
+				case isDOM[f] && inHostDOM:
+					rep, err = runHost(f, true)
+					if *dom == "hybrid" {
+						via = "host"
+						// A file the host's DOM could not carry gets back the
+						// page it would have had — that file only. The result
+						// says which route it took, so a run can be read as
+						// exactly the list of files that needed a browser.
+						if !reportResult(f, rep, err).OK {
+							rep, err = runBrowser(f)
+							via = "browser"
+						}
+					}
+				case isDOM[f]:
+					rep, err = runBrowser(f)
+				default:
+					rep, err = runHost(f, false)
+				}
+				res := reportResult(f, rep, err)
+				res.Via = via
+				resultsByIndex[i] = res
 				if stream {
-					emit(resultsByIndex[i])
+					emit(res)
 				}
 			}
 			if su != nil {
@@ -831,7 +910,11 @@ func cmdTest(args []string) int {
 		RunnerPeak int64  `json:"runner_peak_rss_mb"`
 		Execution  string `json:"execution"`
 		Browser    string `json:"browser,omitempty"`
-		Runtime    string `json:"runtime"`
+		// Dom is the library an in-host page was built from, name@version, so
+		// a run says what its DOM actually was instead of leaving it to the
+		// flag and the tree it happened to find.
+		Dom     string `json:"dom,omitempty"`
+		Runtime string `json:"runtime"`
 	}{
 		V: protocolV, Ev: "report",
 		Total: len(results), Passed: passed, Failed: failed,
@@ -841,6 +924,7 @@ func cmdTest(args []string) int {
 		MaxRSSMB: c.maxRSSMB, RunnerPeak: rn.SelfPeakRSSMB(),
 		Execution: executionMode(c.workers),
 		Browser:   browserPath,
+		Dom:       domTag(domLib, inHostDOM),
 		Runtime:   runtimeTag(),
 	}
 	b, err := json.Marshal(rep)
@@ -862,6 +946,18 @@ func cmdTest(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// domTag is the report's answer for which DOM a run used: name@version for an
+// in-host run, empty for a browser run, where the DOM is the browser's own.
+func domTag(lib tests.DOMLookup, inHost bool) string {
+	if !inHost || lib.Name == "" {
+		return ""
+	}
+	if lib.Version == "" {
+		return lib.Name
+	}
+	return lib.Name + "@" + lib.Version
 }
 
 // reportResult folds what a test file's report said into one result line: a

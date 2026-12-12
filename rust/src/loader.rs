@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-pub const BUILTINS: [&str; 50] = [
+pub const BUILTINS: [&str; 51] = [
     "fs",
     "fs/promises",
     "path",
@@ -23,6 +23,10 @@ pub const BUILTINS: [&str; 50] = [
     "crypto",
     "events",
     "stream",
+    // `stream/web` is the module form of the WHATWG streams the prelude already
+    // defines as globals; a DOM library imports it by this name (happy-dom's
+    // Blob does, at module scope, so the whole library fails without it).
+    "stream/web",
     "util",
     "os",
     "tty",

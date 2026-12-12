@@ -94,6 +94,10 @@ type TestResult struct {
 	// Loc is the source location the host put on the job's terminal event,
 	// passed through unchanged so a refused form reports its file:line.
 	Loc *protocol.Loc
+	// Via names where the file ran when it is not simply the host: "browser"
+	// for a file --dom=hybrid fell back to a page. Empty is the ordinary case
+	// and stays out of the output.
+	Via string
 }
 
 // testFile runs one file and folds the host's terminal event into a result.
