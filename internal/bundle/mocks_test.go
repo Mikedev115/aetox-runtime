@@ -199,6 +199,23 @@ func TestMockModuleSourceHoisted(t *testing.T) {
 	}
 }
 
+// TestRewriteMetaURL points a module's URL at the file the code was written in,
+// with the escapes a URL needs, and leaves a file that never asks alone.
+func TestRewriteMetaURL(t *testing.T) {
+	src := []byte("const here = import.meta.url\n")
+	out, changed := RewriteMetaURL(src, `D:\Aetox\a folder\meta-url.test.ts`)
+	if !changed {
+		t.Fatal("RewriteMetaURL left the file alone")
+	}
+	want := `const here = "file:///D:/Aetox/a%20folder/meta-url.test.ts"`
+	if string(out) != want+"\n" {
+		t.Fatalf("got %q, want %q", string(out), want)
+	}
+	if _, changed := RewriteMetaURL([]byte("export const a = 1\n"), "x.test.ts"); changed {
+		t.Error("a file with no import.meta.url was rewritten")
+	}
+}
+
 // TestScanHoisted reads the names and source of the calls, in order, and
 // RewriteHoisted turns the test file's own calls into the indexed form.
 func TestScanHoisted(t *testing.T) {

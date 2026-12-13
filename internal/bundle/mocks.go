@@ -1,8 +1,10 @@
 package bundle
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -941,15 +943,16 @@ func uniqueSorted(names []string) []string {
 	return out
 }
 
-// hoistPlugin rewrites the test file's own vi.hoisted calls, and only that
-// file's: the value a factory closes over has to come from the same call the
-// test body makes, and the index in both is the one ScanHoisted assigned.
+// testSourcePlugin rewrites the test files themselves, and only them: a
+// vi.hoisted call takes its value by index so a factory lifted into another
+// module can read the same one (the value has to come from the call the test
+// body makes), and import.meta.url names the file the code was written in
+// rather than the bundle (RewriteMetaURL).
 //
 // An OnLoad for the test file replaces esbuild's default reader for that file,
 // which is the price of the rewrite being per file: a define cannot say
-// different things to different entries of one build, and this runs on the
-// per-entry path where there is one test file anyway.
-func hoistPlugin(files map[string]bool) api.Plugin {
+// different things to different entries of one build.
+func testSourcePlugin(files map[string]bool) api.Plugin {
 	lower := func(p string) string { return strings.ToLower(filepath.Clean(filepath.FromSlash(p))) }
 	in := map[string]bool{}
 	for f := range files {
@@ -967,6 +970,9 @@ func hoistPlugin(files map[string]bool) api.Plugin {
 					return api.OnLoadResult{}, err
 				}
 				out, changed := RewriteHoisted(src)
+				if meta, metaChanged := RewriteMetaURL(out, args.Path); metaChanged {
+					out, changed = meta, true
+				}
 				if !changed {
 					return api.OnLoadResult{}, nil
 				}
@@ -984,6 +990,28 @@ func hoistPlugin(files map[string]bool) api.Plugin {
 			})
 		},
 	}
+}
+
+// testEntryFiles is the set of test files one batch build lays out: every entry
+// it was handed, and every file that entry imports. A project with setup files
+// hands over wrappers (TestEntry), so the test file is one import down.
+func testEntryFiles(entries []string) map[string]bool {
+	out := make(map[string]bool, len(entries)*2)
+	add := func(p string) {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		out[p] = true
+	}
+	for _, e := range entries {
+		add(e)
+		if src, err := os.ReadFile(e); err == nil {
+			for _, m := range entryImport.FindAllSubmatch(src, -1) {
+				add(string(m[1]))
+			}
+		}
+	}
+	return out
 }
 
 // entryTestFiles is the test file a build entry stands for: the entry itself,
@@ -1015,4 +1043,22 @@ func specTails(spec string) []string {
 		out = append(out, strings.Join(segs[i:], "/"))
 	}
 	return out
+}
+
+// RewriteMetaURL points import.meta.url at the file it was written in.
+//
+// esbuild leaves `import.meta.url` to the runtime, where it is the bundle's own
+// URL: a test that reads a source file beside itself
+// (`readFileSync(new URL('../lib/x.ts', import.meta.url))`) looked under the
+// suite's temp directory and got ENOENT (deskFocus). vitest gives each module
+// its own URL, so the literal is the faithful answer here too.
+func RewriteMetaURL(src []byte, file string) ([]byte, bool) {
+	if !bytes.Contains(src, []byte("import.meta.url")) {
+		return src, false
+	}
+	p := filepath.ToSlash(file)
+	esc := (&url.URL{Path: p}).EscapedPath()
+	lit := strconv.Quote("file:///" + strings.TrimPrefix(esc, "/"))
+	out := bytes.ReplaceAll(src, []byte("import.meta.url"), []byte(lit))
+	return out, true
 }

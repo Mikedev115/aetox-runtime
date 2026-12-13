@@ -105,7 +105,7 @@ func BuildEntry(opt Options, entry, outFile string) (string, error) {
 	// module standing in for its factory declares the same names from that
 	// index (mocks.go): the factory runs before the test file's body, so a
 	// value made there would not exist yet and is not in its scope at all.
-	bo.Plugins = append([]api.Plugin{hoistPlugin(entryTestFiles(entry, entrySrc)), mockPlugin(mocks, ProbeMocks(mocks, bo))}, bo.Plugins...)
+	bo.Plugins = append([]api.Plugin{testSourcePlugin(entryTestFiles(entry, entrySrc)), mockPlugin(mocks, ProbeMocks(mocks, bo))}, bo.Plugins...)
 	bo.EntryPoints = []string{entry}
 	bo.Outfile = scratchOut(outFile)
 	out := bo.Outfile
@@ -283,7 +283,7 @@ func BuildEntries(opt Options, entries []string, outDir string) (map[string]stri
 		AssetNames: "assets/[name]-[hash]",
 		Metafile:   true,
 		Loader:     assetLoaders,
-		Plugins:    []api.Plugin{resolvePlugin(root, cfg.Test.Resolve), loaders.barePlugin(), globPlugin{esmDirname: true}.plugin(), loaders.plugin(), katexPlugin(), sveltePlugin(cache)},
+		Plugins:    []api.Plugin{testSourcePlugin(testEntryFiles(entries)), resolvePlugin(root, cfg.Test.Resolve), loaders.barePlugin(), globPlugin{esmDirname: true}.plugin(), loaders.plugin(), katexPlugin(), sveltePlugin(cache)},
 		NodePaths:  []string{filepath.Join(store, ".aetox-rt", "store", "node_modules")},
 		External:   []string{"vitest", "node:*"},
 		Define:     bundleDefines,
