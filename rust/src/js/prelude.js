@@ -2229,6 +2229,40 @@
     });
     return out.length ? '?' + out.join('&') : '';
   }
+  // host is the one field that holds authority: hostname and port read it and
+  // write back through it, as the WHATWG setters do. A page that rewrites
+  // `u.hostname = 'localhost'` expects the href to follow (devCards' every-
+  // interface address); with plain fields it did not.
+  Object.defineProperty(URLShim.prototype, 'hostname', {
+    configurable: true,
+    get: function () {
+      var h = this.host || '';
+      if (h.charAt(0) === '[') {
+        var close = h.indexOf(']');
+        return close >= 0 ? h.slice(0, close + 1) : h;
+      }
+      var i = h.lastIndexOf(':');
+      return i > 0 ? h.slice(0, i) : h;
+    },
+    set: function (v) {
+      this.host = v + (this.port ? ':' + this.port : '');
+    },
+  });
+  Object.defineProperty(URLShim.prototype, 'port', {
+    configurable: true,
+    get: function () {
+      var h = this.host || '';
+      if (h.charAt(0) === '[') {
+        var close = h.indexOf(']');
+        return close >= 0 ? h.slice(close + 1).replace(/^:/, '') : '';
+      }
+      var i = h.lastIndexOf(':');
+      return i > 0 ? h.slice(i + 1) : '';
+    },
+    set: function (v) {
+      this.host = this.hostname + (v ? ':' + v : '');
+    },
+  });
   // __cred is the userinfo part of href, empty when the address carries none.
   // An empty password drops its colon, as Node writes it (`user:@` is `user@`).
   URLShim.prototype.__cred = function () {

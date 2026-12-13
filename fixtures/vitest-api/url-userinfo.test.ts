@@ -26,4 +26,13 @@ describe('URL userinfo', () => {
       'https://user:secret@example.com/next',
     )
   })
+
+  it('moves host and href when hostname is written, every-interface too', () => {
+    const u = new URL('http://[::]:8000/')
+    expect(u.hostname).toBe('[::]')
+    expect(u.port).toBe('8000')
+    u.hostname = 'localhost'
+    expect(u.host).toBe('localhost:8000')
+    expect(u.href).toBe('http://localhost:8000/')
+  })
 })
