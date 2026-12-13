@@ -5,8 +5,21 @@
 // Registration is synchronous; the driver that imports the test file calls
 // __aetoxVitest.run() afterwards and gets one plain object back.
 
+// ------------------------------------------------------------- the test tree
+//
+// Names and modes are the ones @vitest/runner 4.1.12 gives them. A suite and a
+// test both carry a mode (run / only / skip / todo) taken from the chainable
+// they were registered through, and `only` is settled after collection the way
+// interpretTaskModes does it (chunk-artifact.js:920-1010).
+
+const MODE_RUN = 'run'
+const MODE_ONLY = 'only'
+const MODE_SKIP = 'skip'
+const MODE_TODO = 'todo'
+
 const root = {
   name: '',
+  mode: MODE_RUN,
   tests: [],
   children: [],
   before: [],
@@ -17,9 +30,294 @@ const root = {
 }
 let current = root
 
-function describe(name, fn) {
+// parseArguments is the source's own reader (chunk-artifact.js:1680-1698): the
+// handler may come second with options third, options may come second, and a
+// third number is the older timeout spelling, which still works.
+function parseArguments(optionsOrFn, timeoutOrTest) {
+  if (timeoutOrTest != null && typeof timeoutOrTest === 'object') {
+    throw new TypeError(
+      'Signature "test(name, fn, { ... })" was deprecated in Vitest 3 and removed in Vitest 4. Please, provide options as a second argument instead.',
+    )
+  }
+  let options = {}
+  let handler
+  if (typeof timeoutOrTest === 'number') options = { timeout: timeoutOrTest }
+  else if (optionsOrFn && typeof optionsOrFn === 'object') options = optionsOrFn
+  if (typeof optionsOrFn === 'function') {
+    if (typeof timeoutOrTest === 'function') {
+      throw new TypeError('Cannot use two functions as arguments. Please use the second argument for options.')
+    }
+    handler = optionsOrFn
+  } else if (typeof timeoutOrTest === 'function') {
+    handler = timeoutOrTest
+  }
+  return { options, handler }
+}
+
+function formatName(name) {
+  return typeof name === 'string' ? name : typeof name === 'function' ? name.name || '<anonymous>' : String(name)
+}
+
+// ------------------------------------------------------------ each titles
+//
+// formatTitle (chunk-artifact.js:2169-2233) is the whole title rule, and this
+// is it: `%s %d %i %f %j %o %O %c %%` consume the row's items in order, `%#`
+// is the row index and `%$` the index + 1, `$name` / `$a.b` / `$0` read the
+// row itself. A title with no placeholder is left exactly as written; a `%`
+// placeholder with no item prints `undefined` (or `NaN` for the numeric ones).
+// The printing itself is @vitest/utils (display.js:641-737).
+
+const TITLE_PLACEHOLDER = /%[sdjifoOc%]/g
+
+function isNegativeNaN(val) {
+  if (!Number.isNaN(val)) return false
+  const f64 = new Float64Array(1)
+  f64[0] = val
+  const u32 = new Uint32Array(f64.buffer)
+  return u32[1] >>> 31 === 1
+}
+
+// objectAttr is the source's path reader (@vitest/utils/dist/helpers.js:213-226):
+// 'a[3].b' walks a.3.b, and a missing step answers the fallback.
+function objectAttr(source, path, fallback) {
+  const paths = String(path).replace(/\[(\d+)\]/g, '.$1').split('.')
+  let result = source
+  for (const p of paths) {
+    result = new Object(result)[p]
+    if (result === undefined) return fallback
+  }
+  return result
+}
+
+function quoteString(s) {
+  return (
+    "'" +
+    s
+      .replace(/\\/g, '\\\\')
+      .replace(/'/g, "\\'")
+      .replace(/\n/g, '\\n')
+      .replace(/\r/g, '\\r')
+      .replace(/\t/g, '\\t') +
+    "'"
+  )
+}
+
+const IDENT_KEY = /^[A-Za-z_$][A-Za-z0-9_$]*$/
+
+// inspectValue is util.inspect as far as a test title needs it: strings quoted
+// with single quotes, arrays and objects with the spaces Node puts in, -0 and
+// bigint spelled the way Node spells them.
+function inspectValue(v, depth) {
+  const d = depth || 0
+  if (v === null) return 'null'
+  const t = typeof v
+  if (t === 'string') return quoteString(v)
+  if (t === 'number') return Object.is(v, -0) ? '-0' : String(v)
+  if (t === 'bigint') return String(v) + 'n'
+  if (t === 'boolean' || t === 'undefined') return String(v)
+  if (t === 'symbol') return String(v)
+  if (t === 'function') return v.name ? '[Function: ' + v.name + ']' : '[Function]'
+  if (v instanceof Date) return v.toISOString()
+  if (v instanceof RegExp) return String(v)
+  if (v instanceof Error) return '[' + (v.name || 'Error') + ': ' + v.message + ']'
+  if (d > 2) return Array.isArray(v) ? '[Array]' : '[Object]'
+  if (Array.isArray(v)) {
+    if (v.length === 0) return '[]'
+    if (v.length > 6) return '[ ' + v.slice(0, 6).map((x) => inspectValue(x, d + 1)).join(', ') + ', ... 1 more item ]'
+    return '[ ' + v.map((x) => inspectValue(x, d + 1)).join(', ') + ' ]'
+  }
+  if (v instanceof Map) {
+    if (v.size === 0) return 'Map(0) {}'
+    return 'Map(' + v.size + ') ' + inspectValue(Array.from(v.entries()), d)
+  }
+  if (v instanceof Set) {
+    if (v.size === 0) return 'Set(0) {}'
+    return 'Set(' + v.size + ') ' + inspectValue(Array.from(v.values()), d)
+  }
+  const keys = Object.keys(v)
+  if (keys.length === 0) return '{}'
+  return (
+    '{ ' +
+    keys
+      .map((k) => (IDENT_KEY.test(k) ? k : quoteString(k)) + ': ' + inspectValue(v[k], d + 1))
+      .join(', ') +
+    ' }'
+  )
+}
+
+// objDisplay is the source's truncating printer (@vitest/utils/dist/display.js:
+// 741-765): past 40 characters a function, array or plain object is summarised
+// instead of printed, a string never is.
+function objDisplay(v, truncate) {
+  const limit = truncate === undefined ? 40 : truncate
+  const str = inspectValue(v)
+  if (limit && str.length >= limit) {
+    if (typeof v === 'function') return v.name ? '[Function: ' + v.name + ']' : '[Function]'
+    if (Array.isArray(v)) return '[ Array(' + v.length + ') ]'
+    if (v && Object.prototype.toString.call(v) === '[object Object]') {
+      const keys = Object.keys(v)
+      const kstr = keys.length > 2 ? keys.slice(0, 2).join(', ') + ', ...' : keys.join(', ')
+      return '{ Object (' + kstr + ') }'
+    }
+  }
+  return str
+}
+
+// printf is the source's one-placeholder format (@vitest/utils/dist/display.js:
+// 641-737). Only the placeholder is passed in; the item is the argument.
+function printf(placeholder, value) {
+  switch (placeholder) {
+    case '%%':
+      return '%'
+    case '%s': {
+      if (typeof value === 'bigint') return value.toString() + 'n'
+      if (typeof value === 'number' && value === 0 && 1 / value < 0) return '-0'
+      if (value !== null && typeof value === 'object') {
+        if (typeof value.toString === 'function' && value.toString !== Object.prototype.toString) {
+          return value.toString()
+        }
+        return inspectValue(value)
+      }
+      return String(value)
+    }
+    case '%d': {
+      if (typeof value === 'bigint') return value.toString() + 'n'
+      if (typeof value === 'symbol') return 'NaN'
+      return Number(value).toString()
+    }
+    case '%i': {
+      if (typeof value === 'bigint') return value.toString() + 'n'
+      return Number.parseInt(String(value)).toString()
+    }
+    case '%f':
+      return Number.parseFloat(String(value)).toString()
+    case '%o':
+    case '%O':
+      return inspectValue(value)
+    case '%c':
+      return ''
+    case '%j':
+      try {
+        return JSON.stringify(value)
+      } catch (e) {
+        const m = String((e && e.message) || '')
+        if (m.includes('circular structure') || m.includes('cyclic structures') || m.includes('cyclic object')) {
+          return '[Circular]'
+        }
+        throw e
+      }
+    default:
+      return placeholder
+  }
+}
+
+// jsFormat is `format(template, argument)` from the source: one placeholder
+// template with the row item as the only argument, and — because baseFormat
+// appends arguments it never consumed — a template like "%%" comes back as
+// "% item". That is why "100%% %s" prints the value twice
+// (@vitest/utils/dist/display.js:660-737).
+function jsFormat(template, args) {
+  let i = 0
+  let str = String(template).replace(TITLE_PLACEHOLDER, (x) => {
+    if (x === '%%') return '%'
+    if (i >= args.length) return x
+    return printf(x, args[i++])
+  })
+  for (; i < args.length; i++) {
+    const x = args[i]
+    if (x === null || typeof x !== 'object') str += ' ' + (typeof x === 'symbol' ? x.toString() : String(x))
+    else str += ' ' + inspectValue(x)
+  }
+  return str
+}
+
+function isObjectRow(v) {
+  return v != null && typeof v === 'object' && !Array.isArray(v)
+}
+
+function formatTitle(template, items, idx) {
+  let tpl = String(template)
+  if (tpl.includes('%#') || tpl.includes('%$')) {
+    tpl = tpl
+      .replace(/%%/g, '__aetox_escaped_%__')
+      .replace(/%#/g, String(idx))
+      .replace(/%\$/g, String(idx + 1))
+      .replace(/__aetox_escaped_%__/g, '%%')
+  }
+  const count = tpl.split('%').length - 1
+  if (tpl.includes('%f')) {
+    const placeholders = tpl.match(/%f/g) || []
+    placeholders.forEach((_, i) => {
+      if (isNegativeNaN(items[i]) || Object.is(items[i], -0)) {
+        let occurrence = 0
+        tpl = tpl.replace(/%f/g, (match) => {
+          occurrence++
+          return occurrence === i + 1 ? '-%f' : match
+        })
+      }
+    })
+  }
+  const isObjectItem = isObjectRow(items[0])
+  function formatAttribute(chunk) {
+    return chunk.replace(/\$([$\w.]+)/g, (_, key) => {
+      const isArrayKey = /^\d+$/.test(key)
+      if (!isObjectItem && !isArrayKey) return '$' + key
+      const arrayElement = isArrayKey ? objectAttr(items, key) : undefined
+      const value = isObjectItem ? objectAttr(items[0], key, arrayElement) : arrayElement
+      return objDisplay(value)
+    })
+  }
+  let output = ''
+  let i = 0
+  let last = 0
+  for (const match of tpl.matchAll(TITLE_PLACEHOLDER)) {
+    if (last < match.index) output += formatAttribute(tpl.slice(last, match.index))
+    if (i < count) output += jsFormat(match[0], [items[i++]])
+    else output += match[0]
+    last = match.index + match[0].length
+  }
+  if (last < tpl.length) output += formatAttribute(tpl.slice(last))
+  return output
+}
+
+// formatTemplateString is the tagged-template table form
+// (chunk-artifact.js:2235-2249): the first line is the header, the rest are
+// rows of arguments.
+function formatTemplateString(cases, args) {
+  const header = cases
+    .join('')
+    .trim()
+    .replace(/ /g, '')
+    .split('\n')
+    .map((i) => i.split('|'))[0]
+  const res = []
+  for (let i = 0; i < Math.floor(args.length / header.length); i++) {
+    const oneCase = {}
+    for (let j = 0; j < header.length; j++) {
+      oneCase[header[j]] = args[i * header.length + j]
+    }
+    res.push(oneCase)
+  }
+  return res
+}
+
+// ------------------------------------------------------------ registration
+
+function resolveMode(context, options) {
+  if (context.only ?? options.only) return MODE_ONLY
+  if (context.skip ?? options.skip) return MODE_SKIP
+  if (context.todo ?? options.todo) return MODE_TODO
+  return MODE_RUN
+}
+
+function addSuite(context, name, factoryOrOptions, optionsOrFactory) {
+  const { options, handler } = parseArguments(factoryOrOptions, optionsOrFactory)
+  let mode = resolveMode(context, options)
+  // passed as describe(name), assume it is a "todo" (chunk-artifact.js:1935-1937)
+  if (mode === MODE_RUN && !handler) mode = MODE_TODO
   const suite = {
-    name: String(name),
+    name: formatName(name),
+    mode,
     tests: [],
     children: [],
     before: [],
@@ -32,33 +330,102 @@ function describe(name, fn) {
   const prev = current
   current = suite
   try {
-    fn()
+    // The body runs while collecting whatever the mode is — that is what
+    // registers the tests a skipped or todo suite reports
+    // (chunk-artifact.js:1880-1888 runs the factory with no mode check).
+    if (handler) handler()
   } finally {
     current = prev
   }
+  return suite
 }
 
-function register(name, fn, timeout) {
-  if (typeof fn !== 'function') {
+function addTest(context, name, optionsOrFn, fnOrOptions) {
+  const { options, handler } = parseArguments(optionsOrFn, fnOrOptions)
+  if (handler !== undefined && typeof handler !== 'function') {
     throw new Error('test ' + JSON.stringify(String(name)) + ' needs a function')
   }
-  current.tests.push({ name: String(name), fn, timeout: timeout || 5000 })
+  let mode = resolveMode(context, options)
+  // passed as test(name), assume it is a "todo" (chunk-artifact.js:1768-1770)
+  if (mode === MODE_RUN && !handler) mode = MODE_TODO
+  current.tests.push({
+    name: formatName(name),
+    fn: handler,
+    timeout: options.timeout ?? 5000,
+    mode,
+    fails: !!(context.fails ?? options.fails),
+  })
 }
 
-// it.each runs the same test once per row, with the row spread into its
-// arguments — the table form vitest accepts.
-function each(rows) {
-  return (name, fn, timeout) => {
-    rows.forEach((row, i) => {
-      const args = Array.isArray(row) ? row : [row]
-      const label = typeof name === 'function' ? name(...args) : name + ' [' + (i + 1) + ']'
-      register(label, () => fn(...args), timeout)
-    })
+// each is the source's table form (chunk-artifact.js:1954-1994, 2010-2050).
+// When every row is an array its items are spread into the handler; as soon as
+// one row is an object the row itself is the single argument, which is what
+// makes `({ favicon, src }) => …` and `$name` titles work.
+const CHAIN_CONTEXT = Symbol('aetox.chainable')
+
+function makeEach(register) {
+  return function (cases, ...args) {
+    let table = cases
+    if (Array.isArray(cases) && args.length) table = formatTemplateString(cases, args)
+    const context = (this && this[CHAIN_CONTEXT]) || {}
+    return (name, optionsOrFn, fnOrOptions) => {
+      const arrayOnlyCases = table.every(Array.isArray)
+      const { options, handler } = parseArguments(optionsOrFn, fnOrOptions)
+      table.forEach((row, idx) => {
+        const items = Array.isArray(row) ? row : [row]
+        const title = formatTitle(formatName(name), items, idx)
+        let run
+        if (handler) run = arrayOnlyCases ? () => handler(...items) : () => handler(row)
+        register(context, title, options, run)
+      })
+    }
   }
 }
 
-const it = Object.assign(register, { each, skip: () => {}, only: register })
-const test = it
+// createChainable is the source's builder (chunk-artifact.js:592-635): a
+// callable that carries every helper of the function it wraps, with one getter
+// per modifier returning the same callable with that flag set. skipIf/runIf
+// therefore answer a callable that still has .each, which is the contract.
+function createChainable(keys, fn) {
+  function create(context) {
+    const chain = function (...args) {
+      return fn.apply(context, args)
+    }
+    Object.assign(chain, fn)
+    Object.defineProperty(chain, CHAIN_CONTEXT, { value: context, enumerable: false })
+    for (const key of keys) {
+      Object.defineProperty(chain, key, {
+        get() {
+          return create({ ...context, [key]: true })
+        },
+      })
+    }
+    return chain
+  }
+  return create({})
+}
+
+function suiteFn(name, factoryOrOptions, optionsOrFactory) {
+  return addSuite(this && typeof this === 'object' ? this : {}, name, factoryOrOptions, optionsOrFactory)
+}
+
+function testFn(name, optionsOrFn, fnOrOptions) {
+  return addTest(this && typeof this === 'object' ? this : {}, name, optionsOrFn, fnOrOptions)
+}
+
+suiteFn.each = makeEach(addSuite)
+testFn.each = makeEach(addTest)
+
+// skipIf/runIf answer the chainable itself, so .each still exists on the
+// answer (chunk-artifact.js:1996-1997, 2062-2067).
+suiteFn.skipIf = function (condition) {
+  return condition ? this.skip : this
+}
+suiteFn.runIf = function (condition) {
+  return condition ? this : this.skip
+}
+testFn.skipIf = suiteFn.skipIf
+testFn.runIf = suiteFn.runIf
 
 function hook(list) {
   return (fn) => {
@@ -70,6 +437,16 @@ const beforeEach = hook('before')
 const afterEach = hook('after')
 const beforeAll = hook('beforeAll')
 const afterAll = hook('afterAll')
+
+// the task chainable carries the hooks too (chunk-artifact.js:2151-2156)
+testFn.beforeEach = beforeEach
+testFn.afterEach = afterEach
+testFn.beforeAll = beforeAll
+testFn.afterAll = afterAll
+
+const describe = createChainable(['concurrent', 'sequential', 'shuffle', 'skip', 'only', 'todo'], suiteFn)
+const it = createChainable(['concurrent', 'sequential', 'skip', 'only', 'todo', 'fails'], testFn)
+const test = it
 
 // onTestFinished registers a callback on the test that is running; runSuite
 // calls it when that test ends, whatever the outcome. onTestFailed is the same
@@ -807,6 +1184,8 @@ function fullName(suite, testName) {
 const realSetTimeout = globalThis.setTimeout
 
 function withTimeout(fn, ms) {
+  // timeout 0 and Infinity mean "no timeout" (chunk-artifact.js:2263-2265)
+  if (!(ms > 0) || ms === Number.POSITIVE_INFINITY) return Promise.resolve().then(fn)
   return new Promise((resolve, reject) => {
     const timer = realSetTimeout(() => reject(new Error('timed out after ' + ms + ' ms')), ms)
     Promise.resolve()
@@ -824,6 +1203,67 @@ function withTimeout(fn, ms) {
   })
 }
 
+// ------------------------------------------------------------ only / skip
+//
+// A file that says `.only` anywhere runs only those tasks; everything else is
+// turned into a skip before anything runs (interpretTaskModes,
+// chunk-artifact.js:920-1010). Vitest computes this flag once for the whole CLI
+// run (vitest/dist/chunks/cli-api.B0Pz1_R7.js:13736-13751), and one Aetox run is
+// one file, so the file is the whole scope here.
+
+function someTasksAreOnly(suite) {
+  return (
+    suite.tests.some((t) => t.mode === MODE_ONLY) ||
+    suite.children.some((c) => c.mode === MODE_ONLY || someTasksAreOnly(c))
+  )
+}
+
+function skipAll(suite) {
+  for (const t of suite.tests) if (t.mode === MODE_RUN) t.mode = MODE_SKIP
+  for (const c of suite.children) {
+    if (c.mode === MODE_RUN) c.mode = MODE_SKIP
+    skipAll(c)
+  }
+}
+
+function todoAll(suite) {
+  for (const t of suite.tests) if (t.mode === MODE_RUN) t.mode = MODE_TODO
+  for (const c of suite.children) {
+    if (c.mode === MODE_RUN) c.mode = MODE_TODO
+    todoAll(c)
+  }
+}
+
+function interpretModes(suite, parentIsOnly, onlyMode) {
+  const suiteIsOnly = parentIsOnly || suite.mode === MODE_ONLY
+  const hasSomeTasksOnly =
+    onlyMode &&
+    (suite.tests.some((t) => t.mode === MODE_ONLY) ||
+      suite.children.some((c) => c.mode === MODE_ONLY || someTasksAreOnly(c)))
+  const tasks = suite.tests
+    .map((t) => ({ type: 'test', task: t }))
+    .concat(suite.children.map((c) => ({ type: 'suite', task: c })))
+  for (const { type, task } of tasks) {
+    const includeTask = hasSomeTasksOnly
+      ? task.mode === MODE_ONLY || (type === 'suite' && someTasksAreOnly(task))
+      : suiteIsOnly || task.mode === MODE_ONLY
+    if (onlyMode) {
+      if (type === 'suite' && (includeTask || someTasksAreOnly(task))) {
+        if (task.mode === MODE_ONLY) task.mode = MODE_RUN
+      } else if (task.mode === MODE_RUN && !includeTask) {
+        task.mode = MODE_SKIP
+      } else if (task.mode === MODE_ONLY) {
+        task.mode = MODE_RUN
+      }
+    }
+    if (type === 'suite') {
+      if (task.mode === MODE_SKIP) skipAll(task)
+      else if (task.mode === MODE_TODO) todoAll(task)
+      else interpretModes(task, includeTask, onlyMode)
+    }
+  }
+}
+
 // runSuite carries both hook chains down: beforeEach outermost first, afterEach
 // innermost first, which is the order vitest runs them in. The before chain used
 // to be inherited and the after chain not, so a hook registered at the top of a
@@ -831,12 +1271,22 @@ function withTimeout(fn, ms) {
 // the previous test's DOM stayed in the document and the next getByText found two.
 // afterEach also runs when the test failed, or a cleanup hook is skipped exactly
 // when the DOM is already dirty.
-async function runSuite(suite, inheritedBefore, inheritedAfter, out) {
-  for (const fn of suite.beforeAll) await fn()
+//
+// A skipped or todo task runs neither its function nor any hook, but it is
+// counted and keeps its name — that is the whole point of reporting it
+// (chunk-artifact.js:3111-3121 ends a skipped suite before its beforeAll).
+async function runSuite(suite, inheritedBefore, inheritedAfter, out, inheritedOff) {
+  const off = inheritedOff || suite.mode === MODE_SKIP || suite.mode === MODE_TODO
+  if (!off) for (const fn of suite.beforeAll) await fn()
   const before = inheritedBefore.concat(suite.before)
   const after = suite.after.concat(inheritedAfter)
   for (const t of suite.tests) {
     const name = fullName(suite, t.name)
+    if (off || t.mode === MODE_SKIP || t.mode === MODE_TODO) {
+      out.skipped++
+      out.flat.push({ name, skipped: true })
+      continue
+    }
     let failure = null
     // The test's own end hooks: onTestFinished runs after afterEach whatever
     // the outcome, onTestFailed only when the test failed, and both newest
@@ -874,6 +1324,9 @@ async function runSuite(suite, inheritedBefore, inheritedAfter, out) {
       }
     }
     activeTest = null
+    // test.fails flips the verdict after the hooks, exactly where the source
+    // flips it (chunk-artifact.js:3037-3046)
+    if (t.fails) failure = failure ? null : 'Expect test to fail'
     if (failure) {
       out.failed++
       out.failures.push({ name, message: failure })
@@ -883,8 +1336,8 @@ async function runSuite(suite, inheritedBefore, inheritedAfter, out) {
       out.flat.push({ name, ok: true })
     }
   }
-  for (const child of suite.children) await runSuite(child, before, after, out)
-  for (const fn of suite.afterAll) await fn()
+  for (const child of suite.children) await runSuite(child, before, after, out, off)
+  if (!off) for (const fn of suite.afterAll) await fn()
 }
 
 // A mocked module is built as CommonJS and reads vi from here: the factory a
@@ -894,8 +1347,9 @@ globalThis.__aetoxVi = { vi }
 
 globalThis.__aetoxVitest = {
   run: async () => {
-    const out = { passed: 0, failed: 0, failures: [], flat: [] }
-    await runSuite(root, [], [], out)
+    const out = { passed: 0, failed: 0, skipped: 0, failures: [], flat: [] }
+    interpretModes(root, false, someTasksAreOnly(root))
+    await runSuite(root, [], [], out, false)
     return out
   },
 }
