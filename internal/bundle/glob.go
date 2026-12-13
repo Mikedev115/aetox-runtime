@@ -32,11 +32,18 @@ var (
 	}
 )
 
-type globPlugin struct{}
+type globPlugin struct {
+	// esmDirname gives every module that uses __dirname or __filename the
+	// path of the file itself. It is off for an app build and a plain run,
+	// where the CommonJS wrapper is what answers the two names, and on for a
+	// test entry build, where a test file written for vitest expects them in
+	// an ES module that has neither.
+	esmDirname bool
+}
 
 // plugin rewrites every call in a JS/TS module before esbuild parses it. A file
 // without a call is left to esbuild untouched.
-func (globPlugin) plugin() api.Plugin {
+func (p globPlugin) plugin() api.Plugin {
 	return api.Plugin{
 		Name: "import-meta-glob",
 		Setup: func(build api.PluginBuild) {
@@ -54,11 +61,21 @@ func (globPlugin) plugin() api.Plugin {
 				if err != nil {
 					return api.OnLoadResult{}, err
 				}
-				code, changed, err := rewriteGlobs(string(raw), args.Path)
+				src := string(raw)
+				// The dirname header goes in first, so the imports the glob
+				// rewrite prepends stay at the very top of the module.
+				injected := false
+				if p.esmDirname {
+					if header := dirnameHeader(src, args.Path); header != "" {
+						src = header + src
+						injected = true
+					}
+				}
+				code, changed, err := rewriteGlobs(src, args.Path)
 				if err != nil {
 					return api.OnLoadResult{}, err
 				}
-				if !changed {
+				if !changed && !injected {
 					return api.OnLoadResult{}, nil
 				}
 				return api.OnLoadResult{

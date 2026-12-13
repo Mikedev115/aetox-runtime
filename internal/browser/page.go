@@ -8,10 +8,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+// pageCWD is where the page's process.cwd() answer is written in. pageHTML is
+// one const for every page and the project root is not, so the root goes in
+// where the page is served, quoted as a JS string: a root with a backslash, a
+// space or Thai text in it is then still that path and not a broken script.
+const pageCWD = "__AETOX_PAGE_CWD__"
 
 // The page is deliberately empty: a DOM the test can own from the first line,
 // an import map that answers 'vitest' with the host's own shim, and one module
@@ -45,7 +52,7 @@ const pageHTML = `<!doctype html>
     version: '',
     versions: {},
     platform: 'browser',
-    cwd: function () { return '/' },
+    cwd: function () { return __AETOX_PAGE_CWD__ },
     nextTick: function (fn) { return Promise.resolve().then(fn) },
   }
 </script>
@@ -222,6 +229,12 @@ func OpenOn(b *Browser, rtdPath, root string) (*Page, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The page's cwd and the boundary its node:fs calls are held to are one
+	// directory, and both are compared against paths the test writes: keep it
+	// absolute, so a relative root cannot become two answers.
+	if abs, aerr := filepath.Abs(root); aerr == nil {
+		root = abs
+	}
 	p := &Page{b: b, ln: ln, shim: shim, root: root, base: "http://" + ln.Addr().String()}
 	p.srv = &http.Server{Handler: p}
 	go p.srv.Serve(ln)
@@ -258,7 +271,10 @@ func (p *Page) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprint(w, pageHTML)
+		// process.cwd() in the page is the project root, the same directory the
+		// file's node:fs calls are bounded by: a test that reads one and then
+		// the other resolves one path, not two.
+		fmt.Fprint(w, strings.ReplaceAll(pageHTML, pageCWD, strconv.Quote(filepath.ToSlash(p.root))))
 	case "/run.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		if globals {

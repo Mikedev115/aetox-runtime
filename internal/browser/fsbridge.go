@@ -28,7 +28,15 @@ export function readFileSync(p, enc) {
   return typeof enc === 'string' ? v : bytes(v)
 }
 export function existsSync(p) { return call('existsSync', [String(p)]) }
-export function readdirSync(p) { return call('readdirSync', [String(p)]) }
+// readdirSync answers bare names unless the caller asked for withFileTypes,
+// as vitest does: entry.isDirectory is not a function came from this
+// returning strings where node returns a Dirent.
+export function readdirSync(p, opts) {
+  const types = !!(opts && opts.withFileTypes)
+  const v = call('readdirSync', [String(p), types])
+  if (!types) return v
+  return v.map((e) => ({ name: e.name, isDirectory: () => e.dir, isFile: () => !e.dir }))
+}
 export function writeFileSync(p, data) { return call('writeFileSync', [String(p), String(data)]) }
 export function mkdirSync(p) { return call('mkdirSync', [String(p)]) }
 export function rmSync(p) { return call('rmSync', [String(p)]) }
@@ -83,6 +91,14 @@ func (p *Page) fsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		return s
 	}
+	// within answers the path to use, or os.ErrPermission and the path that was
+	// asked for. A refusal that reported "" left the message saying a bare
+	// " is outside the project", which names nothing the test can look for.
+	// A path the caller wrote is the one it can find again, so that is what
+	// comes back — including the absolute one it wrote, unchanged. A relative
+	// path still joins the root, and '//x' is still absolute to filepath.IsAbs
+	// on both platforms (a UNC path on Windows), so it is still refused rather
+	// than read as relative to the root.
 	within := func(path string) (string, error) {
 		abs := path
 		if !filepath.IsAbs(abs) {
@@ -91,7 +107,7 @@ func (p *Page) fsHandler(w http.ResponseWriter, r *http.Request) {
 		abs = filepath.Clean(abs)
 		rel, err := filepath.Rel(p.root, abs)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return "", os.ErrPermission
+			return path, os.ErrPermission
 		}
 		return abs, nil
 	}
@@ -100,7 +116,7 @@ func (p *Page) fsHandler(w http.ResponseWriter, r *http.Request) {
 	case "readFileSync":
 		path, err := within(str(0))
 		if err != nil {
-			writeJSON(w, map[string]any{"error": "aetox fs bridge: " + path + " is outside the project"})
+			writeJSON(w, map[string]any{"error": refusal(path)})
 			return
 		}
 		b, err := os.ReadFile(path)
@@ -118,6 +134,9 @@ func (p *Page) fsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, map[string]any{"value": b})
 	case "existsSync":
+		// A path outside the project does not exist as far as the page is
+		// concerned: existsSync answers false rather than throwing, which is
+		// what a test's skipIf on a fixture path reads.
 		path, err := within(str(0))
 		if err != nil {
 			writeJSON(w, map[string]any{"value": false})
@@ -128,7 +147,7 @@ func (p *Page) fsHandler(w http.ResponseWriter, r *http.Request) {
 	case "readdirSync":
 		path, err := within(str(0))
 		if err != nil {
-			writeJSON(w, map[string]any{"error": "aetox fs bridge: outside the project"})
+			writeJSON(w, map[string]any{"error": refusal(path)})
 			return
 		}
 		ents, err := os.ReadDir(path)
@@ -136,15 +155,29 @@ func (p *Page) fsHandler(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, map[string]any{"error": err.Error()})
 			return
 		}
-		names := make([]string, 0, len(ents))
-		for _, e := range ents {
-			names = append(names, e.Name())
+		// withFileTypes decides the shape, and only that: a caller that sent no
+		// options still gets the bare names every other test already reads.
+		var withTypes bool
+		if len(req.Args) > 1 {
+			_ = json.Unmarshal(req.Args[1], &withTypes)
 		}
-		writeJSON(w, map[string]any{"value": names})
+		if !withTypes {
+			names := make([]string, 0, len(ents))
+			for _, e := range ents {
+				names = append(names, e.Name())
+			}
+			writeJSON(w, map[string]any{"value": names})
+			return
+		}
+		entries := make([]map[string]any, 0, len(ents))
+		for _, e := range ents {
+			entries = append(entries, map[string]any{"name": e.Name(), "dir": e.IsDir()})
+		}
+		writeJSON(w, map[string]any{"value": entries})
 	case "statSync":
 		path, err := within(str(0))
 		if err != nil {
-			writeJSON(w, map[string]any{"error": "aetox fs bridge: outside the project"})
+			writeJSON(w, map[string]any{"error": refusal(path)})
 			return
 		}
 		st, err := os.Stat(path)
@@ -160,7 +193,7 @@ func (p *Page) fsHandler(w http.ResponseWriter, r *http.Request) {
 	case "writeFileSync":
 		path, err := within(str(0))
 		if err != nil {
-			writeJSON(w, map[string]any{"error": "aetox fs bridge: outside the project"})
+			writeJSON(w, map[string]any{"error": refusal(path)})
 			return
 		}
 		if err := os.WriteFile(path, []byte(str(1)), 0o644); err != nil {
@@ -171,7 +204,7 @@ func (p *Page) fsHandler(w http.ResponseWriter, r *http.Request) {
 	case "mkdirSync":
 		path, err := within(str(0))
 		if err != nil {
-			writeJSON(w, map[string]any{"error": "aetox fs bridge: outside the project"})
+			writeJSON(w, map[string]any{"error": refusal(path)})
 			return
 		}
 		if err := os.MkdirAll(path, 0o755); err != nil {
@@ -182,7 +215,7 @@ func (p *Page) fsHandler(w http.ResponseWriter, r *http.Request) {
 	case "rmSync":
 		path, err := within(str(0))
 		if err != nil {
-			writeJSON(w, map[string]any{"error": "aetox fs bridge: outside the project"})
+			writeJSON(w, map[string]any{"error": refusal(path)})
 			return
 		}
 		if err := os.RemoveAll(path); err != nil {
@@ -193,6 +226,16 @@ func (p *Page) fsHandler(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, map[string]any{"error": "aetox fs bridge: " + req.Op + " is not provided"})
 	}
+}
+
+// refusal is what a page reads when node:fs reached for a path the project
+// does not own. It names the path the test asked for, so the failure points at
+// a line in the test rather than at the bridge.
+func refusal(path string) string {
+	if path == "" {
+		return "aetox fs bridge: a path outside the project was refused"
+	}
+	return "aetox fs bridge: " + path + " is outside the project"
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

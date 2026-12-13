@@ -426,11 +426,14 @@ func jobExit(verb string, term runner.Terminal) int {
 // moment that file ends — or, under --deterministic, in file order after the
 // last one — and keeps the schema a caller already parses.
 type testLine struct {
-	V       int           `json:"v"`
-	Ev      string        `json:"ev"`
-	File    string        `json:"file"`
-	OK      bool          `json:"ok"`
-	MS      int64         `json:"ms"`
+	V    int    `json:"v"`
+	Ev   string `json:"ev"`
+	File string `json:"file"`
+	OK   bool   `json:"ok"`
+	MS   int64  `json:"ms"`
+	// Skipped is how many tests in the file were skipped. It stays out of the
+	// line while it is zero, which is every run that skips nothing.
+	Skipped int           `json:"skipped,omitempty"`
 	Code    string        `json:"code,omitempty"`
 	Reason  string        `json:"reason,omitempty"`
 	Message string        `json:"message,omitempty"`
@@ -440,7 +443,20 @@ type testLine struct {
 }
 
 func newTestLine(res runner.TestResult) testLine {
-	return testLine{protocolV, "test", res.File, res.OK, res.MS, res.Code, res.Reason, res.Internal, res.Loc, res.Via, runtimeTag()}
+	return testLine{
+		V:       protocolV,
+		Ev:      "test",
+		File:    res.File,
+		OK:      res.OK,
+		MS:      res.MS,
+		Skipped: res.Skipped,
+		Code:    res.Code,
+		Reason:  res.Reason,
+		Message: res.Internal,
+		Loc:     res.Loc,
+		Via:     res.Via,
+		Runtime: runtimeTag(),
+	}
 }
 
 func cmdTest(args []string) int {
@@ -1009,7 +1025,9 @@ func domTag(lib tests.DOMLookup, inHost bool) string {
 // run that could not happen, a load that failed, the first test that failed, or
 // the pass — in that order, because only the first is the reason.
 func reportResult(file string, rep tests.Report, err error) runner.TestResult {
-	res := runner.TestResult{File: file}
+	// The skipped count is carried through whatever the file's verdict was: a
+	// file can fail one test and skip another, and the line says both.
+	res := runner.TestResult{File: file, Skipped: rep.Skipped}
 	switch {
 	case err != nil:
 		res.Code = "internal"

@@ -98,6 +98,10 @@ type TestResult struct {
 	// for a file --dom=hybrid fell back to a page. Empty is the ordinary case
 	// and stays out of the output.
 	Via string
+	// Skipped is how many tests the file skipped, when a shim that reports them
+	// ran it. It is reported beside the pass and is not one: a file whose tests
+	// were all skipped still ran and still passed.
+	Skipped int
 }
 
 // testFile runs one file and folds the host's terminal event into a result.

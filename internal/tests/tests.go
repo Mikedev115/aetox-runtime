@@ -36,8 +36,13 @@ type Failure struct {
 
 // Report is what one test file did.
 type Report struct {
-	Passed    int       `json:"passed"`
-	Failed    int       `json:"failed"`
+	Passed int `json:"passed"`
+	Failed int `json:"failed"`
+	// Skipped is how many tests the shim reported as skipped — it.skip, a
+	// skipped suite, a file-level skip. It is additive: passed and failed
+	// count what they always counted and OK does not read it, so a file whose
+	// only test was skipped is still a file that ran.
+	Skipped   int       `json:"skipped,omitempty"`
 	Failures  []Failure `json:"failures"`
 	LoadError string    `json:"loadError"`
 	// DOM names the library this file ran against inside the host and what
@@ -269,7 +274,9 @@ func (s *Suite) run(drv, bundled string, needDOM bool) (Report, error) {
 	if err := json.Unmarshal([]byte(out[len(out)-1]), &rep); err != nil {
 		return Report{}, fmt.Errorf("test result: %w", err)
 	}
-	if rep.LoadError == "" && rep.Passed == 0 && rep.Failed == 0 {
+	// A file whose every test was skipped printed a result and not an empty
+	// suite, so Skipped keeps this from reading its line as a load failure.
+	if rep.LoadError == "" && rep.Passed == 0 && rep.Failed == 0 && rep.Skipped == 0 {
 		for _, line := range out {
 			var probe Report
 			if json.Unmarshal([]byte(line), &probe) == nil && probe.LoadError != "" {

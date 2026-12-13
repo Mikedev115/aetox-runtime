@@ -48,7 +48,11 @@ func BuildEntry(opt Options, entry, outFile string) (string, error) {
 		return "", err
 	}
 	mocks := ScanMocks(entrySrc)
-	plugins := []api.Plugin{mockPlugin(mocks), resolvePlugin(root, cfg.Test.Resolve), loaders.barePlugin(), globPlugin{}.plugin(), loaders.plugin(), katexPlugin(), sveltePlugin(cache)}
+	// A test entry is the one build that gets __dirname and __filename: a test
+	// file is written for vitest, which runs it as an ES module on a runtime
+	// that supplies both. glob.go's esmDirname field says why it is not the
+	// default for every build.
+	plugins := []api.Plugin{mockPlugin(mocks), resolvePlugin(root, cfg.Test.Resolve), loaders.barePlugin(), globPlugin{esmDirname: true}.plugin(), loaders.plugin(), katexPlugin(), sveltePlugin(cache)}
 
 	out := scratchOut(outFile)
 	res := api.Build(api.BuildOptions{
@@ -250,7 +254,7 @@ func BuildEntries(opt Options, entries []string, outDir string) (map[string]stri
 		AssetNames:       "assets/[name]-[hash]",
 		Metafile:         true,
 		Loader:           assetLoaders,
-		Plugins:          []api.Plugin{resolvePlugin(root, cfg.Test.Resolve), loaders.barePlugin(), globPlugin{}.plugin(), loaders.plugin(), katexPlugin(), sveltePlugin(cache)},
+		Plugins:          []api.Plugin{resolvePlugin(root, cfg.Test.Resolve), loaders.barePlugin(), globPlugin{esmDirname: true}.plugin(), loaders.plugin(), katexPlugin(), sveltePlugin(cache)},
 		NodePaths:        []string{filepath.Join(store, ".aetox-rt", "store", "node_modules")},
 		External:         []string{"vitest", "node:*"},
 		Define:           bundleDefines,
