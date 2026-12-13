@@ -47,27 +47,36 @@ func BuildEntry(opt Options, entry, outFile string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// The entry's own mocks first, then the ones the file it wraps declares:
+	// a project with setup files builds a wrapper, and the vi.mock calls are in
+	// the test file it imports (mocks.go entryMocks).
 	mocks := ScanMocks(entrySrc)
+	for i := range mocks {
+		mocks[i].Dir = filepath.Dir(entry)
+	}
+	mocks = append(mocks, entryMocks(entrySrc)...)
 	// A test entry is the one build that gets __dirname and __filename: a test
 	// file is written for vitest, which runs it as an ES module on a runtime
 	// that supplies both. glob.go's esmDirname field says why it is not the
 	// default for every build.
-	plugins := []api.Plugin{mockPlugin(mocks), resolvePlugin(root, cfg.Test.Resolve), loaders.barePlugin(), globPlugin{esmDirname: true}.plugin(), loaders.plugin(), katexPlugin(), sveltePlugin(cache)}
-
-	out := scratchOut(outFile)
-	res := api.Build(api.BuildOptions{
-		AbsWorkingDir:    root,
-		EntryPoints:      []string{entry},
-		Outfile:          out,
-		Bundle:           true,
-		Format:           api.FormatESModule,
-		Platform:         api.PlatformBrowser,
-		Target:           api.ES2022,
-		EntryNames:       "[name]",
-		AssetNames:       "assets/[name]-[hash]",
-		PublicPath:       "/",
-		Loader:           assetLoaders,
-		Plugins:          plugins,
+	bo := api.BuildOptions{
+		AbsWorkingDir: root,
+		Bundle:        true,
+		Format:        api.FormatESModule,
+		Platform:      api.PlatformBrowser,
+		Target:        api.ES2022,
+		EntryNames:    "[name]",
+		AssetNames:    "assets/[name]-[hash]",
+		PublicPath:    "/",
+		Loader:        assetLoaders,
+		Plugins: []api.Plugin{
+			resolvePlugin(root, cfg.Test.Resolve),
+			loaders.barePlugin(),
+			globPlugin{esmDirname: true}.plugin(),
+			loaders.plugin(),
+			katexPlugin(),
+			sveltePlugin(cache),
+		},
 		NodePaths:        []string{filepath.Join(store, ".aetox-rt", "store", "node_modules")},
 		External:         []string{"vitest", "node:*"},
 		Define:           bundleDefines,
@@ -85,7 +94,16 @@ func BuildEntry(opt Options, entry, outFile string) (string, error) {
 		// lowered to a warning instead of failing the build — the import is then
 		// undefined, which is exactly what vitest gives the test.
 		LogOverride: map[string]api.LogLevel{"import-is-undefined": api.LogLevelSilent},
-	})
+	}
+	// A factory-less vi.mock declares the real module's exports, so it is asked
+	// for them before the build that answers the mock (mocks.go ProbeAutomocks).
+	// The probe shares this build's options, so it resolves a specifier exactly
+	// as the test file would.
+	bo.Plugins = append([]api.Plugin{mockPlugin(mocks, ProbeMocks(mocks, bo))}, bo.Plugins...)
+	bo.EntryPoints = []string{entry}
+	bo.Outfile = scratchOut(outFile)
+	out := bo.Outfile
+	res := api.Build(bo)
 	if len(res.Errors) > 0 {
 		return "", fmt.Errorf("%s", formatMessages(res.Errors))
 	}

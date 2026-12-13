@@ -52,28 +52,29 @@ func BuildProgram(opt Options, entry, outFile string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// The same two steps as a test entry: what the entry wraps, then where each
+	// mocked specifier resolves and what it exports (mocks.go).
 	mocks := ScanMocks(entrySrc)
-	plugins := []api.Plugin{
-		mockPlugin(mocks),
-		resolvePlugin(root, cfg.Test.Resolve),
-		loaders.barePlugin(),
-		globPlugin{}.plugin(),
-		katexPlugin(),
-		sveltePlugin(cache),
+	for i := range mocks {
+		mocks[i].Dir = filepath.Dir(entry)
 	}
-
-	res := api.Build(api.BuildOptions{
-		AbsWorkingDir:    root,
-		EntryPoints:      []string{entry},
-		Outfile:          outFile,
-		Bundle:           true,
-		Format:           api.FormatESModule,
-		Platform:         api.PlatformNode,
-		Target:           api.ES2022,
-		EntryNames:       "[name]",
-		AssetNames:       "assets/[name]-[hash]",
-		Loader:           programLoaders,
-		Plugins:          plugins,
+	mocks = append(mocks, entryMocks(entrySrc)...)
+	bo := api.BuildOptions{
+		AbsWorkingDir: root,
+		Bundle:        true,
+		Format:        api.FormatESModule,
+		Platform:      api.PlatformNode,
+		Target:        api.ES2022,
+		EntryNames:    "[name]",
+		AssetNames:    "assets/[name]-[hash]",
+		Loader:        programLoaders,
+		Plugins: []api.Plugin{
+			resolvePlugin(root, cfg.Test.Resolve),
+			loaders.barePlugin(),
+			globPlugin{}.plugin(),
+			katexPlugin(),
+			sveltePlugin(cache),
+		},
 		NodePaths:        []string{filepath.Join(store, ".aetox-rt", "store", "node_modules")},
 		External:         []string{"vitest", "test", "test/reporters", "node:*"},
 		Define:           bundleDefines,
@@ -81,7 +82,11 @@ func BuildProgram(opt Options, entry, outFile string) (string, error) {
 		LogLevel:         api.LogLevelSilent,
 		PreserveSymlinks: true,
 		LogOverride:      map[string]api.LogLevel{"import-is-undefined": api.LogLevelSilent},
-	})
+	}
+	bo.Plugins = append([]api.Plugin{mockPlugin(mocks, ProbeMocks(mocks, bo))}, bo.Plugins...)
+	bo.EntryPoints = []string{entry}
+	bo.Outfile = outFile
+	res := api.Build(bo)
 	if len(res.Errors) > 0 {
 		return "", fmt.Errorf("%s", formatMessages(res.Errors))
 	}

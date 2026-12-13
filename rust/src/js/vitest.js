@@ -913,6 +913,12 @@ function makeSpy(impl) {
   }
   spy.mock = { calls, results }
   spy._isMockFunction = true
+  // getMockImplementation answers what the NEXT call will run: a queued once
+  // implementation if there is one, otherwise the standing one —
+  // @vitest/spy/dist/index.js:38-42 declares exactly that, and a test that
+  // saves it before swapping in its own (connectionsPage.test.ts:847) needs
+  // the original back afterwards.
+  spy.getMockImplementation = () => (once.length ? once[0] : current)
   registeredMocks.add(spy)
   spy.mockImplementation = (fn) => {
     current = fn
@@ -1064,6 +1070,72 @@ function useRealTimers() {
     Date.now = fakeDate.real
     fakeDate = null
   }
+}
+
+// automock is the module a `vi.mock('x')` with no factory answers with: one spy
+// per export of the real module, and the same spy each time the binding is read.
+//
+// vitest builds that shape by running the module it doubles and handing the
+// namespace to mockObject (@vitest/mocker/dist/chunk-automock.js:504-522), and
+// this is that function for the automock case alone
+// (@vitest/mocker/dist/index.js:3-119): a function becomes a spy carrying the
+// name and prototype methods of what it replaced (:19-26, :104-107), an exported
+// object becomes an object of spies one level at a time (:101-103, :109), an
+// exported array is emptied (:60-63), and anything else — a number, a string, a
+// Date — is kept as the module exported it (:80-83). A getter on an exported
+// object is read as undefined rather than run (:32-46), and an object seen twice
+// is the same mock both times, so a cycle ends (:52-58).
+//
+// The names come from esbuild rather than from the object, because a bundle has
+// to declare its exports before it can run (internal/bundle/mocks.go,
+// Automocks): a name the real module does not export is undefined, which is what
+// vitest's own namespace would answer too.
+function automockType(value) {
+  return Object.prototype.toString.call(value).slice(8, -1)
+}
+
+function automockValue(value, seen) {
+  const known = seen.get(value)
+  if (known) return known
+  const type = automockType(value)
+  // An exported array is emptied whole, not mapped (:60-63).
+  if (type === 'Array') return []
+  if (type.includes('Function') && typeof value === 'function') {
+    // A mock the module already holds is left alone (:80).
+    if (value._isMockFunction) return value
+    const spy = makeSpy()
+    if (value.prototype) {
+      seen.set(value, spy)
+      for (const key of Object.getOwnPropertyNames(value.prototype)) {
+        const member = value.prototype[key]
+        if (typeof member === 'function') spy.prototype[key] = makeSpy()
+      }
+      return spy
+    }
+    seen.set(value, spy)
+    return spy
+  }
+  if (type !== 'Object' && type !== 'Module') return value
+  const out = {}
+  seen.set(value, out)
+  for (const key of Object.getOwnPropertyNames(value)) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)
+    if (descriptor && descriptor.get) continue
+    if (descriptor && descriptor.set) continue
+    out[key] = automockValue(value[key], seen)
+  }
+  return out
+}
+
+function automock(namespace, names) {
+  const seen = new Map()
+  const m = {}
+  for (const name of names) m[name] = automockValue(namespace[name], seen)
+  // The namespace a module import hands back carries this, and code that asks
+  // whether it is looking at an ES module's exports should see the same answer
+  // it sees under vitest (@vitest/mocker/dist/chunk-automock.js:505-508).
+  Object.defineProperty(m, '__esModule', { value: true, configurable: true })
+  return m
 }
 
 // vi.mock replaces a module before it is imported. Our loader is static, so a
@@ -1390,6 +1462,7 @@ export {
   beforeAll,
   afterAll,
   vi,
+  automock as __aetoxAutomock,
   onTestFinished,
   onTestFailed,
 }
