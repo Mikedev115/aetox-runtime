@@ -52,23 +52,23 @@ func TestArmResetsKeepsEveryInitializer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !esmHelper.Match(before) {
+	if i, _ := findEsm(before, 0); i < 0 {
 		t.Fatalf("esbuild changed its __esm helper; reset.go no longer matches:\n%s", before)
 	}
-	if err := armResets(out); err != nil {
+	after, err := armResets(before)
+	if err != nil {
 		t.Fatalf("armResets: %v", err)
 	}
-	after, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if esmHelper.Match(after) {
+	if i, _ := findEsm(after, 0); i >= 0 {
 		t.Error("a helper was left in esbuild's one-shot shape")
 	}
-	// One arm site per replaced helper; the name itself appears twice on that
-	// line (`x || (x = [])`).
-	if n := strings.Count(string(after), "(globalThis."+resetMarker+" || (globalThis."); n != 1 {
-		t.Errorf("%d arm sites, want 1", n)
+	// One arm list registered with the shim per bundle, however many modules it
+	// holds; a second registration would arm the same modules twice.
+	if n := strings.Count(string(after), "push(__aetoxArms)"); n != 1 {
+		t.Errorf("%d arm registrations, want 1", n)
+	}
+	if n := strings.Count(string(after), "__aetoxArms.push(arm)"); n != 1 {
+		t.Errorf("%d module arms, want 1", n)
 	}
 	// The modules still have to be there, and still initialise once each: the
 	// helper's own contract, which the arm must not change.
@@ -77,37 +77,22 @@ func TestArmResetsKeepsEveryInitializer(t *testing.T) {
 			t.Errorf("the patched bundle lost %q", want)
 		}
 	}
-	// A file the patch already armed is a file with a helper it no longer
+	// A bundle the patch already armed is a bundle with a helper it no longer
 	// matches, so a second pass is a no-op rather than a second arm.
-	once, err := os.ReadFile(out)
+	twice, err := armResets(after)
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := armResets(out); err != nil {
 		t.Fatalf("armResets twice: %v", err)
 	}
-	twice, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(once) != string(twice) {
+	if string(after) != string(twice) {
 		t.Error("a second pass rewrote an armed bundle")
 	}
 }
 
 func TestArmResetsLeavesAPlainFileAlone(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "plain.mjs")
 	const src = "export const x = 1\n"
-	if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := armResets(p); err != nil {
-		t.Fatalf("armResets: %v", err)
-	}
-	got, err := os.ReadFile(p)
+	got, err := armResets([]byte(src))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("armResets: %v", err)
 	}
 	if string(got) != src {
 		t.Errorf("a file with no module helper was rewritten:\n%s", got)

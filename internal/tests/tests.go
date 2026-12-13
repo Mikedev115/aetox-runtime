@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aetox/aetox-runtime/internal/bundle"
@@ -76,9 +77,15 @@ func (r Report) OK() bool { return r.LoadError == "" && r.Failed == 0 }
 // gets a fresh isolate, so a global one file writes cannot reach the next.
 // Files run one at a time, which is what lets out belong to the current job.
 type Suite struct {
-	rn    *runner.Runner
-	root  string
-	rtd   string
+	rn   *runner.Runner
+	root string
+	rtd  string
+	// dir holds this suite's driver and DOM installer. It is the suite's own
+	// because --workers runs several suites in one process and they all used to
+	// write <root>/.aetox-rt/tmp/tests/runner.mjs: one worker's write of a file
+	// another worker was importing gave `installer.install is not a function`
+	// and a file that printed no result — twice in one full corpus run.
+	dir   string
 	cache *bundle.SvelteCache
 	out   []string // the running job's "out" lines, reset before each file
 	// globals and setup come from aetox.config.json's test section: the two
@@ -92,6 +99,33 @@ type Suite struct {
 	// Empty means this suite has no DOM to give and such a file will fail on
 	// `document is not defined` — which is what `--dom=never` asks for.
 	dom string
+}
+
+// suiteSeq orders the suites of this process, so each has a directory of its
+// own even when they are started in the same millisecond.
+var suiteSeq atomic.Uint64
+
+// suiteDir makes this suite's own directory under the project's scratch tests
+// folder and removes the ones earlier runs left behind. A directory a live
+// suite owns is minutes old at most; an hour is many runs' worth of margin.
+func suiteDir(root string) string {
+	base := filepath.Join(root, ".aetox-rt", "tmp", "tests")
+	dir := filepath.Join(base, fmt.Sprintf("s%d-%d", os.Getpid(), suiteSeq.Add(1)))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return dir
+	}
+	cutoff := time.Now().Add(-time.Hour)
+	if ents, err := os.ReadDir(base); err == nil {
+		for _, e := range ents {
+			if !e.IsDir() || !strings.HasPrefix(e.Name(), "s") {
+				continue
+			}
+			if info, ierr := e.Info(); ierr == nil && info.ModTime().Before(cutoff) {
+				os.RemoveAll(filepath.Join(base, e.Name()))
+			}
+		}
+	}
+	return dir
 }
 
 // NewSuite starts a suite over root. A test reads its project's environment the
@@ -200,12 +234,20 @@ func NewSuiteWith(o SuiteOptions) (*Suite, error) {
 	// components, and compiling them once per file is what made a 40-file chunk
 	// run for half an hour.
 	cfg, _ := bundle.ReadConfig(root)
+	// 512, not 256: one file of the corpus (agentMemorySettings) allocates
+	// ~277 MB of a real DOM render, so a 256 MB ceiling killed it on a host
+	// whose scan happened to be one allocation ahead — twice seen as a V8
+	// `Fatal JavaScript out of memory` on a run that had passed the same file
+	// minutes earlier. The ceiling is a guard against a runaway job, and a job
+	// that legitimately needs 277 MB is not one. A suite that passes --max-heap
+	// still decides for itself.
 	heap := o.HeapMB
 	if heap <= 0 {
-		heap = 256
+		heap = 512
 	}
 	s := &Suite{root: root, rtd: rtdPath, cache: bundle.NewSvelteCache(root, "", rtdPath),
 		globals: cfg.Test.Globals, setup: cfg.Test.SetupFiles, dom: o.Dom}
+	s.dir = suiteDir(root)
 	s.rn = runner.New(runner.Options{
 		RtdPath:  rtdPath,
 		Cwd:      root,
@@ -251,7 +293,7 @@ func (s *Suite) RunFileDOM(file string, needDOM bool) (Report, error) {
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		return Report{}, err
 	}
-	drv, err := writeDriver(s.root)
+	drv, err := writeDriver(s.dir)
 	if err != nil {
 		return Report{}, err
 	}
@@ -288,7 +330,7 @@ func (s *Suite) RunBundled(file, bundled string) (Report, error) {
 // RunBundledDOM is RunBundled with the same per-file DOM choice RunFileDOM
 // makes.
 func (s *Suite) RunBundledDOM(file, bundled string, needDOM bool) (Report, error) {
-	drv, err := writeDriver(s.root)
+	drv, err := writeDriver(s.dir)
 	if err != nil {
 		return Report{}, err
 	}
@@ -297,8 +339,8 @@ func (s *Suite) RunBundledDOM(file, bundled string, needDOM bool) (Report, error
 
 // writeDriver writes the driver and the DOM installer beside it, where the
 // driver's `import('./dom.mjs')` finds it, and returns the driver's path.
-func writeDriver(root string) (string, error) {
-	tmp := filepath.Join(root, ".aetox-rt", "tmp", "tests")
+func writeDriver(dir string) (string, error) {
+	tmp := dir
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		return "", err
 	}

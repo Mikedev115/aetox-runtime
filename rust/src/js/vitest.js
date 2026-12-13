@@ -1541,8 +1541,12 @@ const vi = {
     // false, and changes nothing, for a module another module in the same bundle
     // has already built on: one instance per module means re-running it in place
     // would replace the object the components are holding.
-    const arms = globalThis.__aetoxBundleInits
-    if (arms) for (const arm of arms) arm()
+    //
+    // One entry per bundle, holding that bundle's arms: the driver and the test
+    // file are two bundles, and a bundle registers its list once rather than
+    // reaching the global object per module.
+    const lists = globalThis.__aetoxBundleInits
+    if (lists) for (const arms of lists) for (const arm of arms) arm()
     return vi
   },
 }

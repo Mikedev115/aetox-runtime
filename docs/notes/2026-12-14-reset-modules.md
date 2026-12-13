@@ -94,3 +94,83 @@ corpus รอบนี้ 592 ไฟล์ไม่ใช่ 591: `src/test/brow
 - `rust/src/js/vitest.js` — `vi.resetModules()` เรียก native + arm ของ bundle, คืน `vi`
 - `internal/bundle/reset.go` (+`reset_test.go`), `internal/bundle/entry.go` — จุดที่ไฟล์ bundle ถูกเขียน
 - `fixtures/vitest-api/reset-modules.test.ts`, `fixtures/vitest-api/reset-prefs.ts`
+
+## 6. ความถอยของ wall: 248.8 s → 570 s อยู่ที่ "เขียนบันเดิลซ้ำ" ไม่ใช่ที่ wrapper
+
+`arm_resets` (ข้อ 3) ถูกเขียนรอบแรกเป็น **อ่านไฟล์ที่ esbuild เพิ่งเขียน แล้วเขียนทับ** —
+ต่อไฟล์เทสต์หนึ่งไฟล์คือ 7 MB อ่าน + 7 MB เขียน เพิ่มจากการเขียนของ esbuild เอง. บนเครื่องนี้
+การเขียน+I/O หนึ่งรอบของไฟล์ 7.88 MB วัดได้ **660–1,110 ms** (`.aetox-rt/tmp/io-probe.ps1`,
+copy+read 5 รอบ) เพราะ virus scanner อยู่ใน write path. ทั้งหมดนี้ยังไม่นับ regexp:
+
+| ส่วนของ `armResets` | ต่อบันเดิล 7.9 MB | ต่อ 592 ไฟล์ |
+|---|--:|--:|
+| regexp เดิม (`(?m)^var (__esm\d*) = …`, 4 pass) | **183.8 ms** (45 MB/s) | 109 s |
+| อ่านกลับ + เขียนทับ | **660–1,110 ms** | 390–657 s |
+| byte scan ใหม่ (`bytes.Index`) | **1.16 ms** (7,098 MB/s) | 0.7 s |
+
+`go test -bench` บนบันเดิลจริง: `BenchmarkOldRegexp` 183,783,500 ns/op · `BenchmarkArmResets`
+1,164,860 ns/op. ⇒ ต้นเหตุคือ **สองเท่า I/O ต่อไฟล์ + regexp 45 MB/s** ไม่ใช่ตัว wrapper
+ตอนรัน (`__aetoxCur` อ่านหนึ่งครั้งต่อ initializer, ~ns).
+
+### 6.1 A/B หน้าต่างเดียวกัน — โค้ด ไม่ใช่เครื่อง
+
+592 ไฟล์ `--workers=8 --dom=auto`, ไบนารีสองตัว build จาก worktree เดียวกัน (`.aetox-rt/wt-ab`):
+
+| ไบนารี | wall_ms | stopwatch | ผ่าน / ล้ม | timeouts | peak RSS | busy_est ตอนรัน |
+|---|--:|--:|--:|--:|--:|--:|
+| HEAD ก่อนแก้ (`14663f1`) | **547,622** | 549.1 s | 512 / 80 | 0 | 485 MB | 26 % |
+| HEAD หลังแก้ (รอบปิด, heap 512) | **256,380** | 261.4 s | **513 / 79** | 0 | 889 MB | 23 % |
+| ต่าง | **−291,242 ms (−53.2 %)** | −287.7 s | +1 / −1 | 0 | +404 MB | |
+
+ผลคู่แรกในหน้าต่างเดียวกันก่อนแก้เพดาน heap (256 MB): 264,098 ms · 512 ผ่าน · 475 MB — รอบนั้น
+`agentMemorySettings` ตกด้วย heap crash ซึ่งเป็นเพดานที่ไม่พอ (ข้อ 7.1) ไม่ใช่ความเร็ว.
+### 6.2 20 ไฟล์ `--workers=1` — แยกส่วน
+
+| | step 4 `07e3f78` | HEAD ก่อนแก้ | HEAD หลังแก้ |
+|---|--:|--:|--:|
+| build (batch) ms | 2,503 | **17,685** | 2,495–2,637 |
+| loop (host) ms | 42,638 | 40,270 | 41,122 |
+
+⇒ ทั้ง 320 s อยู่ที่ **build** (batch) ไม่ใช่ host: 20 ไฟล์ 17.7 s → 2.5 s คือ 7 เท่า และ
+ที่ 592 ไฟล์คือ ~450 s ที่หายไปจากการเขียนทับบันเดิล. loop ของ host เท่าเดิมทุกไบนารี
+(jsdom install ต่อไฟล์ไม่เปลี่ยน).
+
+## 7. สิ่งที่แก้
+
+| ไฟล์ | อะไร |
+|---|---|
+| `internal/bundle/reset.go` | `armResets(src []byte) ([]byte, error)` — patch บน bytes ในหน่วยความจำ, หา helper ด้วย `bytes.Index` (1.16 ms/7.9 MB) แทน regexp; arm เก็บใน `__aetoxArms` ของ bundle เอง แล้วลงทะเบียนกับ shim **ครั้งเดียวต่อ bundle** (`globalThis.__aetoxBundleInits` เป็น list ของ list) แทนการแตะ global ต่อโมดูล; ตัด `arm.module` ที่ไม่มีใครอ่าน |
+| `internal/bundle/entry.go` | `Write: false` ทั้ง `BuildEntry`/`BuildEntries` + `writeOutputs(res.OutputFiles)` — arm แล้วเขียนครั้งเดียว; esbuild ไม่เขียนเองแล้ว |
+| `internal/bundle/reset_test.go` | เทสต์เดิมปรับกับ signature ใหม่ + นับ arm registration = 1 ต่อ bundle |
+| `rust/src/js/vitest.js` | `vi.resetModules()` ไล่ list ของ list |
+| `internal/tests/tests.go` | driver + dom.mjs เขียนลง **ไดเรกทอรีของ suite เอง** (`s<pid>-<n>`) — 8 worker เคยเขียน `runner.mjs`/`dom.mjs` ไฟล์เดียวกันพร้อมกัน ทำให้ได้ `installer.install is not a function` และ "printed no result" อย่างละหนึ่งไฟล์ในคอร์ปัสรอบหนึ่ง; heap ของ suite 256 → **512 MB** (ข้อ 7.1) |
+| `fixtures/vitest-api/realm-leak-{a,b}.test.ts`, `realm-shared.ts` | fixture การรั่วข้ามไฟล์ (global / ตัวนับ module-level / fake timer) |
+
+### 7.1 heap 256 → 512 MB
+
+`agentMemorySettings` ใช้ ~277 MB ของการ render จริง ⇒ เพดาน 256 MB ฆ่ามันเป็นครั้งคราว
+(`Fatal JavaScript out of memory: Reached heap limit`) — เห็นทั้งที่ HEAD ก่อนแก้และหลังแก้
+ในหน้าต่างเดียวกัน. เพดานคือกัน job ที่ runaway ไม่ใช่กันไฟล์ที่ใช้ 277 MB จริง; `--max-heap`
+ยังชนะเสมอ. หลังแก้: ไฟล์นี้ผ่าน 3/3 รอบเดี่ยว และคอร์ปัสเต็มผ่าน 513.
+
+## 8. realm reuse (jsdom ครั้งเดียวต่อ host) — วัดแล้ว ไม่คุ้ม
+
+brief ข้อ (ข) ขอให้ jsdom ถูก import ครั้งเดียวต่อ worker host. ทำจริงแล้ว (ไม่คอมมิต):
+`stateful` realm ของ host + `drop_test_modules` (เก็บ `node_modules`/`builtin:`/นอก cwd,
+ทิ้ง `builtin:vitest` และ entry) + snapshot/restore ของ global object ต่อ job. fixture รั่ว
+2/2 ผ่าน (global, ตัวนับ module, fake clock ไม่ข้ามไฟล์) แต่ตัวเลข:
+
+| การวัด | realm เดียวต่อ host | isolate ต่อไฟล์ |
+|---|--:|--:|
+| 20 ไฟล์ `--workers=1`, heap 768 | 44.2 s | 45.8 s |
+| 20 ไฟล์, heap 384 + `low_memory_notification` | 79.0 s | 43.2 s |
+| 592 ไฟล์ `--workers=8`, heap 768 | 291.5 s | **298.7 s** |
+| peak RSS (592 ไฟล์) | **1,755 MB** | **483 MB** |
+| ไฟล์ timeout ใหม่ | 2 (`subagentRail`, `textmate`) | 0 |
+
+เหตุผล: บันเดิลของไฟล์หนึ่งคือ ~7 MB ของโค้ดที่ V8 เก็บไว้จนกว่าจะเก็บกวาด — isolate ต่อไฟล์
+ทิ้งมันทั้งก้อน ส่วน realm ที่ใช้ซ้ำต้องอยู่กับมันจนเพดานถูกชนแล้วเก็บกวาดตลอดเวลา. ที่แถวแรก
+ประหยัดได้จริง ~90 ms/ไฟล์ (jsdom cold import 540 ms แต่ code cache ทำให้เหลือ ~70-100 ms
+ต่อไฟล์เมื่อ compile ถูกแคชแล้ว) ⇒ ทั้งคอร์ปัส ~7 s จาก 300 s แลกกับ RSS 3.6 เท่าและ timeout
+⇒ **ไม่เปิดใช้**: คง isolate ต่อไฟล์ (isolation ฟรี, RSS 475 MB) และบันทึกตัวเลขนี้ไว้
+ถ้าจะกลับมาทำ ต้องแยก context ต่อไฟล์ซึ่ง V8 ทำไม่ได้กับ module table เดียวกัน.

@@ -80,7 +80,9 @@ func BuildEntry(opt Options, entry, outFile string) (string, error) {
 		NodePaths:        []string{filepath.Join(store, ".aetox-rt", "store", "node_modules")},
 		External:         []string{"vitest", "node:*"},
 		Define:           bundleDefines,
-		Write:            true,
+		// Write is false on purpose: the bundle's module helper is armed in
+		// memory and the file is written once below (reset.go, writeOutputs).
+		Write:            false,
 		LogLevel:         api.LogLevelSilent,
 		PreserveSymlinks: true,
 		// AETOX_METAFILE writes what imported what beside the bundle: a module
@@ -107,15 +109,15 @@ func BuildEntry(opt Options, entry, outFile string) (string, error) {
 	if len(res.Errors) > 0 {
 		return "", fmt.Errorf("%s", formatMessages(res.Errors))
 	}
+	// A file a test can re-import has to be re-evaluable: the bundle's module
+	// helper is armed here, at the one place the bytes are final (reset.go).
+	if err := writeOutputs(res.OutputFiles); err != nil {
+		return "", err
+	}
 	if res.Metafile != "" && os.Getenv("AETOX_METAFILE") != "" {
 		if err := os.WriteFile(out+".meta.json", []byte(res.Metafile), 0o644); err != nil {
 			return "", err
 		}
-	}
-	// A file a test can re-import has to be re-evaluable: the bundle's module
-	// helper is armed here, at the one place the bytes are final (reset.go).
-	if err := armResets(out); err != nil {
-		return "", err
 	}
 	return out, nil
 }
@@ -281,13 +283,20 @@ func BuildEntries(opt Options, entries []string, outDir string) (map[string]stri
 		NodePaths:        []string{filepath.Join(store, ".aetox-rt", "store", "node_modules")},
 		External:         []string{"vitest", "node:*"},
 		Define:           bundleDefines,
-		Write:            true,
+		// Written by writeOutputs below, so the module helper can be armed in
+		// memory: the same reason BuildEntry's build says false.
+		Write:            false,
 		LogLevel:         api.LogLevelSilent,
 		PreserveSymlinks: true,
 		LogOverride:      map[string]api.LogLevel{"import-is-undefined": api.LogLevelSilent},
 	})
 	if len(res.Errors) > 0 {
 		return nil, fmt.Errorf("%s", formatMessages(res.Errors))
+	}
+	// A file a test can re-import has to be re-evaluable: the bundle's module
+	// helper is armed in memory and each output is written once (reset.go).
+	if err := writeOutputs(res.OutputFiles); err != nil {
+		return nil, err
 	}
 	var meta struct {
 		Outputs map[string]struct {
@@ -314,14 +323,35 @@ func BuildEntries(opt Options, entries []string, outDir string) (map[string]stri
 		if !filepath.IsAbs(written) {
 			written = filepath.Join(root, filepath.FromSlash(written))
 		}
-		// A file a test can re-import has to be re-evaluable: the bundle's module
-		// helper is armed here, at the one place the bytes are final (reset.go).
-		if err := armResets(written); err != nil {
-			return nil, err
-		}
 		out[key] = written
 	}
 	return out, nil
+}
+
+// writeOutputs writes what esbuild produced, arming each file that carries a
+// module helper first (reset.go). esbuild is asked for Write:false because the
+// arming has to happen before the bytes reach the disk: writing a bundle and
+// then reading it back to rewrite it is two extra passes over megabytes, and on
+// a machine with a virus scanner in the write path that is the most expensive
+// part of a run's build. A CSS or asset output carries no helper and is written
+// unchanged.
+func writeOutputs(files []api.OutputFile) error {
+	for _, f := range files {
+		if f.Path == "" {
+			continue
+		}
+		body, err := armResets(f.Contents)
+		if err != nil {
+			return fmt.Errorf("%s: %w", f.Path, err)
+		}
+		if err := os.MkdirAll(filepath.Dir(f.Path), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(f.Path, body, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // isRuntimeModule reports a specifier the host answers itself.

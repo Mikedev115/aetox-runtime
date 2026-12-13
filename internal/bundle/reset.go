@@ -28,6 +28,13 @@ package bundle
 // for the module, so a re-run updates what its getters answer rather than
 // handing out a second object.
 //
+// The patch is applied to the bytes esbuild just produced, before they are
+// written, and never to a file on disk. That is the whole cost of it: one scan
+// of bytes already in memory. The first shape of this wrote the bundle, read it
+// back and rewrote it — two extra passes over ~7 MB per test file — and on a
+// machine whose virus scanner sits in the write path that was ~1 s a file, 320 s
+// over the corpus (docs/notes/2026-12-14-reset-modules.md, §6).
+//
 // One module is left alone, and it is the case the arm above would break: a
 // module whose own initializer another module called has already been built on.
 // esbuild keeps one instance per module, so re-running it in place would hand
@@ -42,43 +49,59 @@ package bundle
 import (
 	"bytes"
 	"fmt"
-	"os"
-	"regexp"
 )
 
-// esmHelper matches esbuild's module initializer helper, under whatever name it
-// gave it (`__esm`, or `__esm2` when the entry already declared one).
-var esmHelper = regexp.MustCompile(
-	`(?m)^var (__esm\d*) = \(fn, res, err\) => function __init\(\) \{\n` +
-		`  if \(err\) throw err\[0\];\n` +
-		`  try \{\n` +
-		`    return fn && \(res = \(0, fn\[__getOwnPropNames\(fn\)\[0\]\]\)\(fn = 0\)\), res;\n` +
-		`  \} catch \(e\) \{\n` +
-		`    throw err = \[e\], e;\n` +
-		`  \}\n` +
-		`\};$`)
+// esmHead is the start of esbuild's module initializer helper, under whatever
+// name it gave it (`__esm`, or `__esm2` when the entry already declared one).
+// The name is read from the bytes; everything after it has to be exactly the
+// body esbuild writes, or this patch does not know the output and says so.
+var esmHead = []byte("var __esm")
 
-// resetMarker is the one name the patched helper adds: the list of arms on the
-// global object the page and the host share with the shim.
+// esmPrefix is what esmHead opens with, so the helper's own name starts after
+// it: a name is read from the bytes and handed to helperWithArm unchanged.
+const esmPrefix = "var "
+
+// esmBody is the rest of the helper, from the name to its closing `};`.
+var esmBody = []byte(` = (fn, res, err) => function __init() {
+  if (err) throw err[0];
+  try {
+    return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+  } catch (e) {
+    throw err = [e], e;
+  }
+};`)
+
+// resetMarker is the one name the patched helper adds to the global object the
+// page and the host share with the shim: the list of this bundle's arm lists.
 const resetMarker = "__aetoxBundleInits"
 
 // helperWithArm is esbuild's helper, keeping `fn` so the initializer can be put
 // back.
+//
+// The arms are collected into a list of this bundle's own and registered with
+// the shim once, at the top of the bundle, rather than reached through
+// `globalThis` once per module: a bundle holds hundreds of modules and only ever
+// needs one name on the global object. What a module pays at load is the closure
+// it always paid plus one push into a local array; what an initializer pays is
+// one read of `__aetoxCur` per call, and nothing while no initializer is
+// running.
 func helperWithArm(name string) string {
-	return "var __aetoxInit = null;\nvar " + name + ` = (fn, res, err) => {
+	return "var __aetoxArms = [];\n" +
+		"var __aetoxCur = null;\n" +
+		"var " + name + ` = (fn, res, err) => {
   var first = fn;
   var used = false;
   var init = function __init() {
-    if (__aetoxInit && __aetoxInit !== init) used = true;
+    if (__aetoxCur && __aetoxCur !== init) used = true;
     if (err) throw err[0];
-    var prev = __aetoxInit;
-    __aetoxInit = init;
+    var prev = __aetoxCur;
+    __aetoxCur = init;
     try {
       return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
     } catch (e) {
       throw err = [e], e;
     } finally {
-      __aetoxInit = prev;
+      __aetoxCur = prev;
     }
   };
   var arm = function () {
@@ -87,31 +110,59 @@ func helperWithArm(name string) string {
     err = void 0;
     return true;
   };
-  arm.module = __getOwnPropNames(fn)[0];
-  (globalThis.` + resetMarker + ` || (globalThis.` + resetMarker + ` = [])).push(arm);
+  __aetoxArms.push(arm);
   return init;
-};`
+};
+(globalThis.` + resetMarker + ` || (globalThis.` + resetMarker + ` = [])).push(__aetoxArms);`
 }
 
-// armResets rewrites one written bundle so its modules can be evaluated again.
-// A bundle with no `__esm` helper holds no ES module of its own to re-run, and
-// is left byte for byte as esbuild wrote it.
-func armResets(path string) error {
-	src, err := os.ReadFile(path)
-	if err != nil {
-		return err
+// armResets returns src with esbuild's module helper armed, and src itself when
+// it holds none — a plain script, or a CSS output. Nothing is read or written
+// here: the caller owns the bytes and writes them once (entry.go).
+//
+// The search is a byte scan for the one literal esbuild emits, not a regular
+// expression over every line of a multi-megabyte bundle: the pattern this
+// replaced cost ~150 ms per bundle, 2.9 s over a 20-file build, for a match that
+// is at a fixed offset from a nine-byte needle. A file that carries the needle
+// in a string is not mistaken for a helper — the body has to follow exactly.
+func armResets(src []byte) ([]byte, error) {
+	start, end := findEsm(src, 0)
+	if start < 0 {
+		return src, nil
 	}
-	if !esmHelper.Match(src) {
-		return nil
+	// The one place the patch writes. Everything outside the helper is left
+	// byte for byte as esbuild wrote it.
+	out := make([]byte, 0, len(src)+512)
+	out = append(out, src[:start]...)
+	out = append(out, helperWithArm(string(src[start+len(esmPrefix):end]))...)
+	out = append(out, src[end+len(esmBody):]...)
+	if again, _ := findEsm(out, 0); again >= 0 {
+		// Only the armed helper may carry the name now; a second one left
+		// behind is an output this patch does not understand, and silence
+		// would leave `vi.resetModules` resetting nothing.
+		return nil, fmt.Errorf("esbuild's module helper was not in the shape this patch knows")
 	}
-	out := esmHelper.ReplaceAllFunc(src, func(m []byte) []byte {
-		return []byte(helperWithArm(string(esmHelper.FindSubmatch(m)[1])))
-	})
-	// A helper left in esbuild's shape means the output moved under this patch.
-	// Silence there would leave `vi.resetModules` resetting nothing, which is the
-	// failure this exists to remove, so it is named instead.
-	if esmHelper.Match(out) || !bytes.Contains(out, []byte(resetMarker)) {
-		return fmt.Errorf("%s: esbuild's module helper was not in the shape this patch knows", path)
+	return out, nil
+}
+
+// findEsm is the start of the first helper in src at or after from, and the
+// offset just past its name; (-1, 0) when there is none. A file that carries
+// `var __esm` in a string is not mistaken for one — the body has to follow
+// exactly.
+func findEsm(src []byte, from int) (start, nameEnd int) {
+	for {
+		i := bytes.Index(src[from:], esmHead)
+		if i < 0 {
+			return -1, 0
+		}
+		i += from
+		j := i + len(esmHead)
+		for j < len(src) && src[j] >= '0' && src[j] <= '9' {
+			j++
+		}
+		if bytes.HasPrefix(src[j:], esmBody) {
+			return i, j
+		}
+		from = i + len(esmHead)
 	}
-	return os.WriteFile(path, out, 0o644)
 }
