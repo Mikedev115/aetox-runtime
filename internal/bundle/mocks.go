@@ -876,7 +876,20 @@ func mockModuleSource(t mockTarget) string {
 		}
 		fmt.Fprintf(&js, "const %s = __aetoxHoist(%d, %s)\n", name, h.Index, h.Factory)
 	}
-	fmt.Fprintf(&js, "const __aetoxImportOriginal = () => import(%s)\n", strconv.Quote(original))
+	// A probed original is a file the bundle already has, so it is a static
+	// import: esbuild then evaluates it as a dependency, before this module's
+	// body, and a cycle through it (workbench -> explorer -> cockpit -> mock)
+	// closes the way the app's own modules close it. A lazy import here starts
+	// the real module's evaluation inside this module's top-level await, and an
+	// async cycle that way never settles (workbenchStart printed no result).
+	// The lazy form stays for a specifier no probe named, where the text could
+	// still be answered by this very module.
+	if t.resolved != "" {
+		fmt.Fprintf(&js, "import * as __aetoxOriginal from %s\n", strconv.Quote(original))
+		js.WriteString("const __aetoxImportOriginal = () => Promise.resolve(__aetoxOriginal)\n")
+	} else {
+		fmt.Fprintf(&js, "const __aetoxImportOriginal = () => import(%s)\n", strconv.Quote(original))
+	}
 	// `vi.importActual(spec)` written inside the factory asks for this same
 	// module; without the registration it would be a dynamic import resolved
 	// against the shim's own file (node:vitest) and fail to find a relative
