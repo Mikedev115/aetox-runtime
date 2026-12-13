@@ -895,23 +895,56 @@ const MOCK_RESTORE = new Set()
 function makeSpy(impl) {
   const calls = []
   const results = []
+  // The rest of the state object vitest hands back on mock: a test reads
+  // `mock.lastCall` to unpack the last arguments, `mock.contexts`/`instances`
+  // to see what each call was bound to, and `settledResults` to read a
+  // promise's outcome. They are getters/arrays on one object
+  // (@vitest/spy/dist/index.js:453-466), and a missing one is a TypeError in
+  // the test, not a wrong answer.
+  const contexts = []
+  const instances = []
+  const settledResults = []
+  const invocationCallOrder = []
+  let invocation = 0
   // once is the queue mockImplementationOnce fills: one implementation, used by
   // the next call and dropped (@vitest/spy/dist/index.js:90-97, 118-125).
   const once = []
   let current = impl
   const spy = function (...args) {
     calls.push(args)
+    contexts.push(this)
+    instances.push(this)
+    invocationCallOrder.push(++invocation)
     const next = once.length ? once.shift() : current
+    const settled = { type: 'incomplete', value: undefined }
+    settledResults.push(settled)
     try {
       const value = next ? next.apply(this, args) : undefined
       results.push({ type: 'return', value })
+      if (value && typeof value.then === 'function') {
+        value.then(
+          (v) => { settled.type = 'fulfilled'; settled.value = v },
+          (e) => { settled.type = 'rejected'; settled.value = e },
+        )
+      } else {
+        settled.type = 'fulfilled'
+        settled.value = value
+      }
       return value
     } catch (e) {
       results.push({ type: 'throw', value: e })
+      settled.type = 'rejected'
+      settled.value = e
       throw e
     }
   }
-  spy.mock = { calls, results }
+  const state = { calls, contexts, instances, results, settledResults, invocationCallOrder }
+  Object.defineProperty(state, 'lastCall', {
+    enumerable: true,
+    configurable: true,
+    get: () => calls[calls.length - 1],
+  })
+  spy.mock = state
   spy._isMockFunction = true
   // getMockImplementation answers what the NEXT call will run: a queued once
   // implementation if there is one, otherwise the standing one —
@@ -939,7 +972,11 @@ function makeSpy(impl) {
   spy.mockReturnThis = () => spy.mockImplementation(function () { return this })
   spy.mockClear = () => {
     calls.length = 0
+    contexts.length = 0
+    instances.length = 0
     results.length = 0
+    settledResults.length = 0
+    invocationCallOrder.length = 0
     return spy
   }
   // vitest keeps a vi.fn(impl)'s implementation through a reset: measured on
