@@ -2157,7 +2157,18 @@
     var m = /^([a-zA-Z][a-zA-Z0-9+.-]*:)(\/\/)?([^/?#]*)?([^?#]*)(\?[^#]*)?(#.*)?$/.exec(href);
     if (!m) throw new TypeError('Invalid URL: ' + href);
     this.protocol = m[1].toLowerCase();
-    this.host = m[3] || '';
+    // The authority may carry credentials: `https://user:secret@host/`. WHATWG
+    // keeps them apart from the host (and out of origin), and a page that asks
+    // `url.username` is asking whether the address has them at all — the
+    // browser-history test refuses to load an icon whose URL does.
+    var authority = m[3] || '';
+    var userinfo = '';
+    var at = authority.lastIndexOf('@');
+    if (at >= 0) {
+      userinfo = authority.slice(0, at);
+      authority = authority.slice(at + 1);
+    }
+    this.host = authority;
     var hostname = this.host;
     var port = '';
     var idx = hostname.lastIndexOf(':');
@@ -2170,8 +2181,9 @@
     this.pathname = m[4] || '/';
     this.search = m[5] || '';
     this.hash = m[6] || '';
-    this.username = '';
-    this.password = '';
+    var colon = userinfo.indexOf(':');
+    this.username = colon < 0 ? userinfo : userinfo.slice(0, colon);
+    this.password = colon < 0 ? '' : userinfo.slice(colon + 1);
     this.origin = m[2] ? this.protocol + '//' + this.host : 'null';
     // `url.searchParams` is a URLSearchParams, built from `search` the first
     // time it is asked for and writing back through the same field, so
@@ -2217,10 +2229,16 @@
     });
     return out.length ? '?' + out.join('&') : '';
   }
+  // __cred is the userinfo part of href, empty when the address carries none.
+  // An empty password drops its colon, as Node writes it (`user:@` is `user@`).
+  URLShim.prototype.__cred = function () {
+    if (!this.username && !this.password) return '';
+    return this.username + (this.password ? ':' + this.password : '') + '@';
+  };
   Object.defineProperty(URLShim.prototype, 'href', {
     get: function () {
       return (
-        this.protocol + '//' + this.host + this.pathname + this.search + this.hash
+        this.protocol + '//' + this.__cred() + this.host + this.pathname + this.search + this.hash
       );
     },
     set: function (v) {
@@ -2229,6 +2247,8 @@
       this.host = u.host;
       this.hostname = u.hostname;
       this.port = u.port;
+      this.username = u.username;
+      this.password = u.password;
       this.pathname = u.pathname;
       this.search = u.search;
       this.hash = u.hash;
@@ -2245,11 +2265,15 @@
   URLShim.prototype.__resolve = function (rel) {
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rel)) return rel;
     var baseHref = this.href;
-    if (rel.charAt(0) === '/') return this.protocol + '//' + this.host + rel;
-    if (rel.charAt(0) === '?') return this.protocol + '//' + this.host + this.pathname + rel;
+    // A relative address resolves against the base's credentials too: Node's
+    // new URL('/x', 'https://u:p@h/') keeps u:p. A query or fragment keeps the
+    // whole base but the part it replaces.
+    var prefix = this.protocol + '//' + this.__cred() + this.host;
+    if (rel.charAt(0) === '/') return prefix + rel;
+    if (rel.charAt(0) === '?') return prefix + this.pathname + rel;
     if (rel.charAt(0) === '#') return baseHref.split('#')[0] + rel;
     var dir = this.pathname.slice(0, this.pathname.lastIndexOf('/') + 1);
-    return this.protocol + '//' + this.host + normParts(dir + rel.split(/[?#]/)[0]);
+    return prefix + normParts(dir + rel.split(/[?#]/)[0]);
   };
   G.URL = URLShim;
   // A real URLSearchParams: ordered pairs, repeats kept, and iterable.
