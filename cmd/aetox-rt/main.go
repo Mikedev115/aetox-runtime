@@ -465,7 +465,7 @@ func cmdTest(args []string) int {
 	c.bind(fs)
 	verbose := fs.Bool("verbose", false, "also print the host's event lines")
 	include := fs.String("include", "", "only files whose name matches this glob, e.g. '*.test.ts'")
-	dom := fs.String("dom", "auto", "where a test that needs a DOM runs: auto|always|never|host|hybrid|browser")
+	dom := fs.String("dom", "auto", "where a test that needs a DOM runs: auto|always|never|host|hybrid|browser (auto: a project that declares jsdom or happy-dom runs in the host)")
 	var cov covFlag
 	fs.Var(&cov, "coverage", "write V8 precise coverage as lcov.info into DIR (default ./coverage)")
 	if err := fs.Parse(args); err != nil {
@@ -517,15 +517,38 @@ func cmdTest(args []string) int {
 		failf("test: %v", err)
 		return 2
 	}
-	// --dom=host and --dom=hybrid give a DOM-needing file a page inside the
-	// host instead of a browser page. The library is found once, before the
-	// run: a run that cannot find one fails here rather than 584 times.
-	var domLib tests.DOMLookup
-	inHostDOM := *dom == "host" || *dom == "hybrid"
-	if inHostDOM {
-		domLib, err = tests.DOMLibrary(cwd)
-		if err != nil {
-			failf("test: --dom=%s: %v", *dom, err)
+	// The environment the project declares decides two things, and is read
+	// before the library because the environment is what names it: under
+	// --dom=auto a project that declares jsdom or happy-dom runs its DOM files
+	// in the host, and one that declares nothing keeps the browser the import
+	// scan chose. aetox.config.json's test.environment comes first, then the
+	// text of vite.config.{ts,js,mjs}; a file's @vitest-environment docblock
+	// wins over both.
+	projectEnv := tests.ProjectEnvironment(cwd)
+	mode := *dom
+	inHostMode := mode == "host" || mode == "hybrid"
+	// One library per environment, found before the run: a run that cannot
+	// find one fails here rather than 584 times. host and hybrid keep the one
+	// library those flags have always used; under auto the environment the
+	// project (or the file) declares names it.
+	domLibs := map[string]tests.DOMLookup{}
+	domLibFor := func(env string) (tests.DOMLookup, error) {
+		if l, ok := domLibs[env]; ok {
+			return l, nil
+		}
+		l, lerr := tests.DOMLibrary(cwd, env)
+		if lerr != nil {
+			return tests.DOMLookup{}, lerr
+		}
+		domLibs[env] = l
+		if l.Fallback {
+			fmt.Fprintf(os.Stderr, "test: %s is not installed for the host; using %s\n", l.Wanted, domTag(l))
+		}
+		return l, nil
+	}
+	if inHostMode {
+		if _, lerr := domLibFor("happy-dom"); lerr != nil {
+			failf("test: --dom=%s: %v", mode, lerr)
 			return 2
 		}
 	}
@@ -599,21 +622,23 @@ func cmdTest(args []string) int {
 		opts.OnResult = emit
 	}
 	rn := runner.New(opts)
-	// The environment the project declares is what --dom=auto starts from:
-	// aetox.config.json's test.environment, else the text of
-	// vite.config.{ts,js,mjs}. A file's @vitest-environment docblock wins.
-	projectEnv := tests.ProjectEnvironment(cwd)
 	// A file that imports 'vitest' is run by the test runner: the host answers
 	// 'vitest' itself and the driver reports every test. Everything else keeps
 	// the plain path — run the file, read the exit.
 	var plain []string
 	isSuite := map[string]bool{}
 	isDOM := map[string]bool{}
+	// hostLib is the library an in-host DOM file runs against. A file marked
+	// isDOM and absent from it runs in a browser page: --dom=browser and
+	// --dom=always ask for that, and so does a project that declares no
+	// environment — the import scan keeps the page it always had — or one that
+	// names an environment only a page can give.
+	hostLib := map[string]tests.DOMLookup{}
 	for _, f := range files {
 		raw, rerr := os.ReadFile(f)
 		if rerr == nil && tests.HasVitestImport(raw) {
 			isSuite[f] = true
-			switch *dom {
+			switch mode {
 			case "always":
 				isDOM[f] = true
 			case "never":
@@ -621,11 +646,29 @@ func cmdTest(args []string) int {
 				// auto, host, hybrid and browser: the docblock wins, then the
 				// project's environment, then the file's own imports. They
 				// differ in where such a file runs, never in whether it needs
-				// a page. browser names the same set of files as auto and
-				// sends every one of them to a real browser page — it is the
-				// explicit way to ask for the route Track A tuned.
+				// a page.
 				isDOM[f], _ = tests.NeedsDOMFor(raw, projectEnv)
 			}
+			if !isDOM[f] {
+				continue
+			}
+			// host and hybrid have always given a page to the one library
+			// those flags carry; auto reads the environment the file runs
+			// under. browser and always name the same files as auto and send
+			// every one of them to a real browser page.
+			env := "happy-dom"
+			if !inHostMode {
+				env = tests.DOMEnvironment(raw, projectEnv)
+			}
+			if !tests.DOMRoute(mode, env) {
+				continue
+			}
+			lib, lerr := domLibFor(env)
+			if lerr != nil {
+				failf("test: --dom=%s: %v", mode, lerr)
+				return 2
+			}
+			hostLib[f] = lib
 			continue
 		}
 		plain = append(plain, f)
@@ -734,10 +777,7 @@ func cmdTest(args []string) int {
 	// --dom=host has no page anywhere, and that is the whole point of it.
 	needsBrowser := false
 	for _, f := range files {
-		if !isDOM[f] {
-			continue
-		}
-		if !inHostDOM || *dom == "hybrid" {
+		if _, inHost := hostLib[f]; isDOM[f] && !inHost {
 			needsBrowser = true
 			break
 		}
@@ -770,12 +810,6 @@ func cmdTest(args []string) int {
 	if workers > len(files) {
 		workers = len(files)
 	}
-	// The DOM every in-host DOM file is given, and the directory the host must
-	// be allowed to read to load it. Empty outside --dom=host|hybrid.
-	domSpec, domRoot := "", ""
-	if inHostDOM {
-		domSpec, domRoot = domLib.Spec, domLib.Root
-	}
 	// A suite file gets the suite's heap, which is larger than a plain run's:
 	// --max-heap is 64 MB for a script, and a test file that renders a page is
 	// not one. An explicit --max-heap is still the caller's to raise or lower.
@@ -789,17 +823,21 @@ func cmdTest(args []string) int {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			var su *tests.Suite
+			// suites holds this worker's hosts, one per DOM library: the DOM is
+			// chosen per job, not per host, and the library is part of the job.
+			// The key is the library's specifier, "" for a host that gives no
+			// page, so a project with one environment still pays for one host.
+			var suites map[string]*tests.Suite
 			// page, not dom: the --dom flag is this function's own name for the
 			// route, and two meanings behind one name is how a run reads wrong.
 			var page *browser.Runner
 			defer func() {
-				if su != nil {
-					su.Close()
+				for _, s := range suites {
+					s.Close()
 					// The last sample lands in the peak when the host is closed, so
 					// the number is read after Close and not before it.
 					mu.Lock()
-					if p := su.PeakRSSMB(); p > suitePeak {
+					if p := s.PeakRSSMB(); p > suitePeak {
 						suitePeak = p
 					}
 					mu.Unlock()
@@ -808,21 +846,25 @@ func cmdTest(args []string) int {
 					page.Close()
 				}
 			}()
-			// suite is this worker's host, started on first use. One host per
-			// worker, whichever route a file takes: the DOM is chosen per job,
-			// not per host, so a node-environment file in a DOM run still gets
-			// no DOM.
-			suite := func() *tests.Suite {
-				if su == nil {
-					su = tests.NewSuiteWith(tests.SuiteOptions{
-						RtdPath: rtdPath, Root: cwd, Timeout: c.timeout,
-						Dom: domSpec, DomRoot: domRoot, HeapMB: suiteHeap,
-					})
+			// suiteFor is this worker's host for one library, started on first
+			// use. A node-environment file in a DOM run still gets no DOM,
+			// because its library is the empty one.
+			suiteFor := func(lib tests.DOMLookup) *tests.Suite {
+				if s, ok := suites[lib.Spec]; ok {
+					return s
 				}
-				return su
+				s := tests.NewSuiteWith(tests.SuiteOptions{
+					RtdPath: rtdPath, Root: cwd, Timeout: c.timeout,
+					Dom: lib.Spec, DomRoot: lib.Root, HeapMB: suiteHeap,
+				})
+				if suites == nil {
+					suites = map[string]*tests.Suite{}
+				}
+				suites[lib.Spec] = s
+				return s
 			}
-			runHost := func(f string, needDOM bool) (tests.Report, error) {
-				s := suite()
+			runHost := func(f string, needDOM bool, lib tests.DOMLookup) (tests.Report, error) {
+				s := suiteFor(lib)
 				if p, ok := prebuilt[f]; ok {
 					return s.RunBundledDOM(f, p, needDOM)
 				}
@@ -859,11 +901,12 @@ func cmdTest(args []string) int {
 				var rep tests.Report
 				var err error
 				via := ""
+				lib, inHost := hostLib[f]
 				switch {
-				case isDOM[f] && inHostDOM:
-					rep, err = runHost(f, true)
-					if *dom == "hybrid" {
-						via = "host"
+				case isDOM[f] && inHost:
+					rep, err = runHost(f, true, lib)
+					via = "host"
+					if mode == "hybrid" {
 						// A file the host's DOM could not carry gets back the
 						// page it would have had — that file only. The result
 						// says which route it took, so a run can be read as
@@ -875,8 +918,9 @@ func cmdTest(args []string) int {
 					}
 				case isDOM[f]:
 					rep, err = runBrowser(f)
+					via = "browser"
 				default:
-					rep, err = runHost(f, false)
+					rep, err = runHost(f, false, tests.DOMLookup{})
 				}
 				res := reportResult(f, rep, err)
 				res.Via = via
@@ -885,9 +929,11 @@ func cmdTest(args []string) int {
 					emit(res)
 				}
 			}
-			if su != nil {
+			if suites != nil {
 				mu.Lock()
-				suiteHosts += su.Hosts()
+				for _, s := range suites {
+					suiteHosts += s.Hosts()
+				}
 				mu.Unlock()
 			}
 		}()
@@ -985,7 +1031,7 @@ func cmdTest(args []string) int {
 		MaxRSSMB: c.maxRSSMB, RunnerPeak: rn.SelfPeakRSSMB(),
 		Execution: executionMode(c.workers),
 		Browser:   browserPath,
-		Dom:       domTag(domLib, inHostDOM),
+		Dom:       domRunTag(files, hostLib),
 		Runtime:   runtimeTag(),
 	}
 	b, err := json.Marshal(rep)
@@ -1009,16 +1055,38 @@ func cmdTest(args []string) int {
 	return 0
 }
 
-// domTag is the report's answer for which DOM a run used: name@version for an
-// in-host run, empty for a browser run, where the DOM is the browser's own.
-func domTag(lib tests.DOMLookup, inHost bool) string {
-	if !inHost || lib.Name == "" {
+// domTag is one library's answer for the report: name@version, or empty for a
+// host that gives no page.
+func domTag(lib tests.DOMLookup) string {
+	if lib.Name == "" {
 		return ""
 	}
 	if lib.Version == "" {
 		return lib.Name
 	}
 	return lib.Name + "@" + lib.Version
+}
+
+// domRunTag is the report's answer for which DOM a run used: every distinct
+// library the run's in-host files were built from, name@version, or empty for a
+// run with no in-host page. More than one is possible when a file's own
+// docblock names another environment than the project's.
+func domRunTag(files []string, hostLib map[string]tests.DOMLookup) string {
+	var tags []string
+	seen := map[string]bool{}
+	for _, f := range files {
+		lib, ok := hostLib[f]
+		if !ok {
+			continue
+		}
+		t := domTag(lib)
+		if t == "" || seen[t] {
+			continue
+		}
+		seen[t] = true
+		tags = append(tags, t)
+	}
+	return strings.Join(tags, ",")
 }
 
 // reportResult folds what a test file's report said into one result line: a

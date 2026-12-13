@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +23,13 @@ var driver []byte
 
 //go:embed dom.mjs
 var domInstaller []byte
+
+// jsdomWindow is the module a jsdom lookup is installed through: the installer
+// asks a library for `Window`, and jsdom's constructor is `JSDOM`. It is
+// written beside the driver with the library's own entry in its import.
+//
+//go:embed jsdom-window.mjs
+var jsdomWindow []byte
 
 // Failure is one test that did not pass, named by its suite path.
 type Failure struct {
@@ -358,6 +366,42 @@ func NeedsDOMFor(src []byte, projectEnv string) (need bool, why string) {
 	return false, "no DOM signal"
 }
 
+// DOMEnvironment is the environment that decides how one file runs: its own
+// @vitest-environment docblock, then the environment the project declares.
+// Empty when neither names one, which is a file the import scan decides.
+func DOMEnvironment(src []byte, projectEnv string) string {
+	if env := strings.TrimSpace(docblockEnvironment(src)); env != "" {
+		return env
+	}
+	return strings.TrimSpace(projectEnv)
+}
+
+// InHostDOM reports whether an environment names a DOM library this runtime
+// can install inside the host. A name it does not know — "edge-runtime", a
+// module path — is an environment only a browser page can provide.
+func InHostDOM(env string) bool {
+	switch strings.ToLower(strings.TrimSpace(env)) {
+	case "jsdom", "happy-dom":
+		return true
+	}
+	return false
+}
+
+// DOMRoute reports whether a DOM file runs inside the host under a --dom mode.
+// auto follows the file's environment: a project that declares jsdom or
+// happy-dom gets its page in the host, and one that declares nothing keeps the
+// browser the import scan chose. host and hybrid have always run in the host;
+// browser, always and never keep the page.
+func DOMRoute(mode, env string) bool {
+	switch mode {
+	case "host", "hybrid":
+		return true
+	case "auto":
+		return InHostDOM(env)
+	}
+	return false
+}
+
 // ProjectEnvironment is the environment a project declares for its tests:
 // aetox.config.json's test.environment first, then a best-effort text read of
 // vite.config.{ts,js,mjs} — the file is scanned, never evaluated. Anything it
@@ -531,16 +575,25 @@ type DOMLookup struct {
 	// Name and Version are what the run reports, e.g. happy-dom@21.0.4.
 	Name    string
 	Version string
+	// Wanted and Fallback record a substitution: the environment named Wanted,
+	// that library is not installed, and this one is used instead. A run says
+	// so rather than quietly measuring a different DOM than the project named.
+	Wanted   string
+	Fallback bool
 }
 
-// DOMLibrary answers which DOM library an in-host page is built from.
+// DOMLibrary answers which DOM library an in-host page is built from for one
+// environment. env is what the project declares (or the docblock of the file
+// about to run): "jsdom" or "happy-dom" name a library, "node" and "" need
+// none, and any other name — "edge-runtime", a module path — is an environment
+// only a browser page can give, which the caller reads as "keep the browser".
 //
 // The order is the one a project and its runtime can both satisfy:
 //
 //  1. AETOX_DOM_MODULE, an explicit answer — a package directory or the entry
 //     file itself — for a run that has to pin one;
 //  2. the project's own node_modules, which is where vitest's
-//     `environment: 'happy-dom'` takes it from, so a project that already has
+//     `environment: 'jsdom'` takes it from, so a project that already has
 //     the library needs no new setting;
 //  3. the project's package store (.aetox-rt/store/node_modules), which is what
 //     `aetox-rt fetch` fills;
@@ -548,35 +601,83 @@ type DOMLookup struct {
 //     a runtime-provided library lives so that no project has to be changed to
 //     run its tests.
 //
-// A library that is in none of them is an error naming the one command that
-// puts it in the last: a run that quietly used a different DOM than asked for
-// would be measuring something else.
-func DOMLibrary(root string) (DOMLookup, error) {
+// A jsdom found this way is wrapped in a module that exports `Window`, the one
+// thing the installer asks of a library. A jsdom that is in none of them falls
+// back to happy-dom, and the lookup says so: a run that quietly used a
+// different DOM than the project named would be measuring something else. A
+// happy-dom that is in none of them is an error naming the one command that
+// puts it in the last.
+func DOMLibrary(root, env string) (DOMLookup, error) {
 	if explicit := strings.TrimSpace(os.Getenv("AETOX_DOM_MODULE")); explicit != "" {
 		l, err := lookupPackage(explicit)
 		if err != nil {
 			return DOMLookup{}, fmt.Errorf("AETOX_DOM_MODULE: %w", err)
 		}
-		return l, nil
+		return withWindow(root, l)
 	}
-	var candidates []string
-	candidates = append(candidates, filepath.Join(root, "node_modules", "happy-dom"))
-	candidates = append(candidates, filepath.Join(root, ".aetox-rt", "store", "node_modules", "happy-dom"))
+	want := strings.ToLower(strings.TrimSpace(env))
+	switch want {
+	case "", "node":
+		return DOMLookup{}, nil
+	case "jsdom", "happy-dom":
+	default:
+		return DOMLookup{}, fmt.Errorf("environment %q cannot run in the host: only jsdom and happy-dom can", env)
+	}
+	if l, ok := findDOMLibrary(root, want); ok {
+		return withWindow(root, l)
+	}
+	if want == "jsdom" {
+		if l, ok := findDOMLibrary(root, "happy-dom"); ok {
+			l.Wanted, l.Fallback = "jsdom", true
+			return l, nil
+		}
+	}
+	return DOMLookup{}, fmt.Errorf("no %s for the host: %s", want,
+		"install it (aetox-rt fetch, or npm i -D "+want+"), or point AETOX_DOM_MODULE at one")
+}
+
+// findDOMLibrary looks for one named package in the three places a project's
+// tests can find it, in the order that lets a project pin its own copy.
+func findDOMLibrary(root, name string) (DOMLookup, bool) {
+	candidates := []string{
+		filepath.Join(root, "node_modules", name),
+		filepath.Join(root, ".aetox-rt", "store", "node_modules", name),
+	}
 	if cache, err := os.UserCacheDir(); err == nil {
-		candidates = append(candidates, filepath.Join(cache, "aetox-rt", "dom", "node_modules", "happy-dom"))
+		candidates = append(candidates, filepath.Join(cache, "aetox-rt", "dom", "node_modules", name))
 	}
 	for _, dir := range candidates {
 		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 			continue
 		}
 		l, err := lookupPackage(dir)
-		if err != nil {
-			continue // a directory that is not a loadable package is a miss
+		if err != nil || l.Name != name {
+			continue // a directory that is not the package asked for is a miss
 		}
+		return l, true
+	}
+	return DOMLookup{}, false
+}
+
+// withWindow is the driver's side of jsdom's missing `Window`: the library's
+// constructor is `JSDOM`, so a jsdom lookup is pointed at a module written here
+// that exports `Window` built from it. Any other library already exports the
+// name and is returned unchanged.
+func withWindow(root string, l DOMLookup) (DOMLookup, error) {
+	if l.Name != "jsdom" {
 		return l, nil
 	}
-	return DOMLookup{}, fmt.Errorf("no DOM library for the host: %s",
-		"install happy-dom (aetox-rt fetch, or npm i -D happy-dom), or point AETOX_DOM_MODULE at one")
+	dir := filepath.Join(root, ".aetox-rt", "tmp", "tests")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return DOMLookup{}, err
+	}
+	src := strings.ReplaceAll(string(jsdomWindow), "\"__AETOX_JSDOM_ENTRY__\"", strconv.Quote(l.Spec))
+	p := filepath.Join(dir, "jsdom-window.mjs")
+	if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+		return DOMLookup{}, err
+	}
+	l.Spec = fileURL(p)
+	return l, nil
 }
 
 // lookupPackage turns a package directory into the entry the driver imports.

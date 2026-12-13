@@ -3,6 +3,7 @@ package tests
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -111,5 +112,162 @@ func TestEnvironmentFromViteConfig(t *testing.T) {
 		if got := environmentFromViteConfig([]byte(c.src)); got != c.want {
 			t.Errorf("%s: environmentFromViteConfig = %q, want %q", c.name, got, c.want)
 		}
+	}
+}
+
+// writePackage plants one installed package: a package.json whose main is the
+// entry, and the entry itself. A lookup reads both.
+func writePackage(t *testing.T, dir, name, version, main string) {
+	t.Helper()
+	entry := filepath.Join(dir, filepath.FromSlash(main))
+	if err := os.MkdirAll(filepath.Dir(entry), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entry, []byte("module.exports = {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pkg := `{"name":"` + name + `","version":"` + version + `","main":"./` + main + `"}`
+	if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(pkg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// isolateCache points the runtime's own package store at a directory this test
+// owns: the machine's real store may hold a DOM library, and a lookup that
+// found it would answer for the machine instead of for the fixture.
+func isolateCache(t *testing.T) {
+	t.Helper()
+	t.Setenv("LocalAppData", t.TempDir())   // os.UserCacheDir on Windows
+	t.Setenv("XDG_CACHE_HOME", t.TempDir()) // os.UserCacheDir elsewhere
+}
+
+func TestDOMLibrary(t *testing.T) {
+	t.Run("project has jsdom", func(t *testing.T) {
+		isolateCache(t)
+		root := t.TempDir()
+		writePackage(t, filepath.Join(root, "node_modules", "jsdom"), "jsdom", "29.1.1", "lib/api.js")
+
+		l, err := DOMLibrary(root, "jsdom")
+		if err != nil {
+			t.Fatalf("DOMLibrary: %v", err)
+		}
+		if l.Name != "jsdom" || l.Version != "29.1.1" {
+			t.Fatalf("library = %s@%s, want jsdom@29.1.1", l.Name, l.Version)
+		}
+		// The driver cannot import jsdom's entry itself: it exports JSDOM, not
+		// Window. The spec is the wrapper written beside the driver, and the
+		// wrapper imports the package the project has.
+		wrapper := fileURL(filepath.Join(root, ".aetox-rt", "tmp", "tests", "jsdom-window.mjs"))
+		if l.Spec != wrapper {
+			t.Fatalf("spec = %s, want the Window wrapper %s", l.Spec, wrapper)
+		}
+		raw, err := os.ReadFile(filepath.Join(root, ".aetox-rt", "tmp", "tests", "jsdom-window.mjs"))
+		if err != nil {
+			t.Fatalf("wrapper: %v", err)
+		}
+		if !strings.Contains(string(raw), "lib/api.js") || !strings.Contains(string(raw), "export class Window") {
+			t.Fatalf("wrapper does not import the package and export Window:\n%s", raw)
+		}
+		if l.Fallback {
+			t.Fatalf("jsdom was found but the lookup says it fell back")
+		}
+	})
+
+	t.Run("only happy-dom, jsdom wanted", func(t *testing.T) {
+		isolateCache(t)
+		root := t.TempDir()
+		writePackage(t, filepath.Join(root, "node_modules", "happy-dom"), "happy-dom", "21.0.4", "index.js")
+
+		l, err := DOMLibrary(root, "jsdom")
+		if err != nil {
+			t.Fatalf("DOMLibrary: %v", err)
+		}
+		if l.Name != "happy-dom" || !l.Fallback || l.Wanted != "jsdom" {
+			t.Fatalf("library = %s (fallback=%v wanted=%q), want happy-dom falling back from jsdom", l.Name, l.Fallback, l.Wanted)
+		}
+		if !strings.HasSuffix(strings.ReplaceAll(l.Spec, "\\", "/"), "/index.js") {
+			t.Fatalf("spec = %s, want happy-dom's own entry", l.Spec)
+		}
+	})
+
+	t.Run("neither installed", func(t *testing.T) {
+		isolateCache(t)
+		if _, err := DOMLibrary(t.TempDir(), "jsdom"); err == nil {
+			t.Fatalf("DOMLibrary found a library for an empty project")
+		}
+	})
+
+	t.Run("AETOX_DOM_MODULE wins", func(t *testing.T) {
+		isolateCache(t)
+		root := t.TempDir()
+		writePackage(t, filepath.Join(root, "node_modules", "jsdom"), "jsdom", "29.1.1", "lib/api.js")
+		explicit := filepath.Join(t.TempDir(), "pinned-dom")
+		writePackage(t, explicit, "happy-dom", "9.9.9", "index.js")
+		t.Setenv("AETOX_DOM_MODULE", explicit)
+
+		l, err := DOMLibrary(root, "jsdom")
+		if err != nil {
+			t.Fatalf("DOMLibrary: %v", err)
+		}
+		if l.Name != "happy-dom" || l.Version != "9.9.9" {
+			t.Fatalf("library = %s@%s, want the pinned happy-dom@9.9.9", l.Name, l.Version)
+		}
+	})
+
+	t.Run("no page needed", func(t *testing.T) {
+		isolateCache(t)
+		root := t.TempDir()
+		writePackage(t, filepath.Join(root, "node_modules", "jsdom"), "jsdom", "29.1.1", "lib/api.js")
+		for _, env := range []string{"", "node"} {
+			l, err := DOMLibrary(root, env)
+			if err != nil || l.Spec != "" {
+				t.Fatalf("DOMLibrary(%q) = %+v, %v; want no library", env, l, err)
+			}
+		}
+	})
+
+	t.Run("an environment the host cannot give", func(t *testing.T) {
+		isolateCache(t)
+		if _, err := DOMLibrary(t.TempDir(), "edge-runtime"); err == nil {
+			t.Fatalf("DOMLibrary accepted edge-runtime as an in-host environment")
+		}
+	})
+}
+
+func TestDOMRoute(t *testing.T) {
+	cases := []struct {
+		name string
+		mode string
+		env  string
+		want bool
+	}{
+		{"auto with a jsdom project", "auto", "jsdom", true},
+		{"auto with a happy-dom project", "auto", "happy-dom", true},
+		{"auto with no declared environment", "auto", "", false},
+		{"auto with a docblock that names node", "auto", "node", false},
+		{"auto with an environment only a page can give", "auto", "edge-runtime", false},
+		{"browser pins the page", "browser", "jsdom", false},
+		{"host runs in the host", "host", "", true},
+		{"hybrid starts in the host", "hybrid", "jsdom", true},
+		{"always keeps the page", "always", "jsdom", false},
+	}
+	for _, c := range cases {
+		if got := DOMRoute(c.mode, c.env); got != c.want {
+			t.Errorf("%s: DOMRoute(%q, %q) = %v, want %v", c.name, c.mode, c.env, got, c.want)
+		}
+	}
+}
+
+func TestDOMEnvironment(t *testing.T) {
+	doc := []byte("// @vitest-environment happy-dom\nimport { it } from 'vitest'\n")
+	if got := DOMEnvironment(doc, "jsdom"); got != "happy-dom" {
+		t.Fatalf("docblock: DOMEnvironment = %q, want happy-dom", got)
+	}
+	plain := []byte("import { it } from 'vitest'\n")
+	if got := DOMEnvironment(plain, "jsdom"); got != "jsdom" {
+		t.Fatalf("project: DOMEnvironment = %q, want jsdom", got)
+	}
+	if got := DOMEnvironment(plain, ""); got != "" {
+		t.Fatalf("nothing declared: DOMEnvironment = %q, want empty", got)
 	}
 }
