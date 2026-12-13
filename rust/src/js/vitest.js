@@ -488,8 +488,21 @@ function deepEqual(a, b) {
   if (typeof a !== typeof b) return false
   if (a === null || b === null || typeof a !== 'object') return false
   if (Array.isArray(a) !== Array.isArray(b)) return false
-  const ka = Object.keys(a)
-  const kb = Object.keys(b)
+  if (Array.isArray(a)) {
+    // An array compares by position, and an element may be an asymmetric
+    // matcher: `toEqual([expect.objectContaining({…})])` is one item per slot,
+    // not one key per index (deskIsolation, projectSwitchDesk).
+    if (a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false
+    return true
+  }
+  // toEqual ignores a property whose value is undefined on either side:
+  // `{name: 'decks', url: undefined}` equals `{name: 'decks'}` (vitest's
+  // toEqual, not toStrictEqual). A row the app builds with optional fields
+  // absent is compared against a fixture that spells them out as undefined
+  // (projectSwitchDesk).
+  const ka = Object.keys(a).filter((k) => a[k] !== undefined)
+  const kb = Object.keys(b).filter((k) => b[k] !== undefined)
   if (ka.length !== kb.length) return false
   for (const k of ka) {
     if (!Object.prototype.hasOwnProperty.call(b, k)) return false
