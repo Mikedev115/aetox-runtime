@@ -992,21 +992,59 @@ function makeSpy(impl) {
   return spy
 }
 
-function spyOn(obj, key) {
-  const original = obj[key]
-  const spy = makeSpy(original)
+// spyOn replaces one property, whatever shape it has. A method is a value; a
+// measurement such as offsetHeight or innerWidth is an accessor, and reading it
+// to get "the original" runs the getter on the wrong receiver — jsdom answers
+// `'get offsetHeight' called on an object that is not a valid instance of
+// HTMLElement`, and a number read that way is installed as a function. A module
+// namespace's property is a getter with no setter too, and esbuild writes it
+// non-configurable; defineProperty is the only door, which is also the one
+// @vitest/spy uses (dist/index.js:505-514, 529-547).
+function spyOn(obj, key, accessType) {
+  let holder = obj
+  let desc
+  while (holder) {
+    desc = Object.getOwnPropertyDescriptor(holder, key)
+    if (desc) break
+    holder = Object.getPrototypeOf(holder)
+  }
+  let type = accessType || 'value'
+  // A value spy on an accessor with no data value is vitest's SSR case: the
+  // namespace property is a getter returning the function, and the spy has to
+  // stand in for that function, not answer its call (@vitest/spy :520-526).
+  let ssr = false
+  if (type === 'value' && desc && desc.value == null && desc.get) {
+    type = 'get'
+    ssr = true
+  }
+  const original = desc ? desc[type] : type === 'value' ? obj[key] : undefined
+  const spy = makeSpy(ssr && original ? original.call(obj) : original)
+  const restore = () => {
+    if (holder !== obj) {
+      Reflect.deleteProperty(obj, key)
+      return
+    }
+    if (desc) Object.defineProperty(obj, key, desc)
+    else Reflect.deleteProperty(obj, key)
+  }
   // mockRestore is mockReset first, then the original back in place
   // (@vitest/spy/dist/index.js:158-161). vi.restoreAllMocks() is a different
   // path: it runs the restore callback alone (:467-472), so a spy keeps the
   // call history it collected — measured on vitest 4.1.12.
   spy.mockRestore = () => {
     spy.mockReset()
-    obj[key] = original
+    restore()
   }
-  MOCK_RESTORE.add(() => {
-    obj[key] = original
-  })
-  obj[key] = spy
+  MOCK_RESTORE.add(restore)
+  const next = desc ? { ...desc } : { configurable: true, enumerable: true }
+  delete next.value
+  if (type === 'value') {
+    next.value = spy
+    next.writable = desc ? !!desc.writable : true
+  } else {
+    next[type] = ssr ? () => spy : spy
+  }
+  Object.defineProperty(obj, key, next)
   return spy
 }
 

@@ -49,6 +49,7 @@ package bundle
 import (
 	"bytes"
 	"fmt"
+	"regexp"
 )
 
 // esmHead is the start of esbuild's module initializer helper, under whatever
@@ -128,7 +129,9 @@ func helperWithArm(name string) string {
 func armResets(src []byte) ([]byte, error) {
 	start, end := findEsm(src, 0)
 	if start < 0 {
-		return src, nil
+		// A bundle of plain top-level modules has no helper to arm, and still has
+		// namespaces to make redefinable for vi.spyOn.
+		return configurableExports(src), nil
 	}
 	// The one place the patch writes. Everything outside the helper is left
 	// byte for byte as esbuild wrote it.
@@ -142,7 +145,32 @@ func armResets(src []byte) ([]byte, error) {
 		// would leave `vi.resetModules` resetting nothing.
 		return nil, fmt.Errorf("esbuild's module helper was not in the shape this patch knows")
 	}
-	return out, nil
+	return configurableExports(out), nil
+}
+
+// exportBody is esbuild's namespace-property definition, from its `__export`
+// helper. A module namespace answers each name through one of these getters.
+// The loop variable is renamed when the bundle already binds `name`, so the
+// identifier is matched rather than spelled.
+var exportBody = regexp.MustCompile(`\{ get: all\[([A-Za-z_$][A-Za-z0-9_$]*)\], enumerable: true \}`)
+
+// exportBodyConfigurable is the same definition with the property redefinable.
+const exportBodyConfigurable = "{ get: all[$1], enumerable: true, configurable: true }"
+
+// configurableExports makes a bundle's module-namespace properties redefinable.
+//
+// vitest lets a test spy on a namespace (`vi.spyOn(workbench, 'openFileTab')`)
+// because vite builds the namespace itself and its getters are configurable.
+// esbuild's `__export` writes them non-configurable, so `Object.defineProperty`
+// — which is how @vitest/spy replaces a property — throws "Cannot redefine
+// property", and an assignment throws "which has only a getter". Making them
+// configurable changes nothing else: reading, enumerating and calling through
+// the namespace are untouched, and only a test that redefines a name can tell.
+func configurableExports(src []byte) []byte {
+	if !exportBody.Match(src) {
+		return src
+	}
+	return exportBody.ReplaceAll(src, []byte(exportBodyConfigurable))
 }
 
 // findEsm is the start of the first helper in src at or after from, and the

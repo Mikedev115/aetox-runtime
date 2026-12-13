@@ -5,6 +5,7 @@ package bundle
 // agree with the regexp by construction and prove nothing.
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -85,6 +86,42 @@ func TestArmResetsKeepsEveryInitializer(t *testing.T) {
 	}
 	if string(after) != string(twice) {
 		t.Error("a second pass rewrote an armed bundle")
+	}
+}
+
+// A module namespace is what a component imports and what a test spies on:
+// esbuild writes its properties non-configurable, and vi.spyOn replaces a
+// property through Object.defineProperty (@vitest/spy/dist/index.js:529-547).
+// The export helper is the one place those properties are made.
+func TestArmResetsMakesNamespaceExportsConfigurable(t *testing.T) {
+	const src = "var __defProp = Object.defineProperty;\n" +
+		"var __export = (target, all) => {\n" +
+		"  for (var name in all)\n" +
+		"    __defProp(target, name, { get: all[name], enumerable: true });\n" +
+		"};\n" +
+		"var __esm = (fn, res, err) => function __init() {\n" +
+		"  if (err) throw err[0];\n" +
+		"  try {\n" +
+		"    return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;\n" +
+		"  } catch (e) {\n" +
+		"    throw err = [e], e;\n" +
+		"  }\n" +
+		"};\n"
+	got, err := armResets([]byte(src))
+	if err != nil {
+		t.Fatalf("armResets: %v", err)
+	}
+	if !bytes.Contains(got, []byte("{ get: all[name], enumerable: true, configurable: true }")) {
+		t.Fatalf("a namespace export was left non-configurable:\n%s", got)
+	}
+	// A second pass finds no helper it knows and no export body it has not
+	// already widened.
+	twice, err := armResets(got)
+	if err != nil {
+		t.Fatalf("armResets twice: %v", err)
+	}
+	if !bytes.Equal(got, twice) {
+		t.Fatal("a second pass changed the bytes")
 	}
 }
 
