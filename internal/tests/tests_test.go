@@ -271,3 +271,103 @@ func TestDOMEnvironment(t *testing.T) {
 		t.Fatalf("nothing declared: DOMEnvironment = %q, want empty", got)
 	}
 }
+
+// AETOX_TEST_GRANT is the one way a test run reads outside its project root, so
+// what it accepts decides what a run can reach. A wildcard is refused rather
+// than read as every path, and a relative path rather than resolved against the
+// directory the run happened to start in; both failures name the entry.
+func TestParseTestGrant(t *testing.T) {
+	one, two := t.TempDir(), t.TempDir()
+	cases := []struct {
+		name  string
+		value string
+		want  []string
+	}{
+		{"unset", "", nil},
+		{"blank entries", " ; , ;", nil},
+		{"two absolute", one + ";" + two, []string{one, two}},
+		{"comma separates too", one + "," + two, []string{one, two}},
+		{"spaces around an entry", "  " + one + " ;  " + two + "  ", []string{one, two}},
+	}
+	for _, c := range cases {
+		got, err := ParseTestGrant(c.value)
+		if err != nil {
+			t.Errorf("%s: ParseTestGrant(%q) = %v", c.name, c.value, err)
+			continue
+		}
+		if len(got) != len(c.want) {
+			t.Errorf("%s: ParseTestGrant(%q) = %v, want %v", c.name, c.value, got, c.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != c.want[i] {
+				t.Errorf("%s: ParseTestGrant(%q)[%d] = %q, want %q", c.name, c.value, i, got[i], c.want[i])
+			}
+		}
+	}
+
+	relative := filepath.Join("rel", "dir")
+	for _, bad := range []string{"*", relative, one + ";" + "*", one + ";" + relative} {
+		got, err := ParseTestGrant(bad)
+		if err == nil {
+			t.Errorf("ParseTestGrant(%q) = %v, want an error", bad, got)
+			continue
+		}
+		if len(got) != 0 {
+			t.Errorf("ParseTestGrant(%q) returned %v beside its error, want nothing", bad, got)
+		}
+		// The message has to name the variable and the entry that was wrong:
+		// it is the only thing the person has to act on.
+		if !strings.Contains(err.Error(), TestGrantEnv) {
+			t.Errorf("ParseTestGrant(%q) = %q, want the variable named", bad, err)
+		}
+		offending := "*"
+		if bad != "*" && bad != one+";*" {
+			offending = relative
+		}
+		if !strings.Contains(err.Error(), offending) {
+			t.Errorf("ParseTestGrant(%q) = %q, want the bad entry %q named", bad, err, offending)
+		}
+	}
+}
+
+// The grant a host gets is [root] unless something asked for more: that is the
+// behaviour every run had before the variable existed, and it stays the default.
+func TestSuiteGrant(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+
+	got := suiteGrant(root, "", nil)
+	if len(got) != 1 || got[0] != root {
+		t.Errorf("suiteGrant(root, \"\", nil) = %v, want [%s]", got, root)
+	}
+
+	got = suiteGrant(root, "", []string{outside, root, outside})
+	if len(got) != 2 || got[0] != root || got[1] != outside {
+		t.Errorf("suiteGrant(root, \"\", [outside root outside]) = %v, want [%s %s]", got, root, outside)
+	}
+
+	// The DOM library outside the root is still granted beside it, as before.
+	got = suiteGrant(root, outside, nil)
+	if len(got) != 2 || got[1] != outside {
+		t.Errorf("suiteGrant(root, outside, nil) = %v, want [%s %s]", got, root, outside)
+	}
+}
+
+// A run told to grant something it may not read is an error before a host is
+// started: it must not silently drop the entry and run as if nothing was asked.
+func TestNewSuiteWithRefusesBadTestGrant(t *testing.T) {
+	t.Setenv(TestGrantEnv, "*")
+	if s, err := NewSuiteWith(SuiteOptions{Root: t.TempDir()}); err == nil {
+		s.Close()
+		t.Fatal("a wildcard grant was accepted")
+	} else if !strings.Contains(err.Error(), TestGrantEnv) {
+		t.Errorf("NewSuiteWith = %q, want the variable named", err)
+	}
+
+	t.Setenv(TestGrantEnv, t.TempDir())
+	s, err := NewSuiteWith(SuiteOptions{Root: t.TempDir()})
+	if err != nil {
+		t.Fatalf("NewSuiteWith with one absolute grant = %v", err)
+	}
+	s.Close()
+}

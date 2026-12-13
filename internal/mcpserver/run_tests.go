@@ -85,7 +85,13 @@ func (s *Server) runTests(a runTestsArgs) (*ToolResult, error) {
 	// already imported and prints nothing. Cleared for the call, restored after
 	// it: a session serves one job at a time (§5.2).
 	restoreRealm := clearRealmDefault()
-	suite := tests.NewSuite(rtdPath, dir, time.Duration(a.TimeoutMS)*time.Millisecond)
+	suite, serr := tests.NewSuite(rtdPath, dir, time.Duration(a.TimeoutMS)*time.Millisecond)
+	if serr != nil {
+		// A bad AETOX_TEST_GRANT is the session's configuration, not one
+		// file's failure: the call is refused before a host is started.
+		restoreRealm()
+		return s.refused(res, start, dir, &Failure{Code: "invalid-arguments", Message: serr.Error()}), nil
+	}
 	outcomes := make([]testOutcome, 0, len(files))
 	for _, f := range files {
 		rep, rerr := suite.RunFile(f)

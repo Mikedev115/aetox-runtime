@@ -152,6 +152,8 @@ func usage(w io.Writer) {
                 [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]...
                 [--allow-env=NAME]... [--allow-run=PROGRAM]... [--allow-native=PATH]...
                 [--verbose] [--include=GLOB] <dir>...
+                AETOX_TEST_GRANT=DIR[;DIR...] lets a test's host read DIR,
+                outside <dir>; unset (the default) grants nothing beyond it
   aetox-rt compile [-o FILE] [--minify] [--host=FILE] <entry>
                 bundle the entry into the host binary and write FILE (default:
                 <entry name>.exe): the result runs the program with no source
@@ -849,22 +851,28 @@ func cmdTest(args []string) int {
 			// suiteFor is this worker's host for one library, started on first
 			// use. A node-environment file in a DOM run still gets no DOM,
 			// because its library is the empty one.
-			suiteFor := func(lib tests.DOMLookup) *tests.Suite {
+			suiteFor := func(lib tests.DOMLookup) (*tests.Suite, error) {
 				if s, ok := suites[lib.Spec]; ok {
-					return s
+					return s, nil
 				}
-				s := tests.NewSuiteWith(tests.SuiteOptions{
+				s, serr := tests.NewSuiteWith(tests.SuiteOptions{
 					RtdPath: rtdPath, Root: cwd, Timeout: c.timeout,
 					Dom: lib.Spec, DomRoot: lib.Root, HeapMB: suiteHeap,
 				})
+				if serr != nil {
+					return nil, serr
+				}
 				if suites == nil {
 					suites = map[string]*tests.Suite{}
 				}
 				suites[lib.Spec] = s
-				return s
+				return s, nil
 			}
 			runHost := func(f string, needDOM bool, lib tests.DOMLookup) (tests.Report, error) {
-				s := suiteFor(lib)
+				s, serr := suiteFor(lib)
+				if serr != nil {
+					return tests.Report{}, serr
+				}
 				if p, ok := prebuilt[f]; ok {
 					return s.RunBundledDOM(f, p, needDOM)
 				}

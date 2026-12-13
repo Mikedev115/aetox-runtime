@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -96,7 +97,7 @@ type Suite struct {
 // NewSuite starts a suite over root. A test reads its project's environment the
 // way it does under vitest, so the grant is the ambient set in one token ("*");
 // the host answers undefined for a name that is not set, as Node does.
-func NewSuite(rtdPath, root string, timeout time.Duration) *Suite {
+func NewSuite(rtdPath, root string, timeout time.Duration) (*Suite, error) {
 	return NewSuiteWith(SuiteOptions{RtdPath: rtdPath, Root: root, Timeout: timeout})
 }
 
@@ -120,8 +121,77 @@ type SuiteOptions struct {
 	HeapMB int64
 }
 
-// NewSuiteWith starts a suite from SuiteOptions.
-func NewSuiteWith(o SuiteOptions) *Suite {
+// TestGrantEnv names the environment variable a test run reads to widen the
+// host's fs grant beyond the project root. Its value is a list of absolute
+// directories separated by ';' (',' is accepted too). Unset — the default —
+// grants nothing outside Root: a record that sits beside the project and not in
+// it is not opened by a test run that did not ask for it.
+const TestGrantEnv = "AETOX_TEST_GRANT"
+
+// ParseTestGrant turns a TestGrantEnv value into the directories to grant. An
+// empty value grants nothing, and an empty entry between separators is skipped.
+// "*" is refused rather than read as every path, and a relative path is refused
+// rather than resolved against whatever directory the caller ran in: either
+// would grant something other than the directory the person named. The error
+// names the variable and the entry that was wrong.
+func ParseTestGrant(value string) ([]string, error) {
+	var out []string
+	for _, part := range strings.FieldsFunc(value, func(r rune) bool { return r == ';' || r == ',' }) {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if strings.Contains(p, "*") {
+			return nil, fmt.Errorf("%s: \"%s\" contains a wildcard; grant a directory, not a pattern", TestGrantEnv, p)
+		}
+		if !filepath.IsAbs(p) {
+			return nil, fmt.Errorf("%s: \"%s\" is not an absolute path", TestGrantEnv, p)
+		}
+		out = append(out, filepath.Clean(p))
+	}
+	return out, nil
+}
+
+// suiteGrant is the fs grant one suite's host gets: the project root, the DOM
+// library's directory when it sits outside that root, and whatever the caller
+// added. A directory already named is not repeated, so a refusal lists each
+// root once in the message the person has to act on.
+func suiteGrant(root, domRoot string, extra []string) []string {
+	same := func(a, b string) bool {
+		if runtime.GOOS == "windows" {
+			return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+		}
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	grant := []string{root}
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		for _, g := range grant {
+			if same(g, p) {
+				return
+			}
+		}
+		grant = append(grant, p)
+	}
+	if domRoot != "" && !strings.HasPrefix(domRoot, root) {
+		add(domRoot)
+	}
+	for _, p := range extra {
+		add(p)
+	}
+	return grant
+}
+
+// NewSuiteWith starts a suite from SuiteOptions. The host's fs grant is the
+// project root plus AETOX_TEST_GRANT, and an invalid grant is an error rather
+// than a run that quietly reads less than it was told to.
+func NewSuiteWith(o SuiteOptions) (*Suite, error) {
+	extra, err := ParseTestGrant(os.Getenv(TestGrantEnv))
+	if err != nil {
+		return nil, err
+	}
 	rtdPath, root, timeout := o.RtdPath, o.Root, o.Timeout
 	if timeout <= 0 {
 		timeout = 120 * time.Second
@@ -136,16 +206,12 @@ func NewSuiteWith(o SuiteOptions) *Suite {
 	}
 	s := &Suite{root: root, rtd: rtdPath, cache: bundle.NewSvelteCache(root, "", rtdPath),
 		globals: cfg.Test.Globals, setup: cfg.Test.SetupFiles, dom: o.Dom}
-	grant := []string{root}
-	if o.DomRoot != "" && !strings.HasPrefix(o.DomRoot, root) {
-		grant = append(grant, o.DomRoot)
-	}
 	s.rn = runner.New(runner.Options{
 		RtdPath:  rtdPath,
 		Cwd:      root,
 		Timeout:  timeout,
 		HeapMB:   heap,
-		AllowFS:  grant,
+		AllowFS:  suiteGrant(root, o.DomRoot, extra),
 		AllowEnv: []string{"*"},
 		OnEvent: func(line []byte) {
 			var ev protocol.Event
@@ -154,7 +220,7 @@ func NewSuiteWith(o SuiteOptions) *Suite {
 			}
 		},
 	})
-	return s
+	return s, nil
 }
 
 // Hosts is the number of host processes this suite started, for the report.
