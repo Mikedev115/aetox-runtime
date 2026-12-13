@@ -128,9 +128,9 @@ func TestMockModuleSourceAutomock(t *testing.T) {
 	}
 }
 
-// TestMockModuleSourceFactory pins the factory route: awaited when it is async,
-// handed the real module when it names importOriginal, and read as TypeScript so
-// that a type argument in the factory parses.
+// TestMockModuleSourceFactory pins the factory route: awaited, handed a lazy
+// import of the real module under whatever parameter name it chose, and read as
+// TypeScript so that a type argument in the factory parses.
 func TestMockModuleSourceFactory(t *testing.T) {
 	root := fixtureRoot(t)
 	importer := filepath.Join(root, "fixtures", "vitest-api", "factory-original.test.ts")
@@ -139,8 +139,8 @@ func TestMockModuleSourceFactory(t *testing.T) {
 	got := mockModuleSource(target)
 	for _, want := range []string{
 		`import { vi } from 'vitest'`,
-		`import * as __aetoxOriginal from "./automock-shape"`,
-		`const __aetoxMock = await (async (importOriginal) => ({}))(() => Promise.resolve(__aetoxOriginal))`,
+		`const __aetoxImportOriginal = () => import("./automock-shape")`,
+		`const __aetoxMock = await (async (importOriginal) => ({}))(__aetoxImportOriginal)`,
 		`export const alpha = __aetoxMock["alpha"]`,
 		`export default __aetoxMock`,
 	} {
@@ -148,14 +148,88 @@ func TestMockModuleSourceFactory(t *testing.T) {
 			t.Errorf("source is missing %q:\n%s", want, got)
 		}
 	}
-	// A factory that does not name importOriginal must not drag the real module
-	// into the bundle.
+	// The argument is passed whether or not the factory calls it, and the import
+	// stays lazy: a factory that never asks for the original must not run it.
+	// vitest does the same — its importActual is a function, not a module.
 	plain := mockModuleSource(mockTarget{mock: Mock{Spec: spec, Factory: "() => ({ alpha: vi.fn() })"}, spec: spec, importer: importer})
-	if strings.Contains(plain, "__aetoxOriginal") {
-		t.Errorf("a factory without importOriginal imported the real module:\n%s", plain)
+	if strings.Contains(plain, "import * as __aetoxOriginal") {
+		t.Errorf("a factory imported the real module eagerly:\n%s", plain)
 	}
-	if !strings.Contains(plain, `const __aetoxMock = await (() => ({ alpha: vi.fn() }))()`) {
+	if !strings.Contains(plain, `const __aetoxImportOriginal = () => import("./automock-shape")`) {
+		t.Errorf("a factory that never asks for the original cannot ask for it:\n%s", plain)
+	}
+	if !strings.Contains(plain, `const __aetoxMock = await (() => ({ alpha: vi.fn() }))(__aetoxImportOriginal)`) {
 		t.Errorf("a factory is not awaited, so a factory that answers a promise (import('./mocks/x')) is undefined:\n%s", plain)
+	}
+	// `orig` is not a magic word: the test may name the parameter anything, and
+	// the argument is still the original module (brainSources.test.ts writes
+	// `async (orig) => …(await orig())`).
+	named := mockModuleSource(mockTarget{mock: Mock{Spec: spec, Factory: "async (orig) => ({ ...(await orig()) })"}, spec: spec, importer: importer})
+	if !strings.Contains(named, ")(__aetoxImportOriginal)") {
+		t.Errorf("a factory whose parameter is named orig was called without it:\n%s", named)
+	}
+}
+
+// TestMockModuleSourceHoisted pins the carried scope: a factory that reads a
+// vi.hoisted value declares it in its own module, from the same index.
+func TestMockModuleSourceHoisted(t *testing.T) {
+	root := fixtureRoot(t)
+	importer := filepath.Join(root, "fixtures", "vitest-api", "hoisted.test.ts")
+	const spec = "./hoisted-target"
+	mock := Mock{
+		Spec:    spec,
+		Factory: "async (orig) => ({ ...(await orig()), name: api.name })",
+		Hoisted: []Hoisted{
+			{Index: 0, Name: "api", Factory: "() => ({ name: vi.fn() })"},
+			{Index: 1, Name: "unused", Factory: "() => ({})"},
+		},
+	}
+	got := mockModuleSource(mockTarget{mock: mock, spec: spec, importer: importer})
+	for _, want := range []string{
+		`import { vi, __aetoxHoist } from 'vitest'`,
+		`const api = __aetoxHoist(0, () => ({ name: vi.fn() }))`,
+		`)(__aetoxImportOriginal)`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("source is missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "__aetoxHoist(1") {
+		t.Errorf("a hoisted value the factory never reads was declared anyway:\n%s", got)
+	}
+}
+
+// TestScanHoisted reads the names and source of the calls, in order, and
+// RewriteHoisted turns the test file's own calls into the indexed form.
+func TestScanHoisted(t *testing.T) {
+	src := []byte("const api = vi.hoisted(() => ({ a: 1 }))\n" +
+		"let other = vi.hoisted(() => ({ b: () => 2 }))\n" +
+		"vi.mock('./x', () => ({ ...api }))\n")
+	got := ScanHoisted(src)
+	if len(got) != 2 || got[0].Name != "api" || got[1].Name != "other" {
+		t.Fatalf("hoisted = %+v, want api then other", got)
+	}
+	if got[0].Index != 0 || got[1].Index != 1 || got[0].Factory != "() => ({ a: 1 })" {
+		t.Fatalf("hoisted = %+v, want index and source in order", got)
+	}
+	out, changed := RewriteHoisted(src)
+	if !changed {
+		t.Fatal("RewriteHoisted left the file alone")
+	}
+	s := string(out)
+	if !strings.HasPrefix(s, "import { __aetoxHoist } from \"vitest\";\n") {
+		t.Errorf("the rewrite did not import the helper:\n%s", s)
+	}
+	if !strings.Contains(s, "const api = __aetoxHoist(0, () => ({ a: 1 }))") {
+		t.Errorf("the first call was not indexed:\n%s", s)
+	}
+	if !strings.Contains(s, "let other = __aetoxHoist(1, () => ({ b: () => 2 }))") {
+		t.Errorf("the second call was not indexed:\n%s", s)
+	}
+	// A file without a hoisted call is returned as it stands, so the plugin can
+	// tell whether it has anything to do.
+	if _, changed := RewriteHoisted([]byte("export const a = 1\n")); changed {
+		t.Error("a file with no vi.hoisted was rewritten")
 	}
 }
 

@@ -1440,6 +1440,21 @@ function automock(namespace, names) {
   return m
 }
 
+// vi.hoisted answers one value per call, made before the file's imports run
+// under vitest. A bundle cannot move a call above its imports, so the test
+// file's call and the module standing in for its vi.mock factory both ask for
+// the value by the index the build gave the call (internal/bundle/mocks.go,
+// ScanHoisted). The first ask runs the factory; every later one gets the same
+// object, which is what makes the spy the test writes and the spy its factory
+// reads one spy.
+const hoistedValues = new Map()
+function aetoxHoist(index, fn) {
+  if (hoistedValues.has(index)) return hoistedValues.get(index)
+  const value = fn()
+  hoistedValues.set(index, value)
+  return value
+}
+
 // vi.mock replaces a module before it is imported. Our loader is static, so a
 // registration that arrives while the file is being evaluated is too late to
 // change what was already imported; the runner hoists these by pre-scanning the
@@ -1792,6 +1807,7 @@ export {
   afterAll,
   vi,
   automock as __aetoxAutomock,
+  aetoxHoist as __aetoxHoist,
   onTestFinished,
   onTestFailed,
 }

@@ -77,9 +77,9 @@ func BuildEntry(opt Options, entry, outFile string) (string, error) {
 			katexPlugin(),
 			sveltePlugin(cache),
 		},
-		NodePaths:        []string{filepath.Join(store, ".aetox-rt", "store", "node_modules")},
-		External:         []string{"vitest", "node:*"},
-		Define:           bundleDefines,
+		NodePaths: []string{filepath.Join(store, ".aetox-rt", "store", "node_modules")},
+		External:  []string{"vitest", "node:*"},
+		Define:    bundleDefines,
 		// Write is false on purpose: the bundle's module helper is armed in
 		// memory and the file is written once below (reset.go, writeOutputs).
 		Write:            false,
@@ -101,7 +101,11 @@ func BuildEntry(opt Options, entry, outFile string) (string, error) {
 	// for them before the build that answers the mock (mocks.go ProbeAutomocks).
 	// The probe shares this build's options, so it resolves a specifier exactly
 	// as the test file would.
-	bo.Plugins = append([]api.Plugin{mockPlugin(mocks, ProbeMocks(mocks, bo))}, bo.Plugins...)
+	// The test file's own vi.hoisted calls take their value by index, and the
+	// module standing in for its factory declares the same names from that
+	// index (mocks.go): the factory runs before the test file's body, so a
+	// value made there would not exist yet and is not in its scope at all.
+	bo.Plugins = append([]api.Plugin{hoistPlugin(entryTestFiles(entry, entrySrc)), mockPlugin(mocks, ProbeMocks(mocks, bo))}, bo.Plugins...)
 	bo.EntryPoints = []string{entry}
 	bo.Outfile = scratchOut(outFile)
 	out := bo.Outfile
@@ -249,12 +253,12 @@ func BuildEntries(opt Options, entries []string, outDir string) (map[string]stri
 		points[i] = w
 	}
 	res := api.Build(api.BuildOptions{
-		AbsWorkingDir:    root,
-		EntryPoints:      points,
-		Outdir:           outDir,
-		OutExtension:     map[string]string{".js": ".mjs"},
-		Bundle:           true,
-		Format:           api.FormatESModule,
+		AbsWorkingDir: root,
+		EntryPoints:   points,
+		Outdir:        outDir,
+		OutExtension:  map[string]string{".js": ".mjs"},
+		Bundle:        true,
+		Format:        api.FormatESModule,
 		// Every entry imports the same Svelte runtime, the same testing library
 		// and the same components. Split, those become chunks with a content
 		// hash in the name, so the page can serve one copy with a cache header
@@ -273,16 +277,16 @@ func BuildEntries(opt Options, entries []string, outDir string) (map[string]stri
 		// host, where the bundle is a file on disk and a rooted path resolves to
 		// C:\chunk-….mjs. "./chunk-….mjs" is the one spelling both find.
 		PublicPath: "",
-		Platform:         api.PlatformBrowser,
-		Target:           api.ES2022,
-		EntryNames:       "[name]",
-		AssetNames:       "assets/[name]-[hash]",
-		Metafile:         true,
-		Loader:           assetLoaders,
-		Plugins:          []api.Plugin{resolvePlugin(root, cfg.Test.Resolve), loaders.barePlugin(), globPlugin{esmDirname: true}.plugin(), loaders.plugin(), katexPlugin(), sveltePlugin(cache)},
-		NodePaths:        []string{filepath.Join(store, ".aetox-rt", "store", "node_modules")},
-		External:         []string{"vitest", "node:*"},
-		Define:           bundleDefines,
+		Platform:   api.PlatformBrowser,
+		Target:     api.ES2022,
+		EntryNames: "[name]",
+		AssetNames: "assets/[name]-[hash]",
+		Metafile:   true,
+		Loader:     assetLoaders,
+		Plugins:    []api.Plugin{resolvePlugin(root, cfg.Test.Resolve), loaders.barePlugin(), globPlugin{esmDirname: true}.plugin(), loaders.plugin(), katexPlugin(), sveltePlugin(cache)},
+		NodePaths:  []string{filepath.Join(store, ".aetox-rt", "store", "node_modules")},
+		External:   []string{"vitest", "node:*"},
+		Define:     bundleDefines,
 		// Written by writeOutputs below, so the module helper can be armed in
 		// memory: the same reason BuildEntry's build says false.
 		Write:            false,

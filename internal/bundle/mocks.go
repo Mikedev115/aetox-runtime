@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +25,25 @@ type Mock struct {
 	// specifier resolves against. It is not the entry's own directory when the
 	// entry is the wrapper a project with setup files builds.
 	Dir string
+	// Hoisted is every vi.hoisted call the same file wrote, in source order.
+	// vitest runs those before the imports, so a factory can close over what
+	// they answer; here the factory is a different module, and these are the
+	// names it has to declare to see the same values.
+	Hoisted []Hoisted
+}
+
+// Hoisted is one `const x = vi.hoisted(() => …)` of a test file.
+type Hoisted struct {
+	// Index is the call's position among the file's vi.hoisted calls. Both
+	// sides of the split — the test file and the module standing in for its
+	// factory — number them from the same scan, so the same index answers the
+	// same value.
+	Index int
+	// Name is the binding the call is assigned to (`const api = vi.hoisted(…)`),
+	// empty when the call's value is not bound to a name.
+	Name string
+	// Factory is the function source passed to vi.hoisted.
+	Factory string
 }
 
 // vitestMockNamespace is where a vi.mock specifier is answered from.
@@ -45,6 +65,7 @@ const (
 // which is the same outcome one layer earlier.
 func ScanMocks(src []byte) []Mock {
 	s := string(src)
+	hoisted := ScanHoisted(src)
 	var out []Mock
 	for i := 0; ; {
 		j := strings.Index(s[i:], "vi.mock(")
@@ -54,13 +75,150 @@ func ScanMocks(src []byte) []Mock {
 		start := i + j + len("vi.mock(")
 		spec, factory, end := parseMockArgs(s, start)
 		if spec != "" {
-			out = append(out, Mock{Spec: spec, Factory: factory})
+			out = append(out, Mock{Spec: spec, Factory: factory, Hoisted: hoisted})
 		}
 		if end <= start {
 			return out
 		}
 		i = end
 	}
+}
+
+// ScanHoisted finds the `vi.hoisted(…)` calls in a test file, in source order.
+//
+// vitest hoists these above the module's imports, so the value a factory closes
+// over exists by the time the factory runs. A bundle keeps the call where it was
+// written, which is after the imports: the test's own copy of the value is made
+// when its body runs, and a factory lifted into another module cannot see it at
+// all (`mocks is not defined`). The index is the identity both sides share: the
+// test file's call is rewritten to take the value by index, and the generated
+// module declares the names its factory reads from the same index.
+func ScanHoisted(src []byte) []Hoisted {
+	s := string(src)
+	var out []Hoisted
+	for i := 0; ; {
+		j := strings.Index(s[i:], "vi.hoisted(")
+		if j < 0 {
+			return out
+		}
+		at := i + j
+		start := at + len("vi.hoisted(")
+		factory, end := parseParen(s, start)
+		out = append(out, Hoisted{Index: len(out), Name: hoistedName(s, at), Factory: factory})
+		if end <= start {
+			return out
+		}
+		i = end
+	}
+}
+
+// parseParen reads one argument starting at i (just past its open paren) to the
+// matching close paren, and returns its source and where the call ends.
+func parseParen(s string, i int) (arg string, end int) {
+	start := i
+	depth := 0
+	for i < len(s) {
+		switch s[i] {
+		case '\'', '"', '`':
+			q := s[i]
+			i++
+			for i < len(s) && s[i] != q {
+				if s[i] == '\\' {
+					i++
+				}
+				i++
+			}
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if s[i] == ')' && depth == 0 {
+				return strings.TrimSpace(s[start:i]), i + 1
+			}
+			if depth > 0 {
+				depth--
+			}
+		}
+		i++
+	}
+	return strings.TrimSpace(s[start:i]), i
+}
+
+// hoistedName reads the binding a vi.hoisted call at `at` is assigned to:
+// `const name = vi.hoisted(`, `let name =`, `var name =`. Empty when the value
+// is not stored in a plain name — a destructuring or a bare call.
+func hoistedName(s string, at int) string {
+	i := at - 1
+	for i >= 0 && isSpaceByte(s[i]) {
+		i--
+	}
+	if i < 0 || s[i] != '=' {
+		return ""
+	}
+	i--
+	for i >= 0 && isSpaceByte(s[i]) {
+		i--
+	}
+	end := i + 1
+	for i >= 0 && isIdentByte(s[i]) {
+		i--
+	}
+	name := s[i+1 : end]
+	if name == "" {
+		return ""
+	}
+	for i >= 0 && isSpaceByte(s[i]) {
+		i--
+	}
+	for _, kw := range []string{"const", "let", "var"} {
+		if j := i - len(kw) + 1; j >= 0 && s[j:i+1] == kw {
+			if j > 0 && isIdentByte(s[j-1]) {
+				return ""
+			}
+			return name
+		}
+	}
+	return ""
+}
+
+func isSpaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+func isIdentByte(b byte) bool {
+	return b == '_' || b == '$' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+}
+
+// RewriteHoisted makes a test file's vi.hoisted calls take their value by
+// index: `vi.hoisted(f)` becomes `__aetoxHoist(N, f)`, with the import added at
+// the top. The call's own text is left alone, so a factory the test wrote later
+// in the file still reads the same source.
+func RewriteHoisted(src []byte) ([]byte, bool) {
+	s := string(src)
+	var b strings.Builder
+	last := 0
+	index := 0
+	changed := false
+	for i := 0; ; {
+		j := strings.Index(s[i:], "vi.hoisted(")
+		if j < 0 {
+			break
+		}
+		at := i + j
+		b.WriteString(s[last:at])
+		b.WriteString("__aetoxHoist(")
+		b.WriteString(strconv.Itoa(index))
+		b.WriteString(", ")
+		last = at + len("vi.hoisted(")
+		index++
+		changed = true
+		i = last
+	}
+	if !changed {
+		return src, false
+	}
+	b.WriteString(s[last:])
+	out := "import { __aetoxHoist } from \"vitest\";\n" + b.String()
+	return []byte(out), true
 }
 
 // parseMockArgs reads the argument list starting at i (just after the open
@@ -221,6 +379,12 @@ func importedNames(importer, spec string) []string {
 type mockProbe struct {
 	resolved string
 	names    []string
+	// graph is the real module and everything it statically imports, by clean
+	// lower-case path. An import of the mocked module written *inside* that
+	// graph has to reach the real module — vitest's importActual evaluates the
+	// original in its own instance, where the cycle closes on the original, not
+	// on the double. Answering it with the double is the double awaiting itself.
+	graph map[string]bool
 }
 
 // mockProbes is one probe per specifier: the mock's own file is what the
@@ -283,9 +447,14 @@ func probeExports(dir, spec string, tmpl api.BuildOptions) (mockProbe, error) {
 			})
 			build.OnLoad(api.OnLoadOptions{Filter: `.*`, Namespace: vitestProbeNamespace}, func(args api.OnLoadArgs) (api.OnLoadResult, error) {
 				// The same resolution the build itself will take, asked directly so
-				// that the file a mock stands for is the file it names.
+				// that the file a mock stands for is the file it names. A package
+				// can answer with its directory here (esbuild's own resolver then
+				// reads the manifest); that is not a file to import, so the
+				// specifier is left to stand for itself.
 				if r := build.Resolve(spec, api.ResolveOptions{ResolveDir: dir, Kind: api.ResolveEntryPoint}); r.Path != "" {
-					resolved = r.Path
+					if st, serr := os.Stat(r.Path); serr == nil && !st.IsDir() {
+						resolved = r.Path
+					}
 				}
 				return api.OnLoadResult{Contents: &src, Loader: api.LoaderJS, ResolveDir: dir}, nil
 			})
@@ -293,7 +462,9 @@ func probeExports(dir, spec string, tmpl api.BuildOptions) (mockProbe, error) {
 	}
 	opt := tmpl
 	opt.Plugins = append([]api.Plugin{plugin}, tmpl.Plugins...)
-	opt.AbsWorkingDir = dir
+	// AbsWorkingDir stays the project root (it came in with the caller's build):
+	// the metafile's input paths are written relative to it, and the probe's own
+	// specifier is resolved from ResolveDir, which is the test file's directory.
 	opt.EntryPoints = []string{probeEntry}
 	opt.Outfile = "probe.mjs"
 	opt.Write = false
@@ -304,6 +475,7 @@ func probeExports(dir, spec string, tmpl api.BuildOptions) (mockProbe, error) {
 		return mockProbe{}, fmt.Errorf("%s", formatMessages(res.Errors))
 	}
 	var mf struct {
+		Inputs  map[string]json.RawMessage `json:"inputs"`
 		Outputs map[string]struct {
 			Exports []string `json:"exports"`
 		} `json:"outputs"`
@@ -322,7 +494,40 @@ func probeExports(dir, spec string, tmpl api.BuildOptions) (mockProbe, error) {
 		}
 	}
 	sort.Strings(names)
-	return mockProbe{resolved: resolved, names: names}, nil
+	graph := map[string]bool{}
+	for in := range mf.Inputs {
+		// A module another plugin answered is named `<namespace>:<path>` — the
+		// svelte plugin's compiled stores among them — and an importer is just a
+		// path. The path after the namespace is the one to match.
+		p := stripNamespace(filepath.FromSlash(in))
+		if !filepath.IsAbs(p) {
+			// Metafile inputs are relative to the build's working directory,
+			// which is the project root.
+			p = filepath.Join(opt.AbsWorkingDir, p)
+		}
+		graph[cleanPath(p)] = true
+	}
+	return mockProbe{resolved: resolved, names: names, graph: graph}, nil
+}
+
+// stripNamespace removes a plugin namespace from a metafile module name:
+// `svelte:D:\…\x.svelte.ts` is the module at `D:\…\x.svelte.ts`. A Windows drive
+// letter is one character before the colon, which is why one is not a namespace.
+func stripNamespace(p string) string {
+	if i := strings.Index(p, ":"); i > 1 && !strings.ContainsAny(p[:i], `\/`) {
+		return p[i+1:]
+	}
+	return p
+}
+
+// cleanPath is one spelling for a path a resolve step and a metafile each write
+// their own way: absolute, cleaned, and case-folded where the disk is.
+func cleanPath(p string) string {
+	p = filepath.Clean(p)
+	if runtime.GOOS == "windows" {
+		p = strings.ToLower(p)
+	}
+	return p
 }
 
 // jsReserved is every name a binding cannot be declared with, so an export of
@@ -401,6 +606,46 @@ func mockPlugin(mocks []Mock, probes mockProbes) api.Plugin {
 			}
 		}
 	}
+	// The tails a mocked specifier can be written with: an alias resolves a
+	// path like `wailsjs/go/main/App` whatever leads up to it, so the test's
+	// `../wailsjs/…` and the component's `../../wailsjs/…` are one module.
+	mockTails := map[string]bool{}
+	byTail := map[string]Mock{}
+	for _, m := range mocks {
+		for _, t := range specTails(m.Spec) {
+			mockTails[t] = true
+			if _, seen := byTail[t]; !seen {
+				byTail[t] = m
+			}
+		}
+	}
+	mockForTail := func(p string) (Mock, bool) {
+		for _, t := range specTails(p) {
+			if m, ok := byTail[t]; ok {
+				return m, true
+			}
+		}
+		return Mock{}, false
+	}
+	sharesTail := func(p string) bool {
+		_, ok := mockForTail(p)
+		return ok
+	}
+	// Inside the real module's own graph, an import of the mocked module must
+	// reach the real one: importOriginal is evaluating that module, and a cycle
+	// back to the double leaves the double awaiting itself. Keyed by the spec the
+	// test wrote, because that is the mock being answered.
+	realGraph := func(spec string) map[string]bool {
+		if p, ok := probes[spec]; ok {
+			return p.graph
+		}
+		return nil
+	}
+	fromRealGraph := func(spec, importer string) bool {
+		g := realGraph(spec)
+		hit := g != nil && g[cleanPath(importer)]
+		return hit
+	}
 	var mu sync.Mutex
 	resolved := map[string]string{}
 	resolving := map[string]bool{}
@@ -433,8 +678,22 @@ func mockPlugin(mocks []Mock, probes mockProbes) api.Plugin {
 				if args.Namespace == vitestMockNamespace {
 					return api.OnResolveResult{}, nil
 				}
+				// A resolution this plugin asked for itself (`build.Resolve`, used to
+				// learn what an importer's specifier stands for) arrives with no
+				// importer. Answering it puts a double where the resolve step is
+				// trying to find the real file, and the caller then caches the
+				// double's path as that file's.
+				if args.Importer == "" {
+					return api.OnResolveResult{}, nil
+				}
 				dir := filepath.Dir(args.Importer)
 				if m, ok := bySpec[args.Path]; ok {
+					if fromRealGraph(args.Path, args.Importer) {
+						// Let the normal chain resolve it: the svelte plugin is the
+						// one that knows how to load a `.svelte.ts` module, and naming
+						// the file here would read it as plain TypeScript.
+						return api.OnResolveResult{}, nil
+					}
 					t := mockTarget{mock: m, spec: args.Path, importer: args.Importer}
 					if p, probed := probes[args.Path]; probed && p.resolved != "" {
 						t.resolved, t.names = p.resolved, p.names
@@ -444,11 +703,16 @@ func mockPlugin(mocks []Mock, probes mockProbes) api.Plugin {
 				// Not the text the test wrote: the same file may still be meant. A
 				// component imports './stores/workbench.svelte' where its test says
 				// '../lib/stores/workbench.svelte', and vitest answers both from one
-				// mock because it matches on the resolved id. Only relative
-				// specifiers are resolved here — a package name or a configured
-				// alias is matched by its text alone, which is the limit this step
-				// did not lift.
-				if len(byResolved) == 0 || !strings.HasPrefix(args.Path, ".") {
+				// mock because it matches on the resolved id. A relative specifier
+				// is always resolved here; a bare one only when it shares a tail
+				// with a mocked specifier, which is how an alias like
+				// `wailsjs/go/main/App` (written `../wailsjs/…` in the test and
+				// `../../wailsjs/…` in the component) reaches the same mock.
+				// Nothing to compare against when no probe named a file and this
+				// specifier is not one an alias-shaped mock could answer: an
+				// unrelated import is esbuild's to resolve, and resolving it here
+				// costs a resolve per import.
+				if len(byResolved) == 0 && !sharesTail(args.Path) {
 					return api.OnResolveResult{}, nil
 				}
 				key := dir + "\x00" + args.Path
@@ -475,6 +739,19 @@ func mockPlugin(mocks []Mock, probes mockProbes) api.Plugin {
 					mu.Unlock()
 				}
 				if _, mocked := byResolved[abs]; !mocked {
+					// A configured alias answers with a CommonJS double, whose export
+					// names no probe can read. The file it resolved to is still the one
+					// the test mocked, so the importer's own clause is the name list,
+					// one module per importer (the unprobed route above).
+					if m, ok := mockForTail(args.Path); ok {
+						return answer(mockTarget{mock: m, spec: args.Path, importer: args.Importer, original: abs}), nil
+					}
+					return api.OnResolveResult{}, nil
+				}
+				// The same rule as the text match: inside the real module's own
+				// graph the real file is the module, not the double. The normal
+				// chain resolves it, so a `.svelte.ts` still reaches its plugin.
+				if m, ok := bySpecPath[abs]; ok && fromRealGraph(m.Spec, args.Importer) {
 					return api.OnResolveResult{}, nil
 				}
 				p := byResolved[abs]
@@ -506,6 +783,11 @@ type mockTarget struct {
 	importer string
 	resolved string   // absolute path of the real module, when the probe found it
 	names    []string // what that module exports, when the probe found them
+	// original is the module importOriginal imports. An unprobed per-importer
+	// double is keyed by its spec and importer, but the file it stands for was
+	// resolved from that importer's directory; resolving the spec again from
+	// the test file (where the factory was written) would find nothing.
+	original string
 }
 
 // dir is where the specifier this target names is resolved from: the directory
@@ -540,7 +822,10 @@ func mockModuleSource(t mockTarget) string {
 	if t.resolved == "" {
 		names = append(names, importedNames(t.importer, t.spec)...)
 	}
-	original := t.resolved
+	original := t.original
+	if original == "" {
+		original = t.resolved
+	}
 	if original == "" {
 		original = t.spec
 	}
@@ -564,26 +849,71 @@ func mockModuleSource(t mockTarget) string {
 	// the module it replaces. vitest hands it
 	// `() => importActual(path, importer)` (chunks/test.DNmyFkvJ.js:3566-3569)
 	// and waits for whatever it answers (chunk-registry.js `ManualMockedModule.
-	// resolve`). An ES module can await at its top level, so both are the same
-	// shape here.
-	needsOriginal := strings.Contains(m.Factory, "importOriginal")
-	js.WriteString("import { vi } from 'vitest'\n")
-	if needsOriginal {
-		fmt.Fprintf(&js, "import * as __aetoxOriginal from %s\n", strconv.Quote(original))
+	// resolve`). The function is passed whatever the factory named its first
+	// parameter — `importOriginal`, `orig`, anything: the argument, not the
+	// name, is what it calls. Importing the original is lazy so a factory that
+	// never asks for it never runs it, which is vitest's shape too.
+	hoisted := hoistedFor(m.Factory, m.Hoisted)
+	factory := m.Factory
+	for _, h := range hoisted {
+		if len(names) > 0 && containsName(names, h.Name) {
+			// The module's own export list already speaks for this name; the
+			// binding the factory reads needs another.
+			factory = renameWord(factory, h.Name, "__aetoxHoisted_"+h.Name)
+		}
 	}
+	js.WriteString("import { vi")
+	if len(hoisted) > 0 {
+		js.WriteString(", __aetoxHoist")
+	}
+	js.WriteString(" } from 'vitest'\n")
+	for _, h := range hoisted {
+		name := h.Name
+		if len(names) > 0 && containsName(names, h.Name) {
+			name = "__aetoxHoisted_" + h.Name
+		}
+		fmt.Fprintf(&js, "const %s = __aetoxHoist(%d, %s)\n", name, h.Index, h.Factory)
+	}
+	fmt.Fprintf(&js, "const __aetoxImportOriginal = () => import(%s)\n", strconv.Quote(original))
 	// Always awaited, not only when the factory is written `async`: vitest waits
 	// for whatever a factory answers (@vitest/mocker/dist/chunk-registry.js,
 	// `ManualMockedModule.resolve`), and a plain factory may still answer a
 	// promise — the common `() => import('./mocks/wailsApp')` does.
 	js.WriteString("const " + mockLocal + " = await (")
-	js.WriteString(m.Factory)
-	js.WriteString(")(")
-	if needsOriginal {
-		js.WriteString("() => Promise.resolve(__aetoxOriginal)")
-	}
-	js.WriteString(")\n")
+	js.WriteString(factory)
+	js.WriteString(")(__aetoxImportOriginal)\n")
 	writeExports(&js, uniqueSorted(append(names, "default")), mockLocal)
 	return js.String()
+}
+
+// hoistedFor is the hoisted calls the factory actually reads: a name it never
+// mentions is not declared in its module, so it cannot collide with an export.
+func hoistedFor(factory string, all []Hoisted) []Hoisted {
+	var out []Hoisted
+	for _, h := range all {
+		if h.Name == "" || h.Factory == "" {
+			continue
+		}
+		if regexp.MustCompile(`(^|[^A-Za-z0-9_$])` + regexp.QuoteMeta(h.Name) + `([^A-Za-z0-9_$]|$)`).MatchString(factory) {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+func containsName(names []string, name string) bool {
+	for _, n := range names {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+// renameWord replaces one identifier in factory source, whole words only.
+func renameWord(src, from, to string) string {
+	re := regexp.MustCompile(`(^|[^A-Za-z0-9_$])` + regexp.QuoteMeta(from) + `([^A-Za-z0-9_$]|$)`)
+	return re.ReplaceAllString(src, "${1}"+to+"${2}")
 }
 
 // jsonArray is names as the argument a generated module calls with.
@@ -608,5 +938,81 @@ func uniqueSorted(names []string) []string {
 		out = append(out, n)
 	}
 	sort.Strings(out)
+	return out
+}
+
+// hoistPlugin rewrites the test file's own vi.hoisted calls, and only that
+// file's: the value a factory closes over has to come from the same call the
+// test body makes, and the index in both is the one ScanHoisted assigned.
+//
+// An OnLoad for the test file replaces esbuild's default reader for that file,
+// which is the price of the rewrite being per file: a define cannot say
+// different things to different entries of one build, and this runs on the
+// per-entry path where there is one test file anyway.
+func hoistPlugin(files map[string]bool) api.Plugin {
+	lower := func(p string) string { return strings.ToLower(filepath.Clean(filepath.FromSlash(p))) }
+	in := map[string]bool{}
+	for f := range files {
+		in[lower(f)] = true
+	}
+	return api.Plugin{
+		Name: "aetox-vitest-hoisted",
+		Setup: func(build api.PluginBuild) {
+			build.OnLoad(api.OnLoadOptions{Filter: `\.[cm]?[jt]sx?$`}, func(args api.OnLoadArgs) (api.OnLoadResult, error) {
+				if !in[lower(args.Path)] {
+					return api.OnLoadResult{}, nil
+				}
+				src, err := os.ReadFile(args.Path)
+				if err != nil {
+					return api.OnLoadResult{}, err
+				}
+				out, changed := RewriteHoisted(src)
+				if !changed {
+					return api.OnLoadResult{}, nil
+				}
+				loader := api.LoaderTS
+				switch strings.ToLower(filepath.Ext(args.Path)) {
+				case ".js", ".mjs", ".cjs":
+					loader = api.LoaderJS
+				case ".jsx":
+					loader = api.LoaderJSX
+				case ".tsx":
+					loader = api.LoaderTSX
+				}
+				text := string(out)
+				return api.OnLoadResult{Contents: &text, Loader: loader, ResolveDir: filepath.Dir(args.Path)}, nil
+			})
+		},
+	}
+}
+
+// entryTestFiles is the test file a build entry stands for: the entry itself,
+// and every file the wrapper imports when setup files made it one.
+func entryTestFiles(entry string, entrySrc []byte) map[string]bool {
+	out := map[string]bool{entry: true}
+	for _, m := range entryImport.FindAllSubmatch(entrySrc, -1) {
+		out[filepath.FromSlash(string(m[1]))] = true
+	}
+	return out
+}
+
+// specTails is every suffix of a specifier starting at a path segment, with at
+// least two segments: `../wailsjs/go/main/App` and `../../wailsjs/go/main/App`
+// both end in `wailsjs/go/main/App`, which is the part an alias matches. One
+// bare segment is not enough to mean a file (`App` could be anything).
+func specTails(spec string) []string {
+	s := spec
+	for strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") {
+		if strings.HasPrefix(s, "./") {
+			s = s[2:]
+		} else {
+			s = s[3:]
+		}
+	}
+	segs := strings.Split(s, "/")
+	var out []string
+	for i := 0; i+1 < len(segs); i++ {
+		out = append(out, strings.Join(segs[i:], "/"))
+	}
 	return out
 }
