@@ -1409,15 +1409,20 @@ function automock(namespace, names) {
 // file, and this registry is where the answer lands.
 const mockRegistry = new Map()
 
-// stubGlobal puts a global in place and unstubAllGlobals puts it back. "It was
-// not there at all" is remembered as well as its value: code that asks
-// `name in globalThis` sees a different world from code that reads undefined.
+// stubGlobal puts a global in place and unstubAllGlobals puts it back, exactly
+// as vitest 4.1.12 does it (chunks/test.DNmyFkvJ.js:3619-3642): the DESCRIPTOR
+// is what is saved, and the stub is installed with defineProperty. That is what
+// makes a global which is an accessor with no setter stubbable at all —
+// `navigator` in Node and now in this host (rust/src/js/prelude.js) — because a
+// plain assignment to one throws in a strict module, and every test file is
+// strict. "It was not there at all" is a saved undefined, and comes back as a
+// delete.
 const stubs = new Map()
 function unstub() {
-  for (const [name, was] of stubs) {
-    if (was.had) globalThis[name] = was.was
-    else delete globalThis[name]
-  }
+  stubs.forEach((original, name) => {
+    if (!original) Reflect.deleteProperty(globalThis, name)
+    else Object.defineProperty(globalThis, name, original)
+  })
   stubs.clear()
 }
 
@@ -1489,12 +1494,20 @@ const vi = {
   useRealTimers,
   isFakeTimers: () => !!clock && clock.kind === 'time',
   stubGlobal: (name, value) => {
-    if (!stubs.has(name)) stubs.set(name, { had: name in globalThis, was: globalThis[name] })
-    globalThis[name] = value
+    if (!stubs.has(name)) stubs.set(name, Object.getOwnPropertyDescriptor(globalThis, name))
+    Object.defineProperty(globalThis, name, { value, writable: true, configurable: true, enumerable: true })
     return vi
   },
-  unstubGlobals: () => unstub(),
-  unstubAllGlobals: () => unstub(),
+  // Both answer `vi`, as vitest's do (:3637-3643), so `vi.unstubAllGlobals()
+  // .stubGlobal(...)` chains the same way.
+  unstubGlobals: () => {
+    unstub()
+    return vi
+  },
+  unstubAllGlobals: () => {
+    unstub()
+    return vi
+  },
   hoisted: (fn) => fn(),
   waitFor: (fn, opts) => poll(fn, opts, false),
   waitUntil: (fn, opts) => poll(fn, opts, true),

@@ -1355,6 +1355,165 @@
     },
   };
 
+  // -------------------------------------------------------------- navigator
+  // Node's global `navigator`, which every runtime this one answers as (21+)
+  // has. The shape is lib/internal/navigator.js:81-158: a `Navigator` class
+  // whose five getters are enumerable on the prototype — which is what makes
+  // them show up in `for…in` and in `console.log(navigator)`, and why a spread
+  // (`{ ...navigator, mediaDevices }`, own enumerable only) copies none of
+  // them, exactly as it copies none of Node's — and one instance, built at
+  // load. `locks` is deliberately absent: it arrives
+  // in v24.5.0 (doc/api/globals.md:810-814) and this runtime answers as
+  // 22.22.1 (native.rs:294), where the surface is the five below and no more.
+  //
+  // The global is an accessor with no setter, enumerable and CONFIGURABLE, as
+  // Node installs it (pre_execution.js:453-462 through
+  // defineReplaceableLazyAttribute, internal/util.js:700-741, `writable`
+  // false). Configurable is the load-bearing flag: it is what lets a DOM
+  // environment put the window's own `navigator` in its place
+  // (internal/tests/dom.mjs:50-64) and what lets `vi.stubGlobal` replace it,
+  // which is why the stub is installed and restored by descriptor
+  // (rust/src/js/vitest.js `stubGlobal`). Node has no setter either, so a plain
+  // `globalThis.navigator = x` throws in a strict module — same answer here.
+  //
+  // Every value is this machine's, read the way Node reads it: the version and
+  // the platform from `process`, the locale from ICU, the processors and the
+  // arch from the host's os table (the one `node:os` reads, node/os.js
+  // `osInfo`). A constant would pass on one machine and lie on the next.
+  var navInfo = null;
+  function navFacts() {
+    if (navInfo === null) {
+      try {
+        navInfo = JSON.parse(N.osInfo());
+      } catch (e) {
+        navInfo = null;
+      }
+      if (!navInfo || typeof navInfo !== 'object') navInfo = {};
+    }
+    return navInfo;
+  }
+
+  // lib/internal/navigator.js:41-79 — the browser's own spelling of each
+  // (platform, arch) pair, 'Win32' on a 64-bit Windows and 'MacIntel' on Apple
+  // Silicon included, because that is what a user-agent-sniffing page expects.
+  function navigatorPlatform(arch, platform) {
+    if (platform === 'darwin') return 'MacIntel';
+    if (platform === 'win32') return 'Win32';
+    if (platform === 'linux') {
+      if (arch === 'ia32') return 'Linux i686';
+      if (arch === 'x64') return 'Linux x86_64';
+      return 'Linux ' + arch;
+    }
+    if (platform === 'freebsd') {
+      if (arch === 'ia32') return 'FreeBSD i386';
+      if (arch === 'x64') return 'FreeBSD amd64';
+      return 'FreeBSD ' + arch;
+    }
+    if (platform === 'openbsd') {
+      if (arch === 'ia32') return 'OpenBSD i386';
+      if (arch === 'x64') return 'OpenBSD amd64';
+      return 'OpenBSD ' + arch;
+    }
+    if (platform === 'sunos') {
+      if (arch === 'ia32') return 'SunOS i86pc';
+      return 'SunOS ' + arch;
+    }
+    if (platform === 'aix') return 'AIX';
+    return platform.charAt(0).toUpperCase() + platform.slice(1) + ' ' + arch;
+  }
+
+  // navigator.js:116-124 reads the ICU default locale on every call, because it
+  // can change while the process runs; `Intl` is the same ICU default the
+  // binding reports, and 'en-US' is Node's own fallback on a build without it.
+  function navigatorLanguage() {
+    try {
+      if (typeof Intl !== 'undefined' && Intl.DateTimeFormat) {
+        var locale = new Intl.DateTimeFormat().resolvedOptions().locale;
+        if (locale) return locale;
+      }
+    } catch (e) {
+      /* a realm without Intl answers the fallback below */
+    }
+    return 'en-US';
+  }
+
+  var navHC, navLangs, navUA, navPlat;
+  // navigator.js:24, 90-95: one private token is the only way in, so the class
+  // is not a way to make a second one. Read from `arguments`, not a parameter,
+  // because Node's `Navigator.length` is 0.
+  var NAV_INIT = {};
+  function Navigator() {
+    if (arguments[0] === NAV_INIT) return;
+    var err = new TypeError('Illegal constructor');
+    err.code = 'ERR_ILLEGAL_CONSTRUCTOR';
+    throw err;
+  }
+  Object.defineProperties(Navigator.prototype, {
+    hardwareConcurrency: {
+      enumerable: true,
+      configurable: true,
+      get: function () {
+        if (navHC === undefined) {
+          var n = Number(navFacts().cpus);
+          navHC = n > 0 ? n : 1;
+        }
+        return navHC;
+      },
+    },
+    language: {
+      enumerable: true,
+      configurable: true,
+      get: function () {
+        return navigatorLanguage();
+      },
+    },
+    languages: {
+      enumerable: true,
+      configurable: true,
+      get: function () {
+        // Frozen, and one array: navigator.js:129-132.
+        if (navLangs === undefined) navLangs = Object.freeze([navigatorLanguage()]);
+        return navLangs;
+      },
+    },
+    userAgent: {
+      enumerable: true,
+      configurable: true,
+      get: function () {
+        // navigator.js:137-140: 'Node.js/' and the major version, nothing else.
+        if (navUA === undefined) {
+          var v = String((versions && versions.node) || '');
+          navUA = 'Node.js/' + (v ? v.split('.')[0] : '0');
+        }
+        return navUA;
+      },
+    },
+    platform: {
+      enumerable: true,
+      configurable: true,
+      get: function () {
+        if (navPlat === undefined) navPlat = navigatorPlatform(navFacts().arch || 'x64', jobPlatform());
+        return navPlat;
+      },
+    },
+  });
+  var navInstance = new Navigator(NAV_INIT);
+  // The class is a global too, as Node exposes it (pre_execution.js:460,
+  // `exposeLazyInterfaces`): non-enumerable, writable, configurable.
+  Object.defineProperty(G, 'Navigator', {
+    value: Navigator,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(G, 'navigator', {
+    enumerable: true,
+    configurable: true,
+    get: function () {
+      return navInstance;
+    },
+  });
+
   // --------------------------------------------------------------- timers
   var timers = new Map();
   var handles = new Map();
