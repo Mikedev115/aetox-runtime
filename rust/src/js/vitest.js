@@ -976,100 +976,365 @@ function spyOn(obj, key) {
 // ------------------------------------------------------------ fake timers
 //
 // A test that waits on a timer would take real seconds; with the clock under
-// the test's control it takes none. setTimeout, clearTimeout and Date.now are
-// swapped for the duration and put back by useRealTimers.
+// the test's control it takes none.
+//
+// The clock is the HOST's, and that is the decision this section is built on.
+// `vi.useFakeTimers` puts the job on a virtual instant (rust/src/native.rs
+// `cb_fake_start`), and every reader a test can reach reads that one number:
+// `Date` and `new Date()` (the prelude's `AetoxDate` is `N.now()`),
+// `performance.now()` and `process.hrtime()` (`N.perf`), and the timers it arms
+// while their kind is faked (`N.timerAdd` counts them from the fake instant and
+// the event loop skips them). `advanceTimersByTime` is then ONE native call
+// that moves the clock and runs what came due, in `(deadline, id)` order — the
+// queue is the host's timer table, not a Map in this file.
+//
+// Why the layer: with the clock in JS, a faked `setInterval` never reaches the
+// event loop, the handle a caller holds loses `.refresh()`/`.unref()`/
+// `_idleTimeout` (Node code reads those), and `Date.now()` and
+// `performance.now()` can be made to disagree. Here the only thing the swap
+// touches is the arming functions, because those are what `toFake` picks
+// between; `Date`, `performance` and `hrtime` are a bit on the job's clock.
+//
+// A route with no `__aetox` bridge — the browser page — has no host clock to
+// reach, so it gets `makeJsClock`: the same five-call contract kept in this
+// realm. The API below is written once against that contract.
+//
+// What is NOT faked: `process.nextTick` and `queueMicrotask`. vitest leaves
+// both real (chunks/test.DNmyFkvJ.js:3292-3301 — it fakes every name sinon
+// knows except those two), and faking a microtask would change the order
+// everything else in a test runs in.
 
 let clock = null
 
-// fakeDate is set by setSystemTime when only Date is faked; useRealTimers puts
-// the real Date.now back and clears it.
-let fakeDate = null
+// The names a bare `vi.useFakeTimers()` fakes: sinon's own table
+// (chunks/test.DNmyFkvJ.js:2031-2090), which is built from the names this
+// global actually has, minus the two above.
+function defaultToFake() {
+  const names = ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date']
+  if (typeof globalThis.setImmediate === 'function') names.push('setImmediate', 'clearImmediate')
+  if (typeof process !== 'undefined' && process && typeof process.hrtime === 'function') names.push('hrtime')
+  if (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') {
+    names.push('performance')
+  }
+  if (typeof globalThis.requestAnimationFrame === 'function') {
+    names.push('requestAnimationFrame', 'cancelAnimationFrame')
+  }
+  return names
+}
 
-function installFakeTimers() {
-  if (clock) return
-  const real = {
-    setTimeout: globalThis.setTimeout,
-    clearTimeout: globalThis.clearTimeout,
-    now: Date.now,
+// `setTimeout` arms one of these kinds and `clearTimeout` clears one.
+const ARM = {
+  setTimeout: { kind: 'timeout', from: 2 },
+  setInterval: { kind: 'interval', from: 2 },
+  setImmediate: { kind: 'immediate', from: 1 },
+  requestAnimationFrame: { kind: 'frame', from: 0 },
+}
+
+// A Date that reads the fake clock: no argument is "now" and `Date.now()` is
+// "now"; everything else — `parse`, `UTC`, a Date given to the constructor —
+// is the real one's answer, unchanged.
+function makeFakeDate(read, RealDate) {
+  function FakeDate() {
+    if (new.target === undefined) return RealDate()
+    if (arguments.length === 0) return new RealDate(Math.floor(read()))
+    return new (Function.prototype.bind.apply(
+      RealDate,
+      [null].concat(Array.prototype.slice.call(arguments)),
+    ))()
   }
+  FakeDate.prototype = RealDate.prototype
+  FakeDate.now = () => Math.floor(read())
+  FakeDate.parse = RealDate.parse
+  FakeDate.UTC = RealDate.UTC
+  return FakeDate
+}
+
+// The backend a route without a host clock runs on: the queue is here, and
+// `Date`/`performance` are swapped in this realm. Same contract as
+// `makeHostClock` — `add`, `clear`, `now`, `tick`, `tickOne`, `settle`, `last`,
+// `count`, `next`, `setSystemTime`, `realNow`, `stop`.
+function makeJsClock(startAt, wall, perf) {
   const queue = new Map()
+  const RealDate = globalThis.Date
+  const realPerformance = globalThis.performance
   let seq = 0
-  let now = Date.now()
-  globalThis.setTimeout = (fn, ms, ...args) => {
-    const id = ++seq
-    queue.set(id, { id, at: now + (ms || 0), fn, args })
-    return id
+  let now = startAt
+  const pick = (target) => {
+    let best = null
+    for (const t of queue.values()) {
+      if (t.at <= target && (!best || t.at < best.at || (t.at === best.at && t.id < best.id))) best = t
+    }
+    return best
   }
-  globalThis.clearTimeout = (id) => {
-    queue.delete(id)
+  const run = (target, one) => {
+    let fired = 0
+    for (;;) {
+      const t = pick(target)
+      if (!t) break
+      now = t.at
+      if (t.every >= 0) t.at += t.every
+      else queue.delete(t.id)
+      fired++
+      t.fn.apply(undefined, t.args)
+      if (one || fired >= 1e6) break
+    }
+    if (!one && now < target) now = target
+    return fired
   }
-  Date.now = () => now
-  clock = { real, queue, read: () => now, write: (v) => (now = v) }
+  if (wall) globalThis.Date = makeFakeDate(() => now, RealDate)
+  if (perf) {
+    globalThis.performance = {
+      now: () => now - startAt,
+      get timeOrigin() {
+        return startAt
+      },
+    }
+  }
+  return {
+    add(kind, fn, ms, args) {
+      const id = ++seq
+      const delay = kind === 'immediate' ? 0 : Math.max(0, Number(ms) || 0)
+      queue.set(id, { id, at: now + delay, fn, args, every: kind === 'interval' ? delay : -1 })
+      return id
+    },
+    clear(id) {
+      queue.delete(typeof id === 'object' && id ? id.id : id)
+    },
+    now: () => now,
+    tick: (target) => run(target, false),
+    tickOne: (target) => run(target, true),
+    settle: (target) => run(target, false),
+    last() {
+      let last = NaN
+      for (const t of queue.values()) if (Number.isNaN(last) || t.at > last) last = t.at
+      return last
+    },
+    count: () => queue.size,
+    next() {
+      let first = Infinity
+      for (const t of queue.values()) if (t.at < first) first = t.at
+      if (first < Infinity) now = first
+      return queue.size
+    },
+    setSystemTime(ms) {
+      const delta = ms - now
+      now = ms
+      for (const t of queue.values()) t.at += delta
+    },
+    realNow: () => RealDate.now(),
+    stop() {
+      queue.clear()
+      globalThis.Date = RealDate
+      if (realPerformance !== undefined) globalThis.performance = realPerformance
+    },
+  }
+}
+
+// The backend the host runs on: five calls into the job's own clock. `clear` is
+// the prelude's `clearTimer`, which finds a fake timer in the same registry a
+// real one lives in.
+function makeHostClock(bridge, clearTimer) {
+  return {
+    add: (kind, fn, ms, args) => globalThis.__aetoxTimerAdd(kind, fn, ms, args),
+    clear: (id) => clearTimer(id),
+    now: () => bridge.fakeNow(),
+    tick: (target) => bridge.fakeTick(target, false),
+    tickOne: (target) => bridge.fakeTick(target, true),
+    settle: (target) => bridge.fakeTick(target, false),
+    last: () => bridge.fakeLast(),
+    count: () => bridge.fakeCount(),
+    next: () => bridge.fakeNext(),
+    setSystemTime: (ms) => bridge.fakeSetSystemTime(ms),
+    realNow: () => bridge.fakeNow('real'),
+    stop: () => bridge.fakeStop(),
+  }
+}
+
+// `vi.useFakeTimers({toFake, doNotFake, now})`: the clock, then the arming
+// functions `toFake` names. `toFake` defaults to the whole table above;
+// `doNotFake` takes names back out of it.
+function installFakeTimers(options) {
+  const opts = options || {}
+  const skip = opts.doNotFake || []
+  const toFake = (opts.toFake ? opts.toFake.slice() : defaultToFake()).filter((n) => skip.indexOf(n) < 0)
+  const has = (n) => toFake.indexOf(n) >= 0
+  if (clock) useRealTimers()
+  const startAt =
+    opts.now === undefined
+      ? Date.now()
+      : Number(opts.now instanceof Date ? opts.now.getTime() : opts.now)
+  const bridge = globalThis.__aetox
+  const host =
+    bridge && typeof bridge.fakeTick === 'function' && typeof globalThis.__aetoxTimerAdd === 'function'
+  // `perf` covers `process.hrtime` too: both read one clock in the prelude, so
+  // faking either fakes both — which is what vitest does with two names.
+  const wall = has('Date')
+  const perf = has('performance') || has('hrtime')
+  const backend = host ? makeHostClock(bridge, globalThis.clearTimeout) : makeJsClock(startAt, wall, perf)
+  if (host) bridge.fakeStart(wall, perf, startAt)
+  const saved = new Map()
+  const swap = (name) => {
+    if (!has(name) || typeof globalThis[name] !== 'function') return
+    const spec = ARM[name]
+    saved.set(name, globalThis[name])
+    globalThis[name] = function (fn, ms) {
+      const args = Array.prototype.slice.call(arguments, spec.from)
+      if (spec.kind === 'frame') {
+        const offset = Math.floor(backend.now() - startAt) % 16
+        return backend.add('frame', fn, 16 - (offset < 0 ? 0 : offset), [backend.now() - startAt])
+      }
+      return backend.add(spec.kind, fn, ms, args)
+    }
+  }
+  for (const name of Object.keys(ARM)) swap(name)
+  for (const name of ['clearTimeout', 'clearInterval', 'clearImmediate', 'cancelAnimationFrame']) {
+    if (!has(name) || typeof globalThis[name] !== 'function') continue
+    const id = globalThis[name]
+    saved.set(name, id)
+    globalThis[name] = function (handle) {
+      backend.clear(handle)
+    }
+  }
+  clock = { backend, saved, toFake, startAt, kind: 'time' }
+  return vi
+}
+
+// The same message vitest throws (chunks/test.DNmyFkvJ.js:3349-3351).
+function requireFakeTimers() {
+  if (!clock || clock.kind !== 'time') {
+    throw new Error(
+      'A function to advance timers was called but the timers APIs are not mocked. Call `vi.useFakeTimers()` in the test file first.',
+    )
+  }
 }
 
 function advanceTimers(ms) {
-  if (!clock) throw new Error('vi.advanceTimersByTime needs vi.useFakeTimers first')
-  const target = clock.read() + ms
-  for (;;) {
-    let next = null
-    for (const t of clock.queue.values()) {
-      if (t.at <= target && (!next || t.at < next.at || (t.at === next.at && t.id < next.id))) next = t
-    }
-    if (!next) break
-    clock.queue.delete(next.id)
-    clock.write(next.at)
-    next.fn(...next.args)
-  }
-  clock.write(target)
+  requireFakeTimers()
+  if (ms < 0) throw new TypeError('Negative ticks are not supported')
+  clock.backend.tick(clock.backend.now() + Number(ms || 0))
 }
 
-// advanceTimersByTimeAsync is not a faster advanceTimers: the real vitest runs
-// each callback and then waits on originalSetTimeout before the next one
-// (vitest/dist/chunks/test.DNmyFkvJ.js:2541-2553, 3273-3275), so a promise a
-// callback awaited settles before the following timer fires.
+// advanceTimersByTimeAsync is not a faster advanceTimers: vitest runs one
+// callback and then waits on a real macrotask before the next one
+// (chunks/test.DNmyFkvJ.js:2388-2520, 3273-3275), so a promise a callback
+// awaited settles before the following timer fires. Here that turn is the
+// prelude's own `setTimeout` — the reference saved below, taken before any
+// swap, so it is never the fake one.
+const clockTurn = () => new Promise((resolve) => realSetTimeout(resolve, 0))
+
 async function advanceTimersAsync(ms) {
-  if (!clock) throw new Error('vi.advanceTimersByTimeAsync needs vi.useFakeTimers first')
-  const target = clock.read() + ms
-  const yieldTurn = () => new Promise((resolve) => clock.real.setTimeout(resolve, 0))
+  requireFakeTimers()
+  if (ms < 0) throw new TypeError('Negative ticks are not supported')
+  // vitest's `tickAsync` does not tick inline at all: it schedules the whole
+  // tick on a real macrotask (`originalSetTimeout`) and only then reads the
+  // clock (chunks/test.DNmyFkvJ.js:2541-2553). That turn is not decoration —
+  // a `advanceTimersByTimeAsync(0)` with nothing due still costs one, which is
+  // what lets a mount's promise chain settle before the test looks at it.
+  await clockTurn()
+  if (!clock) return
+  const target = clock.backend.now() + Number(ms || 0)
   for (;;) {
-    let next = null
-    for (const t of clock.queue.values()) {
-      if (t.at <= target && (!next || t.at < next.at || (t.at === next.at && t.id < next.id))) next = t
-    }
-    if (!next) break
-    clock.queue.delete(next.id)
-    clock.write(next.at)
-    next.fn(...next.args)
-    await yieldTurn()
+    if (!clock) return
+    if (!clock.backend.tickOne(target)) break
+    await clockTurn()
   }
-  clock.write(target)
+  if (clock) clock.backend.settle(target)
+}
+
+// runOnlyPendingTimers is `clock.runToLast()` — everything armed up to the
+// latest deadline, and the clock ends there (chunks/test.DNmyFkvJ.js:3249,
+// 2693-2700). A zero tick was the old answer and it is not this one: an
+// interval armed for +1000 ran nothing.
+function runOnlyPendingTimers() {
+  requireFakeTimers()
+  const last = clock.backend.last()
+  if (Number.isNaN(last)) return
+  clock.backend.tick(Math.max(last, clock.backend.now()))
+}
+
+async function runOnlyPendingTimersAsync() {
+  requireFakeTimers()
+  const last = clock.backend.last()
+  if (Number.isNaN(last)) return
+  await advanceTimersAsync(Math.max(last, clock.backend.now()) - clock.backend.now())
+}
+
+const LOOP_LIMIT = 1000
+const INFINITE_LOOP = `Aborting after running ${LOOP_LIMIT} timers, assuming an infinite loop!`
+
+function runAllTimers() {
+  requireFakeTimers()
+  for (let i = 0; i < LOOP_LIMIT; i++) if (!clock.backend.tickOne(Infinity)) return
+  throw new Error(INFINITE_LOOP)
+}
+
+async function runAllTimersAsync() {
+  requireFakeTimers()
+  for (let i = 0; i < LOOP_LIMIT; i++) {
+    if (!clock.backend.tickOne(Infinity)) return
+    await clockTurn()
+  }
+  throw new Error(INFINITE_LOOP)
+}
+
+function advanceToNextTimer(steps) {
+  requireFakeTimers()
+  for (let i = steps === undefined ? 1 : steps; i > 0; i--) {
+    if (!clock.backend.next()) break
+    clock.backend.tick(clock.backend.now())
+    if (clock.backend.count() === 0) break
+  }
+}
+
+async function advanceToNextTimerAsync(steps) {
+  requireFakeTimers()
+  for (let i = steps === undefined ? 1 : steps; i > 0; i--) {
+    if (!clock.backend.next()) break
+    await advanceTimersAsync(0)
+    if (clock.backend.count() === 0) break
+  }
+}
+
+// sinon's `clock.reset()`: the pending timers go and the clock returns to the
+// instant it started at (chunks/test.DNmyFkvJ.js:3310-3314, 2730-2736).
+function clearAllTimers() {
+  if (!clock || clock.kind !== 'time') return
+  installFakeTimers({ toFake: clock.toFake, now: clock.startAt })
 }
 
 // setSystemTime moves the clock when time is faked, and otherwise fakes Date
-// alone (vitest/dist/chunks/test.DNmyFkvJ.js:3316-3322): measured, Date.now()
-// answers the fixed date after a bare setSystemTime with real timers.
+// alone (chunks/test.DNmyFkvJ.js:3316-3322): measured, Date.now() answers the
+// fixed date after a bare setSystemTime with real timers still running.
 function setSystemTime(value) {
-  const ms = value instanceof Date ? value.getTime() : Number(value)
+  const ms = value === undefined ? Date.now() : value instanceof Date ? value.getTime() : Number(value)
   if (!Number.isFinite(ms)) return
   if (clock) {
-    clock.write(ms)
+    clock.backend.setSystemTime(ms)
     return
   }
-  if (!fakeDate) fakeDate = { real: Date.now }
-  Date.now = () => ms
+  installFakeTimers({ toFake: ['Date'], now: ms })
+  clock.kind = 'date'
+}
+
+function getMockedSystemTime() {
+  if (!clock) return undefined
+  return new Date(clock.kind === 'time' ? clock.backend.now() : clock.startAt)
+}
+
+function getRealSystemTime() {
+  return clock ? clock.backend.realNow() : Date.now()
+}
+
+function getTimerCount() {
+  return clock && clock.kind === 'time' ? clock.backend.count() : 0
 }
 
 function useRealTimers() {
-  if (clock) {
-    globalThis.setTimeout = clock.real.setTimeout
-    globalThis.clearTimeout = clock.real.clearTimeout
-    Date.now = clock.real.now
-    clock = null
-  }
-  if (fakeDate) {
-    Date.now = fakeDate.real
-    fakeDate = null
-  }
+  if (!clock) return
+  for (const [name, fn] of clock.saved) globalThis[name] = fn
+  clock.backend.stop()
+  clock = null
+  return vi
 }
 
 // automock is the module a `vi.mock('x')` with no factory answers with: one spy
@@ -1208,11 +1473,21 @@ const vi = {
   },
   importActual: (path) => import(path),
   setSystemTime,
+  getMockedSystemTime,
+  getRealSystemTime,
   useFakeTimers: installFakeTimers,
   advanceTimersByTime: advanceTimers,
   advanceTimersByTimeAsync: advanceTimersAsync,
-  runOnlyPendingTimers: () => advanceTimers(0),
+  advanceTimersToNextTimer: advanceToNextTimer,
+  advanceTimersToNextTimerAsync: advanceToNextTimerAsync,
+  runOnlyPendingTimers,
+  runOnlyPendingTimersAsync,
+  runAllTimers,
+  runAllTimersAsync,
+  clearAllTimers,
+  getTimerCount,
   useRealTimers,
+  isFakeTimers: () => !!clock && clock.kind === 'time',
   stubGlobal: (name, value) => {
     if (!stubs.has(name)) stubs.set(name, { had: name in globalThis, was: globalThis[name] })
     globalThis[name] = value

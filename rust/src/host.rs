@@ -126,7 +126,23 @@ pub struct Timer {
     pub id: u64,
     pub repeat: bool,
     pub interval: f64,
+    /// A timer of a test's fake clock (`vi.useFakeTimers`). It never comes due
+    /// by itself: the event loop skips it, and only a tick moves the clock and
+    /// fires it, in `(deadline, seq)` order — which is what makes
+    /// `advanceTimersByTime` the whole of its progress.
+    pub fake: bool,
 }
+
+/// Which of a job's readers see the fake clock (`Job::fake_on`).
+///
+/// One virtual instant, read by as much of the job as the test asked for: a
+/// `vi.useFakeTimers({toFake})` that leaves `Date` out still fakes the timers,
+/// and the clock they run on is the same number.
+pub const FAKE_WALL: u8 = 1;
+pub const FAKE_PERF: u8 = 2;
+/// A fake clock is installed at all: what `fakeTick`/`fakeNext` test, and what
+/// `N.fakeNow` answers with instead of the job's real clock.
+pub const FAKE_TIMERS: u8 = 4;
 
 // ---- sockets -------------------------------------------------------------
 //
@@ -594,6 +610,14 @@ pub struct Job {
     pub next_sid: Cell<i32>,
     pub timers: RefCell<Vec<Timer>>,
     pub timer_seq: Cell<u64>,
+    /// The job's virtual clock while a test holds one: the instant it stands
+    /// at, in epoch milliseconds, and which readers see it (`FAKE_WALL`,
+    /// `FAKE_PERF`). A `Timer` carries its own `fake` flag, so a timer armed
+    /// before `vi.useFakeTimers` keeps running on the real clock. Off by
+    /// default, which is the only state a job that never calls it ever sees.
+    pub fake_on: Cell<u8>,
+    pub fake_now: Cell<f64>,
+    pub fake_base: Cell<f64>,
     pub started: Instant,
     pub compile_ms: Cell<f64>,
     pub module_count: Cell<u32>,
@@ -808,6 +832,9 @@ impl Job {
             next_sid: Cell::new(1),
             timers: RefCell::new(Vec::new()),
             timer_seq: Cell::new(0),
+            fake_on: Cell::new(0),
+            fake_now: Cell::new(0.0),
+            fake_base: Cell::new(clock_base),
             started: Instant::now(),
             compile_ms: Cell::new(0.0),
             module_count: Cell::new(0),
@@ -837,7 +864,22 @@ impl Job {
     }
 
     // ---- clock -----------------------------------------------------------
+    /// The wall clock a test can see: the fake one while `Date` is faked
+    /// (`N.now`, and through it the prelude's `Date` and `new Date()`), the
+    /// real one otherwise. One clock serves every reader, so a fake
+    /// `advanceTimersByTime` moves `Date.now()` and `performance.now()` with
+    /// the timers rather than beside them.
     pub fn now_ms(&self) -> f64 {
+        if self.fake_on.get() & FAKE_WALL != 0 {
+            return self.fake_now.get();
+        }
+        self.real_now_ms()
+    }
+    /// The same clock with the fake one left out. This is what the event loop
+    /// schedules and fires by: a frozen wall clock (`vi.setSystemTime` alone
+    /// freezes it with every timer still real) must not stop a real timer from
+    /// coming due, and must not turn the loop's sleep into a spin.
+    pub fn real_now_ms(&self) -> f64 {
         if self.deterministic {
             self.clock.get()
         } else {
@@ -845,6 +887,9 @@ impl Job {
         }
     }
     pub fn perf_ms(&self) -> f64 {
+        if self.fake_on.get() & FAKE_PERF != 0 {
+            return self.fake_now.get() - self.fake_base.get();
+        }
         if self.deterministic {
             self.clock.get() - self.clock_base.get()
         } else {

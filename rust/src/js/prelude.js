@@ -1405,11 +1405,15 @@
     }
     return h;
   }
-  function addTimer(fn, ms, args, repeat, immediate) {
+  // `fake` puts the timer on a test's own clock (`vi.useFakeTimers`): the host
+  // counts it from the fake instant instead of the real one, and the event
+  // loop never runs it — only a tick does. It is the same registry either way,
+  // so `clearTimeout`, `refresh()` and the handle a caller holds are unchanged.
+  function addTimer(fn, ms, args, repeat, immediate, fake, frame) {
     var id = nextId++;
     var delay = Math.max(0, Number(ms) || 0);
-    N.timerAdd(id, delay, !!repeat);
-    timers.set(id, { fn: fn, args: args, repeat: repeat, delay: delay });
+    N.timerAdd(id, delay, !!repeat, !!fake);
+    timers.set(id, { fn: fn, args: args, repeat: repeat, delay: delay, frame: !!frame });
     var h = mkHandle(id, delay, immediate);
     handles.set(id, h);
     return h;
@@ -1429,13 +1433,29 @@
   }
 
   G.setTimeout = function (fn, ms) {
-    return addTimer(fn, ms, Array.prototype.slice.call(arguments, 2), false, false);
+    return addTimer(fn, ms, Array.prototype.slice.call(arguments, 2), false, false, false);
   };
   G.setInterval = function (fn, ms) {
-    return addTimer(fn, ms, Array.prototype.slice.call(arguments, 2), true, false);
+    return addTimer(fn, ms, Array.prototype.slice.call(arguments, 2), true, false, false);
   };
   G.setImmediate = function (fn) {
-    return addTimer(fn, 0, Array.prototype.slice.call(arguments, 1), false, true);
+    return addTimer(fn, 0, Array.prototype.slice.call(arguments, 1), false, true, false);
+  };
+
+  // The three above, armed on a test's fake clock instead. `vi.useFakeTimers`
+  // swaps the globals for these, keeping the real ones exactly as they were —
+  // which is what lets a guard armed before the swap (`withTimeout`'s, or a
+  // reference a file saved) keep running on real seconds.
+  G.__aetoxTimerAdd = function (kind, fn, ms, args) {
+    return addTimer(
+      fn,
+      ms,
+      args,
+      kind === 'interval',
+      kind === 'immediate',
+      true,
+      kind === 'frame',
+    );
   };
   G.clearTimeout = clearTimer;
   G.clearInterval = clearTimer;
@@ -1453,7 +1473,9 @@
       timers.delete(id);
       handles.delete(id);
     }
-    t.fn.apply(undefined, t.args);
+    // A frame callback is handed the frame's own timestamp — `performance.now`
+    // of the instant it was called at — rather than the args it was armed with.
+    t.fn.apply(undefined, t.frame ? [N.perf()] : t.args);
   };
   G.__aetoxTimerCount = function () {
     return timers.size;

@@ -4095,14 +4095,21 @@ fn cb_timer_add(
     let id: u64 = js_str(scope, a.get(0)).parse().unwrap_or(0);
     let delay: f64 = js_str(scope, a.get(1)).parse().unwrap_or(0.0);
     let repeat = js_str(scope, a.get(2)) == "true";
+    // A timer armed while its kind is faked counts from the test's clock, and
+    // the event loop never runs it: only a tick does. Everything else counts
+    // from the real clock, which is what keeps a `withTimeout` guard (armed
+    // before the swap, or after it through the reference it saved) real.
+    let fake = js_str(scope, a.get(3)) == "true";
+    let from = if fake { j.fake_now.get() } else { j.real_now_ms() };
     let seq = j.timer_seq.get();
     j.timer_seq.set(seq + 1);
     j.timers.borrow_mut().push(crate::host::Timer {
-        deadline: j.now_ms() + delay,
+        deadline: from + delay,
         seq,
         id,
         repeat,
         interval: delay,
+        fake,
     });
 }
 
@@ -4114,6 +4121,288 @@ fn cb_timer_clear(
     let j = job();
     let id: u64 = js_str(scope, a.get(0)).parse().unwrap_or(0);
     j.timers.borrow_mut().retain(|t| t.id != id);
+}
+
+// ---- fake clock ----------------------------------------------------------
+//
+// `vi.useFakeTimers` hands the job a clock of its own, and every reader a test
+// can reach reads it: `N.now` (which the prelude's `Date` and `new Date()`
+// answer with), `N.perf` (`performance.now`, `process.hrtime`), and the timers
+// a test arms while its kind is faked. The event loop never fires those — the
+// `fake` flag keeps them out of its pick — so a tick is the whole of their
+// progress. One native call is one `advanceTimersByTime`, whatever it has to
+// fire; the callbacks are the only thing it calls back into JS for.
+
+/// The fake timer that comes first at or before `target`, if any: `(deadline,
+/// seq)` order, which is vitest's — the clock first, then the order the test
+/// armed them in (fake-timers.js:1658-1690, 1700-1723).
+fn fake_pick(j: &crate::host::Job, target: f64) -> Option<usize> {
+    let timers = j.timers.borrow();
+    let mut pick: Option<usize> = None;
+    for (i, t) in timers.iter().enumerate() {
+        if !t.fake || t.deadline > target {
+            continue;
+        }
+        pick = match pick {
+            None => Some(i),
+            Some(p) => {
+                let a = &timers[p];
+                if t.deadline < a.deadline || (t.deadline == a.deadline && t.seq < a.seq) {
+                    Some(i)
+                } else {
+                    Some(p)
+                }
+            }
+        };
+    }
+    pick
+}
+
+fn fake_live(j: &crate::host::Job) -> bool {
+    j.fake_on.get() & crate::host::FAKE_TIMERS != 0
+}
+
+/// `__aetox.fakeStart(wall, perf, now)`: put this job on a virtual clock.
+/// `now` is the instant to start from (vitest passes the `Date.now()` it is
+/// replacing, so a second install does not jump); a call that names none keeps
+/// the one the clock already reads.
+fn cb_fake_start(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let mut bits = crate::host::FAKE_TIMERS;
+    if js_str(scope, a.get(0)) == "true" {
+        bits |= crate::host::FAKE_WALL;
+    }
+    if js_str(scope, a.get(1)) == "true" {
+        bits |= crate::host::FAKE_PERF;
+    }
+    let now: f64 = js_str(scope, a.get(2)).parse().unwrap_or(f64::NAN);
+    if !fake_live(&j) {
+        // `performance.now()` is the job's elapsed time, so its zero is the
+        // epoch the job started at — the same instant the real clock adds the
+        // elapsed time to.
+        j.fake_base.set(j.clock_base.get());
+        j.fake_now.set(if now.is_finite() { now } else { j.real_now_ms() });
+    } else if now.is_finite() {
+        j.fake_now.set(now);
+    }
+    j.fake_on.set(bits);
+}
+
+/// `__aetox.fakeStop()`: real time again. A fake timer can never come due once
+/// the clock it counted from is gone, and leaving it in the table would keep it
+/// in `__aetoxTimerCount` and in the way of a later timer reusing its id.
+fn cb_fake_stop(
+    _scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    j.fake_on.set(0);
+    j.timers.borrow_mut().retain(|t| !t.fake);
+}
+
+/// `__aetox.fakeNow("real")`: the instant the clock stands at — the fake one
+/// while it runs, the job's real clock otherwise. `"real"` asks for the real
+/// one even then, which is what `vi.getRealSystemTime()` answers with.
+fn cb_fake_now(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let real = js_str(scope, a.get(0)) == "real";
+    let now = if !real && fake_live(&j) {
+        j.fake_now.get()
+    } else {
+        j.real_now_ms()
+    };
+    rv.set(v8::Number::new(scope, now).into());
+}
+
+/// `__aetox.fakeCount()`: how many fake timers are armed. `vi.getTimerCount()`.
+fn cb_fake_count(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let mut count = 0u64;
+    for t in j.timers.borrow().iter() {
+        if t.fake {
+            count += 1;
+        }
+    }
+    rv.set(v8::Number::new(scope, count as f64).into());
+}
+
+/// `__aetox.fakeSetSystemTime(ms)`: move the wall clock and take the pending
+/// timers with it, so an interval armed for 1000 ms still fires 1000 ms of fake
+/// time after the call (fake-timers.js:2734-2757).
+fn cb_fake_set_system_time(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    if !fake_live(&j) {
+        return;
+    }
+    let ms: f64 = js_str(scope, a.get(0)).parse().unwrap_or(f64::NAN);
+    if !ms.is_finite() {
+        return;
+    }
+    let delta = ms - j.fake_now.get();
+    j.fake_now.set(ms);
+    if delta != 0.0 {
+        for t in j.timers.borrow_mut().iter_mut() {
+            if t.fake {
+                t.deadline += delta;
+            }
+        }
+    }
+}
+
+/// `__aetox.fakeTick(target, one)`: fire the fake timers due at or before
+/// `target`, in `(deadline, seq)` order, moving the clock to each one's instant
+/// before calling it. Answers how many fired. With `one` set it stops after a
+/// single timer — the async tick's step, so the caller can give the promise
+/// callbacks a real turn between two of them.
+///
+/// A callback that throws ends the tick where it was: the exception is left
+/// pending and the rest stay armed. vitest collects the first one and keeps
+/// ticking (fake-timers.js:2433-2520); a test that needs the rest to run as
+/// well is a test leaning on a detail nothing here depends on.
+fn cb_fake_tick(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let target: f64 = js_str(scope, a.get(0)).parse().unwrap_or(f64::NAN);
+    let one = js_str(scope, a.get(1)) == "true";
+    // Infinity is how `runAllTimers` says "the next one, whatever its deadline"
+    // (vitest's `clock.next()`), so it is a legal target where NaN is not.
+    if target.is_nan() || !fake_live(&j) {
+        rv.set(v8::Number::new(scope, 0.0).into());
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let fire = match crate::host::get_prop(scope, global, "__aetoxTimerFire") {
+        Some(v) => match v8::Local::<v8::Function>::try_from(v) {
+            Ok(f) => f,
+            Err(_) => return,
+        },
+        None => return,
+    };
+    let mut fired = 0u64;
+    while let Some(i) = fake_pick(&j, target) {
+        let id = {
+            let mut timers = j.timers.borrow_mut();
+            let t = &mut timers[i];
+            // The callback reads the clock at its own instant, so it is moved
+            // before the call, not after: a `Date.now()` inside a timer that
+            // fires at +1000 answers +1000.
+            j.fake_now.set(t.deadline);
+            let id = t.id;
+            if t.repeat {
+                // Rescheduled from where it was due, not from where the tick
+                // has got to, which is what keeps `setInterval(f, 1000)` at
+                // 1000, 2000, 3000 rather than 1000, 2001, 3002
+                // (fake-timers.js:1765-1769).
+                t.deadline += t.interval;
+                let s = j.timer_seq.get();
+                t.seq = s;
+                j.timer_seq.set(s + 1);
+            } else {
+                timers.swap_remove(i);
+            }
+            id
+        };
+        fired += 1;
+        if !fake_live(&j) {
+            // `vi.useRealTimers()` inside a callback: the clock is gone and so
+            // is everything it was going to run.
+            break;
+        }
+        let arg = v8::Number::new(scope, id as f64);
+        if fire.call(scope, global.into(), &[arg.into()]).is_none() {
+            return; // the exception is pending; it belongs to the caller
+        }
+        if one {
+            break;
+        }
+        // An interval of zero is due again the moment it has run, and vitest
+        // itself spins forever on one. A cap turns that into an error instead
+        // of a hung run, which is the only outcome a caller can act on.
+        if fired >= 1_000_000 {
+            crate::host::throw_code(
+                scope,
+                "error",
+                "advanceTimersByTime: a timer is due again at the instant it ran a million times over",
+            );
+            return;
+        }
+    }
+    let _ = one;
+    if fake_live(&j) && target.is_finite() && j.fake_now.get() < target {
+        // The clock ends where the tick was asked to end. A setSystemTime from
+        // inside a callback may already have put it further on, and that one
+        // stands.
+        j.fake_now.set(target);
+    }
+    rv.set(v8::Number::new(scope, fired as f64).into());
+}
+
+/// `__aetox.fakeNext()`: move the clock to the first pending timer's instant
+/// without running it, and answer how many are pending. `advanceTimersToNextTimer`
+/// is this followed by a zero tick, which is what vitest does
+/// (fake-timers.js:3257-3266).
+fn cb_fake_next(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    if !fake_live(&j) {
+        rv.set(v8::Number::new(scope, 0.0).into());
+        return;
+    }
+    let mut first = f64::INFINITY;
+    let mut count = 0u64;
+    for t in j.timers.borrow().iter() {
+        if t.fake {
+            count += 1;
+            if t.deadline < first {
+                first = t.deadline;
+            }
+        }
+    }
+    if first.is_finite() {
+        j.fake_now.set(first);
+    }
+    rv.set(v8::Number::new(scope, count as f64).into());
+}
+
+/// `__aetox.fakeLast()`: the latest instant a fake timer is armed for, or NaN
+/// when none is. `runOnlyPendingTimers` is `tick(last - now)` — vitest's
+/// `clock.runToLast()` (fake-timers.js:2693-2700), not a zero tick.
+fn cb_fake_last(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let mut last = f64::NAN;
+    for t in j.timers.borrow().iter() {
+        if t.fake && (last.is_nan() || t.deadline > last) {
+            last = t.deadline;
+        }
+    }
+    rv.set(v8::Number::new(scope, last).into());
 }
 
 /// `vi.resetModules()`: forget the project's own modules so the next `import()`
@@ -6613,6 +6902,17 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "v8DeserializeAt", cb_v8_deserialize_at);
     put!(scope, obj, "timerAdd", cb_timer_add);
     put!(scope, obj, "timerClear", cb_timer_clear);
+    // The fake clock a test installs: `vi.useFakeTimers` and the advance calls
+    // are these, so one `advanceTimersByTime` is one native call however many
+    // timers it has to fire.
+    put!(scope, obj, "fakeStart", cb_fake_start);
+    put!(scope, obj, "fakeStop", cb_fake_stop);
+    put!(scope, obj, "fakeNow", cb_fake_now);
+    put!(scope, obj, "fakeSetSystemTime", cb_fake_set_system_time);
+    put!(scope, obj, "fakeTick", cb_fake_tick);
+    put!(scope, obj, "fakeNext", cb_fake_next);
+    put!(scope, obj, "fakeLast", cb_fake_last);
+    put!(scope, obj, "fakeCount", cb_fake_count);
     put!(scope, obj, "modulesReset", cb_modules_reset);
     put!(scope, obj, "fetch", cb_fetch);
     // The streaming half of the same call: a head event, then a chunk per
@@ -6775,6 +7075,17 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_v8_deserialize_at.map_fn_to() },
         v8::ExternalReference { function: cb_timer_add.map_fn_to() },
         v8::ExternalReference { function: cb_timer_clear.map_fn_to() },
+        // The fake clock a test installs (`vi.useFakeTimers`).
+        v8::ExternalReference { function: cb_fake_start.map_fn_to() },
+        v8::ExternalReference { function: cb_fake_stop.map_fn_to() },
+        v8::ExternalReference { function: cb_fake_now.map_fn_to() },
+        v8::ExternalReference {
+            function: cb_fake_set_system_time.map_fn_to(),
+        },
+        v8::ExternalReference { function: cb_fake_tick.map_fn_to() },
+        v8::ExternalReference { function: cb_fake_next.map_fn_to() },
+        v8::ExternalReference { function: cb_fake_last.map_fn_to() },
+        v8::ExternalReference { function: cb_fake_count.map_fn_to() },
         v8::ExternalReference { function: cb_modules_reset.map_fn_to() },
         v8::ExternalReference { function: cb_fetch.map_fn_to() },
     ];

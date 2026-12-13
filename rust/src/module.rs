@@ -2055,7 +2055,7 @@ fn pump(
     // has been said out loud already. A job waiting on a promise nobody will
     // settle looks exactly like a job doing work: nothing printed, loop still
     // turning, and only the timeout at the end.
-    let mut last_progress = j.now_ms();
+    let mut last_progress = j.real_now_ms();
     let mut waited_reported = false;
     loop {
         // A tick that threw during the last turn's microtasks is the job's
@@ -2071,7 +2071,7 @@ fn pump(
         let t_checkpoint = std::time::Instant::now();
         j.iso().perform_microtask_checkpoint();
         if t_checkpoint.elapsed().as_millis() >= 1 {
-            last_progress = j.now_ms();
+            last_progress = j.real_now_ms();
         }
         // Any answer delivered to JS is progress too: the clock below is about
         // the job having nothing left to do, not about the shape of the work.
@@ -2106,7 +2106,7 @@ fn pump(
             return Some(j.error_event(c));
         }
         if j.pumped.get() != pumped_before {
-            last_progress = j.now_ms();
+            last_progress = j.real_now_ms();
         }
         let mut settled = 0usize;
         // Take the ready entries out of the RefCell before touching them: a
@@ -2143,7 +2143,7 @@ fn pump(
             settled += 1;
         }
         if settled > 0 {
-            last_progress = j.now_ms();
+            last_progress = j.real_now_ms();
             continue;
         }
         // Ten seconds with nothing settling is not slowness, it is a wait, and
@@ -2151,7 +2151,7 @@ fn pump(
         // resolves, a socket nobody closes, a timer still minutes away. Said
         // once, on stderr, while there is still time to read it.
         if !waited_reported {
-            let waited = j.now_ms() - last_progress;
+            let waited = j.real_now_ms() - last_progress;
             if waited > 10_000.0 {
                 waited_reported = true;
                 let (open_timers, next_in) = {
@@ -2226,19 +2226,23 @@ fn pump(
                 v8::PromiseState::Pending => {}
             }
         }
+        // A fake timer is not the loop's to run: only a tick moves that clock
+        // and fires it (`native::cb_fake_tick`). Skipping them here is what
+        // keeps a test that installs one from freezing or spinning the loop —
+        // and what keeps every real timer in this same table running on real
+        // time while it is installed.
         let next = {
             let mut timers = j.timers.borrow_mut();
-            if timers.is_empty() {
-                None
-            } else {
-                timers.sort_by(|a, b| {
-                    a.deadline
-                        .partial_cmp(&b.deadline)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then(a.seq.cmp(&b.seq))
-                });
-                Some((timers[0].deadline, timers[0].id, timers[0].repeat, timers[0].interval))
-            }
+            timers.sort_by(|a, b| {
+                a.deadline
+                    .partial_cmp(&b.deadline)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.seq.cmp(&b.seq))
+            });
+            timers
+                .iter()
+                .find(|t| !t.fake)
+                .map(|t| (t.deadline, t.id, t.repeat, t.interval))
         };
         // A live socket keeps the loop alive the way an open handle does in
         // Node: no timer left is not the end of the job while one is open.
@@ -2282,7 +2286,7 @@ fn pump(
                 return None;
             }
         };
-        let now = j.now_ms();
+        let now = j.real_now_ms();
         if deadline > now {
             if j.deterministic {
                 j.advance_to(deadline);
@@ -2320,7 +2324,7 @@ fn pump(
                     // noticed promptly. The timer is not due until `deadline`,
                     // so wait again instead of firing — before this,
                     // setTimeout(1000) fired at 250 ms, every time.
-                    if deadline > j.now_ms() {
+                    if deadline > j.real_now_ms() {
                         continue;
                     }
                 }
@@ -2336,7 +2340,7 @@ fn pump(
                     // stalled here had exactly one such timer, and counting it
                     // as work kept the wait report silent.
                     repeating = true;
-                    t.deadline = j.now_ms() + interval;
+                    t.deadline = j.real_now_ms() + interval;
                     t.seq = j.timer_seq.get();
                     let s = j.timer_seq.get();
                     j.timer_seq.set(s + 1);
@@ -2368,7 +2372,7 @@ fn pump(
             return Some(j.error_event(c));
         }
         if !repeating {
-            last_progress = j.now_ms();
+            last_progress = j.real_now_ms();
         }
     }
 }
