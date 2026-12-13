@@ -1,0 +1,6 @@
+{"v":0,"ev":"test","file":"src\\test\\agree.test.ts","ok":true,"ms":4,"runtime":"aetox-rt fixture"}
+{"v":0,"ev":"test","file":"src\\test\\weRed.test.ts","ok":false,"ms":9,"code":"tests","message":"weRed suite > keeps the letters apart: Illegal invocation","runtime":"aetox-rt fixture"}
+{"v":0,"ev":"test","file":"src/test/weGreen.test.ts","ok":true,"ms":2,"runtime":"aetox-rt fixture"}
+{"v":0,"ev":"test","file":"src\\test\\bothRed.test.ts","ok":false,"ms":3,"code":"tests","message":"bothRed suite > fails on both sides: Cannot read properties of undefined (reading 'id')","runtime":"aetox-rt fixture"}
+{"v":0,"ev":"test","file":"src\\test\\oursOnly.test.ts","ok":true,"ms":1,"runtime":"aetox-rt fixture"}
+{"v":0,"ev":"report","total":5,"passed":3,"failed":2,"timeouts":0,"killed":0,"wall_ms":19,"runtime":"aetox-rt fixture"}

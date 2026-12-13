@@ -1,0 +1,107 @@
+{
+  "numTotalTestSuites": 6,
+  "numPassedTestSuites": 3,
+  "numFailedTestSuites": 2,
+  "numPendingTestSuites": 1,
+  "numTotalTests": 6,
+  "numPassedTests": 3,
+  "numFailedTests": 2,
+  "numPendingTests": 1,
+  "success": false,
+  "startTime": 1765650000000,
+  "testResults": [
+    {
+      "name": "D:/work/parity/src/test/agree.test.ts",
+      "status": "passed",
+      "message": "",
+      "startTime": 1765650000100,
+      "endTime": 1765650000140,
+      "assertionResults": [
+        {
+          "ancestorTitles": ["agree suite"],
+          "fullName": "agree suite > passes on both sides",
+          "status": "passed",
+          "title": "passes on both sides",
+          "duration": 3,
+          "failureMessages": []
+        }
+      ]
+    },
+    {
+      "name": "src/test/weRed.test.ts",
+      "status": "passed",
+      "message": "",
+      "startTime": 1765650000100,
+      "endTime": 1765650000150,
+      "assertionResults": [
+        {
+          "ancestorTitles": ["weRed suite"],
+          "fullName": "weRed suite > keeps the letters apart",
+          "status": "passed",
+          "title": "keeps the letters apart",
+          "duration": 5,
+          "failureMessages": []
+        }
+      ]
+    },
+    {
+      "name": "/home/ci/parity/src/test/weGreen.test.ts",
+      "status": "failed",
+      "message": "AssertionError: expected 'open' to be 'closed'",
+      "startTime": 1765650000100,
+      "endTime": 1765650000155,
+      "assertionResults": [
+        {
+          "ancestorTitles": ["weGreen suite"],
+          "fullName": "weGreen suite > settles on the last frame",
+          "status": "failed",
+          "title": "settles on the last frame",
+          "duration": 6,
+          "failureMessages": ["AssertionError: expected 'open' to be 'closed'"]
+        }
+      ]
+    },
+    {
+      "name": "D:\\work\\parity\\src\\test\\bothRed.test.ts",
+      "status": "failed",
+      "message": "TypeError: Cannot read properties of undefined (reading 'id')",
+      "startTime": 1765650000100,
+      "endTime": 1765650000160,
+      "assertionResults": [
+        {
+          "ancestorTitles": ["bothRed suite"],
+          "fullName": "bothRed suite > fails on both sides",
+          "status": "failed",
+          "title": "fails on both sides",
+          "duration": 2,
+          "failureMessages": ["TypeError: Cannot read properties of undefined (reading 'id')"]
+        }
+      ]
+    },
+    {
+      "name": "src/test/vitestOnly.test.ts",
+      "status": "failed",
+      "message": "Error: nobody runs me",
+      "startTime": 1765650000100,
+      "endTime": 1765650000165,
+      "assertionResults": [
+        {
+          "ancestorTitles": ["vitestOnly suite"],
+          "fullName": "vitestOnly suite > is not in the other corpus",
+          "status": "failed",
+          "title": "is not in the other corpus",
+          "duration": 1,
+          "failureMessages": ["Error: nobody runs me"]
+        }
+      ]
+    },
+    {
+      "name": "src/test/skipped.test.ts",
+      "status": "skipped",
+      "message": "no tests",
+      "startTime": 1765650000100,
+      "endTime": 1765650000165,
+      "assertionResults": []
+    }
+  ]
+}
