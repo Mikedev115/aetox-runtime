@@ -864,7 +864,7 @@ func mockModuleSource(t mockTarget) string {
 			factory = renameWord(factory, h.Name, "__aetoxHoisted_"+h.Name)
 		}
 	}
-	js.WriteString("import { vi")
+	js.WriteString("import { vi, __aetoxRegisterActual")
 	if len(hoisted) > 0 {
 		js.WriteString(", __aetoxHoist")
 	}
@@ -877,6 +877,11 @@ func mockModuleSource(t mockTarget) string {
 		fmt.Fprintf(&js, "const %s = __aetoxHoist(%d, %s)\n", name, h.Index, h.Factory)
 	}
 	fmt.Fprintf(&js, "const __aetoxImportOriginal = () => import(%s)\n", strconv.Quote(original))
+	// `vi.importActual(spec)` written inside the factory asks for this same
+	// module; without the registration it would be a dynamic import resolved
+	// against the shim's own file (node:vitest) and fail to find a relative
+	// specifier (toolLongRunning).
+	fmt.Fprintf(&js, "__aetoxRegisterActual(%s, __aetoxImportOriginal)\n", strconv.Quote(m.Spec))
 	// Always awaited, not only when the factory is written `async`: vitest waits
 	// for whatever a factory answers (@vitest/mocker/dist/chunk-registry.js,
 	// `ManualMockedModule.resolve`), and a plain factory may still answer a

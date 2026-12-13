@@ -1506,6 +1506,16 @@ function aetoxHoist(index, fn) {
   return value
 }
 
+// importActual asks for the module a double replaces. The build already has
+// that module — it is the one a factory's importOriginal loads — and a dynamic
+// import written here would resolve against this file (`node:vitest`), not
+// against the test that asked. A generated double registers its loader under
+// the specifier the test wrote, so the call lands on the same module.
+const actualLoaders = new Map()
+function aetoxRegisterActual(spec, load) {
+  actualLoaders.set(String(spec), load)
+}
+
 // vi.mock replaces a module before it is imported. Our loader is static, so a
 // registration that arrives while the file is being evaluated is too late to
 // change what was already imported; the runner hoists these by pre-scanning the
@@ -1579,7 +1589,7 @@ const vi = {
     for (const restore of MOCK_RESTORE) restore()
     MOCK_RESTORE.clear()
   },
-  importActual: (path) => import(path),
+  importActual: (path) => (actualLoaders.has(path) ? actualLoaders.get(path)() : import(path)),
   setSystemTime,
   getMockedSystemTime,
   getRealSystemTime,
@@ -1859,6 +1869,7 @@ export {
   vi,
   automock as __aetoxAutomock,
   aetoxHoist as __aetoxHoist,
+  aetoxRegisterActual as __aetoxRegisterActual,
   onTestFinished,
   onTestFailed,
 }

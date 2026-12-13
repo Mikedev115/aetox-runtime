@@ -138,7 +138,7 @@ func TestMockModuleSourceFactory(t *testing.T) {
 	target := mockTarget{mock: Mock{Spec: spec, Factory: "async (importOriginal) => ({})"}, spec: spec, importer: importer}
 	got := mockModuleSource(target)
 	for _, want := range []string{
-		`import { vi } from 'vitest'`,
+		`import { vi, __aetoxRegisterActual } from 'vitest'`,
 		`const __aetoxImportOriginal = () => import("./automock-shape")`,
 		`const __aetoxMock = await (async (importOriginal) => ({}))(__aetoxImportOriginal)`,
 		`export const alpha = __aetoxMock["alpha"]`,
@@ -186,7 +186,7 @@ func TestMockModuleSourceHoisted(t *testing.T) {
 	}
 	got := mockModuleSource(mockTarget{mock: mock, spec: spec, importer: importer})
 	for _, want := range []string{
-		`import { vi, __aetoxHoist } from 'vitest'`,
+		`import { vi, __aetoxRegisterActual, __aetoxHoist } from 'vitest'`,
 		`const api = __aetoxHoist(0, () => ({ name: vi.fn() }))`,
 		`)(__aetoxImportOriginal)`,
 	} {
@@ -299,3 +299,4 @@ func TestMockPluginBuild(t *testing.T) {
 		})
 	}
 }
+
