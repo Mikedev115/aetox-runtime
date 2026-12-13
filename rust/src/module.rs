@@ -5,6 +5,8 @@ use crate::loader::{self, Resolved};
 use crate::proto::JobSpec;
 use crate::transform;
 use serde_json::json;
+#[cfg(windows)]
+use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -114,6 +116,11 @@ pub fn execute(
         }
         },
     };
+
+    // The entry's module is the one file `vi.resetModules` must keep: it is
+    // evaluating while the call runs, and the realm's table is what the reset
+    // empties (see `reset_project_modules`).
+    *j.entry_file.borrow_mut() = Some(entry_abs.clone());
 
     // A realm keeps the module it ran. The same entry in the same realm answers
     // with what is already there instead of running its top level again, which
@@ -1154,6 +1161,117 @@ fn importer_of<'s>(
         }
     }
     None
+}
+
+/// What `vi.resetModules()` does at the host: forget every module this job's
+/// project supplied, and answer how many were forgotten.
+///
+/// vitest does the same to its own table — `vitest/dist/chunks/utils.BX5Fg8C4.js`
+/// `resetModules` sets `evaluated = false, exports = undefined, promise =
+/// undefined` on every node of `idToModuleMap` except its own `dist/` chunks —
+/// and the next `import()` of a specifier runs that file's top level again,
+/// answering a new namespace object. Here the table that decides "run it once"
+/// is this one (`load_one` answers from it before it reads a file), so
+/// forgetting an entry is the whole of the behaviour: the next load compiles
+/// and evaluates the file from disk.
+///
+/// What is kept, and why:
+///   * `builtin:` — the loader's spelling for a `node:` module. That is the
+///     runtime's own code, not the project's, and `import('node:fs')` has to
+///     answer the same module object after a reset;
+///   * the job's entry file — it is evaluating while the call runs, and a module
+///     cannot be evaluated a second time from inside its own evaluation;
+///   * a package from `node_modules` or the store — vitest's externalized
+///     modules come from Node's own cache, which its reset never touches, so a
+///     package keeps its state there; the same rule keeps it here;
+///   * anything outside the job's cwd — a module the loader was granted from
+///     elsewhere is not a file of the project.
+///
+/// `abs_by_display` is deliberately left whole: it is how `import()` learns the
+/// path of the referring file, and the test file that calls this is a module the
+/// table no longer names.
+pub fn reset_project_modules() -> usize {
+    let j = job();
+    let entry = j.entry_file.borrow().clone();
+    let mut dropped = 0usize;
+    j.modules.borrow_mut().retain(|path, _| {
+        let keep = keeps_module(path, &j.cwd, &j.cwd_real, &j.store, entry.as_deref());
+        if !keep {
+            dropped += 1;
+        }
+        keep
+    });
+    dropped
+}
+
+/// Whether a module in the realm's table survives `reset_project_modules`.
+fn keeps_module(
+    path: &Path,
+    cwd: &Path,
+    cwd_real: &Path,
+    store: &Path,
+    entry: Option<&Path>,
+) -> bool {
+    if path.to_string_lossy().starts_with("builtin:") {
+        return true;
+    }
+    if entry == Some(path) {
+        return true;
+    }
+    if path.iter().any(|c| c == "node_modules") || under(path, store) {
+        return true;
+    }
+    !under(path, cwd) && !under(path, cwd_real)
+}
+
+/// `p` inside `root`. Two spellings of one directory meet here: a module's key in
+/// the table is the loader's join of the cwd and a specifier, while the cwd the
+/// job resolved is `fs::canonicalize`'s answer — `\\?\D:\…` on Windows, with the
+/// letter's case as the filesystem gave it. `Path::starts_with` is a byte
+/// comparison, so it matches neither. Components are compared instead (separators
+/// never matter then), and on Windows case-insensitively.
+fn under(p: &Path, root: &Path) -> bool {
+    if p.starts_with(root) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let mut want = root.components();
+        for have in p.components() {
+            match want.next() {
+                None => return true,
+                Some(w) => {
+                    if !same_component(have, w) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Two spellings of one path component: `D:` and `\\?\D:`, `\\server\share` and
+/// `\\?\UNC\server\share`, or one name in another case.
+#[cfg(windows)]
+fn same_component(a: Component, b: Component) -> bool {
+    use std::path::{Prefix, PrefixComponent};
+    fn key(p: PrefixComponent<'_>) -> String {
+        match p.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => format!("{}:", d as char),
+            Prefix::UNC(s, t) | Prefix::VerbatimUNC(s, t) => {
+                format!("\\\\{}\\{}", s.to_string_lossy(), t.to_string_lossy())
+            }
+            Prefix::Verbatim(s) | Prefix::DeviceNS(s) => s.to_string_lossy().into_owned(),
+        }
+    }
+    let (a, b) = match (a, b) {
+        (Component::Prefix(a), Component::Prefix(b)) => return key(a).eq_ignore_ascii_case(&key(b)),
+        (a, b) => (a, b),
+    };
+    a.as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
 }
 
 pub unsafe extern "C" fn import_meta_cb(

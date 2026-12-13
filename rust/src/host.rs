@@ -557,6 +557,12 @@ pub struct Job {
     pub store: PathBuf,
     pub cwd_real: PathBuf,
     pub entry_dir: Option<PathBuf>,
+    /// The file this job was started with, resolved — set by `module::execute`
+    /// before the graph is loaded, because the entry's own source is not a
+    /// module the table names until then. `vi.resetModules` is the only reader:
+    /// it keeps that one module, since a module cannot be evaluated a second
+    /// time while its first evaluation is still on the stack.
+    pub entry_file: RefCell<Option<PathBuf>>,
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub allow_fs: Vec<PathBuf>,
@@ -792,6 +798,7 @@ impl Job {
             tx,
             exit_code: Cell::new(None),
             heap_peak: Cell::new(0),
+            entry_file: RefCell::new(None),
             modules: RefCell::new(HashMap::new()),
             cjs: RefCell::new(HashMap::new()),
             cjs_by_sid: RefCell::new(HashMap::new()),

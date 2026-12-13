@@ -1151,13 +1151,39 @@ const vi = {
   hoisted: (fn) => fn(),
   waitFor: (fn, opts) => poll(fn, opts, false),
   waitUntil: (fn, opts) => poll(fn, opts, true),
-  // A file's module graph is evaluated once and stays; re-running a module
-  // inside the file would keep the old state and make the next assertion a lie,
-  // so this names the limit instead of pretending to reset anything.
+  // The module table belongs to the host, so this asks the host to forget the
+  // project's files: the next `import()` of one of them evaluates it again and
+  // hands back a new namespace. That is vitest 4.1.12's own shape — its
+  // `resetModules` (chunks/utils.BX5Fg8C4.js:29-43) walks `idToModuleMap`,
+  // marks every node but its own `dist/` chunks unevaluated, and
+  // `vi.resetModules()` (chunks/test.DNmyFkvJ.js:3654-3657) returns the api
+  // object, so the call is synchronous and chainable.
+  //
+  // What is not reset is a `node:` module or a package out of node_modules:
+  // vitest's externalized modules are loaded through Node's own cache, which its
+  // reset never touches, and the host keeps the same rule for the same reason.
   resetModules: () => {
-    throw new Error(
-      "vi.resetModules: this runtime evaluates a file's module graph once. Run the file on its own instead of re-importing a module inside it.",
-    )
+    const bridge = globalThis.__aetox
+    if (!bridge || typeof bridge.modulesReset !== 'function') {
+      // The page route runs this shim against the page's module graph and has no
+      // host table to empty. Answering "reset" there would make the next
+      // assertion a lie, so it names the limit instead.
+      throw new Error(
+        'vi.resetModules: this route has no module table to reset; only the host can re-import a file inside a running test.',
+      )
+    }
+    bridge.modulesReset()
+    // A test file is run as a bundle, and there a module is a closure in this
+    // realm rather than an entry in the host's table: esbuild's initializer is
+    // one-shot, so `import()` of a file that already ran answered the module
+    // built the first time. `bundle/reset.go` keeps an arm per module; running
+    // the arms is what puts those top levels back on their feet. An arm answers
+    // false, and changes nothing, for a module another module in the same bundle
+    // has already built on: one instance per module means re-running it in place
+    // would replace the object the components are holding.
+    const arms = globalThis.__aetoxBundleInits
+    if (arms) for (const arm of arms) arm()
+    return vi
   },
 }
 

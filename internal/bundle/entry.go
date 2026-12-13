@@ -94,6 +94,11 @@ func BuildEntry(opt Options, entry, outFile string) (string, error) {
 			return "", err
 		}
 	}
+	// A file a test can re-import has to be re-evaluable: the bundle's module
+	// helper is armed here, at the one place the bytes are final (reset.go).
+	if err := armResets(out); err != nil {
+		return "", err
+	}
 	return out, nil
 }
 
@@ -290,6 +295,11 @@ func BuildEntries(opt Options, entries []string, outDir string) (map[string]stri
 		written := path
 		if !filepath.IsAbs(written) {
 			written = filepath.Join(root, filepath.FromSlash(written))
+		}
+		// A file a test can re-import has to be re-evaluable: the bundle's module
+		// helper is armed here, at the one place the bytes are final (reset.go).
+		if err := armResets(written); err != nil {
+			return nil, err
 		}
 		out[key] = written
 	}

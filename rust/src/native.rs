@@ -4116,6 +4116,19 @@ fn cb_timer_clear(
     j.timers.borrow_mut().retain(|t| t.id != id);
 }
 
+/// `vi.resetModules()`: forget the project's own modules so the next `import()`
+/// of one of them evaluates it again. The count is answered back — it is the
+/// only way a caller can tell a reset that emptied a graph from one that found
+/// nothing it was allowed to touch (`module::reset_project_modules`).
+fn cb_modules_reset(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let dropped = crate::module::reset_project_modules();
+    rv.set(v8::Number::new(scope, dropped as f64).into());
+}
+
 // ---- fetch ---------------------------------------------------------------
 
 fn cb_fetch(
@@ -6600,6 +6613,7 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "v8DeserializeAt", cb_v8_deserialize_at);
     put!(scope, obj, "timerAdd", cb_timer_add);
     put!(scope, obj, "timerClear", cb_timer_clear);
+    put!(scope, obj, "modulesReset", cb_modules_reset);
     put!(scope, obj, "fetch", cb_fetch);
     // The streaming half of the same call: a head event, then a chunk per
     // pull (`native.rs` "streaming fetch"). `fetch` itself stays for the
@@ -6761,6 +6775,7 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_v8_deserialize_at.map_fn_to() },
         v8::ExternalReference { function: cb_timer_add.map_fn_to() },
         v8::ExternalReference { function: cb_timer_clear.map_fn_to() },
+        v8::ExternalReference { function: cb_modules_reset.map_fn_to() },
         v8::ExternalReference { function: cb_fetch.map_fn_to() },
     ];
     // The order below is the order `install_bridge` registers them in, and V8
