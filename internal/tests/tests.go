@@ -241,9 +241,16 @@ func NewSuiteWith(o SuiteOptions) (*Suite, error) {
 	// minutes earlier. The ceiling is a guard against a runaway job, and a job
 	// that legitimately needs 277 MB is not one. A suite that passes --max-heap
 	// still decides for itself.
+	//
+	// 1024, not 512: Settings.test.ts (103 tests) needs between 640 and 768 MB
+	// and was killed on the heap at 512 on every run, while vitest passes it in
+	// a fork whose working set reaches 1,946 MB. Alone at 1024 it passes in
+	// 26.6 s with a 1,119 MB resident set. Memory is judged on the whole process
+	// tree against vitest's in the same window, not on one host's peak
+	// (docs/adr/0004-ram-gate-is-tree-peak-vs-vitest.md).
 	heap := o.HeapMB
 	if heap <= 0 {
-		heap = 512
+		heap = 1024
 	}
 	s := &Suite{root: root, rtd: rtdPath, cache: bundle.NewSvelteCache(root, "", rtdPath),
 		globals: cfg.Test.Globals, setup: cfg.Test.SetupFiles, dom: o.Dom}

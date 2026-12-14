@@ -246,8 +246,8 @@ bundle ถูกตัดเป็น chunk — การที่โมดู�
 ## 8. การตัดสินใจที่ต้องให้เจ้าของเลือก
 
 1. **เกณฑ์ speed:** ใช้ "wall ≤ vitest **ที่ worker เท่ากัน**, median 3 คู่" (A2) แทนตัวเลขดิบ 8 vs 14
-2. **เกณฑ์ RAM (B3):** เปลี่ยน "peak host ≤ 800 MB" เป็น "tree peak ≤ vitest" แล้วยก heap เป็น 1024 MB —
-   หรือคง 800 MB และใช้ retry ต่อไฟล์
+2. ~~**เกณฑ์ RAM (B3)**~~ — **ตัดสินแล้ว 2026-12-14:** "tree peak ≤ vitest ใน window เดียวกัน" และ heap
+   ของ suite 1024 MB (`docs/adr/0004-ram-gate-is-tree-peak-vs-vitest.md`, วัดด้วย `bench/window.ps1`)
 3. **B1 merge rule:** ยอมให้ branch แดงชั่วคราว **ระหว่างพัฒนา** (ไม่ merge จนกว่า green→red = 0)
 
 ## 9. คำสั่งที่ใช้วัด §1
