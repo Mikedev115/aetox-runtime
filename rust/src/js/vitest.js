@@ -1517,6 +1517,21 @@ function automock(namespace, names) {
 // ScanHoisted). The first ask runs the factory; every later one gets the same
 // object, which is what makes the spy the test writes and the spy its factory
 // reads one spy.
+// moduleEpoch counts this file's vi.resetModules calls. A test file that
+// resets has its `import('x')` rewritten to `__aetoxEpochImport(file, i, inner)`
+// (internal/bundle/epoch.go): before the first reset that is the bundle's own
+// import — the instance the static imports hold, which is vitest's answer too —
+// and after one it is the host's import of the file's epoch bundle. The host
+// forgets that file at every reset (modulesReset), so each reset evaluates a new
+// instance, and imports between two resets share one: vitest's second instance,
+// while the modules that imported the first keep it.
+let moduleEpoch = 0
+globalThis.__aetoxEpochImport = (file, i, inner) => {
+  if (moduleEpoch === 0) return inner()
+  const url = 'file:///' + String(file).replace(/\\/g, '/').replace(/^\/+/, '')
+  return import(url).then((ns) => ns['t' + i])
+}
+
 const hoistedValues = new Map()
 function aetoxHoist(index, fn) {
   if (hoistedValues.has(index)) return hoistedValues.get(index)
@@ -1665,6 +1680,7 @@ const vi = {
       )
     }
     bridge.modulesReset()
+    moduleEpoch++
     // A test file is run as a bundle, and there a module is a closure in this
     // realm rather than an entry in the host's table: esbuild's initializer is
     // one-shot, so `import()` of a file that already ran answered the module
