@@ -281,6 +281,45 @@ A1 ทำแล้ว — `cmd/aetox-rt/main.go`: การ build เป็น g
 - run 2 วัดขณะ helper รัน `deskIsolation` bisect อยู่ จึงช้ากว่า run 1 อยู่ ~9 s — ใช้เป็นตัวเลข provisional
   จนกว่า A2 (windows เท่ากัน, 3 คู่) จะให้ median
 
+## 11. A2 — เทียบที่ worker เท่ากัน (bench/pairs.ps1, 2026-12-14)
+
+สลับ vitest → เรา ทุกคู่, สุ่มตัวอย่าง tree ทั้งสองฝั่งด้วย `bench/sampled.ps1` ตัวเดียวกับ `bench/window.ps1`,
+`--timeout=180s` ทั้งคู่, corpus เดียวกัน 592 ไฟล์
+
+| workers | vitest | เรา | ratio | tree vitest | tree เรา | อ้าง |
+|---|--:|--:|--:|--:|--:|---|
+| 14 (3 คู่, median) | **188.5 s** (189.1 / 188.5 / 184.4) | **255.5 s** (288.7 / 255.5 / 253.3) | **1.36×** | 5,369 MB | 3,580 MB | `.aetox-rt/tmp/pairs/` |
+| 8 (1 คู่) | 258.3 s | 268.9 s | **1.04×** | 4,364 MB | 2,373 MB | `.aetox-rt/tmp/a2-pairs8.log` |
+| 14, ไบนารีก่อน A1 | — | 283.0 s (build 165.8 + loop 117.2) | — | 1,114 MB (host peak) | — | `.aetox-rt/tmp/before14.err` |
+
+อ่านได้สามข้อ:
+
+1. **A1 ที่ 14 workers: 283.0 → 253–255 s (−10%)** ไม่ใช่ −156 s อย่างที่ §2.1 คาดไว้: ขอบล่าง `max(build, loop)`
+   ใช้ได้เมื่อมีคอร์ว่าง ถ้าไม่มี build จะยืดออกเมื่อรันข้าง host 14 ตัว — งานรวมเท่าเดิมถูกบีบลงหน้าต่างเดียว
+2. **เรา scale 8 → 14 ได้แย่** (268.9 → 255.5, −5%) ขณะที่ vitest ไปได้ (258.3 → 188.5, −27%) เพราะ wall ของเราตอนนี้
+   ขึ้นกับ build (156–166 s) ไม่ใช่ loop — ที่ 8 workers build ซ่อนใน loop 230–269 s ได้ทั้งก้อน
+3. RAM gate ผ่านทั้งสองจำนวน worker (tree เราน้อยกว่า vitest ครึ่งหนึ่ง)
+
+ทางที่ทำให้ wall ลดต่อ: build ให้ถูกลง (A3 vendor chunk + code cache) ไม่ใช่เพิ่ม worker — และถ้าจะเพิ่ม worker
+ต้องทำให้ build ไม่แย่งคอร์กับ host (เช่น จำกัด concurrency ของ build ช่วงต้น) ซึ่งยังไม่ได้วัด
+
+## 12. B2 — deskIsolation: ปิดแล้ว สาเหตุคือลำดับ test ใน shim
+
+ไม่ใช่ store (probe เดิม byte เท่ากัน) และไม่ใช่ fixture — **ตัวรันของเรารัน test ที่ประกาศที่ระดับไฟล์
+ก่อน test ของ `describe` เสมอ**: `rust/src/js/vitest.js:1793-1856` รัน `suite.tests` ทั้งก้อน (`:1798`)
+แล้วค่อยไล่ `suite.children` (`:1854`) ขณะที่ vitest รักษาลำดับที่ประกาศไว้ใน `suite.tasks`
+
+หลักฐาน (helper bisect ในสำเนา corpus, `--workers=1`):
+
+- `deskIsolation.test.ts` มี 22 test; ตัวที่ 21 และ 22 ประกาศที่ระดับไฟล์ (คอลัมน์ 0) หลัง `describe` ตัวเดียวของไฟล์
+- prefix 1–20 ผ่าน, 1–21 ล้ม · `{21}` เดี่ยวผ่าน, `{1,21}` ล้ม, `{2,21}` ผ่าน → ตัวที่ 21 คือตัวทิ้ง state
+- ตัวที่ 21 เรียก `removeWorkbenchState('viewing')` ซึ่งใส่ `'viewing'` ลง `removedSessions` (ไม่มีใครลบออก)
+  แล้ว `saveWorkbenchSnapshot` return ก่อนบันทึก (`workbench.svelte.ts:2224, 2477, 2282`) → test 1 อ่าน `saved('viewing')` ได้ `{"tabs":[]}`
+
+ขั้นต่อไป (ยังไม่ทำ): ให้ shim เก็บลำดับงานเป็นลิสต์เดียวตามที่ประกาศ (แบบ `suite.tasks` ของ vitest) แล้วรันตามลิสต์นั้น
+— กระทบ `runSuite:1798/1854`, `interpretModes:1758-1760`, `someTasksAreOnly`, `skipAll`, `todoAll`
+ต้องบิลด์ host ใหม่ (`verify/build-windows.ps1`) และ gate ด้วย differing ทั้ง corpus ไม่ให้เกิน 6
+
 ## Sources
 
 - [Bun parallel] https://bun.com/docs/test/parallel

@@ -30,41 +30,9 @@ $oursOut = Join-Path $Out 'ours.ndjson'
 $summary = Join-Path $Out 'summary.txt'
 Remove-Item $vitestJson, $oursOut, $summary -ErrorAction SilentlyContinue
 
-# Working set of a process and every descendant, in MB.
-function Get-TreeMb([int]$root) {
-  $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
-  $ids = New-Object 'System.Collections.Generic.HashSet[int]'
-  [void]$ids.Add($root)
-  do {
-    $added = $false
-    foreach ($p in $all) {
-      $pp = [int]$p.ParentProcessId
-      if ($pp -and $ids.Contains($pp) -and -not $ids.Contains([int]$p.ProcessId)) {
-        [void]$ids.Add([int]$p.ProcessId)
-        $added = $true
-      }
-    }
-  } while ($added)
-  $sum = 0L
-  foreach ($p in $all) { if ($ids.Contains([int]$p.ProcessId)) { $sum += [int64]$p.WorkingSetSize } }
-  [math]::Round($sum / 1MB, 1)
-}
-
-# Starts a process, samples its tree every 5 s, returns wall, exit and peak.
-function Invoke-Sampled([string]$exe, [string[]]$argv, [string]$stdout, [string]$stderr) {
-  $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $p = Start-Process -FilePath $exe -WorkingDirectory $Corpus -PassThru -NoNewWindow `
-    -ArgumentList $argv -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-  $peak = 0.0
-  while (-not $p.HasExited) {
-    Start-Sleep -Seconds 5
-    $mb = Get-TreeMb $p.Id
-    if ($mb -gt $peak) { $peak = $mb }
-  }
-  $sw.Stop()
-  $p.WaitForExit()
-  [pscustomobject]@{ Wall = [math]::Round($sw.Elapsed.TotalSeconds, 1); Exit = $p.ExitCode; Peak = $peak }
-}
+# The sampler is bench/sampled.ps1, shared with pairs.ps1: the gate and the
+# benchmark then report numbers from one measurement, not two.
+. (Join-Path $PSScriptRoot 'sampled.ps1')
 
 Set-Location $Corpus
 $env:NODE_OPTIONS = ''
@@ -73,11 +41,11 @@ $env:NODE_OPTIONS = ''
 # outside the corpus (probe files under the project's .aetox-rt\tmp).
 $env:AETOX_TEST_GRANT = ''
 $v = Invoke-Sampled 'node' @('node_modules\vitest\vitest.mjs', 'run', '--dir', ($Dir -replace '\\', '/'),
-  '--reporter=json', "--outputFile=$vitestJson") (Join-Path $Out 'vitest.log') (Join-Path $Out 'vitest.err')
+  '--reporter=json', "--outputFile=$vitestJson") $Corpus (Join-Path $Out 'vitest.log') (Join-Path $Out 'vitest.err')
 
 $env:AETOX_TEST_GRANT = $Grant
 $o = Invoke-Sampled $Tools @('test', "--workers=$Workers", '--dom=auto', '--json', '--include=*.test.ts', $Dir) `
-  $oursOut (Join-Path $Out 'ours.err')
+  $Corpus $oursOut (Join-Path $Out 'ours.err')
 $rep = Get-Content $oursOut | Where-Object { $_ -match '"ev":"report"' } | Select-Object -Last 1 | ConvertFrom-Json
 
 $parityTxt = Join-Path $Out 'parity.txt'
