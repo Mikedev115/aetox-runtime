@@ -1234,20 +1234,30 @@ fn under(p: &Path, root: &Path) -> bool {
     if p.starts_with(root) {
         return true;
     }
-    #[cfg(windows)]
-    {
-        let mut want = root.components();
-        for have in p.components() {
-            match want.next() {
-                None => return true,
-                Some(w) => {
-                    if !same_component(have, w) {
-                        return false;
-                    }
+    components_under(p, root)
+}
+
+/// The component walk `under` falls back to when the two spellings differ.
+/// A platform whose paths have one spelling has nothing to fall back to: the
+/// byte comparison above is the whole answer there, and false says so.
+#[cfg(windows)]
+fn components_under(p: &Path, root: &Path) -> bool {
+    let mut want = root.components();
+    for have in p.components() {
+        match want.next() {
+            None => return true,
+            Some(w) => {
+                if !same_component(have, w) {
+                    return false;
                 }
             }
         }
     }
+    false
+}
+
+#[cfg(not(windows))]
+fn components_under(_p: &Path, _root: &Path) -> bool {
     false
 }
 

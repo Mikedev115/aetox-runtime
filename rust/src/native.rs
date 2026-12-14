@@ -4180,7 +4180,7 @@ fn cb_fake_start(
         bits |= crate::host::FAKE_PERF;
     }
     let now: f64 = js_str(scope, a.get(2)).parse().unwrap_or(f64::NAN);
-    if !fake_live(&j) {
+    if !fake_live(j) {
         // `performance.now()` is the job's elapsed time, so its zero is the
         // epoch the job started at — the same instant the real clock adds the
         // elapsed time to.
@@ -4215,7 +4215,7 @@ fn cb_fake_now(
 ) {
     let j = job();
     let real = js_str(scope, a.get(0)) == "real";
-    let now = if !real && fake_live(&j) {
+    let now = if !real && fake_live(j) {
         j.fake_now.get()
     } else {
         j.real_now_ms()
@@ -4248,7 +4248,7 @@ fn cb_fake_set_system_time(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let j = job();
-    if !fake_live(&j) {
+    if !fake_live(j) {
         return;
     }
     let ms: f64 = js_str(scope, a.get(0)).parse().unwrap_or(f64::NAN);
@@ -4286,7 +4286,7 @@ fn cb_fake_tick(
     let one = js_str(scope, a.get(1)) == "true";
     // Infinity is how `runAllTimers` says "the next one, whatever its deadline"
     // (vitest's `clock.next()`), so it is a legal target where NaN is not.
-    if target.is_nan() || !fake_live(&j) {
+    if target.is_nan() || !fake_live(j) {
         rv.set(v8::Number::new(scope, 0.0).into());
         return;
     }
@@ -4299,7 +4299,7 @@ fn cb_fake_tick(
         None => return,
     };
     let mut fired = 0u64;
-    while let Some(i) = fake_pick(&j, target) {
+    while let Some(i) = fake_pick(j, target) {
         let id = {
             let mut timers = j.timers.borrow_mut();
             let t = &mut timers[i];
@@ -4323,7 +4323,7 @@ fn cb_fake_tick(
             id
         };
         fired += 1;
-        if !fake_live(&j) {
+        if !fake_live(j) {
             // `vi.useRealTimers()` inside a callback: the clock is gone and so
             // is everything it was going to run.
             break;
@@ -4348,7 +4348,7 @@ fn cb_fake_tick(
         }
     }
     let _ = one;
-    if fake_live(&j) && target.is_finite() && j.fake_now.get() < target {
+    if fake_live(j) && target.is_finite() && j.fake_now.get() < target {
         // The clock ends where the tick was asked to end. A setSystemTime from
         // inside a callback may already have put it further on, and that one
         // stands.
@@ -4367,7 +4367,7 @@ fn cb_fake_next(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let j = job();
-    if !fake_live(&j) {
+    if !fake_live(j) {
         rv.set(v8::Number::new(scope, 0.0).into());
         return;
     }
