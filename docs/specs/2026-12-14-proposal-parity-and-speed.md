@@ -118,6 +118,13 @@ code เลย จึงไม่มี cycle ข้าม boundary — ต่�
 (3) `vi.mock` ของ package ใน `node_modules` ต้องยังจับได้ —
 ไฟล์ที่มี `vi.mock` ไม่ได้อยู่ใน batch อยู่แล้ว จึงเริ่มจาก batch อย่างเดียวได้
 
+**วัด 2026-12-14 แล้ว (ข้อ (1) ตอบแล้ว — `docs/notes/2026-12-14-settings-and-the-wall.md` §3):** bundle
+ที่ใหญ่สุดของ corpus 20.6 MB แยกเป็น locales 3.5 MB · component ที่ compile แล้ว ~5 MB ·
+`node_modules` 4.1 MB — vendor เป็น ~20% ของไบต์ ตัดได้ไม่เกินหนึ่งในห้าของงานต่อไฟล์ ขณะที่ช่องว่าง
+ที่ 14 workers คือ 62 s จาก 372 s (§2 ของ note เดียวกัน) A3 ยังไม่ควรลงมือจนกว่าจะเป็นงาน module-graph:
+ให้ host โหลด module ที่ test import แล้ว cache ตาม content (`rust/src/codecache.rs` ทำอยู่แล้ว)
+แทนการ compile ~20 MB ต่อไฟล์ 592 ครั้ง
+
 ## 3. B1 — timing family: compile `dev:true` แล้วหา hop ที่สอง
 
 **ข้อเสนอ:** เปิด `dev:true` ใน `internal/bundle/transform.mjs` (flag มีอยู่แล้ว ไม่มีใครตั้ง,
