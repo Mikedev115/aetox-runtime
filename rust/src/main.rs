@@ -192,7 +192,7 @@ fn main() {
     // restore. `verify/build-windows.ps1` runs this between its two builds.
     if argv.len() == 3 && argv[1] == "--make-snapshot" {
         match crate::snapshot::create_with(
-            host::PRELUDE,
+            host::prelude_source(),
             crate::native::external_references(),
             crate::native::install_bridge,
         ) {
