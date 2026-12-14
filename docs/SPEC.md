@@ -9,9 +9,10 @@ It replaces the first draft of 6 Dec 2026. Every decision below was made on
 A runtime an AI agent uses to run, test and build JavaScript — and a base that
 other people's frameworks can embed. Two goals, in this order:
 
-- **C — a base.** Embeddable from day one: a Rust crate, and a Go package that
-  drives it over a versioned JSON protocol. A framework puts the runtime inside
-  its own program; it does not shell out to a CLI.
+- **C — a base.** Embeddable from day one: a Rust crate, and a versioned
+  JSON protocol over stdio (`docs/RUN-01.md` §4) that any language can drive.
+  A framework puts the runtime inside its own program; it does not shell out
+  to a CLI.
 - **B — the proof.** The Aetox harness runs its real toolchain on it. Aetox is
   the first user and the proving ground, not the owner.
 
@@ -33,13 +34,19 @@ frameworks have to be able to use it without the Aetox harness.
 
 ## 3. Architecture
 
-    toolchain (Go) ──stdio JSON── runtime (Rust) ── isolates (V8)
+    front door (Rust) ──stdio JSON── host (Rust) ── isolates (V8)
+                            │
+                            └── esbuild sidecar (pinned third-party binary)
 
-- **Rust** owns V8, the module loader, the Node/web API surface, the sandbox.
-- **Go** owns the daemon, queue, budget accounting, dev server, bundler
-  (esbuild is a Go library), test runner, package fetch and the agent protocol.
-- They speak stdio JSON. A runtime crash cannot kill the daemon, and Windows
-  builds stay simple (no cgo/FFI).
+- **Rust** owns everything we write: V8, the module loader, the Node/web API
+  surface, the sandbox, and the toolchain — the daemon, queue, budget
+  accounting, dev server, test runner, package fetch and the agent protocol.
+  One binary, `aetox-rt`, is the front door; started with `--host` it is the
+  protocol loop its verbs drive.
+- **esbuild** is a sidecar binary, pinned by version and driven over its
+  service protocol (ADR 0005).
+- They speak stdio JSON. A runtime crash cannot kill the front door, and
+  Windows builds stay simple (no cgo/FFI).
 
 ### 3.1 Budgets and crashes
 
@@ -97,9 +104,9 @@ Node on the same machine).
 | Phase | Work | Finish line (measured) |
 |---|---|---|
 | P0 | Aetox harness: cap test workers | one run under ~1 GB; before/after table |
-| R1 | Runtime core: V8, ES modules, TS strip, console, timers, fs/path; exposed as crate + Go package from the first commit | every `.svelte` file in the harness compiles, byte-identical to Node |
+| R1 | Runtime core: V8, ES modules, TS strip, console, timers, fs/path; exposed as a Rust crate and driven over protocol v0 from the first commit | every `.svelte` file in the harness compiles, byte-identical to Node |
 | A1 | AI layer: code sandbox (heap cap, time limit, no fs/net), tool runner, MCP | a model-written script cannot reach fs/net it was not granted — shown at the OS level |
-| R2 | Dev server + build in Go (esbuild + runtime for Svelte) | dev app runs; `.exe` builds with Node uninstalled |
+| R2 | Dev server + build in Rust on the esbuild sidecar (runtime for Svelte) | dev app runs; `.exe` builds with Node uninstalled |
 | R3 | Test runner: isolates, budget, JSON, permissions | all 559 files pass; RAM and wall time vs vitest on the same machine |
 | R4 | Daemon, affected-only runs from the import graph, queue | two agents at once inside one 1 GB budget |
 | R5 | Package fetch into a content-addressed store | fresh clone → build + test with only our binaries |
@@ -115,7 +122,7 @@ DOM tests (R3): 372 of 559 files need a DOM. Both routes are measured —
 
 | # | Decision | Why |
 |---|---|---|
-| D1 | Build the runtime on V8 in Rust, toolchain in Go | runtime ≠ engine; V8 matches the engine the shipped app already uses |
+| D1 | Build the runtime on V8 in Rust, toolchain in Rust too (ADR 0005, 14 Dec 2026 — superseded the Go toolchain of 6 Dec 2026) | runtime ≠ engine; V8 matches the engine the shipped app already uses |
 | D2 | Embeddable from R1; freeze the extension API at 1.0 only after a real embedder has shipped on it | a base nobody can call is a slogan |
 | D3 | Name: **Aetox Runtime**, npm `aetox-runtime`, CLI `aetox-rt` | borrows the brand's trust; renaming later is cheaper than starting anonymous |
 | D4 | Licence: MIT OR Apache-2.0 | the Rust norm; fits V8 (BSD), the `v8` crate and esbuild (MIT) |

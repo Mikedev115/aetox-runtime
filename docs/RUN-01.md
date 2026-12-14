@@ -18,9 +18,10 @@ Everything below is fixed before the seats start. A seat that needs a change to
 
 ## 2. In this run
 
-- Two binaries: `aetox-rt` (Go CLI, the only thing a person types) and
-  `aetox-rtd` (Rust host, holds V8 and runs jobs).
-- One JSON-line protocol between them (§4), over stdio.
+- One binary: `aetox-rt` (Rust, since the rust-only move of 14 Dec 2026) — the
+  only thing a person types, and with `--host` the host that holds V8 and runs
+  jobs. (The first run had two: a Go CLI and the Rust `aetox-rtd` host.)
+- One JSON-line protocol between front door and host (§4), over stdio.
 - ES modules: static import, re-export, dynamic import of a relative path,
   cycles, top-level await, `import.meta.url`.
 - TypeScript transformed in full: enum, namespace, constructor parameter
@@ -48,7 +49,7 @@ touched — not one file under `D:\Aetox\aetox`.
 
 ## 4. Protocol v0 — frozen
 
-One JSON object per line. Go writes to the host's stdin; the host writes to
+One JSON object per line. The front door writes to the host's stdin; the host writes to
 stdout. The host's stderr carries human logs only, never protocol.
 
     → {"v":0,"op":"job.start","id":1,"job":{
@@ -98,7 +99,7 @@ Each is one line in `verify/check.sh`, one owner, and a number.
 
 | # | Proves | Command | Must show |
 |---|---|---|---|
-| F1 | clean build | `cargo build --release` + `go build ./...` + `clippy -D warnings` + `go vet` | exit 0, no warnings |
+| F1 | clean build | `cargo build --release` + `clippy -D warnings` | exit 0, no warnings |
 | F2 | a job runs | `aetox-rt run fixtures/ts/hello.ts` | `job.result ok:true`, exit 0; and `throws.ts` → exit 1 with `loc` on the `.ts` line |
 | F3 | ES modules | `aetox-rt test fixtures/esm/` | every case in §2 passes, cycles included |
 | F4 | TS strip | `aetox-rt test fixtures/strip/` | 12 accepted forms pass, 4 refused forms give `unsupported-syntax:<what>` at file:line |
@@ -121,10 +122,10 @@ Each is one line in `verify/check.sh`, one owner, and a number.
 
 | Seat | Owns | Never touches |
 |---|---|---|
-| head (main assistant) | `docs/RUN-01.md` (§4 is the protocol — one copy, never a second), `Cargo.toml` (workspace), `go.mod`, `README.md`, this run's order and gates | the three trees below, while a wave is running |
-| rt-core | `rust/` — host, loader, strip, API surface, permissions, heap cap | `cmd/`, `internal/`, `verify/` |
-| rt-toolchain | `cmd/aetox-rt/`, `internal/` — CLI, protocol client, caps, runner, store, report | `rust/`, `verify/` |
-| rt-verify | `verify/` — fixtures, goldens, `check.sh`, the numbers script, the judge of every F-line | `rust/`, `cmd/`, `internal/` |
+| head (main assistant) | `docs/RUN-01.md` (§4 is the protocol — one copy, never a second), `Cargo.toml` (workspace), `README.md`, this run's order and gates | the three trees below, while a wave is running |
+| rt-core | `rust/src/` host — loader, strip, API surface, permissions, heap cap | `rust/src/cli/`, `verify/` |
+| rt-toolchain | `rust/src/cli/` — front door, protocol client, caps, runner, store, bundler, report | `verify/` |
+| rt-verify | `verify/` — fixtures, goldens, `check.sh`, the numbers script, the judge of every F-line | `rust/` |
 
 ## 8. Order — one continuous run, no approval step
 
@@ -152,9 +153,8 @@ ends is not.
 
 - Build and run inside WSL: `wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && …'`.
   A Windows build is not attempted; §1 is why.
-- Dependencies: `v8 = "=158.0.0"`, `serde`, `serde_json` on the Rust side;
-  Go standard library plus `golang.org/x/sys` only. Nothing else without the
-  head's yes.
+- Dependencies: what `rust/Cargo.toml` lists, plus the pinned esbuild sidecar
+  (ADR 0005). Nothing else without the head's yes.
 - No `git` writes from a seat — no commit, tag, push, branch. The head commits.
 - No file outside `D:\Aetox\aetox-runtime`. No network except crates.io and
   the npm registry. No keys, no money.

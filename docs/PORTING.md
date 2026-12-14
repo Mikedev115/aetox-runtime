@@ -1,4 +1,4 @@
-# Porting: what goes to Rust, what goes to Go, what stays JavaScript
+# Porting: what goes to Rust, what stays JavaScript
 
 The runtime borrows from projects that solved this shape before: Deno's
 `ext/napi` and `ext/node`, `oxc_resolver`, `notify`. Reading them and writing
@@ -7,8 +7,8 @@ lands, and the credit rule below says how it is acknowledged.
 
 ## The rule
 
-**An algorithm or a syscall goes to Rust (or Go). A JavaScript object protocol
-stays JavaScript.**
+**An algorithm or a syscall goes to Rust. A JavaScript object protocol stays
+JavaScript.**
 
 - `path.join`, `events.emit`, `stream.pipe`, `util.inspect`, `Buffer` methods are
   object protocols: every call crosses into the runtime if they live in Rust, so
@@ -17,7 +17,8 @@ stays JavaScript.**
   HTTP/WebSocket framing are algorithms or syscalls: one call does a lot of work,
   and the work is where the cost is. Those go to Rust.
 - The toolchain — package store, job runner, benchmark harness, snapshot build
-  step, esbuild glue — has no JavaScript in it at all and stays Go.
+  step, esbuild glue — has no JavaScript in it at all and is Rust (ADR 0005);
+  esbuild itself is a sidecar binary, not code we own.
 
 The measurement behind the rule: a job's own work is 2.5 ms while the wall for a
 file is ~17 ms, and the gap is boundary crossing (process, pipe, sampler), not the

@@ -24,7 +24,7 @@
 
 <p align="center">
   <img alt="protocol v0" src="https://img.shields.io/badge/protocol-v0-4cc4f7?style=flat-square&labelColor=16212b">
-  <img alt="CLI Go" src="https://img.shields.io/badge/CLI-Go-00ADD8?style=flat-square&labelColor=16212b">
+  <img alt="CLI Rust" src="https://img.shields.io/badge/CLI-Rust-b7410e?style=flat-square&labelColor=16212b">
   <img alt="host Rust + V8" src="https://img.shields.io/badge/host-Rust%20%2B%20V8-b7410e?style=flat-square&labelColor=16212b">
   <img alt="license MIT" src="https://img.shields.io/badge/license-MIT-4cc4f7?style=flat-square&labelColor=16212b">
   <a href="verify/windows.ps1"><img alt="windows gate F2–F28 16/16 PASS" src="https://img.shields.io/badge/windows%20gate-F2--F28%2016%2F16%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
@@ -223,10 +223,10 @@ Unpack it and run from that directory — no Node, no Rust toolchain, no install
     ./aetox-rt run hello.ts
     ./aetox-rt test --dom=auto .
 
-One binary is both the front door and the host — `aetox-rt` — and
-`aetox-rt-tools` sits beside it; the tools find the host by that name, which is
-the archive's layout. A `target/release` build tree works too, and
-`AETOX_RTD=/path/to/aetox-rt` overrides both. Each archive has a `.sha256` beside it on the release page. The
+One binary is both the front door and the host — `aetox-rt` — with the
+`esbuild` sidecar beside it, which is the archive's layout. A `target/release`
+build tree works too, and `AETOX_RTD=/path/to/aetox-rt` overrides the host.
+Each archive has a `.sha256` beside it on the release page. The
 npm name `aetox-runtime` is reserved and carries no binaries yet.
 
 Where each platform keeps the icon and the display name:
@@ -234,7 +234,7 @@ Where each platform keeps the icon and the display name:
 | platform | what carries it |
 |---|---|
 | Windows | inside `aetox-rt.exe`: Explorer, Task Manager and the file's Properties read the icon and `Aetox Runtime` out of the exe |
-| macOS | `Aetox Runtime.app` in the archive holds both binaries and `aetox.icns`; `./aetox-rt` beside it is a symlink into the bundle, and the CLI resolves it |
+| macOS | `Aetox Runtime.app` in the archive holds the binary, the `esbuild` sidecar and `aetox.icns`; `./aetox-rt` beside it is a symlink into the bundle, and the binary resolves it |
 | Linux | `./install.sh` puts `share/applications/aetox-runtime.desktop` and the `hicolor` icons under `$PREFIX`, which is what the app menu and the dock draw; a bare ELF carries no icon |
 
 All three draw the same mark: `docs/assets/mark.svg`, rendered into the `.ico`,
@@ -247,7 +247,8 @@ Visual Studio Build Tools with the C++ workload, and
 `rustup toolchain install stable-x86_64-pc-windows-msvc`.
 
     wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && cargo build --release'
-    wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && go build -o bin/aetox-rt ./cmd/aetox-rt'
+    wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && target/release/aetox-rt --make-snapshot rust/assets/prelude.snapshot'
+    wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && cargo build --release --features embedded-snapshot && cp target/release/aetox-rt bin/aetox-rt'
 
     wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && ./bin/aetox-rt run fixtures/ts/hello.ts'
     wsl -d Ubuntu -e bash -lc 'cd /mnt/d/Aetox/aetox-runtime && ./bin/aetox-rt test --timeout=1s fixtures/isolation/'
@@ -357,7 +358,7 @@ pays for type stripping; ours strips in the same pass as the load.
 - No daemon and no affected-only runs (`docs/RUN-01.md` §3); `build`, `dev`
   and `check` run one job at a time.
 - On macOS the RSS cap is not enforced: the sampler is a stub there
-  (`internal/rtd/sampler_other.go`), so `--max-rss` neither reports a peak nor
+  (`rust/src/cli/rtd.rs`), so `--max-rss` neither reports a peak nor
   kills a job. Linux and Windows enforce it.
 - `--dom` needs a browser: Edge or Chrome on Windows, a PATH entry or an
   `/Applications` bundle on macOS, Chromium/Chrome on Linux. A machine without
@@ -365,9 +366,9 @@ pays for type stripping; ours strips in the same pass as the load.
 
 ## Layout
 
-    cmd/aetox-rt/       Go CLI: run | test | build | dev | check | fetch
-    internal/           protocol client, runner, RSS watchdog, store
-    rust/src/           V8 host: loader, TS transform, Node surface, permissions
+    rust/src/           aetox-rt: V8 host, loader, TS transform, Node surface, permissions
+    rust/src/cli/       the front door: run | test | build | dev | check | fetch | install | mcp, RSS watchdog, store
+    tools/              benchmark and N-API symbol tools (cargo package aetox-dev-tools)
     fixtures/           the corpus each F-line runs (owned by the judge)
     verify/             check.sh, probe.py, numbers.sh, README
     docs/               SPEC.md (source of truth), RUN-01.md (this run)
@@ -375,5 +376,5 @@ pays for type stripping; ours strips in the same pass as the load.
 ## Licence
 
 MIT — see [LICENSE](LICENSE). The terms of the libraries linked into the
-binaries (V8 under BSD 3-Clause, rusty_v8, esbuild, `golang.org/x/sys`) are in
+binaries (V8 under BSD 3-Clause, rusty_v8, esbuild) are in
 [NOTICE](NOTICE), where Node and Bun carry theirs.
