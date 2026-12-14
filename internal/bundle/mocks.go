@@ -970,7 +970,7 @@ func uniqueSorted(names []string) []string {
 // An OnLoad for the test file replaces esbuild's default reader for that file,
 // which is the price of the rewrite being per file: a define cannot say
 // different things to different entries of one build.
-func testSourcePlugin(files map[string]bool) api.Plugin {
+func testSourcePlugin(files map[string]bool, root string, dev bool) api.Plugin {
 	lower := func(p string) string { return strings.ToLower(filepath.Clean(filepath.FromSlash(p))) }
 	in := map[string]bool{}
 	for f := range files {
@@ -990,6 +990,11 @@ func testSourcePlugin(files map[string]bool) api.Plugin {
 				out, changed := RewriteHoisted(src)
 				if meta, metaChanged := RewriteMetaURL(out, args.Path); metaChanged {
 					out, changed = meta, true
+				}
+				// A file that resets its modules imports its second instances from
+				// the epoch bundle (epoch.go).
+				if ep, _, epChanged := RewriteEpochImports(out, epochFile(root, args.Path, dev)); epChanged {
+					out, changed = ep, true
 				}
 				if !changed {
 					return api.OnLoadResult{}, nil

@@ -108,7 +108,7 @@ func BuildEntry(opt Options, entry, outFile string) (string, error) {
 	// value made there would not exist yet and is not in its scope at all.
 	live := liveTargets(entryTestFiles(entry, entrySrc))
 	cache.setLive(live)
-	bo.Plugins = append([]api.Plugin{livePlugin(live), testSourcePlugin(entryTestFiles(entry, entrySrc)), mockPlugin(mocks, ProbeMocks(mocks, bo))}, bo.Plugins...)
+	bo.Plugins = append([]api.Plugin{livePlugin(live), testSourcePlugin(entryTestFiles(entry, entrySrc), root, cache.Dev()), mockPlugin(mocks, ProbeMocks(mocks, bo))}, bo.Plugins...)
 	bo.EntryPoints = []string{entry}
 	bo.Conditions = esbuildConditions(cache.Dev())
 	bo.Outfile = scratchOut(outFile)
@@ -120,6 +120,11 @@ func BuildEntry(opt Options, entry, outFile string) (string, error) {
 	// A file a test can re-import has to be re-evaluable: the bundle's module
 	// helper is armed here, at the one place the bytes are final (reset.go).
 	if err := writeOutputs(res.OutputFiles); err != nil {
+		return "", err
+	}
+	// The second instances a test that resets its modules imports, built with
+	// this build's options and mocks (epoch.go).
+	if err := buildEpochs(root, entryTestFiles(entry, entrySrc), cache.Dev(), bo, func(string, []byte) []api.Plugin { return bo.Plugins }); err != nil {
 		return "", err
 	}
 	if res.Metafile != "" && os.Getenv("AETOX_METAFILE") != "" {
@@ -260,7 +265,7 @@ func BuildEntries(opt Options, entries []string, outDir string) (map[string]stri
 	testFiles := testEntryFiles(entries)
 	live := liveTargets(testFiles)
 	cache.setLive(live)
-	res := api.Build(api.BuildOptions{
+	batch := api.BuildOptions{
 		AbsWorkingDir: root,
 		EntryPoints:   points,
 		Outdir:        outDir,
@@ -292,7 +297,7 @@ func BuildEntries(opt Options, entries []string, outDir string) (map[string]stri
 		AssetNames: "assets/[name]-[hash]",
 		Metafile:   true,
 		Loader:     assetLoaders,
-		Plugins:    []api.Plugin{livePlugin(live), testSourcePlugin(testFiles), resolvePlugin(root, cfg.Test.Resolve), loaders.barePlugin(), globPlugin{esmDirname: true}.plugin(), loaders.plugin(), katexPlugin(), sveltePlugin(cache)},
+		Plugins:    []api.Plugin{livePlugin(live), testSourcePlugin(testFiles, root, cache.Dev()), resolvePlugin(root, cfg.Test.Resolve), loaders.barePlugin(), globPlugin{esmDirname: true}.plugin(), loaders.plugin(), katexPlugin(), sveltePlugin(cache)},
 		NodePaths:  []string{filepath.Join(store, ".aetox-rt", "store", "node_modules")},
 		External:   []string{"vitest", "node:*"},
 		Define:     definesFor(cache),
@@ -302,9 +307,26 @@ func BuildEntries(opt Options, entries []string, outDir string) (map[string]stri
 		LogLevel:         api.LogLevelSilent,
 		PreserveSymlinks: true,
 		LogOverride:      map[string]api.LogLevel{"import-is-undefined": api.LogLevelSilent},
-	})
+	}
+	res := api.Build(batch)
 	if len(res.Errors) > 0 {
 		return nil, fmt.Errorf("%s", formatMessages(res.Errors))
+	}
+	// A batch file that resets its modules gets its epoch bundle here, with its
+	// own mocks: the batch build has none, one file's vi.mock is not another's.
+	epochPlugins := func(f string, src []byte) []api.Plugin {
+		mocks := ScanMocks(src)
+		for i := range mocks {
+			mocks[i].Dir = filepath.Dir(f)
+		}
+		ps := append([]api.Plugin(nil), batch.Plugins...)
+		if len(mocks) > 0 {
+			ps = append([]api.Plugin{mockPlugin(mocks, ProbeMocks(mocks, batch))}, ps...)
+		}
+		return ps
+	}
+	if err := buildEpochs(root, testFiles, cache.Dev(), batch, epochPlugins); err != nil {
+		return nil, err
 	}
 	// A file a test can re-import has to be re-evaluable: the bundle's module
 	// helper is armed in memory and each output is written once (reset.go).
