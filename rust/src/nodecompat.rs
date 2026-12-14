@@ -89,6 +89,10 @@ pub const PRELUDE: &str = concat!(
     // `dns/promises`, `readline/promises`) are views of modules registered
     // above, so they load last of all, just before the block that closes the
     // IIFE.
+    // The inspector client: it registers `inspector` and `inspector/promises`
+    // itself, needs nothing but `G`, and throws from every member that would
+    // need a V8 inspector session this host does not run.
+    include_str!("js/node/inspector.js"),
     include_str!("js/node/subpaths.js"),
     // The names Node exports that this runtime had not, each backed by the
     // thing above that already does the work. It loads after `subpaths.js`

@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-pub const BUILTINS: [&str; 51] = [
+pub const BUILTINS: [&str; 53] = [
     "fs",
     "fs/promises",
     "path",
@@ -77,6 +77,11 @@ pub const BUILTINS: [&str; 51] = [
     "path/win32",
     "dns/promises",
     "readline/promises",
+    // No inspector session runs in this host (js/node/inspector.js says why),
+    // but the module has to resolve: a file that imports it at module scope is
+    // a guarded profiling path, and failing the load would fail the whole file.
+    "inspector",
+    "inspector/promises",
 ];
 
 /// The sentence a `node:` specifier this runtime does not ship gets. It sits
