@@ -264,9 +264,15 @@ func TestExtractWithTarEmptyArchiveIsAnError(t *testing.T) {
 	if err := os.MkdirAll(dest, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// GNU tar extracts an empty archive and verifyTarTree refuses the tree;
+	// bsdtar (Windows, macOS) refuses the archive itself, which reads as
+	// ok=false and hands it to extractTgz. Either way it must not succeed.
 	ok, err := extractWithTar(makeTgz(t), dest)
-	if err == nil {
-		t.Fatalf("an empty tarball extracted without error (ok=%v)", ok)
+	if ok && err == nil {
+		t.Fatal("an empty tarball extracted without error")
+	}
+	if err := extractPackage(makeTgz(t), filepath.Join(t.TempDir(), "pkg")); err == nil {
+		t.Fatal("extractPackage accepted an empty tarball")
 	}
 }
 
