@@ -237,6 +237,9 @@ Where each platform keeps the icon and the display name:
 | macOS | `Aetox Runtime.app` in the archive holds both binaries and `aetox.icns`; `./aetox-rt` beside it is a symlink into the bundle, and the CLI resolves it |
 | Linux | `./install.sh` puts `share/applications/aetox-runtime.desktop` and the `hicolor` icons under `$PREFIX`, which is what the app menu and the dock draw; a bare ELF carries no icon |
 
+All three draw the same mark: `docs/assets/mark.svg`, rendered into the `.ico`,
+the `.icns` and the hicolor tree by `scripts/make-icons.ps1`.
+
 ## Build and run
 
 WSL is the reference build. Windows builds natively with the MSVC toolchain:

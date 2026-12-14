@@ -126,7 +126,8 @@ fn main() {
 /// file name: an exe carrying neither shows the bare file name over the generic
 /// application icon, which is what the host exe showed before this. The
 /// version comes from Cargo.toml so it cannot drift from `aetox-rt version`,
-/// and the icon is the one the desktop app already ships.
+/// and the icon is the project mark in docs/assets/mark.svg, rendered into
+/// assets/aetox.ico by scripts/make-icons.ps1.
 #[cfg(windows)]
 fn windows_resources(root: &Path) {
     let icon = root.join("assets").join("aetox.ico");
