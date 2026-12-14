@@ -16,7 +16,7 @@ $fail = 0
 # `-Only` closes a skipped or red line without paying for the whole gate again.
 # A partial run says so in its summary, so it is never read as the full gate.
 $Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().ToUpper() } | Where-Object { $_ })
-$known = 'F2','F3','F4','F5','F6','F7','F8','F9','F11','F13','F23','F24','F25','F26','F27','F28'
+$known = 'F2','F3','F4','F5','F6','F7','F8','F9','F11','F13','F23','F24','F25','F26','F27','F28','F29'
 $unknown = @($Only | Where-Object { $known -notcontains $_ })
 if ($unknown.Count) { throw "-Only names no such line: $($unknown -join ', ') (lines: $($known -join ', '))" }
 function Want($n) { $Only.Count -eq 0 -or $Only -contains $n }
@@ -276,6 +276,34 @@ if (Want 'F28') {
       else { $n3Why = "line counts differ: node=$($n3Want.Count) aetox=$($n3Got.Count)" }
       Record 'F28' $false "n3-behaviour: $n3Why"
       Write-Output ($n3Got | Select-Object -Last 25)
+    }
+  }
+}
+
+# ------------------------------------------------------------------ F29
+if (Want 'F29') {
+  # N4: the tool that decides parity decides, and it fails closed. The selftest
+  # runs it against a fixture pair whose answer is known (one break each way, one
+  # both-red, one same) and checks every row; then the same pair is fed to the
+  # tool for real, and a corpus with breaks must exit 1 - a tool that exited 0
+  # there would call a broken corpus green, which is the one failure this line
+  # exists to catch. No vitest runs here: the gate stays fast.
+  $nodeExe = (Get-Command node -ErrorAction SilentlyContinue)
+  if (-not $nodeExe) {
+    'SKIP F29 parity-tool: node is not on PATH'
+  } else {
+    $p29self = & $nodeExe.Source bench\parity.mjs --selftest 2>&1 | Out-String
+    $p29selfCode = $LASTEXITCODE
+    $p29selfLast = ($p29self -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1)
+    $p29pair = & $nodeExe.Source bench\parity.mjs --ours=bench\fixtures\parity\ours.ndjson --vitest=bench\fixtures\parity\vitest.json 2>&1 | Out-String
+    $p29pairCode = $LASTEXITCODE
+    $p29pairLast = ($p29pair -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1)
+    $p29ok = ($p29selfCode -eq 0) -and ($p29selfLast -like 'selftest: OK*') -and
+             ($p29pairCode -eq 1) -and ($p29pairLast -eq 'differing=2')
+    Record 'F29' $p29ok "parity-tool: $p29selfLast | fixture pair exit=$p29pairCode last=$p29pairLast"
+    if (-not $p29ok) {
+      Write-Output ($p29self -split "`r?`n" | Select-Object -Last 25)
+      Write-Output ($p29pair -split "`r?`n" | Select-Object -Last 10)
     }
   }
 }
