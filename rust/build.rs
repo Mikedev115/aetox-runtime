@@ -95,6 +95,7 @@ fn main() {
             "cargo:rustc-link-arg-bin=aetox-rt=/DEF:{}",
             def.display()
         );
+        delay_load_windows();
     } else if target_os == "macos" {
         // Darwin's linker takes a file of _-prefixed names.
         let list = out.join("napi.exports");
@@ -231,4 +232,19 @@ fn scan(dir: &Path, into: &mut BTreeSet<String>) {
             }
         }
     }
+}
+
+/// The DLLs a one-file `run` never calls, loaded on first use instead of at
+/// process start. The loader maps every import before `main`, so each of these
+/// was paid by `aetox-rt run hello.mjs` whether or not the job reached it:
+/// dbghelp (V8's crash-time stack walk), WINMM (the platform's timer period),
+/// WS2_32 (sockets), PSAPI (memory counters) and bcrypt (crypto).
+fn delay_load_windows() {
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+        return;
+    }
+    for dll in ["dbghelp.dll", "WINMM.dll", "WS2_32.dll", "PSAPI.DLL", "bcrypt.dll"] {
+        println!("cargo:rustc-link-arg-bin=aetox-rt=/DELAYLOAD:{dll}");
+    }
+    println!("cargo:rustc-link-arg-bin=aetox-rt=delayimp.lib");
 }

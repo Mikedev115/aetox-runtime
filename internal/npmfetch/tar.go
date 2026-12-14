@@ -40,13 +40,21 @@ var (
 )
 
 // tarStrip is every argument extraction needs, in bsdtar's required order: the
-// mode specifier first, then the archive (stdin), then where it lands.
+// mode specifier first, then the archive (stdin). Where it lands is the
+// process's working directory (runTar sets it), not a -C argument: a path in
+// argv is one an MSYS or Cygwin tar on Windows reads as a POSIX path and cannot
+// open, while a working directory reaches every tar the same way.
+//
+// -z is named rather than left to detection: bsdtar sniffs gzip on a pipe, but
+// GNU tar only sniffs a seekable file and refuses stdin with "Archive is
+// compressed. Use -z option" — which on every GNU tar made this path fail and
+// fall back to extractTgz without a word.
 //
 // --strip-components=1 replaces the root directory extractTgz learns from its
 // first usable entry: it drops the leading component of every name, which is
 // "package/" for npm's own tarballs and the package name for DefinitelyTyped's.
-func tarStrip(dest string) []string {
-	return []string{"-x", "-f", "-", "-C", dest, "--strip-components=1"}
+func tarStrip() []string {
+	return []string{"-x", "-z", "-f", "-", "--strip-components=1"}
 }
 
 // tarCommand returns the tar to use and the optional flags it accepts, asking
@@ -115,10 +123,9 @@ func extractWithTar(data []byte, dest string) (ok bool, err error) {
 
 // runTar feeds one tarball to tar on stdin and lets it write into dest.
 func runTar(name string, data []byte, dest string, flags []string) error {
-	args := make([]string, 0, len(tarStrip(dest))+len(flags))
-	args = append(args, tarStrip(dest)...)
-	args = append(args, flags...)
+	args := append(tarStrip(), flags...)
 	cmd := exec.Command(name, args...)
+	cmd.Dir = dest
 	cmd.Stdin = bytes.NewReader(data)
 	cmd.Stdout = io.Discard
 	var stderr bytes.Buffer

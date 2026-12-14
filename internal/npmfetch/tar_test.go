@@ -7,6 +7,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -263,9 +264,15 @@ func TestExtractWithTarEmptyArchiveIsAnError(t *testing.T) {
 	if err := os.MkdirAll(dest, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// GNU tar extracts an empty archive and verifyTarTree refuses the tree;
+	// bsdtar (Windows, macOS) refuses the archive itself, which reads as
+	// ok=false and hands it to extractTgz. Either way it must not succeed.
 	ok, err := extractWithTar(makeTgz(t), dest)
-	if err == nil {
-		t.Fatalf("an empty tarball extracted without error (ok=%v)", ok)
+	if ok && err == nil {
+		t.Fatal("an empty tarball extracted without error")
+	}
+	if err := extractPackage(makeTgz(t), filepath.Join(t.TempDir(), "pkg")); err == nil {
+		t.Fatal("extractPackage accepted an empty tarball")
 	}
 }
 
@@ -343,5 +350,47 @@ func TestVerifyTarTreeRemovesWhatIsNotAPackageFile(t *testing.T) {
 	empty := t.TempDir()
 	if err := verifyTarTree(empty); err == nil {
 		t.Fatal("a tree with no entries passed verification")
+	}
+}
+
+// A header is the tarball's own claim about how big an entry is. One that
+// claims more bytes than the whole archive holds must be refused, not
+// allocated: a 64 GB buffer for a 1 KB tarball takes the process down before
+// the short read could be reported.
+func TestExtractTgzRefusesEntryLargerThanArchive(t *testing.T) {
+	var raw bytes.Buffer
+	tw := tar.NewWriter(&raw)
+	if err := tw.WriteHeader(&tar.Header{Name: "package/index.js", Mode: 0o644, Size: 1, Typeflag: tar.TypeReg, Format: tar.FormatGNU}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	tw.Close()
+	b := raw.Bytes()
+	// Rewrite the size field (offset 124, 12 bytes) as GNU base-256: 64 GiB.
+	size := b[124:136]
+	for i := range size {
+		size[i] = 0
+	}
+	size[0] = 0x80
+	size[7] = 0x10 // 0x10 << 32 = 64 GiB
+	// Recompute the header checksum (offset 148, 8 bytes).
+	for i := 148; i < 156; i++ {
+		b[i] = ' '
+	}
+	sum := 0
+	for _, c := range b[:512] {
+		sum += int(c)
+	}
+	copy(b[148:156], []byte(fmt.Sprintf("%06o\x00 ", sum)))
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	gz.Write(b)
+	gz.Close()
+
+	err := extractTgz(gzBuf.Bytes(), t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("want an entry-larger-than-archive error, got %v", err)
 	}
 }

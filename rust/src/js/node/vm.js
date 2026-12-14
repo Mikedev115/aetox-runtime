@@ -6,7 +6,7 @@
   // runs the code somewhere else than the caller asked.
   var vmBuilt = null;
   function vmModule() {
-    if (vmBuilt === null) vmBuilt = makeVm();
+    if (vmBuilt === null) built('vm', (vmBuilt = makeVm()));
     return vmBuilt;
   }
   function makeVm() {

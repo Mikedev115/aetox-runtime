@@ -43,6 +43,9 @@
     if (wtBuilt === null || wtBuiltFor !== info) {
       wtBuilt = makeWorkerThreads();
       wtBuiltFor = info;
+      // Each worker builds its own module, so the patches run on each one —
+      // not only on the instance the main thread made first.
+      built('worker_threads', wtBuilt);
     }
     return wtBuilt;
   }

@@ -1,7 +1,7 @@
   // ---------------------------------------------------------------- v8/console
   var v8Built = null;
   function v8Module() {
-    if (v8Built === null) v8Built = makeV8();
+    if (v8Built === null) built('v8', (v8Built = makeV8()));
     return v8Built;
   }
   function makeV8() {

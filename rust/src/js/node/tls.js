@@ -6,7 +6,7 @@
   // there is exactly one socket implementation and one place events land.
   var tlsBuilt = null;
   function tlsModule() {
-    if (tlsBuilt === null) tlsBuilt = makeTls();
+    if (tlsBuilt === null) built('tls', (tlsBuilt = makeTls()));
     return tlsBuilt;
   }
 

@@ -16,6 +16,14 @@ use std::time::{Duration, Instant};
 /// what this used to spell as a single `js/nodecompat.js`.
 pub const PRELUDE: &str = crate::nodecompat::PRELUDE;
 
+/// `PRELUDE` as V8 is handed it: one byte per character
+/// (`nodecompat::latin1_js`). Every place that compiles the prelude — the
+/// snapshot creator and the no-snapshot path — takes it from here.
+pub fn prelude_source() -> &'static str {
+    static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SOURCE.get_or_init(|| crate::nodecompat::latin1_js(PRELUDE).into_owned())
+}
+
 /// Jobs this process has run. The second one is where the prelude's context is
 /// snapshotted, so a one-file run never pays for a blob it cannot amortise.
 pub static JOBS: AtomicU32 = AtomicU32::new(0);
@@ -57,7 +65,7 @@ pub(crate) fn snapshot_bytes() -> Option<&'static [u8]> {
     SNAPSHOT
         .get_or_init(|| {
             let blob = crate::snapshot::create_with(
-                PRELUDE,
+                prelude_source(),
                 crate::native::external_references(),
                 crate::native::install_bridge,
             )?;

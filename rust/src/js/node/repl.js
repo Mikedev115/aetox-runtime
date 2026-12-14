@@ -12,7 +12,9 @@
   // top-level `await`. Each is terminal UI or wants a module parser this
   // runtime does not hand to script; line in, answer out, is complete without
   // them, and COMPAT says so rather than a caller discovering it.
-  var vmMod = G.__aetoxBuiltins.vm;
+  // `vm` is reached through its factory when a REPL evaluates, not read here:
+  // reading `__aetoxBuiltins.vm` at load would build the module inside the
+  // startup snapshot for every job, REPL or not.
 
   var REPL_MODE_SLOPPY = Symbol('repl-sloppy');
   var REPL_MODE_STRICT = Symbol('repl-strict');
@@ -79,10 +81,10 @@
         sandbox.require = modules.createRequire(process.cwd() + '/[repl]');
       }
     } catch (e) {}
-    var ctx = vmMod.createContext(sandbox);
+    var ctx = vmModule().createContext(sandbox);
     // `global` inside the REPL is the REPL's own global object, not this one.
     try {
-      vmMod.runInContext('var global = globalThis;', ctx);
+      vmModule().runInContext('var global = globalThis;', ctx);
     } catch (e) {}
     return ctx;
   }
@@ -362,8 +364,8 @@
     var source = this.replMode === REPL_MODE_STRICT ? '"use strict";\n' + code : code;
     try {
       var value;
-      if (this.useGlobal) value = vmMod.runInThisContext(source, { filename: 'repl' });
-      else value = vmMod.runInContext(source, this.context, { filename: 'repl' });
+      if (this.useGlobal) value = vmModule().runInThisContext(source, { filename: 'repl' });
+      else value = vmModule().runInContext(source, this.context, { filename: 'repl' });
       cb(null, value);
     } catch (e) {
       if (replIsRecoverable(e)) return cb(null, undefined, true);

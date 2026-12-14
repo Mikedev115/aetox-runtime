@@ -285,7 +285,7 @@ pub(crate) fn killed_check(j: &Job) -> Option<serde_json::Value> {
 static PRELUDE_CACHE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 
 fn run_prelude(scope: &mut v8::PinScope) -> Option<String> {
-    let src = v8::String::new(scope, PRELUDE)?;
+    let src = v8::String::new(scope, prelude_source())?;
     let name = v8::String::new(scope, "<aetox:prelude>")?;
     let origin = v8::ScriptOrigin::new(
         scope, name.into(), 0, 0, false, 0, None, false, false, false, None,

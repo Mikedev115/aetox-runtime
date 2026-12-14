@@ -11,7 +11,7 @@
 
   var cpBuilt = null;
   function childProcessModule() {
-    if (cpBuilt === null) cpBuilt = makeChildProcess();
+    if (cpBuilt === null) built('child_process', (cpBuilt = makeChildProcess()));
     return cpBuilt;
   }
   function makeChildProcess() {
