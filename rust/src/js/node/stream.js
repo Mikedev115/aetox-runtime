@@ -892,7 +892,7 @@
   }
   var streamBuilt = null;
   function streamModule() {
-    if (streamBuilt === null) streamBuilt = makeStream();
+    if (streamBuilt === null) built('stream', (streamBuilt = makeStream()));
     return streamBuilt;
   }
 

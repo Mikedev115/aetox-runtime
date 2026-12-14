@@ -102,7 +102,14 @@ func TestHostDirOfFollowsSymlink(t *testing.T) {
 	if err := os.Symlink(filepath.Join("Aetox Runtime.app", "Contents", "MacOS", "aetox-rt"), link); err != nil {
 		t.Skipf("symlinks are not available here: %v", err)
 	}
-	if got := hostDirOf(link); got != mac {
-		t.Fatalf("hostDirOf = %q, want %q", got, mac)
+	// The answer is a resolved path, so the expectation is too: on Windows
+	// t.TempDir() can hand back an 8.3 short name (NRITRO~1) that
+	// EvalSymlinks expands to the long one.
+	want, err := filepath.EvalSymlinks(mac)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hostDirOf(link); got != want {
+		t.Fatalf("hostDirOf = %q, want %q", got, want)
 	}
 }

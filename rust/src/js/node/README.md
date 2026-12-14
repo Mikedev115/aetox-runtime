@@ -21,6 +21,16 @@ So:
   renaming a file means renaming that line too. The four registration fragments
   (`registrations-*.js`) keep their position and their internal order because
   `Object.defineProperty` order is what `Object.keys(__aetoxBuiltins)` returns.
+- **Nothing at load may build a lazy module.** The prelude runs inside the
+  startup snapshot's creator, so a load-time call to `netModule()`,
+  `streamModule()` and the rest — or a read of a getter-backed
+  `__aetoxBuiltins.<name>` — freezes that module into the blob, and every job
+  restores it whether or not it uses it. A name patched onto such a module from
+  another file goes through `onBuild('<name>', function (mod) { ... })`
+  (`00-scope.js`), which runs on each object the factory makes — a worker's
+  own `worker_threads` included. The factory calls `built('<name>', ...)` after
+  it sets its memo. The prelude is also handed to V8 with every character above
+  U+00FF escaped (`nodecompat::latin1_js`), so a `—` in a comment costs nothing.
 - Nothing loads these at runtime: they are `include_str!`-ed into `PRELUDE` and
   compiled once, so editing one needs a rebuild (`verify/build-windows.ps1`) —
   and the startup blob is rebuilt from the same text by that script.

@@ -18,6 +18,11 @@ import (
 // The trailer a compiled program carries, at the very end of the file:
 //
 //	<host binary bytes><magic 9 bytes><u64 LE payload length><payload>
+//	<u64 LE payload length><magic 9 bytes>
+//
+// The footer repeats the header so the host finds the trailer from the file's
+// last 17 bytes. Without it the length sits before the payload, and a host with
+// no trailer had to read its whole 60 MB executable backwards to learn that.
 //
 // The host reads it back with std::env::current_exe() when it starts with no
 // arguments, and runs the payload through the same path `run` uses
@@ -238,6 +243,8 @@ func writeSea(host, out string, payload []byte) (int64, error) {
 	binary.LittleEndian.PutUint64(l[:], uint64(len(payload)))
 	tail = append(tail, l[:]...)
 	tail = append(tail, payload...)
+	tail = append(tail, l[:]...)
+	tail = append(tail, SEAMagic...)
 	if _, err := dst.Write(tail); err != nil {
 		dst.Close()
 		return 0, err

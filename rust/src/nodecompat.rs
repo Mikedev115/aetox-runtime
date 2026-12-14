@@ -103,3 +103,53 @@ pub const PRELUDE: &str = concat!(
     include_str!("js/node/surface-gap-2.js"),
     include_str!("js/node/registrations-final.js"),
 );
+
+/// `src` with every character above U+00FF written as a `\uXXXX` escape (two,
+/// for one outside the BMP).
+///
+/// V8 stores a script's source in the narrowest form that holds every
+/// character, so one em dash in a comment turns the whole prelude into a
+/// two-byte string: 714 KB of text became 1.4 MB in the startup snapshot and in
+/// every isolate restored from it. An escape means the same thing in a string,
+/// template, regular expression, identifier or comment, and keeps the text one
+/// byte per character. The only reader who could tell is `Function.prototype
+/// .toString` on a prelude function, which shows the escape instead.
+pub fn latin1_js(src: &str) -> std::borrow::Cow<'_, str> {
+    if src.chars().all(|c| (c as u32) <= 0xFF) {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut units = [0u16; 2];
+    for c in src.chars() {
+        if (c as u32) <= 0xFF {
+            out.push(c);
+        } else {
+            for u in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{:04x}", u));
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latin1_js_leaves_latin1_alone() {
+        let s = "var a = 'caf\u{e9}'; // \u{ff}";
+        assert!(matches!(latin1_js(s), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn latin1_js_escapes_bmp_and_astral() {
+        assert_eq!(latin1_js("a \u{2014} b"), "a \\u2014 b");
+        assert_eq!(latin1_js("'\u{1F600}'"), "'\\ud83d\\ude00'");
+    }
+
+    #[test]
+    fn prelude_is_latin1_once_escaped() {
+        assert!(latin1_js(PRELUDE).chars().all(|c| (c as u32) <= 0xFF));
+    }
+}

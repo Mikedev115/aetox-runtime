@@ -431,6 +431,11 @@ func extractTgz(data []byte, dest string) error {
 					return err
 				}
 			}
+			// The size is the header's claim, and the header is the tarball's:
+			// no entry can hold more bytes than the archive it came in.
+			if hdr.Size < 0 || hdr.Size > int64(len(tarData)) {
+				return fmt.Errorf("tarball entry %s claims %d bytes, larger than the %d-byte archive", rel, hdr.Size, len(tarData))
+			}
 			mode := hdr.FileInfo().Mode().Perm()
 			if mode == 0 {
 				mode = 0o644

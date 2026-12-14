@@ -192,7 +192,7 @@ fn main() {
     // restore. `verify/build-windows.ps1` runs this between its two builds.
     if argv.len() == 3 && argv[1] == "--make-snapshot" {
         match crate::snapshot::create_with(
-            host::PRELUDE,
+            host::prelude_source(),
             crate::native::external_references(),
             crate::native::install_bridge,
         ) {
@@ -948,10 +948,13 @@ fn timing_sockets() {
 /// compiled program share, so `app.exe` and `aetox-rt run app.mjs` cannot drift
 /// apart in how a job is started or how its status is read.
 fn run_one(spec: proto::JobSpec) -> ! {
+    let t_v8 = std::time::Instant::now();
     v8_configure();
     let platform = v8::new_default_platform(0, false).make_shared();
+    host::timing("platform", t_v8);
     v8::V8::initialize_platform(platform);
     v8::V8::initialize();
+    host::timing("v8-init", t_v8);
 
     // Raw mode is a property of the job, and it is read before the spec moves
     // into the job's thread: everything else in this loop follows from it.
@@ -990,5 +993,6 @@ fn run_one(spec: proto::JobSpec) -> ! {
         }
     }
     timing_sockets();
+    host::timing("exit", t_v8);
     std::process::exit(code);
 }

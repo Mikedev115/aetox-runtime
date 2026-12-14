@@ -11,8 +11,17 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
-$vsdev = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1'
-if (Test-Path $vsdev) { & $vsdev -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null }
+# Any edition with the C++ tools (BuildTools, Community, Professional,
+# Enterprise): vswhere is the installer's own answer to where it put them, so
+# no edition's path is assumed.
+if (-not (Get-Command link.exe -ErrorAction SilentlyContinue)) {
+  $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+  $vsroot = if (Test-Path $vswhere) {
+    & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+  }
+  $vsdev = if ($vsroot) { Join-Path $vsroot 'Common7\Tools\Launch-VsDevShell.ps1' }
+  if ($vsdev -and (Test-Path $vsdev)) { & $vsdev -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null }
+}
 if (-not (Get-Command link.exe -ErrorAction SilentlyContinue)) {
   throw 'link.exe not found: install Visual Studio Build Tools with the C++ workload, or run from a VS developer shell.'
 }

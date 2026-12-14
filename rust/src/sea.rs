@@ -5,7 +5,12 @@
 //!
 //! ```text
 //! <host bytes><"AETOXSEA\0", 9 bytes><payload length, u64 LE><payload>
+//!            <payload length, u64 LE><"AETOXSEA\0", 9 bytes>
 //! ```
+//!
+//! The footer repeats the header, so the trailer is found from the last 17
+//! bytes of the file: a host with no trailer answers after one small read
+//! instead of scanning its own 60 MB executable for a magic that is not there.
 //!
 //! The payload is a version byte, the entry's file name and directory (each
 //! length-prefixed UTF-8, u32 LE, relative order: name then directory), then the
@@ -36,73 +41,51 @@ pub struct Payload {
     pub source: String,
 }
 
-/// How much of the executable is read per step when looking for the trailer.
-/// The payload is at the very end, so its size plus the 17-byte header decides
-/// how many steps are needed — one for any program under a megabyte.
-const CHUNK: u64 = 1 << 20;
-
 /// Read this executable's trailer, if it has one.
 ///
-/// The trailer is `<magic><length><payload>`, so the length is *before* the
-/// payload and cannot be read from the last eight bytes; the magic is found by
-/// walking back from the end, and a candidate is the trailer only when the
-/// length after it lands exactly on the end of the file. The magic's own bytes
-/// live in the host's read-only data, so finding one is not proof — that check
-/// is what tells the constant apart from a trailer.
+/// The footer — length, then magic — is the file's last 17 bytes, and the header
+/// it repeats must sit exactly `length` bytes before it with the same length.
+/// The magic's own bytes live in the host's read-only data, so a footer alone is
+/// not proof; the header agreeing with it is.
 pub fn read_payload() -> Option<Payload> {
     let exe = std::env::current_exe().ok()?;
     let mut f = std::fs::File::open(exe).ok()?;
     let len = f.metadata().ok()?.len();
     let header = (MAGIC.len() + 8) as u64;
-    if len <= header {
+    if len < 2 * header {
         return None;
     }
-    let mut end = len;
-    while end > 0 {
-        let start = end.saturating_sub(CHUNK);
-        let size = (end - start) as usize;
-        let mut buf = vec![0u8; size];
-        f.seek(SeekFrom::Start(start)).ok()?;
-        f.read_exact(&mut buf).ok()?;
-        let mut from = buf.len();
-        while let Some(pos) = rfind(&buf[..from], MAGIC) {
-            let at = start + pos as u64;
-            if let Some(p) = trailer_at(&mut f, at, len) {
-                return Some(p);
-            }
-            from = pos;
-        }
-        end = start;
+    f.seek(SeekFrom::Start(len - header)).ok()?;
+    let mut foot = [0u8; 17];
+    f.read_exact(&mut foot).ok()?;
+    if &foot[8..] != MAGIC {
+        return None;
     }
-    None
+    let plen = u64::from_le_bytes(foot[..8].try_into().ok()?);
+    let at = len.checked_sub(2 * header)?.checked_sub(plen)?;
+    trailer_at(&mut f, at, len - header)
 }
 
 /// The magic at `at`: read the length and the payload, and answer only if the
-/// payload ends exactly where the file does.
-fn trailer_at(f: &mut std::fs::File, at: u64, len: u64) -> Option<Payload> {
+/// payload ends exactly at `end`, where the footer begins.
+fn trailer_at(f: &mut std::fs::File, at: u64, end: u64) -> Option<Payload> {
     let header = (MAGIC.len() + 8) as u64;
-    if at + header > len {
+    if at + header > end {
         return None;
     }
-    f.seek(SeekFrom::Start(at + MAGIC.len() as u64)).ok()?;
-    let mut raw = [0u8; 8];
-    f.read_exact(&mut raw).ok()?;
-    let plen = u64::from_le_bytes(raw);
-    if plen == 0 || at + header + plen != len {
+    f.seek(SeekFrom::Start(at)).ok()?;
+    let mut head = [0u8; 17];
+    f.read_exact(&mut head).ok()?;
+    if &head[..MAGIC.len()] != MAGIC {
+        return None;
+    }
+    let plen = u64::from_le_bytes(head[MAGIC.len()..].try_into().ok()?);
+    if plen == 0 || at + header + plen != end {
         return None;
     }
     let mut body = vec![0u8; plen as usize];
     f.read_exact(&mut body).ok()?;
     parse(&body)
-}
-
-fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if hay.len() < needle.len() {
-        return None;
-    }
-    (0..=hay.len() - needle.len())
-        .rev()
-        .find(|&i| &hay[i..i + needle.len()] == needle)
 }
 
 fn parse(body: &[u8]) -> Option<Payload> {
