@@ -37,14 +37,14 @@
 #    stdout text and the same exit for a job that prints its argv and exits 3,
 #    and for one that exits 0 (text and exit only, never ms).
 #
-# Build first: go build -o bin/aetox-rt-tools.exe ./cmd/aetox-rt
+# Build first: pwsh -File verify/build-windows.ps1
 # Prints PASS/FAIL per case and exits 1 on any FAIL.
 param([switch]$Keep)
 $ErrorActionPreference = 'Continue'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 $root = $PWD.Path
 $bin = Join-Path $root 'bin\aetox-rt.exe'
-$tool = Join-Path $root 'bin\aetox-rt-tools.exe'
+$tool = Join-Path $root 'bin\aetox-rt.exe'
 $work = Join-Path $root '.aetox-rt\tmp\mcp'
 # Every case runs a copy of these committed fixtures, never the checkout itself,
 # so a clean clone passes and no run writes back into the repository.
@@ -62,7 +62,7 @@ if (-not (Test-Path $bin)) {
   exit 1
 }
 if (-not (Test-Path $tool)) {
-  'FAIL tool: bin\aetox-rt-tools.exe is missing (go build -o bin/aetox-rt-tools.exe ./cmd/aetox-rt)'
+  'FAIL tool: bin\aetox-rt.exe is missing (pwsh -File verify/build-windows.ps1)'
   exit 1
 }
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source
@@ -352,7 +352,7 @@ process.exit(fail ? 1 : 0);
 Section 'B supervisor (3 servers, one hog)'
 $supWork = Join-Path $work 'sup'
 New-Item -ItemType Directory -Force $supWork | Out-Null
-$fixture = (Join-Path $root 'internal/mcpsupervisor/testdata/server.mjs') -replace '\\', '/'
+$fixture = (Join-Path $root 'verify/fixtures/mcp/supervisor-server.mjs') -replace '\\', '/'
 $nodeJs = $node -replace '\\', '/'
 $cfg = Join-Path $supWork 'aetox-mcp.json'
 $cfgJson = @"
@@ -460,7 +460,7 @@ $rlog = Join-Path $work 'replay-det.jsonl'
 Remove-Item $rlog -ErrorAction SilentlyContinue
 $runOut = Join-Path $work 'det-run.out'
 $repOut = Join-Path $work 'det-replay.out'
-& $tool run --json --deterministic --audit=$rlog internal/testdata/replay/det.mjs x y > $runOut 2> $null
+& $tool run --json --deterministic --audit=$rlog verify/fixtures/replay/det.mjs x y > $runOut 2> $null
 $rc1 = $LASTEXITCODE
 & $tool replay "${rlog}:1" > $repOut 2> $null
 $rc2 = $LASTEXITCODE
@@ -474,7 +474,7 @@ $flog = Join-Path $work 'replay-fail.jsonl'
 Remove-Item $flog -ErrorAction SilentlyContinue
 $runErr = Join-Path $work 'fail-run.out'
 $repErr = Join-Path $work 'fail-replay.out'
-& $tool run --json --deterministic --audit=$flog internal/testdata/replay/throws.mjs > $runErr 2> $null
+& $tool run --json --deterministic --audit=$flog verify/fixtures/replay/throws.mjs > $runErr 2> $null
 $rc3 = $LASTEXITCODE
 & $tool replay "${flog}:1" > $repErr 2> $null
 $rc4 = $LASTEXITCODE

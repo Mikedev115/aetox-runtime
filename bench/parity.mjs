@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Decides, file by file, whether `aetox-rt-tools test` and `vitest` agree.
+// Decides, file by file, whether `aetox-rt test` and `vitest` agree.
 //
 //   node bench/parity.mjs --ours=<ndjson> --vitest=<json> [--allow=<path>]... [--verbose]
 //   node bench/parity.mjs --selftest

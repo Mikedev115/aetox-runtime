@@ -31,7 +31,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
-if (-not $Cli) { $Cli = Join-Path $root '.aetox-rt\cli-dev\aetox-rt-tools.exe' }
+if (-not $Cli) { $Cli = Join-Path $root 'bin\aetox-rt.exe' }
 if (-not $HostExe) { $HostExe = Join-Path $root 'bin\aetox-rt.exe' }
 foreach ($p in @($Cli, $HostExe)) {
     if (-not (Test-Path -LiteralPath $p)) {

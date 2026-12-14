@@ -70,8 +70,6 @@ function Head {
   Write-Host ("project: 7 deps (audit §2.3) " + ($deps.Keys -join ' '))
   Write-Host "flags: --ignore-scripts  phases: $Phase  runs: $Runs"
   Write-Host ("aetox-rt {0} sha256 {1}" -f $Rtd, (Get-FileHash $Rtd -Algorithm SHA256).Hash.ToLower())
-  $tools = Join-Path (Split-Path -Parent $Rtd) 'aetox-rt-tools.exe'
-  if (Test-Path $tools) { Write-Host ("aetox-rt-tools {0} sha256 {1}" -f $tools, (Get-FileHash $tools -Algorithm SHA256).Hash.ToLower()) }
   # A benchmark run while a compiler is alive is invalid (brief §3). A
   # long-lived `go run ./cmd/modelmux` is a server written in Go, not a compiler,
   # so go.exe counts only when its own command line carries a build verb.

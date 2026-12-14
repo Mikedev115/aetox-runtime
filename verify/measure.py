@@ -7,8 +7,8 @@ The command inherits stdout/stderr, so the caller redirects them as usual. The
 result file gets JSON:
   {"wall_ms": 12.3, "peak_rss_mb": 41.2, "exit": 0, "samples": 37, "cmd": [...]}
 
-RSS is the sum of VmRSS over the started pid and every descendant (the Go CLI,
-the Rust host it spawns, and anything below them). Reading /proc directly, no
+RSS is the sum of VmRSS over the started pid and every descendant (the aetox-rt
+front door, the host it spawns, and anything below them). Reading /proc directly, no
 subprocess per sample: a 2 ms interval stays cheap even for a short run.
 """
 import json

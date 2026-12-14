@@ -4,10 +4,10 @@
 #   pwsh -File verify/bench/http.ps1 -Runs 2 -Seconds 5
 #   pwsh -File verify/bench/http.ps1 -AllowNoisy       # a build is running: direction only
 #
-# The load generator is the one the 2026-12-09 audit used, so the numbers stay
-# comparable: fixtures/audit/load (a Go module, keep-alive GET loop) copied here
-# verbatim and built to .aetox-rt/bench/load.exe. verify/bench/bench.go is a
-# different instrument (corpora wall clock), not this one — recorded in
+# The load generator is the keep-alive GET loop the 2026-12-09 audit used (then
+# a Go module, fixtures/audit/load), now tools/src/bin/load.rs, built to
+# .aetox-rt/bench/load.exe. tools/src/bin/bench.rs is a different instrument
+# (corpora wall clock), not this one — recorded in
 # docs/reports/2026-12-10-overnight.md §Baseline.
 #
 # Cores are split per brief §3: the server on 0–7, the load generator on 8–15
@@ -42,7 +42,7 @@ $Json = @('--json')
 $bench = Join-Path $root '.aetox-rt\bench'
 $logs = Join-Path $bench 'http'
 $loadExe = Join-Path $bench 'load.exe'
-$loadSrc = Join-Path $root 'verify\bench\load'
+$loadSrc = Join-Path $root 'tools\src\bin\load.rs'
 $server = Join-Path $root 'verify\fixtures\http\server.mjs'
 $bun = Join-Path $root '.tools\bun\bun-windows-x64\bun.exe'
 $deno = Join-Path $root '.tools\deno\deno.exe'
@@ -54,7 +54,7 @@ function Head() {
   Write-Host "commit $sha"
   if (Test-Path $Rtd) { Write-Host "aetox-rt $((Get-Item $Rtd).LastWriteTime.ToString('u')) $Rtd" }
   else { Write-Host "aetox-rt MISSING $Rtd" }
-  Write-Host "load generator: verify/bench/load (from fixtures/audit/load, the audit's own)"
+  Write-Host "load generator: tools/src/bin/load.rs (the audit's keep-alive GET loop)"
   # Compilers, not programs written in Go: `go run` is a server, and only a
   # build verb on go.exe's own command line makes it a compiler.
   $alive = @(
@@ -68,13 +68,14 @@ function Head() {
   return $alive
 }
 
-# -- Build the load generator once, from its own module. --------------------
+# -- Build the load generator once, from its own source. --------------------
 $rebuild = -not (Test-Path $loadExe)
-if (-not $rebuild) { $rebuild = (Get-Item (Join-Path $loadSrc 'main.go')).LastWriteTime -gt (Get-Item $loadExe).LastWriteTime }
+if (-not $rebuild) { $rebuild = (Get-Item $loadSrc).LastWriteTime -gt (Get-Item $loadExe).LastWriteTime }
 if ($rebuild) {
-  Write-Host '== go build load.exe'
-  Push-Location $loadSrc
-  try { & go build -o $loadExe . } finally { Pop-Location }
+  Write-Host '== cargo build --bin load'
+  Push-Location $root
+  try { & cargo build --release -p aetox-dev-tools --bin load } finally { Pop-Location }
+  if ($LASTEXITCODE -eq 0) { Copy-Item (Join-Path $root 'target\release\load.exe') $loadExe -Force }
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $loadExe)) { Write-Host "FAIL: load generator did not build (exit $LASTEXITCODE)"; exit 1 }
 }
 

@@ -1,4 +1,4 @@
-# One measurement window: vitest, then aetox-rt-tools, on the same corpus, with
+# One measurement window: vitest, then aetox-rt, on the same corpus, with
 # the whole process tree of each sampled the same way. It answers the two gates
 # of docs/adr/0004-ram-gate-is-tree-peak-vs-vitest.md:
 #
@@ -18,7 +18,7 @@ param(
   [int]$Workers = 8,
   [string]$Out = (Join-Path $PSScriptRoot '..\.aetox-rt\tmp\window'),
   [string]$Grant = $env:AETOX_TEST_GRANT,
-  [string]$Tools = (Join-Path $PSScriptRoot '..\bin\aetox-rt-tools.exe')
+  [string]$Tools = (Join-Path $PSScriptRoot '..\bin\aetox-rt.exe')
 )
 $ErrorActionPreference = 'Continue'
 New-Item -ItemType Directory -Force $Out | Out-Null

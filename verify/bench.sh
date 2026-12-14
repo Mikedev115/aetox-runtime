@@ -15,11 +15,9 @@ BENCH=${BENCH:-$HOME/aetox-bench}
 BIN=$BENCH/bin
 mkdir -p "$BIN" "$BENCH/repo/fixtures/ts" "$BENCH/repo/fixtures/svelte"
 
-for f in bin/aetox-rt bin/aetox-rt-tools; do
-  [ -x "$f" ] || { echo "bench: $f is not built (run cargo build --release and go build -o bin/aetox-rt-tools ./cmd/aetox-rt)" >&2; exit 2; }
-done
+[ -x bin/aetox-rt ] || { echo "bench: bin/aetox-rt is not built (run bash verify/check.sh, or cargo build --release)" >&2; exit 2; }
 cp bin/aetox-rt "$BIN/aetox-rt"
-cp bin/aetox-rt-tools "$BIN/aetox-rt-tools"
+[ -x bin/esbuild ] && cp bin/esbuild "$BIN/esbuild"
 [ -x .tools/node/bin/node ] && cp .tools/node/bin/node "$BIN/node"
 [ -x /tmp/tools/bun-linux-x64/bun ] && cp /tmp/tools/bun-linux-x64/bun "$BIN/bun"
 [ -x /tmp/tools/deno/deno ] && cp /tmp/tools/deno/deno "$BIN/deno"
@@ -27,7 +25,8 @@ cp bin/aetox-rt-tools "$BIN/aetox-rt-tools"
 cp fixtures/ts/empty.ts "$BENCH/repo/fixtures/ts/"
 cp fixtures/svelte/compile.mjs fixtures/svelte/*.svelte "$BENCH/repo/fixtures/svelte/"
 
-go build -o "$BIN/bench" ./verify/bench
+cargo build --release -p aetox-dev-tools --bin bench
+cp target/release/bench "$BIN/bench"
 
 args=(-repo "$BENCH/repo" -frontend "$BENCH" -aetox "$BIN/aetox-rt" -node "$BIN/node")
 [ -x "$BIN/bun" ] && args+=(-bun "$BIN/bun")

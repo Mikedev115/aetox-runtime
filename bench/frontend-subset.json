@@ -1,7 +1,7 @@
 {
   "what": "Gate 1 benchmark subset: 30 of the 584 *.test.ts under src/test in the aetox frontend.",
   "source": "D:\\Aetox\\Aetox\\desktop\\frontend",
-  "run": "D:\\Aetox\\aetox-runtime\\bin\\aetox-rt-tools.exe test --workers=4 --include=*.test.ts <the file list>",
+  "run": "D:\\Aetox\\aetox-runtime\\bin\\aetox-rt.exe test --workers=4 --include=*.test.ts <the file list>",
   "selection": "Deterministic, recomputed from the corpus: group 1 takes @testing-library/svelte files ranked by fireEvent calls, group 2 the files with the most vi.mock calls, group 3 the files with the most storage/cookie references, group 4 the @vitest-environment node files by name. A file already chosen is not chosen twice.",
   "deviations": [
     "@testing-library/user-event is imported by 0 of the 584 files, so the DOM group is @testing-library/svelte ranked by fireEvent calls instead of by user-event.",

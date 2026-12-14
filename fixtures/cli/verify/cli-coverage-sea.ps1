@@ -26,7 +26,7 @@
 
 .EXAMPLE
   pwsh -File fixtures/cli/verify/cli-coverage-sea.ps1
-  pwsh -File fixtures/cli/verify/cli-coverage-sea.ps1 -Cli .aetox-rt/cli-dev/aetox-rt-tools.exe -HostExe .aetox-rt/d-dev/aetox-rt.exe
+  pwsh -File fixtures/cli/verify/cli-coverage-sea.ps1 -Cli bin/aetox-rt.exe -HostExe bin/aetox-rt.exe
 #>
 [CmdletBinding()]
 param(
@@ -37,8 +37,8 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
-if (-not $Cli) { $Cli = Join-Path $root '.aetox-rt\cli-dev\aetox-rt-tools.exe' }
-if (-not $HostExe) { $HostExe = Join-Path $root '.aetox-rt\d-dev\aetox-rt.exe' }
+if (-not $Cli) { $Cli = Join-Path $root 'bin\aetox-rt.exe' }
+if (-not $HostExe) { $HostExe = Join-Path $root 'bin\aetox-rt.exe' }
 foreach ($p in @($Cli, $HostExe)) {
     if (-not (Test-Path -LiteralPath $p)) {
         Write-Host "FAIL setup: $p is not there — build it first"

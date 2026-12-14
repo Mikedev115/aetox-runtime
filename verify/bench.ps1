@@ -28,8 +28,9 @@ if (-not $Deno -and (Test-Path (Join-Path $Repo '.tools\deno\deno.exe'))) {
 if (-not (Test-Path $Frontend)) { throw "frontend not found: $Frontend" }
 New-Item -ItemType Directory -Force (Split-Path -Parent (Join-Path $Repo $Out)) | Out-Null
 
-go build -o bin\bench.exe ./verify/bench
-if ($LASTEXITCODE -ne 0) { throw 'go build ./verify/bench failed' }
+cargo build --release -p aetox-dev-tools --bin bench
+if ($LASTEXITCODE -ne 0) { throw 'cargo build --bin bench failed' }
+Copy-Item target\release\bench.exe bin\bench.exe -Force
 
 $args = @('-frontend', $Frontend, '-aetox', $Aetox, '-node', $Node, '-runs', "$Runs", '-out', $Out)
 if ($Bun) { $args += @('-bun', $Bun) }

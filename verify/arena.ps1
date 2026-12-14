@@ -37,9 +37,9 @@
 #       and bun print the same five lines, and what does the wall clock say
 #
 # Instrument notes that came out of writing it:
-#   * both binaries are copied to .aetox-rt/tmp/arena/bin first, together with
-#     the aetox-rt-tools.exe the CLI needs beside it, and warmed with one
-#     --version call — the copy is what every row runs;
+#   * the binary (front door and host in one aetox-rt.exe) is copied to
+#     .aetox-rt/tmp/arena/bin first, and warmed with one --version call — the
+#     copy is what every row runs;
 #   * a build (cargo/rustc/go/link) running during the measurement makes it void;
 #     without -AllowNoisy the script says so and stops;
 #   * RSS is read with GetProcessMemoryInfo (psapi.dll), the same reader
@@ -78,11 +78,9 @@ if (-not (Test-Path (Join-Path $aiProj 'node_modules\@modelcontextprotocol\sdk')
   Stop-Arena '.aetox-rt\ai-proj has no @modelcontextprotocol/sdk (run verify/ai-smoke.ps1 -InstallOnly)'
 }
 if (-not (Test-Path (Join-Path $root 'bin\aetox-rt.exe'))) { Stop-Arena 'bin\aetox-rt.exe is missing' }
-if (-not (Test-Path (Join-Path $root 'bin\aetox-rt-tools.exe'))) { Stop-Arena 'bin\aetox-rt-tools.exe is missing' }
 
 New-Item -ItemType Directory -Force -Path $binDir, $work, $runDir | Out-Null
 Copy-Item (Join-Path $root 'bin\aetox-rt.exe') (Join-Path $binDir 'aetox-rt.exe') -Force
-Copy-Item (Join-Path $root 'bin\aetox-rt-tools.exe') (Join-Path $binDir 'aetox-rt-tools.exe') -Force
 Copy-Item (Join-Path $arena 'client.mjs') $runDir -Force
 Copy-Item (Join-Path $arena 'node-server.mjs') $runDir -Force
 Copy-Item (Join-Path $arena 'jobs\*.mjs') $runDir -Force

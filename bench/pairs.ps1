@@ -1,4 +1,4 @@
-# The speed benchmark: vitest and aetox-rt-tools on the same corpus, alternating,
+# The speed benchmark: vitest and aetox-rt on the same corpus, alternating,
 # at the same number of workers, repeated, and reported as a median.
 #
 # Why equal workers: vitest's default is one fork per core but for the scheduler,
@@ -24,7 +24,7 @@ param(
   [int]$MaxDiffering = -1,
   [string]$Out = (Join-Path $PSScriptRoot '..\.aetox-rt\tmp\pairs'),
   [string]$Grant = $env:AETOX_TEST_GRANT,
-  [string]$Tools = (Join-Path $PSScriptRoot '..\bin\aetox-rt-tools.exe')
+  [string]$Tools = (Join-Path $PSScriptRoot '..\bin\aetox-rt.exe')
 )
 $ErrorActionPreference = 'Continue'
 . (Join-Path $PSScriptRoot 'sampled.ps1')

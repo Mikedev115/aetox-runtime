@@ -1,4 +1,4 @@
-# Builds the host (V8 over MSVC) and the CLI on native Windows.
+# Builds aetox-rt (V8 over MSVC) on native Windows, with its esbuild sidecar.
 #
 # The v8 crate's build script symlinks target/.../gn_root to the crate source
 # when the two sit on different drives, and a non-elevated Windows session may
@@ -51,11 +51,13 @@ Remove-Item "$root\target\release\aetox-rtd.exe" -ErrorAction SilentlyContinue
 Copy-Item "$TargetDir\release\aetox-rt.exe" "$root\target\release\aetox-rt.exe" -Force
 Copy-Item "$TargetDir\release\aetox-rt.exe" "$root\bin\aetox-rt.exe" -Force
 
-Push-Location $root
-try {
-  go build -o bin\aetox-rt-tools.exe .\cmd\aetox-rt
-} finally {
-  Pop-Location
-}
+# The esbuild sidecar the bundler drives, beside the binary as the release
+# archive has it (fetched once into the user cache, sha512-checked).
+$esbuild = & "$root\bin\aetox-rt.exe" --esbuild-path
+if ($LASTEXITCODE -ne 0) { throw 'aetox-rt --esbuild-path failed' }
+# A second build finds the sidecar already beside the binary and answers with
+# that path; copying it onto itself is an error, not a no-op.
+$sidecar = Join-Path $root 'bin\esbuild.exe'
+if ($esbuild -ne $sidecar) { Copy-Item $esbuild $sidecar -Force }
 
 & "$root\bin\aetox-rt.exe" version

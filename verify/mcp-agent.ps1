@@ -44,7 +44,7 @@
 #   * the baseline in M1 is the same file run by a fresh `aetox-rt run --json`
 #     process, timed by the same clock in the same driver.
 #
-# Nothing here reads rust/, cmd/ or internal/: the lines are what
+# Nothing here reads rust/: the lines are what
 # docs/A1-TOOL-CONTRACT.md and docs/RUN-01.md §4 promise, plus this gate's own
 # six measurements. Fixtures live in verify/mcp-agent/jobs/; the work directory
 # .aetox-rt/tmp/mcp-agent/r<n>/ keeps every config, event log and output of the
@@ -58,7 +58,7 @@ $ErrorActionPreference = 'Continue'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 $root = $PWD.Path
 $bin = Join-Path $root 'bin\aetox-rt.exe'
-$tool = Join-Path $root 'bin\aetox-rt-tools.exe'
+$tool = Join-Path $root 'bin\aetox-rt.exe'
 $aiProj = Join-Path $root '.aetox-rt\ai-proj'
 $runDir = Join-Path $aiProj '.mcp-agent-run'
 $driver = Join-Path $runDir 'session.mjs'
@@ -441,7 +441,7 @@ function Invoke-Round {
     $(if ($failOk) { 'same' } else { 'DIFFERS' }), $(if ($mcpOk) { 'same' } else { 'DIFFERS' })
   $m6detail = 'pass: {0} out lines identical, exit {1}/{2}, uuid v4 {3} | fail: exit {4}/{5}, job.error identical {6} | mcp record: exit {7}, job stdout identical {8}' -f `
     $outA1.Count, $rcA1, $rcA2, $uuidOk, $rcB1, $rcB2, ($tB1 -ceq $tB2), $rcC, ($joinedC -ceq $m5out)
-  Row 'M6' $m6ok 'identical' $m6got $m6detail "aetox-rt-tools run --json --deterministic --audit=$auditA <entry> ; aetox-rt-tools replay ${auditA}:1 ; aetox-rt replay ${auditM5}:1"
+  Row 'M6' $m6ok 'identical' $m6got $m6detail "aetox-rt run --json --deterministic --audit=$auditA <entry> ; aetox-rt replay ${auditA}:1 ; aetox-rt replay ${auditM5}:1"
   $res['M6'] = [pscustomobject]@{ got = $m6got; target = 'identical'; ok = $m6ok; num = $null; aux = $null; unit = '' }
 
   # ---- M7: timeout kill --------------------------------------------------
@@ -492,7 +492,7 @@ $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
 if (-not $node) { FailAll 'node is not on PATH (the SDK client and the fixtures are Node programs)' }
 "node: {0} ({1})" -f (& $node --version), $node
 if (-not (Test-Path -LiteralPath $bin)) { FailAll "$bin is missing (pwsh -File verify/build-windows.ps1)" }
-if (-not (Test-Path -LiteralPath $tool)) { FailAll "$tool is missing (go build -o bin/aetox-rt-tools.exe ./cmd/aetox-rt)" }
+if (-not (Test-Path -LiteralPath $tool)) { FailAll "$tool is missing (pwsh -File verify/build-windows.ps1)" }
 if (-not (Test-Path -LiteralPath $sdkJson)) {
   FailAll "the MCP SDK is not installed in .aetox-rt\ai-proj (pwsh -File verify/ai-smoke.ps1 -InstallOnly)"
 }

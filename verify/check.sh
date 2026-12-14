@@ -67,10 +67,10 @@ summary() {
 # ------------------------------------------------------------------ builds
 BUILD_WHY=""
 if [ "$SKIP_BUILD" = 0 ]; then
-  printf 'building: rust release + go cli (a cold v8 link can take minutes)\n'
+  printf 'building: rust release (a cold v8 link can take minutes)\n'
   # Two passes, as verify/build-windows.ps1 does: the host builds the prelude's
   # startup blob with its own bridge, then compiles that blob in. One binary is
-  # both the front door and the host; the Go half is aetox-rt-tools.
+  # both the front door and the host.
   ( cd rust && timeout 1200 cargo build --release ) >"$TMP/build-rust.log" 2>&1 ||
     BUILD_WHY="cargo build --release failed"
   if [ -z "$BUILD_WHY" ]; then
@@ -83,8 +83,6 @@ if [ "$SKIP_BUILD" = 0 ]; then
       >>"$TMP/build-rust.log" 2>&1 || BUILD_WHY="cargo build (embedded snapshot) failed"
   fi
   [ -z "$BUILD_WHY" ] && cp target/release/aetox-rt bin/aetox-rt
-  timeout 1200 go build -o bin/aetox-rt-tools ./cmd/aetox-rt >"$TMP/build-go.log" 2>&1 ||
-    BUILD_WHY="$BUILD_WHY go build -o bin/aetox-rt-tools ./cmd/aetox-rt failed"
 fi
 if [ -z "$BUILD_WHY" ] && [ ! -x "$AETOX" ]; then
   BUILD_WHY="bin/aetox-rt is not executable (pass --skip-build only when it exists)"
@@ -113,15 +111,13 @@ f1() {
   # The V8 link alone passed 300 s on this machine once clippy had invalidated
   # the fingerprint; the line asserts a clean build, not a fast one.
   ( cd rust && timeout 1200 cargo build --release ) >"$TMP/f1-rust.log" 2>&1 || why="$why cargo-build-exit!=0"
-  timeout 300 go build ./... >"$TMP/f1-go.log" 2>&1 || why="$why go-build-exit!=0"
-  timeout 300 go vet ./... >"$TMP/f1-vet.log" 2>&1 || why="$why go-vet-exit!=0"
   if grep -qE '^warning(:|\[)' "$TMP/f1-clippy.log" "$TMP/f1-rust.log" 2>/dev/null; then
     why="$why warnings-in-rust-output"
   fi
   if [ -n "$why" ]; then
     record F1 FAIL "problems:$why"
   else
-    record F1 PASS "clippy -D warnings, cargo build --release, go build ./..., go vet ./... all exit 0, no warning lines"
+    record F1 PASS "clippy -D warnings and cargo build --release exit 0, no warning lines"
   fi
 }
 f1
@@ -541,6 +537,11 @@ fi
 # The dev server serves the built page and rebuilds when a source file moves.
 # A server that answers a page but never rebuilds looks exactly like a working
 # one until the second edit, so the rebuild is what this line asserts.
+# Cleared in the parent before the child exists: `> file &` truncates only after
+# the fork, and the wait loop below would otherwise read an earlier run's URL.
+: >"$TMP/f21.out"
+: >"$TMP/f21.err"
+rm -f "$TMP/f21.html"
 "$AETOX" dev --store="$ROOT" fixtures/bundle/svelte >"$TMP/f21.out" 2>"$TMP/f21.err" &
 f21_pid=$!
 # The server prints its address only after the first build, and that build
@@ -660,6 +661,10 @@ done
 # `LISTENING <port>` banner is not an answer and is dropped.
 f23_h2() { # $1=aetox|node $2=server file $3=client file $4=tag
   local who=$1 srv=$2 cli=$3 tag=$4 pid port=""
+  # Cleared in the parent: a child's `>` lands only after the fork, so without
+  # this the wait loop can read the LISTENING left by an earlier run.
+  : >"$TMP/f23-h2srv-$tag.jsonl"
+  : >"$TMP/f23-h2srv-$tag.txt"
   if [ "$who" = aetox ]; then
     "$AETOX" run --json --allow-net=127.0.0.1 --allow-fs=. "$srv" >"$TMP/f23-h2srv-$tag.jsonl" 2>&1 &
   else
@@ -710,6 +715,7 @@ f23_h2 node fixtures/http2/node-server.mjs fixtures/http2/aetox-client.mjs node-
 # ALPN: the handshake itself, four offers and the answer to each. A server that
 # answers h2 to a client offering http/1.1 first passes a request test and still
 # negotiates wrong, so the negotiation is asked directly.
+: >"$TMP/f23-alpn-srv.jsonl"
 "$AETOX" run --json --allow-net=127.0.0.1 --allow-fs=. fixtures/http2/server.mjs >"$TMP/f23-alpn-srv.jsonl" 2>&1 &
 f23_alpn_pid=$!
 f23_port=""
