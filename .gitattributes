@@ -5,5 +5,4 @@ scripts/hooks/* text eol=lf
 # check.sh and the scripts it calls run under bash in WSL. With
 # core.autocrlf=true a Windows checkout writes CRLF, and bash then fails on
 # every line ("set: -\r: invalid option", line 14) before the gate starts.
-verify/*.sh text eol=lf
-bench/*.sh text eol=lf
+*.sh text eol=lf
