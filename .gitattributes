@@ -2,3 +2,8 @@
 # fresh clone would write CRLF into it, and /bin/sh reads the shebang
 # `#!/bin/sh<CR>` as a missing interpreter - the hook then fails every commit.
 scripts/hooks/* text eol=lf
+# check.sh and the scripts it calls run under bash in WSL. With
+# core.autocrlf=true a Windows checkout writes CRLF, and bash then fails on
+# every line ("set: -\r: invalid option", line 14) before the gate starts.
+verify/*.sh text eol=lf
+bench/*.sh text eol=lf
