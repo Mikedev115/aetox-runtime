@@ -1,5 +1,6 @@
 //! aetox-rtd — the V8 host. Speaks protocol v0 on stdio.
 
+mod cli;
 mod codecache;
 mod coverage;
 mod host;
@@ -94,10 +95,10 @@ fn main() {
         resolve_cli(&argv[2..]);
     }
 
-    // The front door. `run` is this process — one binary start instead of the
-    // Go CLI plus a spawned host — and every other subcommand is the Go tools
-    // binary beside it. `--host` (or the env rtd.Start sets) is the protocol
-    // loop, which is what the tools spawn for `test`, `build` and the rest.
+    // The front door. Every verb is answered in this process (`cli::dispatch`):
+    // `run` here, the rest in `cli`. `--host` (or the env `rtd::Host::start`
+    // sets) is the protocol loop, which is what the verbs spawn for `test`,
+    // `mcp` and the rest.
     let host_mode = std::env::var_os("AETOX_RTD_MODE").is_some()
         || argv.get(1).map(String::as_str) == Some("--host");
     if !host_mode {
@@ -109,7 +110,17 @@ fn main() {
             // `bun run index.tsx`). A verb named here still wins over a file of
             // the same name; that is Bun's documented rule for the shorthand.
             Some(other) if !is_verb(other) && entry_like(other) => run_cli(&argv[1..]),
-            Some(other) => forward_tools(&argv[1..], other),
+            Some(other) => {
+                if let Some(code) = cli::dispatch(&argv[1..]) {
+                    std::process::exit(code);
+                }
+                // `aetox-rt -A app.js`: run's flags before the entry, the
+                // shorthand the `--aetox` node shim relies on.
+                if other.starts_with('-') && other != "--host" {
+                    run_cli(&argv[1..]);
+                }
+                std::process::exit(cli::unknown(other))
+            }
             None => {
                 eprintln!(
                     "aetox-rt: run|test|build|dev|check|fetch|version (or --host for the protocol)"
@@ -424,66 +435,6 @@ fn main() {
     }
 }
 
-/// The tools binary that carries the subcommands this one does not: build,
-/// dev, check, fetch and the test runner's driver.
-fn tools_path() -> std::path::PathBuf {
-    if let Some(p) = std::env::var_os("AETOX_RT_TOOLS") {
-        return p.into();
-    }
-    let name = if cfg!(windows) {
-        "aetox-rt-tools.exe"
-    } else {
-        "aetox-rt-tools"
-    };
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_default()
-        .join(name)
-}
-
-fn forward_tools(args: &[String], sub: &str) -> ! {
-    // `--stateful` / `--no-stateful` are the front door's, not the tools': they
-    // are the host's session default, and the tools binary's flag parser has
-    // never seen them. Taken out of the line here so `aetox-rt mcp --stateful`
-    // and `aetox-rt mcp --no-stateful` mean something without the Go side
-    // learning the word first; the host reads `AETOX_STATEFUL`.
-    let mut rest: Vec<String> = Vec::with_capacity(args.len());
-    let mut stateful: Option<&str> = None;
-    for a in args {
-        match a.as_str() {
-            "--stateful" => stateful = Some("1"),
-            "--no-stateful" => stateful = Some("0"),
-            _ => rest.push(a.clone()),
-        }
-    }
-    let tools = tools_path();
-    let mut cmd = std::process::Command::new(&tools);
-    cmd.args(&rest)
-        .stdin(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit());
-    // A session is the workload this flag is for: `mcp` is a server that answers
-    // one call after another in one process, which is where a kept realm is
-    // worth anything. A one-file `run` never takes this path, and `AETOX_STATEFUL`
-    // set by the caller is the caller's answer, not ours to override.
-    if std::env::var_os("AETOX_STATEFUL").is_none() {
-        if let Some(v) = stateful {
-            cmd.env("AETOX_STATEFUL", v);
-        } else if sub == "mcp" {
-            cmd.env("AETOX_STATEFUL", "1");
-        }
-    }
-    let status = cmd.status();
-    match status {
-        Ok(s) => std::process::exit(s.code().unwrap_or(2)),
-        Err(e) => {
-            eprintln!("aetox-rt: {} needs {}: {}", sub, tools.display(), e);
-            std::process::exit(2);
-        }
-    }
-}
-
 /// `--resolve [--cjs] <specifier>...`: one line per specifier, the answer the
 /// module resolver gives for it, tab-separated — `spec<TAB>path`, or
 /// `spec<TAB>!<why not>`. Each is resolved as if a file in the directory the
@@ -757,6 +708,7 @@ fn run_cli(args: &[String]) -> ! {
     let mut audit: Option<String> = None;
     let mut coverage: Option<String> = None;
     let mut script_aetox = false;
+    let mut watch = false;
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
@@ -780,6 +732,7 @@ fn run_cli(args: &[String]) -> ! {
         };
         match name {
             "--deterministic" => deterministic = true,
+            "--watch" => watch = true,
             // D1: the JSON event stream, byte for byte what `run` printed
             // before raw output became the default.
             "--json" => json_out = true,
@@ -860,7 +813,7 @@ fn run_cli(args: &[String]) -> ! {
                 fwd.push("--".to_string());
                 fwd.push(first.clone());
                 fwd.extend(argv_rest.iter().cloned());
-                forward_tools(&fwd, "run-script");
+                std::process::exit(cli::scripts::cmd_run_script(&fwd[1..]));
             }
             None => usage_exit(&format!(
                 "no file {:?}, and no script {:?} in the nearest package.json",
@@ -875,10 +828,10 @@ fn run_cli(args: &[String]) -> ! {
         // with nothing said. Named here rather than degraded quietly.
         usage_exit("--coverage cannot be combined with --inspect");
     }
-    if max_rss_mb > 0 {
-        let mut full = vec!["run".to_string()];
-        full.extend(args.iter().cloned());
-        forward_tools(&full, "run");
+    if max_rss_mb > 0 || watch {
+        // The RSS cap watches from outside, and --watch wants a fresh host per
+        // run: both are the driver's `run`, not this in-process one.
+        std::process::exit(cli::run::cmd_run(args));
     }
     let entry = if entry.is_empty()
         || std::path::Path::new(&entry).is_absolute()

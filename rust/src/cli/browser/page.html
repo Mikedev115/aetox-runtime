@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>aetox-rt test</title>
+<script>
+  // The page stands where the Wails WebView stands: the app always has window.go
+  // and window.runtime there, and a binding the project's doubles do not carry
+  // must answer like an empty first frame, not throw. Anything a test asserts on
+  // is still the project's own vi.fn double; this is only the floor.
+  function aetoxStub() {
+    const fn = function () { return Promise.resolve(undefined) }
+    return new Proxy(fn, {
+      get: function (t, k) { return k in t ? t[k] : aetoxStub() },
+      apply: function () { return Promise.resolve(undefined) },
+    })
+  }
+  window.go = window.go || aetoxStub()
+  window.runtime = window.runtime || aetoxStub()
+  // A vitest jsdom test has process, and libraries read it before they do
+  // anything else: @testing-library/svelte registers its beforeEach/afterEach
+  // cleanup only when typeof process is not undefined (src/index.js:7), so a
+  // page without one keeps every test's DOM and the next getByText finds two.
+  // Only the shape those checks read is here; nothing in the page needs the
+  // real thing, and a project that wants more can set it in a setup file.
+  window.process = window.process || {
+    env: {},
+    argv: [],
+    version: '',
+    versions: {},
+    platform: 'browser',
+    cwd: function () { return __AETOX_PAGE_CWD__ },
+    nextTick: function (fn) { return Promise.resolve().then(fn) },
+  }
+</script>
+<script type="importmap">{"imports":{"vitest":"/shim.js","node:fs":"/fs.js","node:path":"/path.js","node:vm":"/node.js","node:crypto":"/node.js","node:os":"/node.js","node:perf_hooks":"/node.js","node:inspector/promises":"/node.js","node:module":"/node.js"}}</script>
+<script type="module">
+  window.__aetoxDone = new Promise(function (resolve) { window.__aetoxResolve = resolve })
+</script>
+<script type="module" src="/run.js"></script>

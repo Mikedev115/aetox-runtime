@@ -1,0 +1,1203 @@
+//! vitest's module tricks at bundle time: `vi.mock` and `vi.hoisted`,
+//! live bindings for `vi.spyOn(ns, 'name')`, epoch imports for
+//! `vi.resetModules`, and the `__esm` helper patch that lets a reset re-run
+//! module bodies.
+
+use super::sidecar::{self, BuildOptions, LoadResult, Plugin, ResolveResult};
+use super::{dir, from_slash, is_abs, is_file, join, metafile, read_string, to_slash};
+use crate::cli::go_quote;
+use regex::Regex;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, LazyLock, Mutex};
+
+#[derive(Clone, Debug, Default)]
+pub struct Mock {
+    pub spec: String,
+    pub factory: String,
+    pub dir: String,
+    pub hoisted: Vec<Hoisted>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Hoisted {
+    pub index: usize,
+    pub name: String,
+    pub factory: String,
+}
+
+const VITEST_MOCK_NAMESPACE: &str = "aetox-vitest-mock";
+const VITEST_PROBE_NAMESPACE: &str = "aetox-vitest-probe";
+const PROBE_ENTRY: &str = "aetox-vitest-probe-entry";
+
+pub fn scan_mocks(src: &str) -> Vec<Mock> {
+    let hoisted = scan_hoisted(src);
+    let mut out = Vec::new();
+    let mut i = 0;
+    loop {
+        let Some(j) = src[i..].find("vi.mock(") else { return out };
+        let start = i + j + "vi.mock(".len();
+        let (spec, factory, end) = parse_mock_args(src, start);
+        if !spec.is_empty() {
+            out.push(Mock { spec, factory, dir: String::new(), hoisted: hoisted.clone() });
+        }
+        if end <= start {
+            return out;
+        }
+        i = end.min(src.len());
+    }
+}
+
+pub fn scan_hoisted(src: &str) -> Vec<Hoisted> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    loop {
+        let Some(j) = src[i..].find("vi.hoisted(") else { return out };
+        let at = i + j;
+        let start = at + "vi.hoisted(".len();
+        let (factory, end) = parse_paren(src, start);
+        out.push(Hoisted { index: out.len(), name: hoisted_name(src, at), factory });
+        if end <= start {
+            return out;
+        }
+        i = end.min(src.len());
+    }
+}
+
+/// The argument text up to the `)` that closes the call opened before `i`.
+pub fn parse_paren(s: &str, mut i: usize) -> (String, usize) {
+    let b = s.as_bytes();
+    let start = i;
+    let mut depth = 0;
+    while i < b.len() {
+        match b[i] {
+            q @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            c @ (b')' | b']' | b'}') => {
+                if c == b')' && depth == 0 {
+                    return (lossy(&b[start..i]).trim().to_string(), i + 1);
+                }
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let e = i.min(b.len());
+    (lossy(&b[start..e]).trim().to_string(), i)
+}
+
+fn lossy(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn hoisted_name(s: &str, at: usize) -> String {
+    let b = s.as_bytes();
+    let mut i = at as isize - 1;
+    while i >= 0 && is_space_byte(b[i as usize]) {
+        i -= 1;
+    }
+    if i < 0 || b[i as usize] != b'=' {
+        return String::new();
+    }
+    i -= 1;
+    while i >= 0 && is_space_byte(b[i as usize]) {
+        i -= 1;
+    }
+    let end = (i + 1) as usize;
+    while i >= 0 && is_ident_byte(b[i as usize]) {
+        i -= 1;
+    }
+    let name = &s[(i + 1) as usize..end];
+    if name.is_empty() {
+        return String::new();
+    }
+    while i >= 0 && is_space_byte(b[i as usize]) {
+        i -= 1;
+    }
+    for kw in ["const", "let", "var"] {
+        let j = i - kw.len() as isize + 1;
+        if j >= 0 && &s.as_bytes()[j as usize..(i + 1) as usize] == kw.as_bytes() {
+            if j > 0 && is_ident_byte(b[(j - 1) as usize]) {
+                return String::new();
+            }
+            return name.to_string();
+        }
+    }
+    String::new()
+}
+
+pub fn is_space_byte(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
+}
+
+pub fn is_ident_byte(b: u8) -> bool {
+    b == b'_' || b == b'$' || b.is_ascii_alphanumeric()
+}
+
+pub fn rewrite_hoisted(src: &str) -> Option<String> {
+    let mut b = String::new();
+    let mut last = 0;
+    let mut index = 0;
+    let mut i = 0;
+    while let Some(j) = src[i..].find("vi.hoisted(") {
+        let at = i + j;
+        b.push_str(&src[last..at]);
+        b.push_str(&format!("__aetoxHoist({index}, "));
+        last = at + "vi.hoisted(".len();
+        index += 1;
+        i = last;
+    }
+    if index == 0 {
+        return None;
+    }
+    b.push_str(&src[last..]);
+    Some(format!("import {{ __aetoxHoist }} from \"vitest\";\n{b}"))
+}
+
+/// Go's `strconv.Unquote` for the three JS quote kinds, as far as a module
+/// specifier needs.
+fn unquote(q: u8, body: &str) -> Option<String> {
+    if q == b'`' {
+        return if body.contains('`') { None } else { Some(body.to_string()) };
+    }
+    if !body.contains('\\') {
+        return Some(body.to_string());
+    }
+    let wrapped = format!("\"{}\"", if q == b'\'' { body.replace("\\'", "'").replace('"', "\\\"") } else { body.to_string() });
+    serde_json::from_str::<String>(&wrapped).ok()
+}
+
+fn parse_mock_args(s: &str, mut i: usize) -> (String, String, usize) {
+    let b = s.as_bytes();
+    let skip = |mut k: usize| {
+        while k < b.len() && is_space_byte(b[k]) {
+            k += 1;
+        }
+        k
+    };
+    i = skip(i);
+    if i >= b.len() || (b[i] != b'\'' && b[i] != b'"' && b[i] != b'`') {
+        return (String::new(), String::new(), i);
+    }
+    let q = b[i];
+    i += 1;
+    let mut raw: Vec<u8> = Vec::new();
+    while i < b.len() && b[i] != q {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            raw.push(b[i]);
+            i += 1;
+        }
+        raw.push(b[i]);
+        i += 1;
+    }
+    if i >= b.len() {
+        return (String::new(), String::new(), i);
+    }
+    let raw = lossy(&raw);
+    let spec = unquote(q, &raw).unwrap_or(raw);
+    i += 1;
+    i = skip(i);
+    if i >= b.len() || b[i] != b',' {
+        while i < b.len() && b[i] != b')' {
+            i += 1;
+        }
+        return (spec, String::new(), i + 1);
+    }
+    i += 1;
+    i = skip(i);
+    let start = i;
+    let mut depth = 0i32;
+    while i < b.len() {
+        match b[i] {
+            q @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    return (spec, lossy(&b[start..i]).trim().to_string(), i + 1);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let e = i.min(b.len());
+    (spec, lossy(&b[start..e]).trim().to_string(), i)
+}
+
+pub static ENTRY_IMPORT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?m)^import "([^"]+)"$"#).unwrap());
+
+pub fn entry_mocks(entry_src: &str) -> Vec<Mock> {
+    let mut out = Vec::new();
+    for m in ENTRY_IMPORT.captures_iter(entry_src) {
+        let p = from_slash(&m[1]);
+        let Ok(src) = read_string(&p) else { continue };
+        let mut found = scan_mocks(&src);
+        for f in &mut found {
+            f.dir = dir(&p);
+        }
+        out.extend(found);
+    }
+    out
+}
+
+fn imported_names(importer: &str, spec: &str) -> Vec<String> {
+    let Ok(s) = read_string(importer) else { return Vec::new() };
+    let mut seen = BTreeSet::new();
+    let mut names = Vec::new();
+    let mut add = |n: &str| {
+        let n = n.trim();
+        if n.is_empty() || !seen.insert(n.to_string()) {
+            return;
+        }
+        names.push(n.to_string());
+    };
+    let re = Regex::new(&format!(r#"(?s)\bimport\s+([^;'"]*?)\s*from\s*["']{}["']"#, regex::escape(spec))).unwrap();
+    for m in re.captures_iter(&s) {
+        let clause = m[1].trim();
+        if let Some(open) = clause.find('{') {
+            if let Some(close) = clause[open..].find('}') {
+                for part in clause[open + 1..open + close].split(',') {
+                    let part = part.trim();
+                    let mut part = part.strip_prefix("type ").unwrap_or(part).trim();
+                    if let Some(i) = part.find(" as ") {
+                        part = &part[..i];
+                    }
+                    add(part);
+                }
+            }
+            let before = clause[..open].trim();
+            let before = before.strip_suffix(',').unwrap_or(before).trim();
+            if !before.is_empty() {
+                add("default");
+            }
+            continue;
+        }
+        if clause.starts_with('*') {
+            continue;
+        }
+        if !clause.is_empty() {
+            add("default");
+        }
+    }
+    names
+}
+
+#[derive(Clone, Default)]
+pub struct MockProbe {
+    resolved: String,
+    names: Vec<String>,
+    graph: BTreeSet<String>,
+}
+
+pub type MockProbes = BTreeMap<String, MockProbe>;
+
+pub fn probe_mocks(mocks: &[Mock], tmpl: &BuildOptions) -> MockProbes {
+    let mut out = MockProbes::new();
+    for m in mocks {
+        if m.dir.is_empty() || out.contains_key(&m.spec) {
+            continue;
+        }
+        if let Ok(p) = probe_exports(&m.dir, &m.spec, tmpl) {
+            if !p.names.is_empty() {
+                out.insert(m.spec.clone(), p);
+            }
+        }
+    }
+    out
+}
+
+fn probe_exports(d: &str, spec: &str, tmpl: &BuildOptions) -> Result<MockProbe, String> {
+    let src = format!("export * from {}\n", go_quote(spec));
+    let resolved: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let (r2, d2, spec2) = (resolved.clone(), d.to_string(), spec.to_string());
+    let plugin = Plugin::new("aetox-vitest-probe")
+        .resolve(&format!("^{}$", regex::escape(PROBE_ENTRY)), "", |_, _| {
+            Ok(ResolveResult { path: PROBE_ENTRY.into(), namespace: VITEST_PROBE_NAMESPACE.into(), ..Default::default() })
+        })
+        .load(".*", VITEST_PROBE_NAMESPACE, move |_, ctx| {
+            let r = ctx.resolve(&spec2, &d2, "entry-point");
+            if !r.path.is_empty() && is_file(&r.path) {
+                *r2.lock().unwrap() = r.path;
+            }
+            Ok(LoadResult::text(src.clone(), "js").dir(&d2))
+        });
+    let mut opt = tmpl.clone();
+    opt.plugins = std::iter::once(plugin).chain(tmpl.plugins.iter().cloned()).collect();
+    opt.entry_points = vec![PROBE_ENTRY.into()];
+    opt.outfile = "probe.mjs".into();
+    opt.write = false;
+    opt.metafile = true;
+    let res = sidecar::build(&opt);
+    if !res.errors.is_empty() {
+        return Err(sidecar::format_messages(&res.errors));
+    }
+    let mf = metafile(&res.metafile)?;
+    let mut names: Vec<String> = mf.outputs.values().flat_map(|o| o.exports.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect();
+    names.sort();
+    let mut graph = BTreeSet::new();
+    for input in mf.inputs.keys() {
+        let mut p = strip_namespace(&from_slash(input));
+        if !is_abs(&p) {
+            p = join(&[&opt.abs_working_dir, &p]);
+        }
+        graph.insert(clean_path(&p));
+    }
+    let resolved = resolved.lock().unwrap().clone();
+    Ok(MockProbe { resolved, names, graph })
+}
+
+fn strip_namespace(p: &str) -> String {
+    if let Some(i) = p.find(':') {
+        if i > 1 && !p[..i].contains(['\\', '/']) {
+            return p[i + 1..].to_string();
+        }
+    }
+    p.to_string()
+}
+
+fn clean_path(p: &str) -> String {
+    let c = crate::cli::clean(p);
+    if cfg!(windows) {
+        c.to_lowercase()
+    } else {
+        c
+    }
+}
+
+const JS_RESERVED: [&str; 38] = [
+    "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else",
+    "enum", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "let",
+    "new", "null", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void",
+    "while",
+];
+
+static JS_IDENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_$][\w$]*$").unwrap());
+const MOCK_LOCAL: &str = "__aetoxMock";
+
+fn reserved(n: &str) -> bool {
+    JS_RESERVED.contains(&n) || n == "with" || n == "yield"
+}
+
+fn write_exports(js: &mut String, names: &[String], default_expr: &str) {
+    for (i, n) in names.iter().enumerate() {
+        if n == "default" {
+            continue;
+        }
+        if JS_IDENT.is_match(n) && !reserved(n) {
+            js.push_str(&format!("export const {} = {}[{}]\n", n, MOCK_LOCAL, go_quote(n)));
+        } else if JS_IDENT.is_match(n) {
+            js.push_str(&format!("const __m{i} = {}[{}]\nexport {{ __m{i} as {} }}\n", MOCK_LOCAL, go_quote(n), n));
+        }
+    }
+    js.push_str(&format!("export default {default_expr}\n"));
+}
+
+#[derive(Clone, Default)]
+struct MockTarget {
+    mock: Mock,
+    spec: String,
+    importer: String,
+    resolved: String,
+    names: Vec<String>,
+    original: String,
+}
+
+impl MockTarget {
+    fn dir(&self) -> String {
+        if !self.mock.dir.is_empty() {
+            self.mock.dir.clone()
+        } else {
+            dir(&self.importer)
+        }
+    }
+}
+
+pub fn spec_tails(spec: &str) -> Vec<String> {
+    let mut s = spec;
+    loop {
+        if let Some(r) = s.strip_prefix("./") {
+            s = r;
+        } else if let Some(r) = s.strip_prefix("../") {
+            s = r;
+        } else {
+            break;
+        }
+    }
+    let segs: Vec<&str> = s.split('/').collect();
+    (0..segs.len().saturating_sub(1)).map(|i| segs[i..].join("/")).collect()
+}
+
+#[derive(Default)]
+struct MockState {
+    by_path: HashMap<String, MockTarget>,
+    resolved: HashMap<String, String>,
+    resolving: BTreeSet<String>,
+}
+
+pub fn mock_plugin(mocks: &[Mock], probes: &MockProbes) -> Plugin {
+    let mut by_spec: HashMap<String, Mock> = HashMap::new();
+    for m in mocks {
+        by_spec.insert(m.spec.clone(), m.clone());
+    }
+    let mut by_resolved: HashMap<String, MockProbe> = HashMap::new();
+    let mut by_spec_path: HashMap<String, Mock> = HashMap::new();
+    for m in mocks {
+        if let Some(p) = probes.get(&m.spec) {
+            if !p.resolved.is_empty() && !by_resolved.contains_key(&p.resolved) {
+                by_resolved.insert(p.resolved.clone(), p.clone());
+                by_spec_path.insert(p.resolved.clone(), m.clone());
+            }
+        }
+    }
+    let mut by_tail: HashMap<String, Mock> = HashMap::new();
+    for m in mocks {
+        for t in spec_tails(&m.spec) {
+            by_tail.entry(t).or_insert_with(|| m.clone());
+        }
+    }
+    let plugin = Plugin::new("aetox-vitest-mock");
+    if by_spec.is_empty() {
+        return plugin;
+    }
+    let probes = probes.clone();
+    let st: Arc<Mutex<MockState>> = Arc::new(Mutex::new(MockState::default()));
+    let st2 = st.clone();
+    let mock_for_tail = move |p: &str| -> Option<Mock> { spec_tails(p).iter().find_map(|t| by_tail.get(t).cloned()) };
+    let from_real_graph = {
+        let probes = probes.clone();
+        move |spec: &str, importer: &str| probes.get(spec).is_some_and(|p| p.graph.contains(&clean_path(importer)))
+    };
+    let answer = {
+        let st = st.clone();
+        move |t: MockTarget| -> ResolveResult {
+            let path = if t.resolved.is_empty() { format!("{}\x00{}", t.spec, t.importer) } else { t.resolved.clone() };
+            st.lock().unwrap().by_path.entry(path.clone()).or_insert(t);
+            ResolveResult { path, namespace: VITEST_MOCK_NAMESPACE.into(), ..Default::default() }
+        }
+    };
+    plugin
+        .resolve(".*", "", move |args, ctx| {
+            if args.namespace == VITEST_MOCK_NAMESPACE || args.importer.is_empty() {
+                return Ok(ResolveResult::default());
+            }
+            let d = dir(&args.importer);
+            if let Some(m) = by_spec.get(&args.path) {
+                if from_real_graph(&args.path, &args.importer) {
+                    return Ok(ResolveResult::default());
+                }
+                let mut t = MockTarget { mock: m.clone(), spec: args.path.clone(), importer: args.importer.clone(), ..Default::default() };
+                if let Some(p) = probes.get(&args.path) {
+                    if !p.resolved.is_empty() {
+                        t.resolved = p.resolved.clone();
+                        t.names = p.names.clone();
+                    }
+                }
+                return Ok(answer(t));
+            }
+            if by_resolved.is_empty() && mock_for_tail(&args.path).is_none() {
+                return Ok(ResolveResult::default());
+            }
+            let key = format!("{}\x00{}", d, args.path);
+            let (cached, busy) = {
+                let mut s = st.lock().unwrap();
+                let cached = s.resolved.get(&key).cloned();
+                let busy = s.resolving.contains(&key);
+                if cached.is_none() && !busy {
+                    s.resolving.insert(key.clone());
+                }
+                (cached, busy)
+            };
+            if busy {
+                return Ok(ResolveResult::default());
+            }
+            let abs = match cached {
+                Some(a) => a,
+                None => {
+                    let r = ctx.resolve(&args.path, &d, "entry-point");
+                    let mut s = st.lock().unwrap();
+                    s.resolved.insert(key.clone(), r.path.clone());
+                    s.resolving.remove(&key);
+                    r.path
+                }
+            };
+            let Some(p) = by_resolved.get(&abs) else {
+                if let Some(m) = mock_for_tail(&args.path) {
+                    return Ok(answer(MockTarget {
+                        mock: m,
+                        spec: args.path.clone(),
+                        importer: args.importer.clone(),
+                        original: abs,
+                        ..Default::default()
+                    }));
+                }
+                return Ok(ResolveResult::default());
+            };
+            if let Some(m) = by_spec_path.get(&abs) {
+                if from_real_graph(&m.spec, &args.importer) {
+                    return Ok(ResolveResult::default());
+                }
+            }
+            Ok(answer(MockTarget {
+                mock: by_spec_path.get(&abs).cloned().unwrap_or_default(),
+                spec: args.path.clone(),
+                importer: args.importer.clone(),
+                resolved: p.resolved.clone(),
+                names: p.names.clone(),
+                original: String::new(),
+            }))
+        })
+        .load(".*", VITEST_MOCK_NAMESPACE, move |args, _| {
+            let t = st2.lock().unwrap().by_path.get(&args.path).cloned().unwrap_or_default();
+            let out = mock_module_source(&t);
+            Ok(LoadResult::text(out, "ts").dir(&t.dir()))
+        })
+}
+
+fn mock_module_source(t: &MockTarget) -> String {
+    let m = &t.mock;
+    let mut js = String::new();
+    let mut names = t.names.clone();
+    if t.resolved.is_empty() {
+        names.extend(imported_names(&t.importer, &t.spec));
+    }
+    let original = if !t.original.is_empty() {
+        t.original.clone()
+    } else if !t.resolved.is_empty() {
+        t.resolved.clone()
+    } else {
+        t.spec.clone()
+    };
+    if m.factory.is_empty() {
+        names.push("default".into());
+        let names = unique_sorted(names);
+        js.push_str("import { __aetoxAutomock } from 'vitest'\n");
+        js.push_str(&format!("import * as __aetoxOriginal from {}\n", go_quote(&original)));
+        js.push_str(&format!("const {} = __aetoxAutomock(__aetoxOriginal, {})\n", MOCK_LOCAL, json_array(&names)));
+        write_exports(&mut js, &names, &format!("{MOCK_LOCAL}.default"));
+        return js;
+    }
+    let hoisted = hoisted_for(&m.factory, &m.hoisted);
+    let mut factory = m.factory.clone();
+    for h in &hoisted {
+        if !names.is_empty() && names.contains(&h.name) {
+            factory = rename_word(&factory, &h.name, &format!("__aetoxHoisted_{}", h.name));
+        }
+    }
+    js.push_str("import { vi, __aetoxRegisterActual");
+    if !hoisted.is_empty() {
+        js.push_str(", __aetoxHoist");
+    }
+    js.push_str(" } from 'vitest'\n");
+    for h in &hoisted {
+        let name = if !names.is_empty() && names.contains(&h.name) { format!("__aetoxHoisted_{}", h.name) } else { h.name.clone() };
+        js.push_str(&format!("const {} = __aetoxHoist({}, {})\n", name, h.index, h.factory));
+    }
+    if !t.resolved.is_empty() {
+        js.push_str(&format!("import * as __aetoxOriginal from {}\n", go_quote(&original)));
+        js.push_str("const __aetoxImportOriginal = () => Promise.resolve(__aetoxOriginal)\n");
+    } else {
+        js.push_str(&format!("const __aetoxImportOriginal = () => import({})\n", go_quote(&original)));
+    }
+    js.push_str(&format!("__aetoxRegisterActual({}, __aetoxImportOriginal)\n", go_quote(&m.spec)));
+    js.push_str(&format!("const {MOCK_LOCAL} = await ("));
+    js.push_str(&factory);
+    js.push_str(")(__aetoxImportOriginal)\n");
+    names.push("default".into());
+    write_exports(&mut js, &unique_sorted(names), MOCK_LOCAL);
+    js
+}
+
+fn word_re(name: &str) -> Regex {
+    Regex::new(&format!(r"(^|[^A-Za-z0-9_$]){}([^A-Za-z0-9_$]|$)", regex::escape(name))).unwrap()
+}
+
+fn hoisted_for(factory: &str, all: &[Hoisted]) -> Vec<Hoisted> {
+    all.iter().filter(|h| !h.name.is_empty() && !h.factory.is_empty() && word_re(&h.name).is_match(factory)).cloned().collect()
+}
+
+fn rename_word(src: &str, from: &str, to: &str) -> String {
+    word_re(from).replace_all(src, format!("${{1}}{to}${{2}}").as_str()).into_owned()
+}
+
+fn json_array(names: &[String]) -> String {
+    crate::cli::go_escape(serde_json::to_string(names).unwrap_or_else(|_| "[]".into()))
+}
+
+fn unique_sorted(names: Vec<String>) -> Vec<String> {
+    let set: BTreeSet<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
+    set.into_iter().collect()
+}
+
+fn lower_clean(p: &str) -> String {
+    crate::cli::clean(&from_slash(p)).to_lowercase()
+}
+
+pub fn test_source_plugin(files: &BTreeSet<String>, root: &str, dev: bool) -> Plugin {
+    let set: BTreeSet<String> = files.iter().map(|f| lower_clean(f)).collect();
+    let root = root.to_string();
+    Plugin::new("aetox-vitest-hoisted").load(r"\.[cm]?[jt]sx?$", "", move |args, _| {
+        if !set.contains(&lower_clean(&args.path)) {
+            return Ok(LoadResult::default());
+        }
+        let src = read_string(&args.path)?;
+        let mut changed = false;
+        let mut out = match rewrite_hoisted(&src) {
+            Some(o) => {
+                changed = true;
+                o
+            }
+            None => src,
+        };
+        if let Some(m) = rewrite_meta_url(&out, &args.path) {
+            out = m;
+            changed = true;
+        }
+        if let Some((ep, _)) = rewrite_epoch_imports(&out, &epoch_file(&root, &args.path, dev)) {
+            out = ep;
+            changed = true;
+        }
+        if !changed {
+            return Ok(LoadResult::default());
+        }
+        let loader = match crate::cli::ext(&args.path).to_lowercase().as_str() {
+            ".js" | ".mjs" | ".cjs" => "js",
+            ".jsx" => "jsx",
+            ".tsx" => "tsx",
+            _ => "ts",
+        };
+        Ok(LoadResult::text(out, loader).dir(&dir(&args.path)))
+    })
+}
+
+pub fn test_entry_files(entries: &[String]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for e in entries {
+        out.insert(crate::cli::abs_string(e));
+        if let Ok(src) = read_string(e) {
+            for m in ENTRY_IMPORT.captures_iter(&src) {
+                out.insert(crate::cli::abs_string(&m[1]));
+            }
+        }
+    }
+    out
+}
+
+pub fn entry_test_files(entry: &str, entry_src: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::from([entry.to_string()]);
+    for m in ENTRY_IMPORT.captures_iter(entry_src) {
+        out.insert(from_slash(&m[1]));
+    }
+    out
+}
+
+/// Go's `(&url.URL{Path: p}).EscapedPath()` for a file path.
+fn escape_path(p: &str) -> String {
+    let mut out = String::new();
+    for b in p.bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'+' | b',' | b'/' | b':' | b';' | b'=' | b'@' | b'!' | b'\'' | b'(' | b')' | b'*');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn rewrite_meta_url(src: &str, file: &str) -> Option<String> {
+    if !src.contains("import.meta.url") {
+        return None;
+    }
+    let esc = escape_path(&to_slash(file));
+    let lit = go_quote(&format!("file:///{}", esc.strip_prefix('/').unwrap_or(&esc)));
+    Some(src.replace("import.meta.url", &lit))
+}
+
+// ---------------------------------------------------------------- live
+
+static NAMESPACE_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^\s*import\s+\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+from\s+(?:'([^']+)'|"([^"]+)")"#).unwrap()
+});
+
+pub fn scan_live_spies(s: &str) -> Vec<(String, Vec<String>)> {
+    let mut alias_of: BTreeMap<String, String> = BTreeMap::new();
+    for m in NAMESPACE_IMPORT.captures_iter(s) {
+        let spec = m.get(2).or_else(|| m.get(3)).map(|x| x.as_str()).unwrap_or("");
+        alias_of.insert(m[1].to_string(), spec.to_string());
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut by_spec: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (alias, spec) in &alias_of {
+        for name in spy_on_names(s, alias) {
+            let t = by_spec.entry(spec.clone()).or_insert_with(|| {
+                order.push(spec.clone());
+                Vec::new()
+            });
+            if !t.contains(&name) {
+                t.push(name);
+            }
+        }
+    }
+    order.into_iter().filter_map(|s| by_spec.remove(&s).filter(|n| !n.is_empty()).map(|n| (s, n))).collect()
+}
+
+fn spy_on_names(s: &str, alias: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let needle = format!("vi.spyOn({alias}");
+    let b = s.as_bytes();
+    let mut i = 0;
+    loop {
+        let Some(j) = s[i..].find(&needle) else { return out };
+        let at = i + j + needle.len();
+        let mut k = at;
+        while k < b.len() && is_space_byte(b[k]) {
+            k += 1;
+        }
+        if k >= b.len() || b[k] != b',' {
+            i = at;
+            continue;
+        }
+        let (arg, end) = parse_paren(s, k + 1);
+        let name = first_string_literal(&arg);
+        if !name.is_empty() {
+            out.push(name);
+        }
+        if end <= at {
+            return out;
+        }
+        i = end.min(s.len());
+    }
+}
+
+fn first_string_literal(arg: &str) -> String {
+    let a = arg.trim().as_bytes();
+    if a.len() < 2 {
+        return String::new();
+    }
+    let q = a[0];
+    if q != b'\'' && q != b'"' && q != b'`' {
+        return String::new();
+    }
+    let mut i = 1;
+    while i < a.len() {
+        if a[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if a[i] == q {
+            return lossy(&a[1..i]);
+        }
+        i += 1;
+    }
+    String::new()
+}
+
+pub fn live_targets(files: &BTreeSet<String>) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for file in files {
+        if !seen.insert(file.to_lowercase()) {
+            continue;
+        }
+        let Ok(src) = read_string(file) else { continue };
+        for (spec, names) in scan_live_spies(&src) {
+            let path = resolve_live_spec(&dir(file), &spec);
+            if path.is_empty() {
+                continue;
+            }
+            let list = out.entry(path).or_default();
+            for n in names {
+                if !list.contains(&n) {
+                    list.push(n);
+                }
+            }
+        }
+    }
+    out
+}
+
+const LIVE_EXTENSIONS: [&str; 8] = [".svelte.ts", ".svelte.js", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"];
+
+fn resolve_live_spec(d: &str, spec: &str) -> String {
+    if !spec.starts_with("./") && !spec.starts_with("../") {
+        return String::new();
+    }
+    let b = crate::cli::clean(&join(&[d, &from_slash(spec)]));
+    if is_file(&b) {
+        return b;
+    }
+    for e in LIVE_EXTENSIONS {
+        let p = format!("{b}{e}");
+        if is_file(&p) {
+            return p;
+        }
+    }
+    for e in LIVE_EXTENSIONS {
+        let p = join(&[&b, &format!("index{e}")]);
+        if is_file(&p) {
+            return p;
+        }
+    }
+    String::new()
+}
+
+const LIVE_HELPER: &str = "function __aetoxLiveCell(fn, impl) {
+  return fn.__aetoxCell || (fn.__aetoxCell = { impl: impl, current: impl })
+}
+function __aetoxLive(fn, impl, self, args) {
+  return __aetoxLiveCell(fn, impl).current.apply(self, args)
+}
+";
+
+pub fn wrap_live_exports(src: &str, names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let mut s = src.to_string();
+    let mut tail = String::new();
+    let mut wrapped = 0;
+    for name in names {
+        let re = Regex::new(&format!(r"(?m)^export\s+(async\s+)?function\s+{}\s*\(", regex::escape(name))).unwrap();
+        let Some(loc) = re.captures(&s) else { continue };
+        let whole = loc.get(0).unwrap();
+        let after = &s[whole.end()..];
+        let open = after.find('{');
+        let semi = after.find(';');
+        match (open, semi) {
+            (None, _) => continue,
+            (Some(o), Some(se)) if se < o => continue,
+            _ => {}
+        }
+        let imp = format!("__aetoxLiveImpl{}", wrapped + 1);
+        let mut repl = format!("function {imp} (");
+        if let Some(a) = loc.get(1) {
+            repl = format!("{}{}", a.as_str(), repl);
+        }
+        let (st, en) = (whole.start(), whole.end());
+        s = format!("{}{}{}", &s[..st], repl, &s[en..]);
+        tail.push_str(&format!("export function {name}(...args) {{ return __aetoxLive({name}, {imp}, this, args) }}\n"));
+        tail.push_str(&format!("__aetoxLiveCell({name}, {imp});\n"));
+        wrapped += 1;
+    }
+    if wrapped == 0 {
+        return None;
+    }
+    let mut out = format!("{LIVE_HELPER}{s}");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&tail);
+    Some(out)
+}
+
+pub fn live_plugin(targets: &BTreeMap<String, Vec<String>>) -> Plugin {
+    let by_lower: HashMap<String, Vec<String>> =
+        targets.iter().map(|(p, n)| (crate::cli::clean(p).to_lowercase(), n.clone())).collect();
+    Plugin::new("aetox-vitest-live-bindings").load(r"\.[cm]?[jt]s$", "", move |args, _| {
+        if super::svelte::is_rune_module(&crate::cli::base(&args.path)) {
+            return Ok(LoadResult::default());
+        }
+        let Some(names) = by_lower.get(&crate::cli::clean(&args.path).to_lowercase()) else {
+            return Ok(LoadResult::default());
+        };
+        let src = read_string(&args.path)?;
+        let Some(out) = wrap_live_exports(&src, names) else { return Ok(LoadResult::default()) };
+        let loader = match crate::cli::ext(&args.path).to_lowercase().as_str() {
+            ".js" | ".mjs" | ".cjs" => "js",
+            _ => "ts",
+        };
+        Ok(LoadResult::text(out, loader).dir(&dir(&args.path)))
+    })
+}
+
+// ---------------------------------------------------------------- epoch
+
+pub fn epoch_file(root: &str, test_file: &str, dev: bool) -> String {
+    use sha2::{Digest, Sha256};
+    let mut key = to_slash(&crate::cli::abs_string(test_file)).to_lowercase();
+    if dev {
+        key.push_str("#dev");
+    }
+    let sum = Sha256::digest(key.as_bytes());
+    join(&[root, ".aetox-rt", "tmp", "epoch", &format!("epoch-{}.mjs", crate::cli::npmfetch::hex(&sum[..8]))])
+}
+
+pub fn rewrite_epoch_imports(src: &str, file: &str) -> Option<(String, Vec<String>)> {
+    if !src.contains("resetModules") {
+        return None;
+    }
+    let b = src.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut specs: Vec<String> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let quoted = go_quote(&to_slash(file));
+    let mut i = 0;
+    const IMP: &[u8] = b"import(";
+    while let Some(k) = find(&b[i..], IMP) {
+        let at = i + k;
+        if (at > 0 && (is_ident_byte(b[at - 1]) || b[at - 1] == b'.')) || in_line_comment(b, at) || after_typeof(b, at) {
+            out.extend_from_slice(&b[i..at + IMP.len()]);
+            i = at + IMP.len();
+            continue;
+        }
+        let mut j = at + IMP.len();
+        while j < b.len() && is_space_byte(b[j]) {
+            j += 1;
+        }
+        if j >= b.len() || (b[j] != b'\'' && b[j] != b'"') {
+            out.extend_from_slice(&b[i..j]);
+            i = j;
+            continue;
+        }
+        let q = b[j];
+        let e = b[j + 1..].iter().position(|&c| c == q);
+        let Some(e) = e.filter(|&e| !b[j + 1..j + 1 + e].contains(&b'\n')) else {
+            out.extend_from_slice(&b[i..j + 1]);
+            i = j + 1;
+            continue;
+        };
+        let spec = lossy(&b[j + 1..j + 1 + e]);
+        let mut c = j + 1 + e + 1;
+        while c < b.len() && is_space_byte(b[c]) {
+            c += 1;
+        }
+        if c >= b.len() || b[c] != b')' {
+            out.extend_from_slice(&b[i..c.min(b.len())]);
+            i = c.min(b.len());
+            continue;
+        }
+        let n = *index.entry(spec.clone()).or_insert_with(|| {
+            specs.push(spec.clone());
+            specs.len() - 1
+        });
+        out.extend_from_slice(&b[i..at]);
+        out.extend_from_slice(
+            format!("globalThis.__aetoxEpochImport({}, {}, () => import({}))", quoted, n, go_quote(&spec)).as_bytes(),
+        );
+        i = c + 1;
+    }
+    if specs.is_empty() {
+        return None;
+    }
+    out.extend_from_slice(&b[i..]);
+    Some((lossy(&out), specs))
+}
+
+fn find(h: &[u8], n: &[u8]) -> Option<usize> {
+    h.windows(n.len()).position(|w| w == n)
+}
+
+fn after_typeof(src: &[u8], at: usize) -> bool {
+    let mut e = at;
+    while e > 0 && (src[e - 1] == b' ' || src[e - 1] == b'\t') {
+        e -= 1;
+    }
+    src[..e].ends_with(b"typeof")
+}
+
+fn in_line_comment(src: &[u8], at: usize) -> bool {
+    let ls = src[..at].iter().rposition(|&c| c == b'\n').map(|p| p + 1).unwrap_or(0);
+    let mut s = ls;
+    while s < at && (src[s] == b' ' || src[s] == b'\t') {
+        s += 1;
+    }
+    let line = &src[s..at];
+    line.starts_with(b"//") || line.starts_with(b"*")
+}
+
+fn epoch_entry_source(specs: &[String]) -> String {
+    specs.iter().enumerate().map(|(i, s)| format!("export * as t{} from {}\n", i, go_quote(s))).collect()
+}
+
+pub fn build_epochs(
+    root: &str,
+    files: &BTreeSet<String>,
+    dev: bool,
+    tmpl: &BuildOptions,
+    plugins: &dyn Fn(&str, &str) -> Vec<Plugin>,
+) -> Result<(), String> {
+    for f in files {
+        if crate::cli::base(f).starts_with("entry-") {
+            continue;
+        }
+        let Ok(src) = read_string(f) else { continue };
+        let Some((_, specs)) = rewrite_epoch_imports(&src, &epoch_file(root, f, dev)) else { continue };
+        build_epoch(root, f, &specs, dev, tmpl, plugins(f, &src)).map_err(|e| format!("epoch bundle for {f}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn build_epoch(root: &str, test_file: &str, specs: &[String], dev: bool, tmpl: &BuildOptions, plugins: Vec<Plugin>) -> Result<(), String> {
+    let out = epoch_file(root, test_file, dev);
+    let mut bo = tmpl.clone();
+    bo.entry_points = Vec::new();
+    bo.outdir = String::new();
+    bo.outfile = out.clone();
+    bo.splitting = false;
+    bo.metafile = false;
+    bo.write = false;
+    bo.plugins = plugins;
+    bo.stdin = Some(sidecar::Stdin {
+        contents: epoch_entry_source(specs),
+        resolve_dir: dir(test_file),
+        sourcefile: format!("{}.epoch.ts", crate::cli::base(test_file)),
+        loader: "ts".into(),
+    });
+    let res = sidecar::build(&bo);
+    if !res.errors.is_empty() {
+        return Err(sidecar::format_messages(&res.errors));
+    }
+    std::fs::create_dir_all(dir(&out)).map_err(|e| crate::cli::io_err_op("mkdir", std::path::Path::new(&dir(&out)), &e))?;
+    for f in &res.output_files {
+        if f.path.is_empty() || !f.path.ends_with(".mjs") {
+            continue;
+        }
+        let body = configurable_exports(&f.contents);
+        let tmp = format!("{}.{}.tmp", out, std::process::id());
+        std::fs::write(&tmp, body).map_err(|e| crate::cli::io_err_op("open", std::path::Path::new(&tmp), &e))?;
+        if let Err(e) = std::fs::rename(&tmp, &out) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(crate::cli::io_err_op("rename", std::path::Path::new(&tmp), &e));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- reset
+
+const ESM_HEAD: &[u8] = b"var __esm";
+const ESM_PREFIX: &str = "var ";
+const ESM_BODY: &[u8] = b" = (fn, res, err) => function __init() {
+  if (err) throw err[0];
+  try {
+    return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+  } catch (e) {
+    throw err = [e], e;
+  }
+};";
+const RESET_MARKER: &str = "__aetoxBundleInits";
+
+fn helper_with_arm(name: &str) -> String {
+    format!(
+        "var __aetoxArms = [];\nvar __aetoxCur = null;\nvar {name} = (fn, res, err) => {{
+  var first = fn;
+  var used = false;
+  var init = function __init() {{
+    if (__aetoxCur && __aetoxCur !== init) used = true;
+    if (err) throw err[0];
+    var prev = __aetoxCur;
+    __aetoxCur = init;
+    try {{
+      return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+    }} catch (e) {{
+      throw err = [e], e;
+    }} finally {{
+      __aetoxCur = prev;
+    }}
+  }};
+  var arm = function () {{
+    if (used) return false;
+    fn = first;
+    err = void 0;
+    return true;
+  }};
+  __aetoxArms.push(arm);
+  return init;
+}};
+(globalThis.{RESET_MARKER} || (globalThis.{RESET_MARKER} = [])).push(__aetoxArms);"
+    )
+}
+
+pub fn arm_resets(src: &[u8]) -> Result<Vec<u8>, String> {
+    let Some((start, end)) = find_esm(src, 0) else { return Ok(configurable_exports(src)) };
+    let mut out = Vec::with_capacity(src.len() + 512);
+    out.extend_from_slice(&src[..start]);
+    out.extend_from_slice(helper_with_arm(&lossy(&src[start + ESM_PREFIX.len()..end])).as_bytes());
+    out.extend_from_slice(&src[end + ESM_BODY.len()..]);
+    if find_esm(&out, 0).is_some() {
+        return Err("esbuild's module helper was not in the shape this patch knows".into());
+    }
+    Ok(configurable_exports(&out))
+}
+
+static EXPORT_BODY: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+    regex::bytes::Regex::new(r"\{ get: all\[([A-Za-z_$][A-Za-z0-9_$]*)\], enumerable: true \}").unwrap()
+});
+
+pub fn configurable_exports(src: &[u8]) -> Vec<u8> {
+    if !EXPORT_BODY.is_match(src) {
+        return src.to_vec();
+    }
+    EXPORT_BODY.replace_all(src, &b"{ get: all[$1], enumerable: true, configurable: true }"[..]).into_owned()
+}
+
+fn find_esm(src: &[u8], mut from: usize) -> Option<(usize, usize)> {
+    loop {
+        let i = from + find(&src[from..], ESM_HEAD)?;
+        let mut j = i + ESM_HEAD.len();
+        while j < src.len() && src[j].is_ascii_digit() {
+            j += 1;
+        }
+        if src[j..].starts_with(ESM_BODY) {
+            return Some((i, j));
+        }
+        from = i + ESM_HEAD.len();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mocks_and_hoisted() {
+        let src = "const h = vi.hoisted(() => ({ a: 1 }))\nvi.mock('./x', () => ({ f: h.a }))\nvi.mock(\"y\")\n";
+        let m = scan_mocks(src);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].spec, "./x");
+        assert_eq!(m[0].factory, "() => ({ f: h.a })");
+        assert_eq!(m[1].spec, "y");
+        assert_eq!(m[0].hoisted[0].name, "h");
+        assert!(rewrite_hoisted(src).unwrap().contains("__aetoxHoist(0, () =>"));
+    }
+
+    #[test]
+    fn epoch_rewrite() {
+        let src = "vi.resetModules()\nconst m = await import('./a')\n// import('./b')\n";
+        let (out, specs) = rewrite_epoch_imports(src, "/t/e.mjs").unwrap();
+        assert_eq!(specs, vec!["./a"]);
+        assert!(out.contains(r#"globalThis.__aetoxEpochImport("/t/e.mjs", 0, () => import("./a"))"#));
+    }
+
+    #[test]
+    fn live_wrap() {
+        let out = wrap_live_exports("export function f(a) {\n  return a\n}\n", &["f".into()]).unwrap();
+        assert!(out.contains("function __aetoxLiveImpl1 (a) {"));
+        assert!(out.contains("export function f(...args)"));
+    }
+
+    #[test]
+    fn tails() {
+        assert_eq!(spec_tails("../lib/api/x"), vec!["lib/api/x", "api/x"]);
+    }
+}

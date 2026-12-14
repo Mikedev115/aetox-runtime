@@ -7,7 +7,7 @@ license = "MIT"
 
 [[bin]]
 # The front door and the host in one file: `run` is an in-process job, `--host`
-# is the protocol loop the Go tools spawn. The name is the command a person
+# is the protocol loop its verbs spawn. The name is the command a person
 # types, so a one-file run is one process.
 name = "aetox-rt"
 path = "src/main.rs"
@@ -23,7 +23,11 @@ embedded-snapshot = []
 v8 = "=158.0.0"
 libloading = "0.9"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
+# The front door: the package manager's semver ranges and name checks.
+regex = "1"
+# Lockfile integrity values (sha512-<base64>).
+base64 = "0.23"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 # Named directly so `crypto.createHash` can reach the digest it already links
 # through rustls, rather than carrying a second SHA implementation.

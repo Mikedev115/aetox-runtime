@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["rust"]
+members = ["rust", "tools"]
 
 [profile.release]
 opt-level = 3

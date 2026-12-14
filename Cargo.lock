@@ -20,10 +20,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aetox-dev-tools"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aetox-rtd"
 version = "0.2.0"
 dependencies = [
  "aes",
+ "base64",
  "brotli",
  "bytes",
  "embed-resource",
@@ -41,6 +50,7 @@ dependencies = [
  "oxc_span",
  "oxc_transformer",
  "rand_core",
+ "regex",
  "ring",
  "rsa",
  "rustls",

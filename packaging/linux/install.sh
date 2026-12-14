@@ -3,7 +3,8 @@
 #
 # Linux keeps no icon inside an executable: the kernel runs an ELF, and the
 # desktop environment looks the picture up by name from the entry installed
-# here. Until this runs, the archive is two binaries with no icon anywhere.
+# here. Until this runs, the archive is a binary and its esbuild sidecar with no
+# icon anywhere.
 #
 #   ./install.sh                    # into ~/.local
 #   PREFIX=/usr/local sudo -E ./install.sh
@@ -15,7 +16,7 @@ share="$prefix/share"
 
 mkdir -p "$bindir" "$share/applications" "$share/icons"
 install -m 0755 "$here/aetox-rt" "$bindir/aetox-rt"
-install -m 0755 "$here/aetox-rt-tools" "$bindir/aetox-rt-tools"
+install -m 0755 "$here/esbuild" "$bindir/esbuild"
 install -m 0644 "$here/share/applications/aetox-runtime.desktop" "$share/applications/"
 cp -R "$here/share/icons/hicolor" "$share/icons/"
 

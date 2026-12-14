@@ -1,0 +1,13 @@
+[package]
+# The repository's own measuring and checking programs: the bench harness, the
+# HTTP load generator, the write-cost control and the N-API symbol list. None of
+# them ships; aetox-rt is the only binary a release carries.
+name = "aetox-dev-tools"
+version = "0.2.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

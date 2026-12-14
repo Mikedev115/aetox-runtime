@@ -1,0 +1,323 @@
+//! Test and program bundles: one entry (`BuildEntry`, `BuildProgram`), a
+//! batch of test files in one esbuild call (`BuildEntries`), and the setup
+//! wrapper `TestEntry`.
+
+use super::loaders::esbuild_conditions;
+use super::mocks::{
+    arm_resets, build_epochs, entry_mocks, entry_test_files, live_plugin, live_targets, mock_plugin, probe_mocks,
+    scan_mocks, test_entry_files, test_source_plugin,
+};
+use super::sidecar::{self, BuildOptions, OutputFile, Plugin};
+use super::{
+    asset_loaders, bundle_defines, defines_for, dir, from_slash, glob_plugin, is_abs, join, katex_plugin, metafile,
+    program_loaders, read_config, read_string, resolve_plugin, store_node_modules, svelte, to_slash, LoaderPlugin,
+    Options, SvelteCache,
+};
+use crate::cli::go_quote;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+static BUILD_SEQ: AtomicU64 = AtomicU64::new(0);
+const SCRATCH_TTL: Duration = Duration::from_secs(60);
+
+pub fn is_runtime_module(spec: &str) -> bool {
+    spec == "vitest" || spec.starts_with("node:")
+}
+
+struct Setup {
+    root: String,
+    store: String,
+    cache: Arc<SvelteCache>,
+}
+
+fn setup(opt: &Options) -> Setup {
+    let root = crate::cli::abs_string(&opt.root);
+    let store = if opt.store.is_empty() { root.clone() } else { opt.store.clone() };
+    let cache = opt.cache.clone().unwrap_or_else(|| Arc::new(SvelteCache::new(&root, &store, &opt.rtd)));
+    Setup { root, store, cache }
+}
+
+fn log_override() -> BTreeMap<String, String> {
+    BTreeMap::from([("import-is-undefined".to_string(), "silent".to_string())])
+}
+
+fn metafile_wanted() -> bool {
+    std::env::var("AETOX_METAFILE").map(|v| !v.is_empty()).unwrap_or(false)
+}
+
+/// One test file (or a setup wrapper around one) to one ESM bundle for the
+/// host; returns the path written, a scratch name beside `out_file`.
+pub fn build_entry(opt: &Options, entry: &str, out_file: &str) -> Result<String, String> {
+    let s = setup(opt);
+    let loaders = Arc::new(LoaderPlugin::new(&s.root, &dir(out_file), &s.store, opt.minify, s.cache.dev()));
+    let cfg = read_config(&s.root)?;
+    let entry_src = read_string(entry)?;
+    let mut mocks = scan_mocks(&entry_src);
+    for m in &mut mocks {
+        m.dir = dir(entry);
+    }
+    mocks.extend(entry_mocks(&entry_src));
+    let mut bo = BuildOptions {
+        abs_working_dir: s.root.clone(),
+        bundle: true,
+        format: "esm".into(),
+        platform: "browser".into(),
+        target: "es2022".into(),
+        entry_names: "[name]".into(),
+        asset_names: "assets/[name]-[hash]".into(),
+        public_path: "/".into(),
+        loader: asset_loaders(),
+        plugins: vec![
+            resolve_plugin(&s.root, &cfg.test.resolve),
+            loaders.bare_plugin(),
+            glob_plugin(true),
+            loaders.plugin(),
+            katex_plugin(),
+            svelte::svelte_plugin(s.cache.clone()),
+        ],
+        node_paths: vec![store_node_modules(&s.store)],
+        external: vec!["vitest".into(), "node:*".into()],
+        define: defines_for(&s.cache),
+        write: false,
+        preserve_symlinks: true,
+        metafile: metafile_wanted(),
+        log_override: log_override(),
+        ..Default::default()
+    };
+    let files = entry_test_files(entry, &entry_src);
+    let live = live_targets(&files);
+    s.cache.set_live(&live);
+    let probes = probe_mocks(&mocks, &bo);
+    let mut ps = vec![live_plugin(&live), test_source_plugin(&files, &s.root, s.cache.dev()), mock_plugin(&mocks, &probes)];
+    ps.append(&mut bo.plugins);
+    bo.plugins = ps;
+    bo.entry_points = vec![entry.to_string()];
+    bo.conditions = esbuild_conditions(s.cache.dev());
+    bo.outfile = scratch_out(out_file);
+    let out = bo.outfile.clone();
+    let res = sidecar::build(&bo);
+    if !res.errors.is_empty() {
+        return Err(sidecar::format_messages(&res.errors));
+    }
+    write_outputs(&res.output_files)?;
+    let plugins = bo.plugins.clone();
+    build_epochs(&s.root, &files, s.cache.dev(), &bo, &|_, _| plugins.clone())?;
+    if !res.metafile.is_empty() && metafile_wanted() {
+        let p = format!("{out}.meta.json");
+        std::fs::write(&p, &res.metafile).map_err(|e| crate::cli::io_err_op("open", Path::new(&p), &e))?;
+    }
+    Ok(out)
+}
+
+fn scratch_out(out_file: &str) -> String {
+    let e = crate::cli::ext(out_file);
+    let b = &out_file[..out_file.len() - e.len()];
+    let seq = BUILD_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let out = format!("{}.aetox-{}-{}{}", b, std::process::id(), seq, e);
+    if seq.is_multiple_of(32) {
+        sweep_scratch(&dir(out_file), &format!("{}.aetox-", crate::cli::base(b)), &e, SCRATCH_TTL);
+    }
+    out
+}
+
+fn sweep_scratch(d: &str, prefix: &str, e: &str, ttl: Duration) {
+    let Ok(ents) = std::fs::read_dir(d) else { return };
+    let cutoff = SystemTime::now() - ttl;
+    for ent in ents.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if ent.file_type().map(|t| t.is_dir()).unwrap_or(true) || !name.starts_with(prefix) || crate::cli::ext(&name) != e {
+            continue;
+        }
+        let Ok(m) = ent.metadata().and_then(|m| m.modified()) else { continue };
+        if m > cutoff {
+            continue;
+        }
+        let _ = std::fs::remove_file(join(&[d, &name]));
+    }
+}
+
+/// Many test files in one esbuild call, each behind a one-line wrapper so
+/// two files with one base name cannot collide. Returns entry → bundle.
+pub fn build_entries(opt: &Options, entries: &[String], out_dir: &str) -> Result<BTreeMap<String, String>, String> {
+    if entries.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let s = setup(opt);
+    std::fs::create_dir_all(out_dir).map_err(|e| crate::cli::io_err_op("mkdir", Path::new(out_dir), &e))?;
+    let loaders = Arc::new(LoaderPlugin::new(&s.root, out_dir, &s.store, opt.minify, s.cache.dev()));
+    let cfg = read_config(&s.root)?;
+    let wrap_dir = join(&[out_dir, ".aetox-entries"]);
+    std::fs::create_dir_all(&wrap_dir).map_err(|e| crate::cli::io_err_op("mkdir", Path::new(&wrap_dir), &e))?;
+    let mut by_wrapper: BTreeMap<String, String> = BTreeMap::new();
+    let mut points = Vec::with_capacity(entries.len());
+    for e in entries {
+        let key = to_slash(&crate::cli::abs_string(e));
+        let sum = Sha256::digest(key.as_bytes());
+        let w = join(&[&wrap_dir, &format!("entry-{}.mjs", crate::cli::npmfetch::hex(&sum[..8]))]);
+        if let Some(prev) = by_wrapper.get(&to_slash(&w)) {
+            if prev != e {
+                return Err(format!("entries {} and {} want one output name", go_quote(prev), go_quote(e)));
+            }
+        }
+        by_wrapper.insert(to_slash(&w), e.clone());
+        std::fs::write(&w, format!("import {}\n", go_quote(&key))).map_err(|er| crate::cli::io_err_op("open", Path::new(&w), &er))?;
+        points.push(w);
+    }
+    let test_files = test_entry_files(entries);
+    let live = live_targets(&test_files);
+    s.cache.set_live(&live);
+    let batch = BuildOptions {
+        abs_working_dir: s.root.clone(),
+        entry_points: points,
+        outdir: out_dir.to_string(),
+        out_extension: BTreeMap::from([(".js".to_string(), ".mjs".to_string())]),
+        bundle: true,
+        format: "esm".into(),
+        splitting: std::env::var("AETOX_SPLITTING").map(|v| !v.is_empty()).unwrap_or(false),
+        conditions: esbuild_conditions(s.cache.dev()),
+        chunk_names: "chunk-[hash]".into(),
+        platform: "browser".into(),
+        target: "es2022".into(),
+        entry_names: "[name]".into(),
+        asset_names: "assets/[name]-[hash]".into(),
+        metafile: true,
+        loader: asset_loaders(),
+        plugins: vec![
+            live_plugin(&live),
+            test_source_plugin(&test_files, &s.root, s.cache.dev()),
+            resolve_plugin(&s.root, &cfg.test.resolve),
+            loaders.bare_plugin(),
+            glob_plugin(true),
+            loaders.plugin(),
+            katex_plugin(),
+            svelte::svelte_plugin(s.cache.clone()),
+        ],
+        node_paths: vec![store_node_modules(&s.store)],
+        external: vec!["vitest".into(), "node:*".into()],
+        define: defines_for(&s.cache),
+        write: false,
+        preserve_symlinks: true,
+        log_override: log_override(),
+        ..Default::default()
+    };
+    let res = sidecar::build(&batch);
+    if !res.errors.is_empty() {
+        return Err(sidecar::format_messages(&res.errors));
+    }
+    let epoch_plugins = |f: &str, src: &str| -> Vec<Plugin> {
+        let mut mocks = scan_mocks(src);
+        for m in &mut mocks {
+            m.dir = dir(f);
+        }
+        let mut ps = batch.plugins.clone();
+        if !mocks.is_empty() {
+            ps.insert(0, mock_plugin(&mocks, &probe_mocks(&mocks, &batch)));
+        }
+        ps
+    };
+    build_epochs(&s.root, &test_files, s.cache.dev(), &batch, &epoch_plugins)?;
+    write_outputs(&res.output_files)?;
+    let meta = metafile(&res.metafile)?;
+    let mut out = BTreeMap::new();
+    for (path, o) in &meta.outputs {
+        if o.entry_point.is_empty() || path.ends_with(".css") || path.ends_with(".map") {
+            continue;
+        }
+        let abs = if is_abs(&o.entry_point) { o.entry_point.clone() } else { join(&[&s.root, &from_slash(&o.entry_point)]) };
+        let Some(key) = by_wrapper.get(&to_slash(&abs)) else { continue };
+        let written = if is_abs(path) { path.clone() } else { join(&[&s.root, &from_slash(path)]) };
+        out.insert(key.clone(), written);
+    }
+    Ok(out)
+}
+
+fn write_outputs(files: &[OutputFile]) -> Result<(), String> {
+    for f in files {
+        if f.path.is_empty() {
+            continue;
+        }
+        let body = arm_resets(&f.contents).map_err(|e| format!("{}: {}", f.path, e))?;
+        std::fs::create_dir_all(dir(&f.path)).map_err(|e| crate::cli::io_err_op("mkdir", Path::new(&dir(&f.path)), &e))?;
+        std::fs::write(&f.path, body).map_err(|e| crate::cli::io_err_op("open", Path::new(&f.path), &e))?;
+    }
+    Ok(())
+}
+
+/// A program for the host (`compile`, `run` of a project): node platform,
+/// assets inlined as data URLs, written to `out_file`.
+pub fn build_program(opt: &Options, entry: &str, out_file: &str) -> Result<String, String> {
+    let s = setup(opt);
+    let loaders = Arc::new(LoaderPlugin::new(&s.root, &dir(out_file), &s.store, opt.minify, s.cache.dev()));
+    let cfg = read_config(&s.root)?;
+    let entry_src = read_string(entry)?;
+    let mut mocks = scan_mocks(&entry_src);
+    for m in &mut mocks {
+        m.dir = dir(entry);
+    }
+    mocks.extend(entry_mocks(&entry_src));
+    let mut bo = BuildOptions {
+        abs_working_dir: s.root.clone(),
+        bundle: true,
+        format: "esm".into(),
+        platform: "node".into(),
+        target: "es2022".into(),
+        entry_names: "[name]".into(),
+        asset_names: "assets/[name]-[hash]".into(),
+        loader: program_loaders(),
+        plugins: vec![
+            resolve_plugin(&s.root, &cfg.test.resolve),
+            loaders.bare_plugin(),
+            glob_plugin(false),
+            katex_plugin(),
+            svelte::svelte_plugin(s.cache.clone()),
+        ],
+        node_paths: vec![store_node_modules(&s.store)],
+        external: vec!["vitest".into(), "test".into(), "test/reporters".into(), "node:*".into()],
+        define: bundle_defines(),
+        write: true,
+        preserve_symlinks: true,
+        log_override: log_override(),
+        ..Default::default()
+    };
+    let probes = probe_mocks(&mocks, &bo);
+    bo.plugins.insert(0, mock_plugin(&mocks, &probes));
+    bo.entry_points = vec![entry.to_string()];
+    bo.outfile = out_file.to_string();
+    let res = sidecar::build(&bo);
+    if !res.errors.is_empty() {
+        return Err(sidecar::format_messages(&res.errors));
+    }
+    Ok(out_file.to_string())
+}
+
+/// The setup files then the test, as one wrapper module; the test itself
+/// when there is no setup.
+pub fn test_entry(root: &str, d: &str, test: &str, setup: &[String], seq: i64) -> Result<String, String> {
+    if setup.is_empty() {
+        return Ok(test.to_string());
+    }
+    let mut b = String::new();
+    for f in setup {
+        let p = if is_abs(f) { f.clone() } else { join(&[root, f]) };
+        b.push_str(&format!("import {}\n", go_quote(&to_slash(&p))));
+    }
+    b.push_str(&format!("import {}\n", go_quote(&to_slash(test))));
+    let call = BUILD_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let out = join(&[d, &format!("entry-{}-{}-{}.mjs", seq, std::process::id(), call)]);
+    std::fs::write(&out, b).map_err(|e| crate::cli::io_err_op("open", Path::new(&out), &e))?;
+    if call.is_multiple_of(64) {
+        sweep_scratch(d, "entry-", ".mjs", Duration::from_secs(3600));
+    }
+    Ok(out)
+}
+
+/// Whether the source holds a `vi.mock` call (the batch build cannot take
+/// those; they build alone).
+pub fn has_mocks(src: &str) -> bool {
+    !scan_mocks(src).is_empty()
+}
+
