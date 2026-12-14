@@ -22,6 +22,12 @@ type loaderPlugin struct {
 	outdir string
 	store  string
 	minify bool
+	// dev resolves package exports the way a test or dev build does: the
+	// "development" condition counts. vitest runs vite in mode 'test', which
+	// is not production, so `esm-env/development` answers true there; without
+	// the condition it answered dev-fallback.js, which reads NODE_ENV — unset in
+	// the host — and svelte's runtime ran with DEV false.
+	dev bool
 
 	mu      sync.Mutex
 	workers []string // worker bundles, relative to outdir
@@ -90,7 +96,7 @@ func (p *loaderPlugin) resolveAsset(spec, from string) (string, error) {
 	for _, dir := range p.nodePaths(from) {
 		cand := filepath.Join(dir, filepath.FromSlash(pkg))
 		if st, err := os.Stat(cand); err == nil && st.IsDir() {
-			f, _ := packageEntry(cand, rest)
+			f, _ := packageEntry(cand, rest, p.dev)
 			return f, nil
 		}
 	}
@@ -99,7 +105,7 @@ func (p *loaderPlugin) resolveAsset(spec, from string) (string, error) {
 
 // matchExports finds the best key for sub in a package's exports map: an exact
 // key first, then the most specific pattern with the longest literal prefix.
-func matchExports(raw json.RawMessage, sub string) (string, bool) {
+func matchExports(raw json.RawMessage, sub string, dev bool) (string, bool) {
 	var m map[string]json.RawMessage
 	if json.Unmarshal(raw, &m) != nil {
 		return "", false
@@ -112,7 +118,7 @@ func matchExports(raw json.RawMessage, sub string) (string, bool) {
 			continue
 		}
 		if key == sub {
-			if t, ok := exportTarget(val); ok {
+			if t, ok := exportTarget(val, dev); ok {
 				return t, true
 			}
 		}
@@ -125,7 +131,7 @@ func matchExports(raw json.RawMessage, sub string) (string, bool) {
 			continue
 		}
 		mid := sub[len(pre) : len(sub)-len(suf)]
-		if t, ok := exportTarget(val); ok && len(pre) > bestLen {
+		if t, ok := exportTarget(val, dev); ok && len(pre) > bestLen {
 			bestLen = len(pre)
 			best = strings.ReplaceAll(t, "*", mid)
 			found = true
@@ -134,9 +140,28 @@ func matchExports(raw json.RawMessage, sub string) (string, bool) {
 	return best, found
 }
 
+// The conditions a bundle follows, in the order it prefers them. A dev or test
+// build also takes "development", ahead of the generic ones and behind the two
+// that pick a package's client build.
+var (
+	prodConditions = []string{"browser", "svelte", "import", "module", "default", "require"}
+	devConditions  = []string{"browser", "svelte", "development", "import", "module", "default", "require"}
+)
+
+// esbuildConditions is the same choice for the packages esbuild resolves on its
+// own. Set, it replaces esbuild's default custom set, which is "module" alone;
+// "browser", "import" and "default" are added by esbuild for this platform
+// either way. nil keeps esbuild's default.
+func esbuildConditions(dev bool) []string {
+	if !dev {
+		return nil
+	}
+	return []string{"development", "module"}
+}
+
 // exportTarget reads the target of one exports entry, following the first
-// condition that matters to a browser bundle.
-func exportTarget(raw json.RawMessage) (string, bool) {
+// condition that matters to a browser bundle. dev adds "development".
+func exportTarget(raw json.RawMessage, dev bool) (string, bool) {
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
 		return s, true
@@ -147,9 +172,13 @@ func exportTarget(raw json.RawMessage) (string, bool) {
 		// "svelte" is the condition svelte's own packages use to pick the
 		// client build. Picking "import" first hands back the server build,
 		// which mounts nothing.
-		for _, cond := range []string{"browser", "svelte", "import", "module", "default", "require"} {
+		conds := prodConditions
+		if dev {
+			conds = devConditions
+		}
+		for _, cond := range conds {
 			if v, ok := m[cond]; ok {
-				return exportTarget(v)
+				return exportTarget(v, dev)
 			}
 		}
 	}

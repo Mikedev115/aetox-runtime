@@ -34,7 +34,7 @@ func splitSpec(spec string) (pkg, rest string) {
 }
 
 // packageEntry resolves a package root or one of its subpaths to a file.
-func packageEntry(dir, rest string) (string, bool) {
+func packageEntry(dir, rest string, dev bool) (string, bool) {
 	if raw, err := os.ReadFile(filepath.Join(dir, "package.json")); err == nil {
 		var pkg struct {
 			Exports json.RawMessage `json:"exports"`
@@ -47,7 +47,7 @@ func packageEntry(dir, rest string) (string, bool) {
 				key = "."
 			}
 			if len(pkg.Exports) > 0 {
-				if t, ok := matchExports(pkg.Exports, key); ok {
+				if t, ok := matchExports(pkg.Exports, key, dev); ok {
 					f := filepath.Join(dir, filepath.FromSlash(strings.TrimPrefix(t, "./")))
 					if x, ok := firstFile(f); ok {
 						return x, true
@@ -108,7 +108,7 @@ func (p *loaderPlugin) barePlugin() api.Plugin {
 				for _, dir := range p.nodePaths(args.ResolveDir) {
 					cand := filepath.Join(dir, filepath.FromSlash(pkg))
 					if st, err := os.Stat(cand); err == nil && st.IsDir() {
-						if f, ok := packageEntry(cand, rest); ok {
+						if f, ok := packageEntry(cand, rest, p.dev); ok {
 							return api.OnResolveResult{Path: f}, nil
 						}
 						break

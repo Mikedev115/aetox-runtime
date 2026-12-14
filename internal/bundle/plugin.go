@@ -67,6 +67,9 @@ type svelteCache struct {
 	// hasLive is read for every component a build compiles: a corpus that spies
 	// on nothing pays one atomic read per component rather than a lock.
 	hasLive atomic.Bool
+	// dev is a test build's compile: svelte's `dev: true`, and the "development"
+	// export condition in every build that uses this cache (NewTestSvelteCache).
+	dev bool
 }
 
 // SvelteCache keeps compiled components for one run. A suite builds every test
@@ -93,6 +96,35 @@ func NewSvelteCache(root, store, rtd string) *SvelteCache {
 	}
 	return &svelteCache{root: root, store: store, rtd: rtd, disk: disk, comps: map[string]SvelteOut{}, seen: map[string]time.Time{}}
 }
+
+// NewTestSvelteCache is the cache a test run shares: components compiled the way
+// vitest compiles them. The project's vite config takes `svelte()` with its
+// defaults, and vite-plugin-svelte sets `dev` whenever the build is not a
+// production one — which vitest's mode 'test' is not. The dev output is not a
+// cosmetic difference: it wraps the first `await` of every component statement
+// in `$.track_reactivity_loss`, one microtask each, and a test that reads the
+// DOM after an `await` sees a different paint without it
+// (docs/notes/2026-12-14-bucket-37-round3.md §2).
+//
+// Its components live in their own directory, svelte-cache-dev: an entry is
+// keyed by path, mtime and size only, so a production and a dev compile of one
+// component would otherwise answer for each other — across processes, and
+// across binaries that predate this field. AETOX_SVELTE_DEV=0 gives a test run
+// the production compile back, for an A/B.
+func NewTestSvelteCache(root, store, rtd string) *SvelteCache {
+	c := NewSvelteCache(root, store, rtd)
+	if os.Getenv("AETOX_SVELTE_DEV") == "0" {
+		return c
+	}
+	c.dev = true
+	if c.disk != "" {
+		c.disk = filepath.Join(c.root, ".aetox-rt", "svelte-cache-dev")
+	}
+	return c
+}
+
+// Dev reports whether this cache compiles for a test or dev build.
+func (c *svelteCache) Dev() bool { return c != nil && c.dev }
 
 // Trim drops the in-memory copies of compiled components and keeps what the
 // disk cache holds. A batch build compiles every component of the project into
@@ -211,7 +243,7 @@ func (c *svelteCache) compileOne(path string) (SvelteOut, error) {
 		if len(res.Errors) > 0 {
 			return SvelteOut{}, fmt.Errorf("%s: %s", path, formatMessages(res.Errors))
 		}
-		out, err := Transform(c.rtd, c.root, c.store, []SvelteSource{{File: path, Source: string(res.Code), Kind: "module"}})
+		out, err := Transform(c.rtd, c.root, c.store, []SvelteSource{{File: path, Source: string(res.Code), Kind: "module", Dev: c.dev}})
 		if err != nil || len(out) == 0 {
 			return SvelteOut{}, err
 		}
@@ -222,7 +254,7 @@ func (c *svelteCache) compileOne(path string) (SvelteOut, error) {
 	if err != nil {
 		return SvelteOut{}, err
 	}
-	out, err := Transform(c.rtd, c.root, c.store, []SvelteSource{{File: path, Source: string(js)}})
+	out, err := Transform(c.rtd, c.root, c.store, []SvelteSource{{File: path, Source: string(js), Dev: c.dev}})
 	if err != nil || len(out) == 0 {
 		return SvelteOut{}, err
 	}
@@ -355,14 +387,14 @@ func (c *svelteCache) compileAll() error {
 				if len(res.Errors) > 0 {
 					return fmt.Errorf("%s: %s", f, formatMessages(res.Errors))
 				}
-				batch = append(batch, SvelteSource{File: f, Source: string(res.Code), Kind: "module"})
+				batch = append(batch, SvelteSource{File: f, Source: string(res.Code), Kind: "module", Dev: c.dev})
 				continue
 			}
 			js, err := stripTS(raw, f)
 			if err != nil {
 				return err
 			}
-			batch = append(batch, SvelteSource{File: f, Source: string(js)})
+			batch = append(batch, SvelteSource{File: f, Source: string(js), Dev: c.dev})
 		}
 		out, err := Transform(c.rtd, c.root, c.store, batch)
 		if err != nil {

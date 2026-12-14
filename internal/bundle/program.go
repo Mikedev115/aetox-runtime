@@ -43,6 +43,7 @@ func BuildProgram(opt Options, entry, outFile string) (string, error) {
 		cache = NewSvelteCache(root, store, opt.Rtd)
 	}
 	loaders := newLoaderPlugin(root, filepath.Dir(outFile), store, opt.Minify)
+	loaders.dev = cache.Dev()
 
 	cfg, err := ReadConfig(root)
 	if err != nil {

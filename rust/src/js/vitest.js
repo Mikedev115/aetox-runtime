@@ -22,6 +22,9 @@ const root = {
   mode: MODE_RUN,
   tests: [],
   children: [],
+  // tasks is tests and child suites in the order the file declared them, which
+  // is the order vitest runs them in (runSuite, chunk-artifact.js:3104-3200).
+  tasks: [],
   before: [],
   after: [],
   beforeAll: [],
@@ -320,6 +323,7 @@ function addSuite(context, name, factoryOrOptions, optionsOrFactory) {
     mode,
     tests: [],
     children: [],
+    tasks: [],
     before: [],
     after: [],
     beforeAll: [],
@@ -327,6 +331,7 @@ function addSuite(context, name, factoryOrOptions, optionsOrFactory) {
     parent: current,
   }
   current.children.push(suite)
+  current.tasks.push({ type: 'suite', task: suite })
   const prev = current
   current = suite
   try {
@@ -348,13 +353,15 @@ function addTest(context, name, optionsOrFn, fnOrOptions) {
   let mode = resolveMode(context, options)
   // passed as test(name), assume it is a "todo" (chunk-artifact.js:1768-1770)
   if (mode === MODE_RUN && !handler) mode = MODE_TODO
-  current.tests.push({
+  const task = {
     name: formatName(name),
     fn: handler,
     timeout: options.timeout ?? 5000,
     mode,
     fails: !!(context.fails ?? options.fails),
-  })
+  }
+  current.tests.push(task)
+  current.tasks.push({ type: 'test', task })
 }
 
 // each is the source's table form (chunk-artifact.js:1954-1994, 2010-2050).
@@ -1779,80 +1786,142 @@ function interpretModes(suite, parentIsOnly, onlyMode) {
   }
 }
 
-// runSuite carries both hook chains down: beforeEach outermost first, afterEach
-// innermost first, which is the order vitest runs them in. The before chain used
-// to be inherited and the after chain not, so a hook registered at the top of a
-// file — @testing-library/svelte's cleanup is one — never ran inside a describe:
-// the previous test's DOM stayed in the document and the next getByText found two.
-// afterEach also runs when the test failed, or a cleanup hook is skipped exactly
-// when the DOM is already dirty.
+// ------------------------------------------------------------ the run loop
 //
-// A skipped or todo task runs neither its function nor any hook, but it is
-// counted and keeps its name — that is the whole point of reporting it
-// (chunk-artifact.js:3111-3121 ends a skipped suite before its beforeAll).
+// The loop follows @vitest/runner's runTest/runSuite (chunk-artifact.js:
+// 2607-2640 callSuiteHook, 2906-3060 runTest, 3104-3200 runSuite) in the three
+// things a test can observe:
+//
+// 1. Order. Tests and describes run in the order the file declared them.
+//    beforeEach runs outermost first; afterEach and afterAll run innermost
+//    first and, inside one suite, newest first: `sequence.hooks` is 'stack' by
+//    default (getSuiteHooks, :2566-2571). A beforeEach that returns a function
+//    has it called after afterEach, newest first (callCleanupHooks, :2866).
+// 2. Hooks run on every test, failed or not; a skipped or todo task runs
+//    neither its function nor any hook, but is counted and keeps its name
+//    (:3111-3121).
+// 3. Time between tasks, counted in microtasks. vitest awaits its way from one
+//    test to the next — onAfterTryTask, the afterEach chain, cleanups, fixture
+//    cleanup, onFinished, onAfterRunTask, then the next test's onBeforeRunTask,
+//    aroundEach, onBeforeTryTask and the beforeEach chain, each hook through
+//    limitMaxConcurrency and its timeout wrapper. A promise a test left running
+//    keeps settling across that walk, so the state the next test starts from
+//    depends on its length. Measured with one queueMicrotask chain started at
+//    the end of a test body (docs/notes/2026-12-14-b1-dev-compile.md §3):
+//
+//                                       vitest 4.1.12   this loop before
+//      body end -> first afterEach            10               3
+//      each further hook                      7-8              1
+//      last afterEach -> first beforeEach     27               1
+//      last beforeEach -> next body            8               2
+//
+//    The walk here is not the same code, so it pays the difference in plain
+//    microtasks at the same four places. No macrotask lies between two tests in
+//    either runner, and none is added here.
+const HOPS = (() => {
+  // AETOX_VITEST_HOPS=hook,between,toBody,suiteExit,afterBody overrides the
+  // calibration for a re-measurement; it is not a setting anyone needs otherwise.
+  const d = { hook: 5, between: 18, toBody: 5, suiteExit: 6, afterBody: 1 }
+  const raw = globalThis.process && process.env && process.env.AETOX_VITEST_HOPS
+  if (raw) {
+    const [hook, between, toBody, suiteExit, afterBody] = String(raw).split(',').map(Number)
+    return { hook, between, toBody, suiteExit, afterBody }
+  }
+  return d
+})()
+
+async function hops(k) {
+  for (let i = 0; i < k; i++) await null
+}
+
+async function callHook(fn, args) {
+  if (HOPS.hook) await hops(HOPS.hook)
+  return fn(...args)
+}
+
+async function runTask(suite, t, before, after, out, off) {
+  const name = fullName(suite, t.name)
+  if (off || t.mode === MODE_SKIP || t.mode === MODE_TODO) {
+    out.skipped++
+    out.flat.push({ name, skipped: true })
+    return
+  }
+  let failure = null
+  // The test's own end hooks: onTestFinished runs after afterEach whatever
+  // the outcome, onTestFailed only when the test failed, and both newest
+  // first ("stack") — @vitest/runner chunk-artifact.js:2939-2990, 2573-2605.
+  const hooks = { finished: [], failed: [] }
+  const cleanups = []
+  activeTest = hooks
+  try {
+    for (const fn of before) {
+      const r = await callHook(fn, [])
+      if (typeof r === 'function') cleanups.push(r)
+    }
+    if (HOPS.toBody) await hops(HOPS.toBody)
+    await withTimeout(t.fn, t.timeout)
+  } catch (e) {
+    failure = String((e && e.message) || e)
+  }
+  // inline, not through hops(): a call to an async function costs a tick of its own
+  for (let i = 0; i < HOPS.afterBody; i++) await null
+  for (const fn of after) {
+    try {
+      await callHook(fn, [])
+    } catch (e) {
+      if (!failure) failure = 'afterEach: ' + String((e && e.message) || e)
+    }
+  }
+  for (const fn of cleanups.reverse()) {
+    try {
+      await fn()
+    } catch (e) {
+      if (!failure) failure = 'beforeEach cleanup: ' + String((e && e.message) || e)
+    }
+  }
+  for (const h of hooks.finished.slice().reverse()) {
+    try {
+      await withTimeout(h.fn, h.timeout || 5000)
+    } catch (e) {
+      if (!failure) failure = 'onTestFinished: ' + String((e && e.message) || e)
+    }
+  }
+  if (failure) {
+    for (const h of hooks.failed.slice().reverse()) {
+      try {
+        await withTimeout(h.fn, h.timeout || 5000)
+      } catch (e) {
+        // the test has already failed; a throwing onTestFailed must not
+        // replace the reason the test failed
+      }
+    }
+  }
+  activeTest = null
+  // test.fails flips the verdict after the hooks, exactly where the source
+  // flips it (chunk-artifact.js:3037-3046)
+  if (t.fails) failure = failure ? null : 'Expect test to fail'
+  if (failure) {
+    out.failed++
+    out.failures.push({ name, message: failure })
+    out.flat.push({ name, ok: false, message: failure })
+  } else {
+    out.passed++
+    out.flat.push({ name, ok: true })
+  }
+  if (HOPS.between) await hops(HOPS.between)
+}
+
 async function runSuite(suite, inheritedBefore, inheritedAfter, out, inheritedOff) {
   const off = inheritedOff || suite.mode === MODE_SKIP || suite.mode === MODE_TODO
   if (!off) for (const fn of suite.beforeAll) await fn()
   const before = inheritedBefore.concat(suite.before)
-  const after = suite.after.concat(inheritedAfter)
-  for (const t of suite.tests) {
-    const name = fullName(suite, t.name)
-    if (off || t.mode === MODE_SKIP || t.mode === MODE_TODO) {
-      out.skipped++
-      out.flat.push({ name, skipped: true })
-      continue
-    }
-    let failure = null
-    // The test's own end hooks: onTestFinished runs after afterEach whatever
-    // the outcome, onTestFailed only when the test failed, and both newest
-    // first ("stack") — @vitest/runner chunk-artifact.js:2939-2990, 2573-2605.
-    const hooks = { finished: [], failed: [] }
-    activeTest = hooks
-    try {
-      for (const fn of before) await fn()
-      await withTimeout(t.fn, t.timeout)
-    } catch (e) {
-      failure = String((e && e.message) || e)
-    }
-    for (const fn of after) {
-      try {
-        await fn()
-      } catch (e) {
-        if (!failure) failure = 'afterEach: ' + String((e && e.message) || e)
-      }
-    }
-    for (const h of hooks.finished.slice().reverse()) {
-      try {
-        await withTimeout(h.fn, h.timeout || 5000)
-      } catch (e) {
-        if (!failure) failure = 'onTestFinished: ' + String((e && e.message) || e)
-      }
-    }
-    if (failure) {
-      for (const h of hooks.failed.slice().reverse()) {
-        try {
-          await withTimeout(h.fn, h.timeout || 5000)
-        } catch (e) {
-          // the test has already failed; a throwing onTestFailed must not
-          // replace the reason the test failed
-        }
-      }
-    }
-    activeTest = null
-    // test.fails flips the verdict after the hooks, exactly where the source
-    // flips it (chunk-artifact.js:3037-3046)
-    if (t.fails) failure = failure ? null : 'Expect test to fail'
-    if (failure) {
-      out.failed++
-      out.failures.push({ name, message: failure })
-      out.flat.push({ name, ok: false, message: failure })
-    } else {
-      out.passed++
-      out.flat.push({ name, ok: true })
-    }
+  const after = suite.after.slice().reverse().concat(inheritedAfter)
+  for (const { type, task } of suite.tasks) {
+    if (type === 'test') await runTask(suite, task, before, after, out, off)
+    else await runSuite(task, before, after, out, off)
   }
-  for (const child of suite.children) await runSuite(child, before, after, out, off)
-  if (!off) for (const fn of suite.afterAll) await fn()
+  if (!off) for (const fn of suite.afterAll.slice().reverse()) await fn()
+  if (!off && suite !== root && HOPS.suiteExit) await hops(HOPS.suiteExit)
 }
 
 // A mocked module is built as CommonJS and reads vi from here: the factory a

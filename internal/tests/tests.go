@@ -252,7 +252,7 @@ func NewSuiteWith(o SuiteOptions) (*Suite, error) {
 	if heap <= 0 {
 		heap = 1024
 	}
-	s := &Suite{root: root, rtd: rtdPath, cache: bundle.NewSvelteCache(root, "", rtdPath),
+	s := &Suite{root: root, rtd: rtdPath, cache: bundle.NewTestSvelteCache(root, "", rtdPath),
 		globals: cfg.Test.Globals, setup: cfg.Test.SetupFiles, dom: o.Dom}
 	s.dir = suiteDir(root)
 	s.rn = runner.New(runner.Options{
