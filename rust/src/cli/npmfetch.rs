@@ -278,7 +278,7 @@ fn package_version(dir: &str) -> Result<String, String> {
 pub fn download(url: &str) -> Result<Vec<u8>, String> {
     let start = Instant::now();
     let resp = super::http::client()
-        .get(url, &[("User-Agent", "aetox-rt/0.2.0"), ("Accept", "application/octet-stream")], MAX_TARBALL + 1)
+        .get(url, &[("User-Agent", "aetox-rt/0.3.0"), ("Accept", "application/octet-stream")], MAX_TARBALL + 1)
         .map_err(|e| format!("GET {}: {}", url, e))?;
     if resp.status != 200 {
         return Err(format!("GET {}: HTTP {}", url, resp.status));
