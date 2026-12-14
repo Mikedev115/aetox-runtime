@@ -1031,8 +1031,19 @@ function spyOn(obj, key, accessType) {
     ssr = true
   }
   const original = desc ? desc[type] : type === 'value' ? obj[key] : undefined
-  const spy = makeSpy(ssr && original ? original.call(obj) : original)
+  const real = ssr && original ? original.call(obj) : original
+  // A module's exported function may be the bundle's live wrapper, which calls
+  // whatever its cell holds (internal/bundle/live.go). The cell hangs off the
+  // wrapper itself, so a spy on a namespace is what the module's own importers
+  // call — the shape vite's namespace reads give vitest for free.
+  //
+  // A spy's standing implementation is the cell's own original, never the
+  // wrapper: the wrapper dispatches to the cell, so answering a call to the spy
+  // with the wrapper would be the spy calling itself.
+  const cell = real && typeof real === 'function' ? real.__aetoxCell : null
+  const spy = makeSpy(cell ? cell.impl : real)
   const restore = () => {
+    if (cell) cell.current = cell.impl
     if (holder !== obj) {
       Reflect.deleteProperty(obj, key)
       return
@@ -1058,6 +1069,7 @@ function spyOn(obj, key, accessType) {
     next[type] = ssr ? () => spy : spy
   }
   Object.defineProperty(obj, key, next)
+  if (cell) cell.current = spy
   return spy
 }
 

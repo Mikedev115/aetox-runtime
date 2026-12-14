@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evanw/esbuild/pkg/api"
@@ -58,6 +59,14 @@ type svelteCache struct {
 	// once, and one host per component put eight 250 MB processes on the machine
 	// for a single test file.
 	compile sync.Mutex
+	// live is the set of rune modules a test file spies on through a namespace,
+	// with the names it rewrites (live.go). A shared cache unions the sets of
+	// every build that uses it: wrapping a module nothing spies on is harmless
+	// (the wrapper calls the implementation), missing one is the whole bug.
+	live map[string][]string
+	// hasLive is read for every component a build compiles: a corpus that spies
+	// on nothing pays one atomic read per component rather than a lock.
+	hasLive atomic.Bool
 }
 
 // SvelteCache keeps compiled components for one run. A suite builds every test
@@ -222,6 +231,30 @@ func (c *svelteCache) compileOne(path string) (SvelteOut, error) {
 	}
 	c.put(out[0])
 	return out[0], nil
+}
+
+// setLive records the rune modules one build's test files spy on.
+func (c *svelteCache) setLive(targets map[string][]string) {
+	if len(targets) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.live == nil {
+		c.live = map[string][]string{}
+	}
+	for path, names := range targets {
+		key := strings.ToLower(filepath.ToSlash(path))
+		c.live[key] = appendUniqueSorted(c.live[key], names...)
+	}
+	c.hasLive.Store(true)
+}
+
+// liveNames is the names this module's exports are wrapped for, if any.
+func (c *svelteCache) liveNames(path string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.live[strings.ToLower(filepath.ToSlash(path))]
 }
 
 func (c *svelteCache) put(o SvelteOut) {
@@ -399,6 +432,16 @@ func sveltePlugin(c *svelteCache) api.Plugin {
 				// read-only from here on: the import is appended to a copy, never
 				// written back into the map.
 				js := comp.Code
+				// A rune module a test spies on through its namespace is wrapped after
+				// the compiler has had it (live.go): the wrapper needs the compiled
+				// function, and `$state` needs the compiler.
+				if c.hasLive.Load() {
+				if names := c.liveNames(args.Path); len(names) > 0 {
+					if wrapped, changed := WrapLiveExports([]byte(js), names); changed {
+						js = string(wrapped)
+					}
+				}
+				}
 				if strings.TrimSpace(comp.CSS) != "" {
 					ref := filepath.ToSlash(args.Path) + "?svelte-css"
 					js += "\nimport " + strconv.Quote(ref) + ";\n"

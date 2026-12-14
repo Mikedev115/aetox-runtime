@@ -2157,6 +2157,24 @@
     var m = /^([a-zA-Z][a-zA-Z0-9+.-]*:)(\/\/)?([^/?#]*)?([^?#]*)(\?[^#]*)?(#.*)?$/.exec(href);
     if (!m) throw new TypeError('Invalid URL: ' + href);
     this.protocol = m[1].toLowerCase();
+    // A scheme without `//` has no authority at all: `javascript:alert(1)` and
+    // `data:text/html,…` keep everything after the colon as their path, and
+    // their host is empty. Reading that text as a host made `javascript:alert(1)`
+    // into `javascript://alert(1)/` — a web address with a host.
+    this.__opaque = !m[2];
+    if (this.__opaque) {
+      this.host = '';
+      this.hostname = '';
+      this.port = '';
+      this.username = '';
+      this.password = '';
+      this.pathname = (m[3] || '') + (m[4] || '');
+      this.search = m[5] || '';
+      this.hash = m[6] || '';
+      this.origin = 'null';
+      defineSearchParams(this);
+      return;
+    }
     // The authority may carry credentials: `https://user:secret@host/`. WHATWG
     // keeps them apart from the host (and out of origin), and a page that asks
     // `url.username` is asking whether the address has them at all — the
@@ -2168,6 +2186,7 @@
       userinfo = authority.slice(0, at);
       authority = authority.slice(at + 1);
     }
+    checkAuthority(authority, href);
     this.host = authority;
     var hostname = this.host;
     var port = '';
@@ -2184,12 +2203,16 @@
     var colon = userinfo.indexOf(':');
     this.username = colon < 0 ? userinfo : userinfo.slice(0, colon);
     this.password = colon < 0 ? '' : userinfo.slice(colon + 1);
-    this.origin = m[2] ? this.protocol + '//' + this.host : 'null';
+    // A file: address has no origin to name (WHATWG answers the string "null"
+    // for it, as it does for an opaque one).
+    this.origin = this.protocol === 'file:' ? 'null' : this.protocol + '//' + this.host;
     // `url.searchParams` is a URLSearchParams, built from `search` the first
     // time it is asked for and writing back through the same field, so
     // `u.searchParams.set('t', 1)` moves `u.search` as it does in Node.
-    var self = this;
-    Object.defineProperty(this, 'searchParams', {
+    defineSearchParams(this);
+  }
+  function defineSearchParams(self) {
+    Object.defineProperty(self, 'searchParams', {
       configurable: true,
       enumerable: true,
       get: function () {
@@ -2207,6 +2230,37 @@
         return sp;
       },
     });
+  }
+  // checkAuthority is the half of host parsing a page can see: an address whose
+  // host cannot be a host is not a URL at all. WHATWG fails the parse on a
+  // bracket that is not an IPv6 literal and on the forbidden code points, and
+  // Node throws `TypeError: Invalid URL` for `https://[`, `https://]` and
+  // `http://a b/` — the shapes the markdown guard leans on when it refuses a
+  // malformed link instead of opening it.
+  var FORBIDDEN_HOST = /[\u0000-\u0020<>^|\\"`{}[\]]/;
+  var IPV6 = /^[0-9a-fA-F:.]+$/;
+  function checkAuthority(authority, href) {
+    if (authority === '') return;
+    var host = authority;
+    var port = '';
+    if (authority.charAt(0) === '[') {
+      var close = authority.indexOf(']');
+      if (close < 0) throw new TypeError('Invalid URL: ' + href);
+      var inner = authority.slice(1, close);
+      if (inner.indexOf(':') < 0 || !IPV6.test(inner)) throw new TypeError('Invalid URL: ' + href);
+      var rest = authority.slice(close + 1);
+      if (rest !== '' && rest.charAt(0) !== ':') throw new TypeError('Invalid URL: ' + href);
+      port = rest.slice(1);
+    } else {
+      var i = authority.lastIndexOf(':');
+      if (i >= 0) {
+        host = authority.slice(0, i);
+        port = authority.slice(i + 1);
+        if (host.indexOf(':') >= 0) throw new TypeError('Invalid URL: ' + href);
+      }
+      if (FORBIDDEN_HOST.test(host)) throw new TypeError('Invalid URL: ' + href);
+    }
+    if (port !== '' && !/^[0-9]+$/.test(port)) throw new TypeError('Invalid URL: ' + href);
   }
   function parseSearch(s) {
     var m = new Map();
@@ -2271,6 +2325,9 @@
   };
   Object.defineProperty(URLShim.prototype, 'href', {
     get: function () {
+      // No `//` for a scheme that has no authority: `javascript:alert(1)` must
+      // read back as it was written.
+      if (this.__opaque) return this.protocol + this.pathname + this.search + this.hash;
       return (
         this.protocol + '//' + this.__cred() + this.host + this.pathname + this.search + this.hash
       );
@@ -2298,6 +2355,9 @@
   };
   URLShim.prototype.__resolve = function (rel) {
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rel)) return rel;
+    // A relative address needs a base with an authority to resolve against;
+    // `new URL('x', 'javascript:alert(1)')` is a TypeError in Node too.
+    if (this.__opaque) throw new TypeError('Invalid URL: ' + rel);
     var baseHref = this.href;
     // A relative address resolves against the base's credentials too: Node's
     // new URL('/x', 'https://u:p@h/') keeps u:p. A query or fragment keeps the
