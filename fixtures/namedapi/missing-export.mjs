@@ -1,9 +1,9 @@
-// This file used to import `Serializer` from `node:v8`, because that was the
-// missing API: the module shipped and the class did not. The class arrived
-// (`js/node/v8.js`, over the V8 bridge), so the loader no longer refuses it and
-// the case moved to the one API still absent: `node:repl`. The module is
-// refused by name, the message carries the way out, and node runs the same
-// file and prints `repl.start: function`.
-import { start } from 'node:repl';
+// This file has moved twice, each time because the runtime closed the gap it
+// named: `Serializer` from `node:v8` arrived over the V8 bridge, and then
+// `node:repl` shipped. The case now names the API still absent: `node:wasi`,
+// where the module is refused by name, the message carries the way out
+// ("run with node"), and node runs the same file and prints
+// `wasi.WASI: function`.
+import { WASI } from 'node:wasi';
 
-console.log('repl.start:', typeof start);
+console.log('wasi.WASI:', typeof WASI);

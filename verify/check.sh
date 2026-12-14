@@ -408,8 +408,9 @@ f15_one() { # $1=file $2=the API its message must name $3=the code a UI branches
 # So these files now have to do what their node run does -- print
 # `worker_threads: online`, or the roundtrip `serializer: {"a":1}`, and exit 0
 # -- or the "run with node" alternative they exist to prove is a slogan. The
-# refusal did not go away with the API: it moved to one still absent,
-# `node:repl`, where the loader names the module and offers node. The assertion
+# refusal did not go away with the API: it moved to one still absent, now
+# `node:wasi` (`node:repl` shipped; the fixture's own comment records the
+# chain), where the loader names the module and offers node. The assertion
 # moved from "names what is missing" to "works as node does"; it was not
 # deleted.
 f15_works() { # $1=file $2=the line both runtimes must print
@@ -431,7 +432,7 @@ f15_works() { # $1=file $2=the line both runtimes must print
     f15_seen="$f15_seen $1($2, node ok)"
   fi
 }
-f15_one missing-export.mjs "node:repl" "unimplemented:node:repl"
+f15_one missing-export.mjs "node:wasi" "unimplemented:node:wasi"
 f15_works worker.mjs "worker_threads: online"
 f15_works require-worker.cjs "worker_threads: online"
 f15_works serializer.mjs 'serializer: {"a":1}'
