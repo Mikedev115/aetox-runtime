@@ -6,3 +6,8 @@ scripts/hooks/* text eol=lf
 # core.autocrlf=true a Windows checkout writes CRLF, and bash then fails on
 # every line ("set: -\r: invalid option", line 14) before the gate starts.
 *.sh text eol=lf
+# These are compared with cmp, not read: F18's golden against the live
+# compile (harness-svelte.sh) and the stored Node outputs against a live node
+# (node-golden.sh). A CRLF checkout makes every line differ.
+fixtures/harness-svelte/golden.txt text eol=lf
+fixtures/golden/*.out text eol=lf
