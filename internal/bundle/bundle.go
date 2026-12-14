@@ -48,6 +48,26 @@ var bundleDefines = map[string]string{
 	"import.meta.env":      `{"MODE":"production","DEV":false,"PROD":true,"BASE_URL":"/","SSR":false}`,
 }
 
+// testDefines is import.meta.env as vitest hands it to a test: vite in mode
+// 'test', which is not a production build, so DEV is true; NODE_ENV is 'test'
+// (vitest sets it when the environment has none). An app that keeps a cache
+// "for this session" and turns it off under `MODE === 'test'` — the Aetox
+// frontend's TeamSettings, Settings roster and HandsTree do — kept it on here,
+// and a test opened on the previous test's board.
+var testDefines = map[string]string{
+	"process.env.NODE_ENV": `"test"`,
+	"import.meta.env":      `{"MODE":"test","DEV":true,"PROD":false,"BASE_URL":"/","SSR":false}`,
+}
+
+// definesFor is the environment a build reads: a test build (a cache from
+// NewTestSvelteCache) gets vitest's, every other build a production one.
+func definesFor(c *SvelteCache) map[string]string {
+	if c.Dev() {
+		return testDefines
+	}
+	return bundleDefines
+}
+
 // assetLoaders is every extension the build copies as a file and hands back as a
 // URL. A CSS url() or an import of one of these becomes an emitted asset.
 var assetLoaders = map[string]api.Loader{
@@ -101,6 +121,7 @@ func Build(opt Options) (Result, error) {
 		return Result{}, err
 	}
 	loaders := newLoaderPlugin(root, outdir, store, opt.Minify)
+	loaders.dev = cache.Dev()
 
 	res := api.Build(api.BuildOptions{
 		AbsWorkingDir:     root,

@@ -747,7 +747,7 @@ func cmdTest(args []string) int {
 		// chunk is the memory dial: measured on this machine, sixty-four
 		// entries held 3.3 GB and sixteen held far less, while the svelte
 		// cache still serves the next chunk its components.
-		batchCache := bundle.NewSvelteCache(cwd, cwd, rtdPath)
+		batchCache := bundle.NewTestSvelteCache(cwd, cwd, rtdPath)
 		// The batch build is the one phase that holds a project's whole
 		// graph: esbuild allocates for a living and Go is happy to keep
 		// the heap it grew. A soft limit makes the collector work before

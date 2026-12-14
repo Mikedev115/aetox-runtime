@@ -63,7 +63,7 @@ func NewRunner(opt Options) (*Runner, error) {
 	start := time.Now()
 	cache := opt.Cache
 	if cache == nil {
-		cache = bundle.NewSvelteCache(opt.Root, "", opt.Rtd)
+		cache = bundle.NewTestSvelteCache(opt.Root, "", opt.Rtd)
 	}
 	var p *Page
 	var own *Browser

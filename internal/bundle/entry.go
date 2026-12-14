@@ -38,6 +38,7 @@ func BuildEntry(opt Options, entry, outFile string) (string, error) {
 		cache = NewSvelteCache(root, store, opt.Rtd)
 	}
 	loaders := newLoaderPlugin(root, filepath.Dir(outFile), store, opt.Minify)
+	loaders.dev = cache.Dev()
 
 	cfg, err := ReadConfig(root)
 	if err != nil {
@@ -79,7 +80,7 @@ func BuildEntry(opt Options, entry, outFile string) (string, error) {
 		},
 		NodePaths: []string{filepath.Join(store, ".aetox-rt", "store", "node_modules")},
 		External:  []string{"vitest", "node:*"},
-		Define:    bundleDefines,
+		Define:    definesFor(cache),
 		// Write is false on purpose: the bundle's module helper is armed in
 		// memory and the file is written once below (reset.go, writeOutputs).
 		Write:            false,
@@ -109,6 +110,7 @@ func BuildEntry(opt Options, entry, outFile string) (string, error) {
 	cache.setLive(live)
 	bo.Plugins = append([]api.Plugin{livePlugin(live), testSourcePlugin(entryTestFiles(entry, entrySrc)), mockPlugin(mocks, ProbeMocks(mocks, bo))}, bo.Plugins...)
 	bo.EntryPoints = []string{entry}
+	bo.Conditions = esbuildConditions(cache.Dev())
 	bo.Outfile = scratchOut(outFile)
 	out := bo.Outfile
 	res := api.Build(bo)
@@ -214,6 +216,7 @@ func BuildEntries(opt Options, entries []string, outDir string) (map[string]stri
 		return nil, err
 	}
 	loaders := newLoaderPlugin(root, outDir, store, opt.Minify)
+	loaders.dev = cache.Dev()
 	cfg, err := ReadConfig(root)
 	if err != nil {
 		return nil, err
@@ -276,6 +279,7 @@ func BuildEntries(opt Options, entries []string, outDir string) (map[string]stri
 		// one file per entry is the only correct shape. AETOX_SPLITTING=1 turns
 		// it back on for the next experiment.
 		Splitting:  os.Getenv("AETOX_SPLITTING") != "",
+		Conditions: esbuildConditions(cache.Dev()),
 		ChunkNames: "chunk-[hash]",
 		// Relative, not rooted at "/": a chunk import is read by two different
 		// loaders — the page, where "/chunk-….mjs" is its own server, and the
@@ -291,7 +295,7 @@ func BuildEntries(opt Options, entries []string, outDir string) (map[string]stri
 		Plugins:    []api.Plugin{livePlugin(live), testSourcePlugin(testFiles), resolvePlugin(root, cfg.Test.Resolve), loaders.barePlugin(), globPlugin{esmDirname: true}.plugin(), loaders.plugin(), katexPlugin(), sveltePlugin(cache)},
 		NodePaths:  []string{filepath.Join(store, ".aetox-rt", "store", "node_modules")},
 		External:   []string{"vitest", "node:*"},
-		Define:     bundleDefines,
+		Define:     definesFor(cache),
 		// Written by writeOutputs below, so the module helper can be armed in
 		// memory: the same reason BuildEntry's build says false.
 		Write:            false,

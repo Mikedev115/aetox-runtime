@@ -26,6 +26,8 @@ type SvelteSource struct {
 	File   string
 	Source string
 	Kind   string
+	// Dev compiles the way vite-plugin-svelte does outside a production build.
+	Dev bool
 }
 
 // SvelteOut is what the compiler said about one component.
@@ -66,10 +68,11 @@ func Transform(rtdPath, workDir, storeRoot string, batch []SvelteSource) ([]Svel
 		File   string `json:"file"`
 		Source string `json:"source"`
 		Kind   string `json:"kind,omitempty"`
+		Dev    bool   `json:"dev,omitempty"`
 	}
 	items := make([]item, len(batch))
 	for i, b := range batch {
-		items[i] = item{File: b.File, Source: b.Source, Kind: b.Kind}
+		items[i] = item{File: b.File, Source: b.Source, Kind: b.Kind, Dev: b.Dev}
 	}
 	raw, err := json.Marshal(items)
 	if err != nil {
