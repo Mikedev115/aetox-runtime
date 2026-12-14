@@ -152,6 +152,9 @@ Against a resident node MCP server — the SDK's own client, the same fixture an
 machine, three rounds of `verify/arena.ps1` on 10 Dec 2026 (node v22.23.2,
 `@modelcontextprotocol/sdk` 1.32.2; commit `b34defc`). Node's better engine is the
 opponent, aetox runs its default `--stateful` session, and a row inside 5% would be a draw.
+The v0.3.0 measurements against node, bun and deno — startup, the AI SDK smoke,
+`node:http` and install — are in
+[`docs/reports/2026-12-15-measured-numbers-v0.3.0.html`](docs/reports/2026-12-15-measured-numbers-v0.3.0.html).
 
 | row | aetox | opponent (best) | result |
 |---|---|---|---|
@@ -170,7 +173,9 @@ fixture); every call after it is the row above. `docs/ARENA.md` §2 is the same 
 its evidence column. A8 is the install row, and not a session: 16,067 ms cold against
 npm's 20,513 ms on the same 7-dependency project, `pwsh -File verify/bench/install.ps1
 -Phase cold -Only aetox-rt` on the tree of `821c891`, one cold run each side (N=1, said
-plainly).
+plainly). On the v0.3.0 build (15 Dec 2026, N=3, same project, quiet window) cold was
+11,461 ms against npm's 14,839 ms and bun's 64,268 ms, and warm 3,421 ms against npm's
+5,306 ms and bun's 9,436 ms.
 
 ## What it does not compete on
 
@@ -181,16 +186,19 @@ Six more rows from `docs/ARENA.md` §3 (`--clean`, above, is the seventh), each 
   a draw, not a win, and node's `import()` server never stops it at all (the client gave up
   at 3,004 ms). `job.killed` still carries no source frame — `M7` is red until protocol v0
   gives it one.
-- **`node:http` throughput** — 0.77× node, 0.61× bun (11,702 vs 15,224 vs 19,224 req/s).
-  A server is Node's job.
+- **`node:http` throughput** — 0.42× node, 0.34× bun (18,108 vs 42,665 vs 52,635 req/s,
+  median of 5 × 10 s on the v0.3.0 build in a quiet window; deno 42,064). A server is
+  Node's and Bun's job.
 - **`vite build`** — node 90.62 s, aetox 111.17 s (+22.7%), median of 3; the 375 output
   files are identical.
 - **Node's own test suite** — 1,585 of 3,492 (45.4%) against bun's 76.4% (2,668 of 3,493).
   Compatibility is a floor here, not a race.
-- **standalone process startup** — 43.0 ms against bun's 32.6 ms = 1.32×. Every call here
-  runs inside a session.
-- **the AI SDK smoke wall clock** — 385 ms against bun's 221 ms = 1.74× (node 447 ms). It
-  prints the same five lines; the race is not the product.
+- **standalone process startup** — 23.3 ms against bun's 21.1 ms = 1.11× (node 54.5,
+  deno 53.3; median of 30 runs on the v0.3.0 build). Every call here runs inside a
+  session.
+- **the AI SDK smoke wall clock** — 473 ms against bun's 329 ms = 1.44× (node 1,099 ms;
+  median of 3 after a warmup, same project and same `node_modules`). It prints the same
+  five lines; the race is not the product.
 
 ## Also in the box
 

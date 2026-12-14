@@ -73,11 +73,11 @@ footer{margin-top:56px;padding-top:16px;border-top:1px solid var(--rule);font-si
 
 <header>
 <p class="eyebrow">บันทึกการวัด · 15 ธันวาคม 2026 · aetox-rt v0.3.0 (commit <code>5bd9bbc</code>) · MIKEDEV 16 logical cores</p>
-<h1>startup 23.3 ms ตาม bun ติด — AI-SDK 473 ms (1.44× bun), node:http 0.43× node, install warm เร็วกว่า npm</h1>
-<p class="lead">วัดเทียบคู่แข่งตัวจริงบนเครื่องเดียว: node v22.23.2, bun 1.4.5, deno 2.9.8 — สี่ด้าน: startup, AI-SDK smoke, <code>node:http</code> และ install 7 dependency. คำตอบสั้น ๆ: startup ตาม bun (1.11×) และเร็วกว่า node/deno ~2.3× · AI-SDK เร็วกว่า node (0.43×) แต่ช้ากว่า bun (1.44×) · <code>node:http</code> แพ้ทั้ง node และ bun · install warm ชนะ npm และ bun แต่ cold แพ้ bun ในคืนที่เน็ตช้า</p>
+<h1>startup 23.3 ms ตาม bun ติด — AI-SDK 473 ms (1.44× bun), node:http 0.42× node, install warm 3.42 s เร็วกว่า npm และ bun</h1>
+<p class="lead">วัดเทียบคู่แข่งตัวจริงบนเครื่องเดียว: node v22.23.2, bun 1.4.5, deno 2.9.8 — สี่ด้าน: startup, AI-SDK smoke, <code>node:http</code> และ install 7 dependency. คำตอบสั้น ๆ: startup ตาม bun (1.11×) และเร็วกว่า node/deno ~2.3× · AI-SDK เร็วกว่า node (0.43×) แต่ช้ากว่า bun (1.44×) · <code>node:http</code> แพ้ทั้ง node และ bun · install cold aetox 11.5 s เร็วกว่า npm (14.8 s) และ bun (64.3 s) · warm 3.42 s เร็วกว่า npm (5.31 s) และ bun (9.44 s)</p>
 <div class="callout">
-<span class="tag">สถานะ: internal snapshot ของ commit 5bd9bbc — ยังไม่ตีพิมพ์</span>
-<p>K5 (startup) และ K8 (AI-SDK) วัดซ้ำแล้วนิ่ง แต่ K6 (<code>node:http</code>) แกว่งหนัก (bun 16.3k–33.5k, deno 11.0k–26.0k req/s) และ K7 (install cold) ถูกเน็ตคืนนี้กด (npm cold 157.6 s เทียบ 20.5 s ของ 12 ธ.ค.) — ต้องวัด K6/K7 ใหม่ในหน้าต่างที่เครื่องและเน็ตนิ่งก่อนนำตัวเลขไปใช้ภายนอก (README หรือหน้า Release)</p>
+<span class="tag">สถานะ: วัดในหน้าต่างเงียบแล้ว · ใช้ตัวเลขชุดนี้</span>
+<p>ทั้งสี่ชุดวัดในหน้าต่างที่ปิดเกม/แอปหนักแล้ว (heavy CPU ~0.4 จาก 16 คอร์) และ K6/K7 วัดซ้ำจน spread เหลือ ±10%. รอบแรกของคืนนี้ — ก่อนปิดเกมและตอนเน็ตช้า — ให้ aetox 10.7k–14.0k req/s (K6) และ cold 111.8 s (K7); ตัวเลขนั้นไม่ถูกใช้ เก็บไว้เป็นบันทึกใน log เท่านั้น</p>
 </div>
 </header>
 
@@ -113,49 +113,49 @@ footer{margin-top:56px;padding-top:16px;border-top:1px solid var(--rule);font-si
 </div>
 <p class="src">วิธี: <code>pwsh -File verify/ai-smoke.ps1</code> — median ของ 3 รันหลังทิ้งรันแรก, โปรเจกต์ <code>.aetox-rt/ai-proj</code> ติดตั้งด้วย npm ครั้งเดียว · log <code>.aetox-rt/tmp/k8-real-ai-smoke.log</code></p>
 
-<h2>node:http: bun 27,722 · node 25,127 · deno 24,920 · aetox-rt 10,711 req/s</h2>
-<p class="answer">aetox ได้ 0.43× ของ node และ 0.39× ของ bun (median ของ 3 รัน × 8 วินาที) — รอบนี้มี noise สูง: bun 16.3k–33.5k, deno 11.0k–26.0k</p>
+<h2>node:http: bun 52,635 · node 42,665 · deno 42,064 · aetox-rt 18,108 req/s</h2>
+<p class="answer">aetox ได้ 0.42× ของ node และ 0.34× ของ bun (median ของ 5 รัน × 10 วินาที ในหน้าต่างที่เครื่องว่าง) — spread ต่อ runtime เหลือ ±5–10%</p>
 
 <div class="tw">
 <table>
 <thead><tr><th>runtime</th><th class="n">median req/s</th><th class="n">runs</th><th class="n">peak RSS</th><th class="n">aetox ÷ runtime</th></tr></thead>
 <tbody>
-<tr><td>bun 1.4.5</td><td class="n">27,722</td><td class="n">27,722 / 33,491 / 16,297</td><td class="n">54–59 MB</td><td class="n">0.39×</td></tr>
-<tr><td>node 22.23.2</td><td class="n">25,127</td><td class="n">22,931 / 26,414 / 25,127</td><td class="n">57.7 MB</td><td class="n">0.43×</td></tr>
-<tr><td>deno 2.9.8</td><td class="n">24,920</td><td class="n">24,920 / 25,972 / 11,006</td><td class="n">120–126 MB</td><td class="n">0.43×</td></tr>
-<tr><td>aetox-rt v0.3.0</td><td class="n">10,711</td><td class="n">13,941 / 9,156 / 10,711</td><td class="n">47.8–54.5 MB</td><td class="n">—</td></tr>
+<tr><td>bun 1.4.5</td><td class="n">52,635</td><td class="n">47,383 / 51,728 / 52,635 / 57,419 / 57,585</td><td class="n">56.7–61.4 MB</td><td class="n">0.34×</td></tr>
+<tr><td>node 22.23.2</td><td class="n">42,665</td><td class="n">37,322 / 42,574 / 42,665 / 45,184 / 45,299</td><td class="n">62.4–63.0 MB</td><td class="n">0.42×</td></tr>
+<tr><td>deno 2.9.8</td><td class="n">42,064</td><td class="n">36,755 / 40,913 / 42,064 / 43,779 / 45,116</td><td class="n">121.3–122.0 MB</td><td class="n">0.43×</td></tr>
+<tr><td>aetox-rt v0.3.0</td><td class="n">18,108</td><td class="n">17,881 / 17,986 / 18,108 / 19,058 / 19,352</td><td class="n">67.4–70.1 MB</td><td class="n">—</td></tr>
 </tbody>
 </table>
 </div>
-<p class="src">วิธี: <code>pwsh -File verify/bench/http.ps1</code> — 50 keep-alive connections, 3 รัน × 8 วินาที, server บนคอร์ 0–7 และ load generator บนคอร์ 8–15, load generator คือ <code>tools/src/bin/load.rs</code> · log <code>.aetox-rt/tmp/k6-real-http.log</code> · ความกว้างของ run ภายใน runtime เองบอกว่าเลขรอบนี้ใช้เป็นทิศทาง ไม่ใช่ค่าที่แคบ</p>
+<p class="src">วิธี: <code>pwsh -File verify/bench/http.ps1 -Runs 5 -Seconds 10</code> — 50 keep-alive connections, server บนคอร์ 0–7 และ load generator บนคอร์ 8–15, load generator คือ <code>tools/src/bin/load.rs</code> · log <code>.aetox-rt/tmp/k6-clean.log</code> · รอบก่อนปิดเกมได้ aetox 10.7k–14.0k และ bun 16.3k–48.8k ในรอบเดียวกัน (log <code>k6-real-http*.log</code>) — ไม่ใช้</p>
 
-<h2>install 7 dependency: warm aetox 5.99 s · npm 8.54 s · bun 11.70 s — cold แพ้ bun</h2>
-<p class="answer">warm (ลบ <code>node_modules</code> เก็บ cache) aetox เร็วกว่า npm 0.70× และเร็วกว่า bun 0.51× · cold รอบนี้ aetox/npm = 0.71× แต่ aetox/bun = 1.60× — และ cold ทั้งสามตัวช้ากว่าปกติเพราะเน็ตคืนนี้</p>
+<h2>install 7 dependency: cold aetox 11.5 s · npm 14.8 s · bun 64.3 s — warm aetox 3.42 s</h2>
+<p class="answer">cold aetox เร็วกว่า npm 0.77× และเร็วกว่า bun 0.18× · warm (ลบ <code>node_modules</code> เก็บ cache) aetox 3.42 s เร็วกว่า npm 0.64× และ bun 0.36× — วัดในหน้าต่างที่เน็ตปกติ (registry 4.18 MB ใน 481 ms)</p>
 
 <div class="tw">
 <table>
 <thead><tr><th>tool</th><th class="n">cold median</th><th class="n">warm median</th><th class="n">aetox ÷ tool (cold / warm)</th></tr></thead>
 <tbody>
-<tr><td>bun 1.4.5</td><td class="n">69,664 ms</td><td class="n">11,701 ms</td><td class="n">1.60× / 0.51×</td></tr>
-<tr><td>aetox-rt v0.3.0</td><td class="n">111,792 ms</td><td class="n">5,986 ms</td><td class="n">—</td></tr>
-<tr><td>npm (node 22.23.2)</td><td class="n">157,597 ms</td><td class="n">8,544 ms</td><td class="n">0.71× / 0.70×</td></tr>
+<tr><td>bun 1.4.5</td><td class="n">64,268 ms</td><td class="n">9,436 ms</td><td class="n">0.18× / 0.36×</td></tr>
+<tr><td>aetox-rt v0.3.0</td><td class="n">11,461 ms</td><td class="n">3,421 ms</td><td class="n">—</td></tr>
+<tr><td>npm (node 22.23.2)</td><td class="n">14,839 ms</td><td class="n">5,306 ms</td><td class="n">0.77× / 0.64×</td></tr>
 </tbody>
 </table>
 </div>
-<p>cache และไดเรกทอรีใหม่ทุก run — "cold" เย็นจริงทั้งสามตัว และรันสลับกันเพื่อไม่ให้เน็ตหรือดิสก์เอียงเข้าข้างใคร. คืนนี้ npm cold ใช้ 157.6 s เทียบ 20.5 s ของรอบ 12 ธ.ค. (ช้ากว่า ~7.7×) — เกือบทั้งหมดคือ fetch ของเครือข่าย (aetox <code>fetch_wall</code> 55–62 s, tarball 37.4 MB, 142 ไฟล์). ส่วน warm คืองานของเครื่องมือเอง: aetox <code>link_ms</code> 5.3–6.2 s ต่อ 14,923 ไฟล์ (hardlink 14,901)</p>
-<p class="src">วิธี: <code>pwsh -File verify/bench/install.ps1</code> — median ของ 3 รันต่อ phase, interleaved ต่อ run · log <code>.aetox-rt/tmp/k7-real-install.log</code> · lockfile sha256 <code>e4efc91a…</code> 90,100 ไบต์ เท่ากันทุก run</p>
+<p>cache และไดเรกทอรีใหม่ทุก run — "cold" เย็นจริงทั้งสามตัว และรันสลับกันเพื่อไม่ให้เน็ตหรือดิสก์เอียงเข้าข้างใคร. cold คือเน็ตเป็นหลัก: aetox <code>fetch_wall</code> 2.9–5.7 s, tarball 37.4 MB / 143–144 ไฟล์; warm คืองานของเครื่องมือเอง — aetox <code>link_ms</code> 3.2–3.5 s ต่อ 14,923 ไฟล์ (hardlink 14,901). รอบก่อนปิดแอป/ตอนเน็ตช้า cold ของ aetox คือ 111.8 s — ตัวเลขนั้นไม่ใช้ (log <code>k7-real-install.log</code>)</p>
+<p class="src">วิธี: <code>pwsh -File verify/bench/install.ps1</code> — median ของ 3 รันต่อ phase, interleaved ต่อ run · log <code>.aetox-rt/tmp/k7-clean.log</code> · lockfile sha256 <code>e4efc91a…</code> 90,100 ไบต์ เท่ากันทุก run</p>
 
 <h2>เทียบกับบันทึก 12 ธ.ค.</h2>
 <ul>
 <li><strong>startup</strong> แทบไม่ขยับ: aetox 23.2 → 23.3 ms, bun 22.0 → 21.1, node 52.6 → 54.5, deno 51.7 → 53.3 ms — สองรอบห่างกัน 3 วันให้ตัวเลขเดียวกันในกรอบ noise</li>
 <li><strong>AI-SDK</strong> วันนี้ aetox 473 ms เทียบ bun 329 ms = 1.44× (บันทึกก่อนรายงาน 1.74× จากรอบ 10 ธ.ค. และ 1.27× ใน arena — คนละ build และคนละสภาพเครื่อง); node วันนี้ 1,099 ms ซึ่งสูงกว่ารอบก่อน</li>
-<li><strong>node:http</strong> วันนี้ aetox 0.43× node เทียบบันทึก 12 ธ.ค. ที่ 0.62–0.66× — run ในรอบนี้แกว่งหนัก (aetox 9.2k–13.9k) จึงยังไม่ด่วนสรุปว่าแย่ลง</li>
-<li><strong>install warm</strong> วันนี้ 5.99 s เทียบ 7.36 s ของรอบ 12 ธ.ค. (เร็วขึ้น 19%) — cold เทียบกันไม่ได้เพราะเน็ตคนละสภาพ</li>
+<li><strong>node:http</strong> วันนี้ (หน้าต่างเงียบ) aetox 18,108 vs node 42,665 = 0.42× เทียบบันทึก 12 ธ.ค. ที่ 0.62–0.66× — รอบแรกของคืนนี้ที่เครื่องมีเกมรันอยู่ได้ 10.7k–14.0k จึงยังไม่สรุปว่าแย่ลง</li>
+<li><strong>install warm</strong> วันนี้ 3.42 s เทียบ 7.36 s ของรอบ 12 ธ.ค. (เร็วขึ้น 54%) · cold 11.5 s เทียบ 16.1 s</li>
 </ul>
 
 <footer>
 <p>เครื่อง: MIKEDEV — Windows, 16 logical cores. ไบนารีที่วัด: <code>bin\aetox-rt.exe</code> v0.3.0 sha256 <code>49cc41ea…</code> (build ท้องถิ่นจาก commit <code>5bd9bbc</code>; archive บนหน้า Release สร้างจาก commit เดียวกันบน runner ของแต่ละแพลตฟอร์ม) · node v22.23.2 (Program Files), bun 1.4.5 และ deno 2.9.8 ใน <code>.tools/</code></p>
-<p>ทุกตัวเลขเป็น median; สคริปต์ทุกตัวปฏิเสธการวัดถ้ามี cargo/rustc/go/link รันอยู่ และรอบนี้ทั้งสี่ชุดรายงาน <code>builders alive: (none)</code>. ไม่มีตัวเลข macOS ในบันทึกนี้ (ไม่มีเครื่องให้วัด) และ deno ไม่มีตัวเลข AI-SDK ตามเหตุผลข้างบน.</p>
+<p>ทุกตัวเลขเป็น median; สคริปต์ทุกตัวปฏิเสธการวัดถ้ามี cargo/rustc/go/link รันอยู่ และรอบนี้ทั้งสี่ชุดรายงาน <code>builders alive: (none)</code>. ไม่มีตัวเลข macOS ในบันทึกนี้ (ไม่มีเครื่องให้วัด) และ deno ไม่มีตัวเลข AI-SDK ตามเหตุผลข้างบน. K6/K7 มีสองชุดในคืนนี้ — ชุดที่เครื่องมีเกมรันอยู่ (ไม่ใช้) และชุดหน้าต่างเงียบ (ที่ใช้) — ตามลำดับใน log <code>k6-real-http*.log</code>, <code>k7-real-install.log</code> แล้วตามด้วย <code>k6-clean.log</code>, <code>k7-clean.log</code>.</p>
 </footer>
 </div>
 </body>
