@@ -630,13 +630,17 @@ func cmdTest(args []string) int {
 	var plain []string
 	isSuite := map[string]bool{}
 	isDOM := map[string]bool{}
+	// fileIndex is a file's place in files: the batch build names a file by
+	// path, and a worker's result by that place.
+	fileIndex := map[string]int{}
 	// hostLib is the library an in-host DOM file runs against. A file marked
 	// isDOM and absent from it runs in a browser page: --dom=browser and
 	// --dom=always ask for that, and so does a project that declares no
 	// environment — the import scan keeps the page it always had — or one that
 	// names an environment only a page can give.
 	hostLib := map[string]tests.DOMLookup{}
-	for _, f := range files {
+	for i, f := range files {
+		fileIndex[f] = i
 		raw, rerr := os.ReadFile(f)
 		if rerr == nil && tests.HasVitestImport(raw) {
 			isSuite[f] = true
@@ -684,89 +688,125 @@ func cmdTest(args []string) int {
 	results := make([]runner.TestResult, 0, len(files))
 	next := 0
 	var browserPath string
+	// A suite file's unit of work: its place in files, and the bundle the batch
+	// build wrote for it — empty for a file that builds itself.
+	type suiteJob struct {
+		index   int
+		bundled string
+	}
+	// jobs is the queue and the readiness order at once: an item is queued only
+	// once its bundle exists, so a worker never waits on a build it could have
+	// picked around. The buffer is every file, which is what lets the pass run at
+	// its own speed instead of a worker's; a job is two words, so the queue is
+	// not a copy of anything.
+	jobs := make(chan suiteJob, len(files))
 	// One esbuild pass for every suite file that declares no vi.mock: hundreds of
 	// test files import the same components, and building that graph once instead
 	// of once a file is most of a suite's wall time. A file with a mock keeps its
 	// own build — the mock plugin answers a specifier by name for the whole build
 	// (internal/bundle/mocks.go). AETOX_NO_BATCH=1 takes the old path, and a batch
 	// that fails falls back to it.
-	prebuilt := map[string]string{}
-	if os.Getenv("AETOX_NO_BATCH") == "" {
-		var batchable []string
+	//
+	// The pass is its own goroutine, and each chunk's files are queued the moment
+	// that chunk is written: a suite used to pay the whole pass before its first
+	// test started, and on the frontend corpus that pass was 163 s of a 371 s
+	// wall (AETOX_TIMING=1, docs/specs/2026-12-14-proposal-parity-and-speed.md
+	// §2.1). A file still gets the bundle it always got; only the wait moved.
+	go func() {
+		defer close(jobs)
+		batchable := make([]string, 0, len(files))
 		for _, f := range files {
 			if !isSuite[f] {
 				continue
 			}
 			raw, rerr := os.ReadFile(f)
 			if rerr != nil || len(bundle.ScanMocks(raw)) > 0 {
+				// A file the pass cannot build goes out first: the workers then
+				// have something to run while the first chunk compiles. It builds
+				// its own bundle in the worker that picks it up.
+				jobs <- suiteJob{index: fileIndex[f]}
 				continue
 			}
 			batchable = append(batchable, f)
 		}
-		if len(batchable) > 0 {
-			entries, eerr := tests.EntryFiles(cwd, batchable)
-			if eerr == nil {
-				// Chunked on purpose: one pass over hundreds of entries held 11 GB,
-				// because esbuild keeps every entry's graph until the build ends. The
-				// chunk is the memory dial: measured on this machine, sixty-four
-				// entries held 3.3 GB and sixteen held far less, while the svelte
-				// cache still serves the next chunk its components.
-				batchCache := bundle.NewSvelteCache(cwd, cwd, rtdPath)
-				// The batch build is the one phase that holds a project's whole
-				// graph: esbuild allocates for a living and Go is happy to keep
-				// the heap it grew. A soft limit makes the collector work before
-				// the resident set does, and costs time only while building.
-				limit := 400
-				if v := os.Getenv("AETOX_MEMLIMIT_MB"); v != "" {
-					if n, cerr := strconv.Atoi(v); cerr == nil && n > 0 {
-						limit = n
-					}
-				}
-				prev := debug.SetMemoryLimit(int64(limit) << 20)
-				defer debug.SetMemoryLimit(prev)
-				// One directory per process: two runs in one project — a track
-				// beside a track, or a person's own run — otherwise write their
-				// entries into one folder, and an entry name derived from a path
-				// is the same name for both.
-				batchDir := filepath.Join(cwd, ".aetox-rt", "tmp", "tests-batch", strconv.Itoa(os.Getpid()))
-				// Measured on the full corpus: sixteen entries a pass held 1053 MB
-				// and eight held 531 MB, at the same wall clock — the build is
-				// dominated by compiling components, not by the entry count.
-				chunk := 8
-				if v := os.Getenv("AETOX_BATCH_CHUNK"); v != "" {
-					if n, cerr := strconv.Atoi(v); cerr == nil && n > 0 {
-						chunk = n
-					}
-				}
-				batchStart := time.Now()
-				for start := 0; start < len(entries); start += chunk {
-					end := start + chunk
-					if end > len(entries) {
-						end = len(entries)
-					}
-					built, berr := bundle.BuildEntries(bundle.Options{Root: cwd, Store: cwd, Rtd: rtdPath, Cache: batchCache}, entries[start:end], batchDir)
-					if berr != nil {
-						if *verbose {
-							fmt.Fprintf(os.Stderr, "batch build: %v\n", berr)
-						}
-						break
-					}
-					for i := start; i < end; i++ {
-						if p, ok := built[entries[i]]; ok {
-							prebuilt[batchable[i]] = p
-						}
-					}
-					// esbuild's graph and the compiled components of the chunk just
-					// built are garbage the moment the files are written; dropping them
-					// here keeps the process's high-water mark at one chunk instead of
-					// the sum of every chunk.
-					batchCache.Trim()
-					runtime.GC()
-				}
-				batchMS = time.Since(batchStart).Milliseconds()
+		if os.Getenv("AETOX_NO_BATCH") != "" || len(batchable) == 0 {
+			for _, f := range batchable {
+				jobs <- suiteJob{index: fileIndex[f]}
+			}
+			return
+		}
+		entries, eerr := tests.EntryFiles(cwd, batchable)
+		if eerr != nil {
+			for _, f := range batchable {
+				jobs <- suiteJob{index: fileIndex[f]}
+			}
+			return
+		}
+		// Chunked on purpose: one pass over hundreds of entries held 11 GB,
+		// because esbuild keeps every entry's graph until the build ends. The
+		// chunk is the memory dial: measured on this machine, sixty-four
+		// entries held 3.3 GB and sixteen held far less, while the svelte
+		// cache still serves the next chunk its components.
+		batchCache := bundle.NewSvelteCache(cwd, cwd, rtdPath)
+		// The batch build is the one phase that holds a project's whole
+		// graph: esbuild allocates for a living and Go is happy to keep
+		// the heap it grew. A soft limit makes the collector work before
+		// the resident set does, and costs time only while building.
+		limit := 400
+		if v := os.Getenv("AETOX_MEMLIMIT_MB"); v != "" {
+			if n, cerr := strconv.Atoi(v); cerr == nil && n > 0 {
+				limit = n
 			}
 		}
-	}
+		// Restored when the pass ends, not when the run does: the suite hosts
+		// that by then run beside this goroutine are separate processes, and
+		// this limit is about the graph esbuild holds.
+		prev := debug.SetMemoryLimit(int64(limit) << 20)
+		defer debug.SetMemoryLimit(prev)
+		// One directory per process: two runs in one project — a track
+		// beside a track, or a person's own run — otherwise write their
+		// entries into one folder, and an entry name derived from a path
+		// is the same name for both.
+		batchDir := filepath.Join(cwd, ".aetox-rt", "tmp", "tests-batch", strconv.Itoa(os.Getpid()))
+		// Measured on the full corpus: sixteen entries a pass held 1053 MB
+		// and eight held 531 MB, at the same wall clock — the build is
+		// dominated by compiling components, not by the entry count.
+		chunk := 8
+		if v := os.Getenv("AETOX_BATCH_CHUNK"); v != "" {
+			if n, cerr := strconv.Atoi(v); cerr == nil && n > 0 {
+				chunk = n
+			}
+		}
+		buildStart := time.Now()
+		for first := 0; first < len(entries); first += chunk {
+			last := first + chunk
+			if last > len(entries) {
+				last = len(entries)
+			}
+			built, berr := bundle.BuildEntries(bundle.Options{Root: cwd, Store: cwd, Rtd: rtdPath, Cache: batchCache}, entries[first:last], batchDir)
+			if berr != nil {
+				if *verbose {
+					fmt.Fprintf(os.Stderr, "batch build: %v\n", berr)
+				}
+				// From this chunk on the files build themselves: the run still
+				// gets every file, at the price the old path paid for it.
+				for i := first; i < len(entries); i++ {
+					jobs <- suiteJob{index: fileIndex[batchable[i]]}
+				}
+				break
+			}
+			for i := first; i < last; i++ {
+				jobs <- suiteJob{index: fileIndex[batchable[i]], bundled: built[entries[i]]}
+			}
+			// esbuild's graph and the compiled components of the chunk just
+			// built are garbage the moment the files are written; dropping them
+			// here keeps the process's high-water mark at one chunk instead of
+			// the sum of every chunk.
+			batchCache.Trim()
+			runtime.GC()
+		}
+		batchMS = time.Since(buildStart).Milliseconds()
+	}()
 	// Suite files run across --workers pools: every worker owns one host and, for
 	// DOM files, one browser page, so a file waits only on that worker's own
 	// previous file. Node runs test files in child processes up to
@@ -796,6 +836,14 @@ func cmdTest(args []string) int {
 		}
 	}
 	resultsByIndex := make([]runner.TestResult, len(files))
+	// The plain files already ran, in files order, and their results are the
+	// only ones no worker produces.
+	for i, f := range files {
+		if !isSuite[f] {
+			resultsByIndex[i] = plainResults[next]
+			next++
+		}
+	}
 	var mu sync.Mutex
 	suiteHosts := 0
 	// suitePeak is the highest resident set any worker's suite host reached. The
@@ -803,7 +851,7 @@ func cmdTest(args []string) int {
 	// files all import vitest starts its hosts here, and its peak used to be the
 	// zero the sampler never wrote.
 	var suitePeak int64
-	work := make(chan int)
+	loopFrom := time.Now()
 	var wg sync.WaitGroup
 	workers := c.workers
 	if workers < 1 {
@@ -868,17 +916,17 @@ func cmdTest(args []string) int {
 				suites[lib.Spec] = s
 				return s, nil
 			}
-			runHost := func(f string, needDOM bool, lib tests.DOMLookup) (tests.Report, error) {
+			runHost := func(f string, needDOM bool, lib tests.DOMLookup, bundled string) (tests.Report, error) {
 				s, serr := suiteFor(lib)
 				if serr != nil {
 					return tests.Report{}, serr
 				}
-				if p, ok := prebuilt[f]; ok {
-					return s.RunBundledDOM(f, p, needDOM)
+				if bundled != "" {
+					return s.RunBundledDOM(f, bundled, needDOM)
 				}
 				return s.RunFileDOM(f, needDOM)
 			}
-			runBrowser := func(f string) (tests.Report, error) {
+			runBrowser := func(f, bundled string) (tests.Report, error) {
 				if page == nil {
 					var derr error
 					page, derr = browser.NewRunner(browser.Options{Root: cwd, Rtd: rtdPath, Shared: sharedBrowser})
@@ -893,8 +941,8 @@ func cmdTest(args []string) int {
 				}
 				var raw json.RawMessage
 				var berr error
-				if p, ok := prebuilt[f]; ok {
-					raw, berr = page.RunBundled(f, p)
+				if bundled != "" {
+					raw, berr = page.RunBundled(f, bundled)
 				} else {
 					raw, berr = page.RunFile(f)
 				}
@@ -904,7 +952,8 @@ func cmdTest(args []string) int {
 				}
 				return rep, berr
 			}
-			for i := range work {
+			for job := range jobs {
+				i := job.index
 				f := files[i]
 				var rep tests.Report
 				var err error
@@ -912,7 +961,7 @@ func cmdTest(args []string) int {
 				lib, inHost := hostLib[f]
 				switch {
 				case isDOM[f] && inHost:
-					rep, err = runHost(f, true, lib)
+					rep, err = runHost(f, true, lib, job.bundled)
 					via = "host"
 					if mode == "hybrid" {
 						// A file the host's DOM could not carry gets back the
@@ -920,15 +969,15 @@ func cmdTest(args []string) int {
 						// says which route it took, so a run can be read as
 						// exactly the list of files that needed a browser.
 						if !reportResult(f, rep, err).OK {
-							rep, err = runBrowser(f)
+							rep, err = runBrowser(f, job.bundled)
 							via = "browser"
 						}
 					}
 				case isDOM[f]:
-					rep, err = runBrowser(f)
+					rep, err = runBrowser(f, job.bundled)
 					via = "browser"
 				default:
-					rep, err = runHost(f, false, tests.DOMLookup{})
+					rep, err = runHost(f, false, tests.DOMLookup{}, job.bundled)
 				}
 				res := reportResult(f, rep, err)
 				res.Via = via
@@ -946,15 +995,6 @@ func cmdTest(args []string) int {
 			}
 		}()
 	}
-	for i, f := range files {
-		if !isSuite[f] {
-			resultsByIndex[i] = plainResults[next]
-			next++
-			continue
-		}
-		work <- i
-	}
-	close(work)
 	wg.Wait()
 	if sharedBrowser != nil {
 		sharedBrowser.Kill()
@@ -962,7 +1002,10 @@ func cmdTest(args []string) int {
 	results = append(results, resultsByIndex...)
 	wall := time.Since(start).Milliseconds()
 	if os.Getenv("AETOX_TIMING") != "" {
-		fmt.Fprintf(os.Stderr, "timing test-batch build=%d ms loop=%d ms\n", batchMS, wall-batchMS)
+		// build and loop overlap now: wall is the number the gate reads, and
+		// these two say how long each phase was, not how much of wall it
+		// owned.
+		fmt.Fprintf(os.Stderr, "timing test-batch build=%d ms loop=%d ms wall=%d ms\n", batchMS, time.Since(loopFrom).Milliseconds(), wall)
 	}
 	hosts := rn.Hosts() + suiteHosts
 	peakHost := rn.PeakRSSMB()

@@ -255,13 +255,31 @@ bundle ถูกตัดเป็น chunk — การที่โมดู�
 ```
 cd D:\Aetox\Aetox\desktop\frontend
 $env:AETOX_TEST_GRANT='D:\Aetox\Aetox\desktop;D:\Aetox\Aetox\internal;D:\Aetox\Aetox\mobile'
-$env:AETOX_TIMING='1'                      # พิมพ์ "timing test-batch build=… ms loop=… ms"
+$env:AETOX_TIMING='1'                      # พิมพ์ "timing test-batch build=… ms loop=… ms wall=… ms" (build กับ loop ซ้อนกัน: wall คือตัวที่เทียบ)
 D:\Aetox\aetox-runtime\bin\aetox-rt-tools.exe test --workers=8 --dom=auto --json --include=*.test.ts src\test
 $env:AETOX_SPLITTING='1'                   # รอบ split: คำสั่งเดียวกัน
 node D:\Aetox\aetox-runtime\bench\parity.mjs --ours=<ndjson> --vitest=D:\Aetox\aetox-runtime\.aetox-rt\tmp\window-vitest.json
 node node_modules\vitest\vitest.mjs run src/test/Settings.test.ts --maxWorkers=1     # + sampler working set
 D:\Aetox\aetox-runtime\bin\aetox-rt-tools.exe test --workers=1 --dom=auto --max-heap=1024MB --timeout=180s src\test\Settings.test.ts
 ```
+
+## 10. ผลหลังทำ A1 (2026-12-14, branch `shim-gaps`)
+
+A1 ทำแล้ว — `cmd/aetox-rt/main.go`: การ build เป็น goroutine ที่ส่งงานเข้า worker pool ทีละ chunk ที่เขียนเสร็จ
+(`jobs` เป็นทั้งคิวและลำดับความพร้อม; ไฟล์ที่ batch สร้างไม่ได้ส่งออกก่อน, chunk ที่ล้มให้ไฟล์นั้นสร้างเองต่อจากจุดนั้น)
+
+| run | build | loop | wall | ผ่าน/ล้ม | differing | ไฟล์ดิบ |
+|---|--:|--:|--:|--:|--:|---|
+| 1 | 156.1 s | 230.3 s | **230.3 s** | 543 / 49 | 7 (6 ตัวเดิม + `brainSources` flake) | `.aetox-rt/tmp/a1-after.ndjson` |
+| 2 | 154.7 s | 239.5 s | **239.5 s** | 544 / 48 | 6 (ชุดเดิมล้วน) | `.aetox-rt/tmp/a1-run2.ndjson` |
+
+ก่อน A1 wall = build + loop (256.0 s ในหน้าต่าง vitest 09:09, 371.2 s ใน run §1) · หลัง A1 wall = loop เพราะ build ถูกซ่อน
+ทั้งก้อน — 156 s ของ pass ไม่ปรากฏใน wall อีก · ทั้งสองรันใช้ `--timeout=180s` จึงไม่เทียบตรงกับ §1 ที่ใช้ default
+(`Settings` ถูก kill ที่ 30 s ในนั้น): เทียบรายไฟล์กับ vitest แล้วเหลือ 6 ตัวเดิมพอดี ไม่มี green→red ใหม่
+
+- `brainSources` เป็น flake ที่จดไว้แล้ว (`docs/notes/2026-12-14-parity.md:158`) — ผ่าน 3/3 เมื่อรันเดี่ยว
+- run 2 วัดขณะ helper รัน `deskIsolation` bisect อยู่ จึงช้ากว่า run 1 อยู่ ~9 s — ใช้เป็นตัวเลข provisional
+  จนกว่า A2 (windows เท่ากัน, 3 คู่) จะให้ median
 
 ## Sources
 
