@@ -135,12 +135,23 @@ func NewSuite(rtdPath, root string, timeout time.Duration) (*Suite, error) {
 	return NewSuiteWith(SuiteOptions{RtdPath: rtdPath, Root: root, Timeout: timeout})
 }
 
+// DefaultTimeout is one file's budget when a run was not told one. A file is
+// not a job: the corpus's Settings.test.ts runs 127 tests in 17 s alone and
+// ~45 s beside seven other workers, so run's 30 s (or the 120 s this used to
+// be) ends a file that is doing its work. vitest caps a test at 5 s and never a
+// file; 300 s is six times the slowest file measured, and a file that really
+// hangs still ends — F9 proves that with --timeout=1s.
+const DefaultTimeout = 300 * time.Second
+
 // SuiteOptions is what a suite is made of. It exists for Dom: a suite that can
 // give a file a page inside the host supplies the library's specifier, and one
 // that cannot leaves it empty.
 type SuiteOptions struct {
 	RtdPath string
 	Root    string
+	// Timeout is one file's budget, not one job's: a file runs a whole
+	// sequence of tests on a worker that shares the machine with seven others.
+	// 0 takes the suite default, 300 s.
 	Timeout time.Duration
 	// Dom is the DOM library's specifier as the driver imports it (a file: URL
 	// or a package name). Empty: no DOM.
@@ -151,7 +162,7 @@ type SuiteOptions struct {
 	DomRoot string
 	// HeapMB is the per-job V8 heap cap. A file that renders a page needs more
 	// than one that only runs, so this is the caller's to raise (--max-heap)
-	// rather than a constant here. 0 keeps 256 MB.
+	// rather than a constant here. 0 keeps the suite default, 1024 MB.
 	HeapMB int64
 }
 
@@ -228,7 +239,7 @@ func NewSuiteWith(o SuiteOptions) (*Suite, error) {
 	}
 	rtdPath, root, timeout := o.RtdPath, o.Root, o.Timeout
 	if timeout <= 0 {
-		timeout = 120 * time.Second
+		timeout = DefaultTimeout
 	}
 	// One component cache for the whole suite: every file imports the same app
 	// components, and compiling them once per file is what made a 40-file chunk

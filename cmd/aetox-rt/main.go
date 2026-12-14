@@ -147,7 +147,7 @@ func usage(w io.Writer) {
                 --eval/--print. The code is a CommonJS file written next to
                 the job and removed after it, so require('./x') resolves
                 against the current directory as node -e does
-  aetox-rt test [--workers=4] [--timeout=30s] [--max-heap=64MB] [--max-rss=0]
+  aetox-rt test [--workers=4] [--timeout=300s] [--max-heap=64MB] [--max-rss=0]
                 [--deterministic] [--coverage[=DIR]]
                 [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]...
                 [--allow-env=NAME]... [--allow-run=PROGRAM]... [--allow-native=PATH]...
@@ -477,6 +477,19 @@ func cmdTest(args []string) int {
 	if err := c.finish(fs); err != nil {
 		failf("test: %v", err)
 		return 2
+	}
+	// bind's --timeout is one job's budget, which is what `run` needs; a test
+	// file is a sequence of jobs and its budget belongs to the file
+	// (SuiteOptions.Timeout). A run that was not told one leaves it to the
+	// suite instead of inheriting run's 30 s.
+	sawTimeout := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "timeout" {
+			sawTimeout = true
+		}
+	})
+	if !sawTimeout {
+		c.timeout = tests.DefaultTimeout
 	}
 	rest := fs.Args()
 	if len(rest) == 0 {
