@@ -5,7 +5,7 @@
   // a zero byte is still whole; the two fields before it never contain one.
   var dgramBuilt = null;
   function dgramModule() {
-    if (dgramBuilt === null) dgramBuilt = makeDgram();
+    if (dgramBuilt === null) built('dgram', (dgramBuilt = makeDgram()));
     return dgramBuilt;
   }
 

@@ -153,7 +153,7 @@
 
   var httpBuilt = null;
   function httpModule() {
-    if (httpBuilt === null) httpBuilt = makeHttp();
+    if (httpBuilt === null) built('http', (httpBuilt = makeHttp()));
     return httpBuilt;
   }
 

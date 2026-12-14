@@ -2,7 +2,7 @@
   // The same functions the globals are, in the module shape `undici` imports.
   var timersBuilt = null;
   function timersModule() {
-    if (timersBuilt === null) timersBuilt = makeTimers();
+    if (timersBuilt === null) built('timers', (timersBuilt = makeTimers()));
     return timersBuilt;
   }
   function makeTimers() {

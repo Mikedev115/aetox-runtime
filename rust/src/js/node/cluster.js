@@ -10,7 +10,7 @@
   // identity that is unique here, and it is the one a fork is addressed by.
   var clusterBuilt = null;
   function clusterModule() {
-    if (clusterBuilt === null) clusterBuilt = makeCluster();
+    if (clusterBuilt === null) built('cluster', (clusterBuilt = makeCluster()));
     return clusterBuilt;
   }
   function makeCluster() {

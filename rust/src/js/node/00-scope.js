@@ -21,3 +21,20 @@
           return N.platform();
         };
 
+  // Names patched onto a lazily built module from outside its own file
+  // (`surface-gap*.js`). A patch is registered here at load and runs on the
+  // object the factory has just made, so registering one does not build the
+  // module: a factory called at load would build it inside the startup
+  // snapshot, and every job would then restore it whether or not it was used.
+  // A factory sets its memo before it calls `built`, so a patch that reaches
+  // the same module again finds it instead of building a second one.
+  var buildHooks = Object.create(null);
+  function onBuild(name, fn) {
+    (buildHooks[name] || (buildHooks[name] = [])).push(fn);
+  }
+  function built(name, mod) {
+    var fns = buildHooks[name];
+    if (fns) for (var i = 0; i < fns.length; i++) fns[i](mod);
+    return mod;
+  }
+

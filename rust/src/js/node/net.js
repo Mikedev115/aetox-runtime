@@ -94,7 +94,7 @@
 
   var netBuilt = null;
   function netModule() {
-    if (netBuilt === null) netBuilt = makeNet();
+    if (netBuilt === null) built('net', (netBuilt = makeNet()));
     return netBuilt;
   }
 

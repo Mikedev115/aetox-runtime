@@ -42,10 +42,27 @@
     // The four stream classes, published rather than only reachable through
     // createReadStream/createWriteStream. `FileReadStream` is the pre-2.0
     // spelling Node kept as the same class.
-    fs.ReadStream = readStreamClass();
-    fs.WriteStream = writeStreamClass();
-    fs.FileReadStream = fs.ReadStream;
-    fs.FileWriteStream = fs.WriteStream;
+    // Accessors, as Node's own fs defines them (`lazyLoadStreams`): the classes
+    // are built from `stream` on first read, so publishing them does not build
+    // the stream module inside the startup snapshot. A caller may replace one,
+    // which Node allows too.
+    function lazyClass(name, make) {
+      var cls = null;
+      Object.defineProperty(fs, name, {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          return cls === null ? (cls = make()) : cls;
+        },
+        set: function (v) {
+          cls = v;
+        },
+      });
+    }
+    lazyClass('ReadStream', readStreamClass);
+    lazyClass('WriteStream', writeStreamClass);
+    lazyClass('FileReadStream', readStreamClass);
+    lazyClass('FileWriteStream', writeStreamClass);
 
     // A directory handle: Node's Dir is a cursor over a listing that can be
     // consumed synchronously, with a callback, or with an iterator. The
@@ -448,10 +465,11 @@
     // The two scheduling policies are constants and the policy is the one this
     // runtime runs: every worker is a separate job, so there is no round-robin
     // handle distribution to switch to.
-    var clusterMod = clusterModule();
-    clusterMod.SCHED_NONE = 1;
-    clusterMod.SCHED_RR = 2;
-    clusterMod.schedulingPolicy = 1;
+    onBuild('cluster', function (clusterMod) {
+      clusterMod.SCHED_NONE = 1;
+      clusterMod.SCHED_RR = 2;
+      clusterMod.schedulingPolicy = 1;
+    });
 
     // ---- buffer -----------------------------------------------------------
     var bufferMod = B.buffer;
@@ -486,134 +504,143 @@
     events.EventEmitterAsyncResource = EventEmitterAsyncResource;
 
     // ---- http -------------------------------------------------------------
-    // Node publishes the same WebSocket class it puts on the global.
-    if (G.WebSocket) httpModule().WebSocket = G.WebSocket;
+    // Node publishes the same WebSocket class it puts on the global — the one
+    // the global held at load, not whatever a job later assigned there.
+    var webSocket = G.WebSocket;
+    if (webSocket) {
+      onBuild('http', function (httpMod) {
+        httpMod.WebSocket = webSocket;
+      });
+    }
 
     // ---- stream -----------------------------------------------------------
-    var streamMod = streamModule();
-    streamMod._isArrayBufferView = function (v) {
-      return ArrayBuffer.isView(v);
-    };
-    streamMod._isUint8Array = function (v) {
-      return v instanceof Uint8Array;
-    };
-    streamMod._uint8ArrayToBuffer = function (v) {
-      return G.Buffer.from(v.buffer, v.byteOffset, v.byteLength);
-    };
-    streamMod.isDestroyed = function (s) {
-      return !!(s && s.destroyed);
-    };
-    streamMod.isDisturbed = function (s) {
-      return !!(s && (s.readableDidRead || s._disturbed));
-    };
-    streamMod.isErrored = function (s) {
-      return !!(s && (s.errored || (s._readableState && s._readableState.errored)));
-    };
-    streamMod.destroy = function (s, err, cb) {
-      if (err && typeof err === 'function') {
-        cb = err;
-        err = null;
-      }
-      if (!s || typeof s.destroy !== 'function') {
+    onBuild('stream', function (streamMod) {
+      streamMod._isArrayBufferView = function (v) {
+        return ArrayBuffer.isView(v);
+      };
+      streamMod._isUint8Array = function (v) {
+        return v instanceof Uint8Array;
+      };
+      streamMod._uint8ArrayToBuffer = function (v) {
+        return G.Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+      };
+      streamMod.isDestroyed = function (s) {
+        return !!(s && s.destroyed);
+      };
+      streamMod.isDisturbed = function (s) {
+        return !!(s && (s.readableDidRead || s._disturbed));
+      };
+      streamMod.isErrored = function (s) {
+        return !!(s && (s.errored || (s._readableState && s._readableState.errored)));
+      };
+      streamMod.destroy = function (s, err, cb) {
+        if (err && typeof err === 'function') {
+          cb = err;
+          err = null;
+        }
+        if (!s || typeof s.destroy !== 'function') {
+          if (typeof cb === 'function') queueMicrotask(cb);
+          return;
+        }
+        s.destroy(err);
         if (typeof cb === 'function') queueMicrotask(cb);
-        return;
-      }
-      s.destroy(err);
-      if (typeof cb === 'function') queueMicrotask(cb);
-    };
-    // Two duplexes that write into each other: `a.write()` is what `b` reads.
-    // Node's duplexPair is the shape a test seam uses to stand in for a socket.
-    streamMod.duplexPair = function (opts) {
-      var a = new streamMod.Duplex(Object.assign({}, opts, { objectMode: true }));
-      var b = new streamMod.Duplex(Object.assign({}, opts, { objectMode: true }));
-      a._write = function (chunk, enc, cb) {
-        if (!b.push(chunk)) b.once('drain', cb);
-        else cb();
       };
-      b._write = function (chunk, enc, cb) {
-        if (!a.push(chunk)) a.once('drain', cb);
-        else cb();
+      // Two duplexes that write into each other: `a.write()` is what `b` reads.
+      // Node's duplexPair is the shape a test seam uses to stand in for a socket.
+      streamMod.duplexPair = function (opts) {
+        var a = new streamMod.Duplex(Object.assign({}, opts, { objectMode: true }));
+        var b = new streamMod.Duplex(Object.assign({}, opts, { objectMode: true }));
+        a._write = function (chunk, enc, cb) {
+          if (!b.push(chunk)) b.once('drain', cb);
+          else cb();
+        };
+        b._write = function (chunk, enc, cb) {
+          if (!a.push(chunk)) a.once('drain', cb);
+          else cb();
+        };
+        a._read = function () {};
+        b._read = function () {};
+        return [a, b];
       };
-      a._read = function () {};
-      b._read = function () {};
-      return [a, b];
-    };
+    });
 
     // ---- tls --------------------------------------------------------------
-    var tlsMod = tlsModule();
-    tlsMod.DEFAULT_ECDH_CURVE = 'auto';
-    // The suites this runtime negotiates, by their TLS 1.3 names.
-    tlsMod.DEFAULT_CIPHERS = 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256';
-    // Node's own: an array (or Buffer) of protocol names becomes the
-    // length-prefixed ALPN buffer, written onto the options object it is given.
-    tlsMod.convertALPNProtocols = function (protocols, out) {
-      if (Array.isArray(protocols)) {
-        var total = 0;
-        var bufs = protocols.map(function (p) {
-          var b = G.Buffer.from(String(p));
-          total += b.length + 1;
-          return b;
-        });
-        var all = G.Buffer.allocUnsafe(total);
-        var at = 0;
-        for (var i = 0; i < bufs.length; i++) {
-          all[at++] = bufs[i].length;
-          all.set(bufs[i], at);
-          at += bufs[i].length;
+    onBuild('tls', function (tlsMod) {
+      tlsMod.DEFAULT_ECDH_CURVE = 'auto';
+      // The suites this runtime negotiates, by their TLS 1.3 names.
+      tlsMod.DEFAULT_CIPHERS = 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256';
+      // Node's own: an array (or Buffer) of protocol names becomes the
+      // length-prefixed ALPN buffer, written onto the options object it is given.
+      tlsMod.convertALPNProtocols = function (protocols, out) {
+        if (Array.isArray(protocols)) {
+          var total = 0;
+          var bufs = protocols.map(function (p) {
+            var b = G.Buffer.from(String(p));
+            total += b.length + 1;
+            return b;
+          });
+          var all = G.Buffer.allocUnsafe(total);
+          var at = 0;
+          for (var i = 0; i < bufs.length; i++) {
+            all[at++] = bufs[i].length;
+            all.set(bufs[i], at);
+            at += bufs[i].length;
+          }
+          out.ALPNProtocols = all;
+        } else if (protocols instanceof Uint8Array) {
+          out.ALPNProtocols = protocols;
         }
-        out.ALPNProtocols = all;
-      } else if (protocols instanceof Uint8Array) {
-        out.ALPNProtocols = protocols;
-      }
-    };
+      };
+    });
 
     // ---- net --------------------------------------------------------------
-    var netMod = netModule();
-    function SocketAddress(opts) {
-      if (!(this instanceof SocketAddress)) return new SocketAddress(opts);
-      var o = opts || {};
-      var addr = o.address === undefined ? '127.0.0.1' : String(o.address);
-      var fam = o.family === undefined ? (addr.indexOf(':') >= 0 ? 'ipv6' : 'ipv4') : o.family;
-      if (fam !== 'ipv4' && fam !== 'ipv6') {
-        throw new TypeError('Invalid IP address: ' + addr + ' (family ' + fam + ')');
+    onBuild('net', function (netMod) {
+      function SocketAddress(opts) {
+        if (!(this instanceof SocketAddress)) return new SocketAddress(opts);
+        var o = opts || {};
+        var addr = o.address === undefined ? '127.0.0.1' : String(o.address);
+        var fam = o.family === undefined ? (addr.indexOf(':') >= 0 ? 'ipv6' : 'ipv4') : o.family;
+        if (fam !== 'ipv4' && fam !== 'ipv6') {
+          throw new TypeError('Invalid IP address: ' + addr + ' (family ' + fam + ')');
+        }
+        this.address = addr;
+        this.family = fam;
+        this.port = o.port === undefined ? 0 : Number(o.port) | 0;
+        if (this.port < 0 || this.port > 65535) {
+          throw new RangeError('Port should be >= 0 and < 65536. Received ' + this.port);
+        }
       }
-      this.address = addr;
-      this.family = fam;
-      this.port = o.port === undefined ? 0 : Number(o.port) | 0;
-      if (this.port < 0 || this.port > 65535) {
-        throw new RangeError('Port should be >= 0 and < 65536. Received ' + this.port);
-      }
-    }
-    SocketAddress.prototype.toJSON = function () {
-      // Node's order and its extra field: `flowlabel` is 0 unless the address
-      // carries one, and a caller that reads it expects the key to be there.
-      return { address: this.address, port: this.port, family: this.family, flowlabel: 0 };
-    };
-    SocketAddress.parse = function (s) {
-      var str = String(s);
-      var at = str.lastIndexOf(':');
-      if (at < 0) throw new TypeError('Invalid socket address: ' + str);
-      return new SocketAddress({ address: str.slice(0, at).replace(/^\[|\]$/g, ''), port: Number(str.slice(at + 1)) });
-    };
-    netMod.SocketAddress = SocketAddress;
-    var autoSelect = true;
-    var autoSelectTimeout = 250;
-    netMod.getDefaultAutoSelectFamily = function () {
-      return autoSelect;
-    };
-    netMod.setDefaultAutoSelectFamily = function (v) {
-      autoSelect = !!v;
-    };
-    netMod.getDefaultAutoSelectFamilyAttemptTimeout = function () {
-      return autoSelectTimeout;
-    };
-    netMod.setDefaultAutoSelectFamilyAttemptTimeout = function (v) {
-      var n = Number(v);
-      if (!(n >= 10 && n <= 100000)) {
-        throw new RangeError('The value of "attemptTimeout" is out of range. It must be >= 10 && <= 100000. Received ' + v);
-      }
-      autoSelectTimeout = n;
-    };
+      SocketAddress.prototype.toJSON = function () {
+        // Node's order and its extra field: `flowlabel` is 0 unless the address
+        // carries one, and a caller that reads it expects the key to be there.
+        return { address: this.address, port: this.port, family: this.family, flowlabel: 0 };
+      };
+      SocketAddress.parse = function (s) {
+        var str = String(s);
+        var at = str.lastIndexOf(':');
+        if (at < 0) throw new TypeError('Invalid socket address: ' + str);
+        return new SocketAddress({ address: str.slice(0, at).replace(/^\[|\]$/g, ''), port: Number(str.slice(at + 1)) });
+      };
+      netMod.SocketAddress = SocketAddress;
+      var autoSelect = true;
+      var autoSelectTimeout = 250;
+      netMod.getDefaultAutoSelectFamily = function () {
+        return autoSelect;
+      };
+      netMod.setDefaultAutoSelectFamily = function (v) {
+        autoSelect = !!v;
+      };
+      netMod.getDefaultAutoSelectFamilyAttemptTimeout = function () {
+        return autoSelectTimeout;
+      };
+      netMod.setDefaultAutoSelectFamilyAttemptTimeout = function (v) {
+        var n = Number(v);
+        if (!(n >= 10 && n <= 100000)) {
+          throw new RangeError('The value of "attemptTimeout" is out of range. It must be >= 10 && <= 100000. Received ' + v);
+        }
+        autoSelectTimeout = n;
+      };
+    });
 
     // ---- assert -----------------------------------------------------------
     // `Assert` in Node is the assertion function's own class, which the function

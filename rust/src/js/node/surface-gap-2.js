@@ -97,68 +97,70 @@
     // The two events `http.Server` and a `WebSocket` upgrade emit. Node builds
     // them on the global Event, so a listener that answers `ev instanceof Event`
     // passes here too.
-    var httpMod = httpModule();
-    function eventSubclass(name, fill) {
-      function Ctor(type, init) {
-        if (arguments.length === 0) {
-          throw new TypeError("Failed to construct '" + name + "': 1 argument required, but only 0 present.");
+    onBuild('http', function (httpMod) {
+      function eventSubclass(name, fill) {
+        function Ctor(type, init) {
+          if (arguments.length === 0) {
+            throw new TypeError("Failed to construct '" + name + "': 1 argument required, but only 0 present.");
+          }
+          G.Event.call(this, type, init);
+          fill.call(this, init || {});
         }
-        G.Event.call(this, type, init);
-        fill.call(this, init || {});
+        Ctor.prototype = Object.create(G.Event.prototype);
+        Ctor.prototype.constructor = Ctor;
+        return Ctor;
       }
-      Ctor.prototype = Object.create(G.Event.prototype);
-      Ctor.prototype.constructor = Ctor;
-      return Ctor;
-    }
-    httpMod.CloseEvent = eventSubclass('CloseEvent', function (o) {
-      this.wasClean = !!o.wasClean;
-      this.code = o.code === undefined ? 0 : Number(o.code) | 0;
-      this.reason = o.reason === undefined ? '' : String(o.reason);
+      httpMod.CloseEvent = eventSubclass('CloseEvent', function (o) {
+        this.wasClean = !!o.wasClean;
+        this.code = o.code === undefined ? 0 : Number(o.code) | 0;
+        this.reason = o.reason === undefined ? '' : String(o.reason);
+      });
+      httpMod.MessageEvent = eventSubclass('MessageEvent', function (o) {
+        this.data = o.data === undefined ? null : o.data;
+        this.origin = o.origin === undefined ? '' : String(o.origin);
+        this.lastEventId = o.lastEventId === undefined ? '' : String(o.lastEventId);
+        this.source = o.source === undefined ? null : o.source;
+        this.ports = [];
+      });
+      // The listener `net.Server` hands each accepted socket to. This runtime's
+      // server owns that path in Rust, so there is no JS function to name here.
+      httpMod._connectionListener = refuse('http._connectionListener');
     });
-    httpMod.MessageEvent = eventSubclass('MessageEvent', function (o) {
-      this.data = o.data === undefined ? null : o.data;
-      this.origin = o.origin === undefined ? '' : String(o.origin);
-      this.lastEventId = o.lastEventId === undefined ? '' : String(o.lastEventId);
-      this.source = o.source === undefined ? null : o.source;
-      this.ports = [];
-    });
-    // The listener `net.Server` hands each accepted socket to. This runtime's
-    // server owns that path in Rust, so there is no JS function to name here.
-    httpMod._connectionListener = refuse('http._connectionListener');
 
     // ---- net --------------------------------------------------------------
     // `_normalizeArgs` is the one net internal packages actually call (an HTTP
     // proxy normalises `(port, host, cb)` before deciding what to dial), and its
     // answer is a plain array, so it is implemented rather than refused.
-    var netMod = netModule();
-    netMod._normalizeArgs = function _normalizeArgs(args) {
-      var a = Array.prototype.slice.call(args || []);
-      if (a.length === 0) return [{}, null];
-      if (a[0] !== null && typeof a[0] === 'object') return [a[0], a[1] || null];
-      var opts = { port: a[0] === undefined ? 0 : a[0] };
-      var cb = null;
-      if (typeof a[1] === 'function') {
-        cb = a[1];
-      } else if (typeof a[1] === 'string') {
-        opts.host = a[1];
-        cb = typeof a[2] === 'function' ? a[2] : null;
-      }
-      return [opts, cb];
-    };
-    // Windows-only in libuv and a no-op since Node 12; Node still answers
-    // undefined and still warns.
-    netMod._setSimultaneousAccepts = function _setSimultaneousAccepts() {
-      if (G.process && G.process.emitWarning) {
-        G.process.emitWarning(
-          'net._setSimultaneousAccepts() is deprecated and will be removed.',
-          'DeprecationWarning',
-          'DEP0121'
-        );
-      }
-    };
-    // A libuv handle. There is no handle to hand out: the server side is one
-    // Rust thread per listener.
-    netMod._createServerHandle = refuse('net._createServerHandle');
+    onBuild('net', function (netMod) {
+      netMod._normalizeArgs = function _normalizeArgs(args) {
+        var a = Array.prototype.slice.call(args || []);
+        if (a.length === 0) return [{}, null];
+        if (a[0] !== null && typeof a[0] === 'object') return [a[0], a[1] || null];
+        var opts = { port: a[0] === undefined ? 0 : a[0] };
+        var cb = null;
+        if (typeof a[1] === 'function') {
+          cb = a[1];
+        } else if (typeof a[1] === 'string') {
+          opts.host = a[1];
+          cb = typeof a[2] === 'function' ? a[2] : null;
+        }
+        return [opts, cb];
+      };
+      // Windows-only in libuv and a no-op since Node 12; Node still answers
+      // undefined and still warns.
+      netMod._setSimultaneousAccepts = function _setSimultaneousAccepts() {
+        if (G.process && G.process.emitWarning) {
+          G.process.emitWarning(
+            'net._setSimultaneousAccepts() is deprecated and will be removed.',
+            'DeprecationWarning',
+            'DEP0121'
+          );
+        }
+      };
+      // A libuv handle. There is no handle to hand out: the server side is one
+      // Rust thread per listener.
+      netMod._createServerHandle = refuse('net._createServerHandle');
+    });
 
     // ---- timers -----------------------------------------------------------
     // Node 22 keeps the four pre-refresh names as deprecated shims over the
@@ -167,121 +169,124 @@
     // `_destroyed` set — so a later `unenroll` returns early and the duration
     // `enroll` wrote is the one that stands, as node's own answer shows.
     // `active` re-arms a timer refed; `_unrefActive` re-arms it unreferenced.
-    var timersMod = timersModule();
-    timersMod.active = function active(timer) {
-      if (!timer) return;
-      if (typeof timer._idleTimeout === 'number' && timer._idleTimeout < 0) return;
-      timer._destroyed = false;
-      if (typeof timer.ref === 'function') timer.ref();
-      if (typeof timer.refresh === 'function') timer.refresh();
-    };
-    timersMod.enroll = function enroll(timer, msecs) {
-      if (!timer) return;
-      // A timer made by setTimeout is already in the loop (`_idleNext` in
-      // node's terms); a plain object handed to enroll is not.
-      if (timer.__aetoxTimer !== undefined || timer._idleTimeout !== undefined) {
+    onBuild('timers', function (timersMod) {
+      timersMod.active = function active(timer) {
+        if (!timer) return;
+        if (typeof timer._idleTimeout === 'number' && timer._idleTimeout < 0) return;
+        timer._destroyed = false;
+        if (typeof timer.ref === 'function') timer.ref();
+        if (typeof timer.refresh === 'function') timer.refresh();
+      };
+      timersMod.enroll = function enroll(timer, msecs) {
+        if (!timer) return;
+        // A timer made by setTimeout is already in the loop (`_idleNext` in
+        // node's terms); a plain object handed to enroll is not.
+        if (timer.__aetoxTimer !== undefined || timer._idleTimeout !== undefined) {
+          timer._destroyed = true;
+        }
+        timer._idleTimeout = msecs;
+      };
+      timersMod.unenroll = function unenroll(timer) {
+        if (!timer || timer._destroyed) return;
         timer._destroyed = true;
-      }
-      timer._idleTimeout = msecs;
-    };
-    timersMod.unenroll = function unenroll(timer) {
-      if (!timer || timer._destroyed) return;
-      timer._destroyed = true;
-      timer._idleTimeout = -1;
-    };
-    timersMod._unrefActive = function _unrefActive(timer) {
-      if (!timer) return;
-      if (typeof timer._idleTimeout === 'number' && timer._idleTimeout < 0) return;
-      timer._destroyed = false;
-      if (typeof timer.unref === 'function') timer.unref();
-      if (typeof timer.refresh === 'function') timer.refresh();
-    };
+        timer._idleTimeout = -1;
+      };
+      timersMod._unrefActive = function _unrefActive(timer) {
+        if (!timer) return;
+        if (typeof timer._idleTimeout === 'number' && timer._idleTimeout < 0) return;
+        timer._destroyed = false;
+        if (typeof timer.unref === 'function') timer.unref();
+        if (typeof timer.refresh === 'function') timer.refresh();
+      };
+    });
 
     // ---- tls --------------------------------------------------------------
     // The CA lists `tls.createSecureContext` and `https` read. `default` is the
     // list a caller may replace; `bundled` is the one that ships with the
     // runtime; `system` is the OS store, which this runtime has not read yet and
     // so answers none rather than answering with something else's certificates.
-    var tlsMod = tlsModule();
-    var replacedCAs = null;
-    function requireCAs(certs) {
-      if (!Array.isArray(certs)) {
-        throw typeError('certs', 'an instance of Array', certs);
+    onBuild('tls', function (tlsMod) {
+      var replacedCAs = null;
+      function requireCAs(certs) {
+        if (!Array.isArray(certs)) {
+          throw typeError('certs', 'an instance of Array', certs);
+        }
+        for (var i = 0; i < certs.length; i++) {
+          if (typeof certs[i] !== 'string') throw typeError('certs[' + i + ']', 'of type string', certs[i]);
+        }
+        return certs.slice();
       }
-      for (var i = 0; i < certs.length; i++) {
-        if (typeof certs[i] !== 'string') throw typeError('certs[' + i + ']', 'of type string', certs[i]);
-      }
-      return certs.slice();
-    }
-    tlsMod.getCACertificates = function getCACertificates(type) {
-      var kind = type === undefined ? 'default' : String(type);
-      if (kind === 'system') return [];
-      if (kind === 'bundled') return (tlsMod.rootCertificates || []).slice();
-      if (kind !== 'default') {
-        // Node's own text for `new ERR_INVALID_ARG_VALUE('type', type)` with
-        // no reason: "The argument 'type' is invalid. Received 'nope'".
-        var e = new TypeError("The argument 'type' is invalid. Received '" + kind + "'");
-        e.code = 'ERR_INVALID_ARG_VALUE';
-        throw e;
-      }
-      return (replacedCAs === null ? tlsMod.rootCertificates || [] : replacedCAs).slice();
-    };
-    tlsMod.setDefaultCACertificates = function setDefaultCACertificates(certs) {
-      replacedCAs = requireCAs(certs);
-    };
-    tlsMod.createSecurePair = refuse('tls.createSecurePair');
+      tlsMod.getCACertificates = function getCACertificates(type) {
+        var kind = type === undefined ? 'default' : String(type);
+        if (kind === 'system') return [];
+        if (kind === 'bundled') return (tlsMod.rootCertificates || []).slice();
+        if (kind !== 'default') {
+          // Node's own text for `new ERR_INVALID_ARG_VALUE('type', type)` with
+          // no reason: "The argument 'type' is invalid. Received 'nope'".
+          var e = new TypeError("The argument 'type' is invalid. Received '" + kind + "'");
+          e.code = 'ERR_INVALID_ARG_VALUE';
+          throw e;
+        }
+        return (replacedCAs === null ? tlsMod.rootCertificates || [] : replacedCAs).slice();
+      };
+      tlsMod.setDefaultCACertificates = function setDefaultCACertificates(certs) {
+        replacedCAs = requireCAs(certs);
+      };
+      tlsMod.createSecurePair = refuse('tls.createSecurePair');
+    });
 
     // ---- stream -----------------------------------------------------------
     // `compose(a, b)` is one duplex: what is written into it is written into
     // `a`, and what comes out of `b` is what it reads. Node's version also takes
     // iterables and plain functions; the stream pair is the shape the ecosystem
     // uses, and anything else is refused by name rather than mangled.
-    var streamMod = streamModule();
-    streamMod.compose = function compose() {
-      var parts = Array.prototype.slice.call(arguments);
-      if (parts.length === 0) {
-        throw new TypeError('The "streams" argument must not be empty');
-      }
-      for (var i = 0; i < parts.length; i++) {
-        if (!parts[i] || typeof parts[i].write !== 'function' || typeof parts[i].on !== 'function') {
-          throw typeError('streams[' + i + ']', 'a Duplex or Transform stream', parts[i]);
+    onBuild('stream', function (streamMod) {
+      streamMod.compose = function compose() {
+        var parts = Array.prototype.slice.call(arguments);
+        if (parts.length === 0) {
+          throw new TypeError('The "streams" argument must not be empty');
         }
-      }
-      var first = parts[0];
-      var last = parts[parts.length - 1];
-      var out = new streamMod.Duplex({
-        objectMode: !!(first._writableState && first._writableState.objectMode),
-        read: function () {},
-        write: function (chunk, enc, cb) {
-          if (first.write(chunk, enc)) cb();
-          else first.once('drain', cb);
-        },
-        final: function (cb) {
-          if (typeof first.end === 'function') first.end();
-          cb();
-        },
-      });
-      last.on('data', function (chunk) {
-        if (!out.push(chunk)) last.pause();
-      });
-      last.on('end', function () {
-        out.push(null);
-      });
-      out._read = function () {
+        for (var i = 0; i < parts.length; i++) {
+          if (!parts[i] || typeof parts[i].write !== 'function' || typeof parts[i].on !== 'function') {
+            throw typeError('streams[' + i + ']', 'a Duplex or Transform stream', parts[i]);
+          }
+        }
+        var first = parts[0];
+        var last = parts[parts.length - 1];
+        var out = new streamMod.Duplex({
+          objectMode: !!(first._writableState && first._writableState.objectMode),
+          read: function () {},
+          write: function (chunk, enc, cb) {
+            if (first.write(chunk, enc)) cb();
+            else first.once('drain', cb);
+          },
+          final: function (cb) {
+            if (typeof first.end === 'function') first.end();
+            cb();
+          },
+        });
+        last.on('data', function (chunk) {
+          if (!out.push(chunk)) last.pause();
+        });
+        last.on('end', function () {
+          out.push(null);
+        });
+        out._read = function () {
+          if (typeof last.resume === 'function') last.resume();
+        };
+        function fail(err) {
+          out.destroy(err);
+        }
+        // The chain itself: what `a` emits is what `b` is written. Without this
+        // there is no `compose`, only a write head and a read tail.
+        for (var p = 0; p + 1 < parts.length; p++) {
+          if (typeof parts[p].pipe === 'function') parts[p].pipe(parts[p + 1]);
+        }
+        for (var k = 0; k < parts.length; k++) parts[k].on('error', fail);
         if (typeof last.resume === 'function') last.resume();
+        return out;
       };
-      function fail(err) {
-        out.destroy(err);
-      }
-      // The chain itself: what `a` emits is what `b` is written. Without this
-      // there is no `compose`, only a write head and a read tail.
-      for (var p = 0; p + 1 < parts.length; p++) {
-        if (typeof parts[p].pipe === 'function') parts[p].pipe(parts[p + 1]);
-      }
-      for (var k = 0; k < parts.length; k++) parts[k].on('error', fail);
-      if (typeof last.resume === 'function') last.resume();
-      return out;
-    };
+    });
 
     // ---- perf_hooks -------------------------------------------------------
     // `createHistogram` is Node's recording histogram. Node buckets by HDR and
@@ -386,92 +391,101 @@
     };
 
     // ---- vm ---------------------------------------------------------------
-    var vmMod = vmModule();
-    vmMod.createScript = function createScript(code, options) {
-      return new vmMod.Script(code, options);
-    };
+    onBuild('vm', function (vmMod) {
+      vmMod.createScript = function createScript(code, options) {
+        return new vmMod.Script(code, options);
+      };
+    });
 
     // ---- worker_threads ---------------------------------------------------
     // A message to another thread. This runtime's worker_threads are separate
     // jobs with no shared port registry, so every id is a thread that cannot be
     // found — which is the answer Node gives for one too, and the same code.
-    var workerMod = workerThreadsModule();
-    workerMod.postMessageToThread = function postMessageToThread(threadId, value) {
-      return new Promise(function (resolve, reject) {
-        if (Number(threadId) === Number(workerMod.threadId)) {
-          var same = new Error('Cannot sent a message to the same thread');
-          same.code = 'ERR_WORKER_MESSAGING_SAME_THREAD';
-          reject(same);
-          return;
-        }
-        var gone = new Error('Cannot find the destination thread or listener');
-        gone.code = 'ERR_WORKER_MESSAGING_FAILED';
-        reject(gone);
-      });
-    };
+    onBuild('worker_threads', function (workerMod) {
+      workerMod.postMessageToThread = function postMessageToThread(threadId, value) {
+        return new Promise(function (resolve, reject) {
+          if (Number(threadId) === Number(workerMod.threadId)) {
+            var same = new Error('Cannot sent a message to the same thread');
+            same.code = 'ERR_WORKER_MESSAGING_SAME_THREAD';
+            reject(same);
+            return;
+          }
+          var gone = new Error('Cannot find the destination thread or listener');
+          gone.code = 'ERR_WORKER_MESSAGING_FAILED';
+          reject(gone);
+        });
+      };
+    });
 
     // ---- the rest of v8 ---------------------------------------------------
-    var v8Mod = v8Module();
-    // Node answers a JavaScript string with whether V8 stored it one byte per
-    // character, which for a JS string is "every code unit is latin-1".
-    v8Mod.isStringOneByteRepresentation = function isStringOneByteRepresentation(value) {
-      if (typeof value !== 'string') throw typeError('value', 'of type string', value);
-      for (var i = 0; i < value.length; i++) {
-        if (value.charCodeAt(i) > 0xff) return false;
+    onBuild('v8', function (v8Mod) {
+      // Node answers a JavaScript string with whether V8 stored it one byte per
+      // character, which for a JS string is "every code unit is latin-1".
+      v8Mod.isStringOneByteRepresentation = function isStringOneByteRepresentation(value) {
+        if (typeof value !== 'string') throw typeError('value', 'of type string', value);
+        for (var i = 0; i < value.length; i++) {
+          if (value.charCodeAt(i) > 0xff) return false;
+        }
+        return true;
+      };
+      // There is no C++ heap (no cppgc, no addon API), so every number Node
+      // reports for one is zero here, in the shape `base::EmbedderHeapTracer`
+      // reports: the five spaces, no pages, an empty free list at the large one.
+      var emptyFreeList = {
+        bucket_size: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536],
+        free_count: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        free_size: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      };
+      function emptySpace(name) {
+        return {
+          name: name,
+          committed_size_bytes: 0,
+          resident_size_bytes: 0,
+          used_size_bytes: 0,
+          page_stats: [],
+          free_list_stats: name === 'LargePageSpace'
+            ? { bucket_size: [], free_count: [], free_size: [] }
+            : emptyFreeList,
+        };
       }
-      return true;
-    };
-    // There is no C++ heap (no cppgc, no addon API), so every number Node
-    // reports for one is zero here, in the shape `base::EmbedderHeapTracer`
-    // reports: the five spaces, no pages, an empty free list at the large one.
-    var emptyFreeList = {
-      bucket_size: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536],
-      free_count: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      free_size: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    };
-    function emptySpace(name) {
-      return {
-        name: name,
-        committed_size_bytes: 0,
-        resident_size_bytes: 0,
-        used_size_bytes: 0,
-        page_stats: [],
-        free_list_stats: name === 'LargePageSpace'
-          ? { bucket_size: [], free_count: [], free_size: [] }
-          : emptyFreeList,
+      v8Mod.getCppHeapStatistics = function getCppHeapStatistics() {
+        return {
+          committed_size_bytes: 0,
+          resident_size_bytes: 0,
+          used_size_bytes: 0,
+          space_statistics: [
+            emptySpace('NormalPageSpace0'), emptySpace('NormalPageSpace1'),
+            emptySpace('NormalPageSpace2'), emptySpace('NormalPageSpace3'),
+            emptySpace('LargePageSpace'),
+          ],
+          type_names: [],
+          detail_level: 'detailed',
+        };
       };
-    }
-    v8Mod.getCppHeapStatistics = function getCppHeapStatistics() {
-      return {
-        committed_size_bytes: 0,
-        resident_size_bytes: 0,
-        used_size_bytes: 0,
-        space_statistics: [
-          emptySpace('NormalPageSpace0'), emptySpace('NormalPageSpace1'),
-          emptySpace('NormalPageSpace2'), emptySpace('NormalPageSpace3'),
-          emptySpace('LargePageSpace'),
-        ],
-        type_names: [],
-        detail_level: 'detailed',
+      // Both of these need machinery this runtime does not have: the code-space
+      // statistics come from V8's code range accounting, and the near-limit
+      // snapshot needs a working heap snapshot first.
+      v8Mod.getHeapCodeStatistics = refuse('v8.getHeapCodeStatistics');
+      v8Mod.setHeapSnapshotNearHeapLimit = refuse('v8.setHeapSnapshotNearHeapLimit');
+      // Promise hooks are V8's own callback; without it every entry is a name
+      // that throws rather than a hook that silently never fires.
+      v8Mod.promiseHooks = {
+        onInit: refuse('v8.promiseHooks.onInit'),
+        onBefore: refuse('v8.promiseHooks.onBefore'),
+        onAfter: refuse('v8.promiseHooks.onAfter'),
+        onSettled: refuse('v8.promiseHooks.onSettled'),
+        createHook: refuse('v8.promiseHooks.createHook'),
       };
-    };
-    // Both of these need machinery this runtime does not have: the code-space
-    // statistics come from V8's code range accounting, and the near-limit
-    // snapshot needs a working heap snapshot first.
-    v8Mod.getHeapCodeStatistics = refuse('v8.getHeapCodeStatistics');
-    v8Mod.setHeapSnapshotNearHeapLimit = refuse('v8.setHeapSnapshotNearHeapLimit');
-    // Promise hooks are V8's own callback; without it every entry is a name
-    // that throws rather than a hook that silently never fires.
-    v8Mod.promiseHooks = {
-      onInit: refuse('v8.promiseHooks.onInit'),
-      onBefore: refuse('v8.promiseHooks.onBefore'),
-      onAfter: refuse('v8.promiseHooks.onAfter'),
-      onSettled: refuse('v8.promiseHooks.onSettled'),
-      createHook: refuse('v8.promiseHooks.createHook'),
-    };
+    });
 
     // ---- the three modules whose internals this runtime does differently ----
-    childProcessModule()._forkChild = refuse('child_process._forkChild');
-    dgramModule()._createSocketHandle = refuse('dgram._createSocketHandle');
-    http2Module().performServerHandshake = refuse('http2.performServerHandshake');
+    onBuild('child_process', function (cp) {
+      cp._forkChild = refuse('child_process._forkChild');
+    });
+    onBuild('dgram', function (dgram) {
+      dgram._createSocketHandle = refuse('dgram._createSocketHandle');
+    });
+    onBuild('http2', function (http2) {
+      http2.performServerHandshake = refuse('http2.performServerHandshake');
+    });
   })();

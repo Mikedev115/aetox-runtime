@@ -5,7 +5,7 @@
   // `localId\0payload` on the same queue the sockets use.
   var http2Built = null;
   function http2Module() {
-    if (http2Built === null) http2Built = makeHttp2();
+    if (http2Built === null) built('http2', (http2Built = makeHttp2()));
     return http2Built;
   }
 
