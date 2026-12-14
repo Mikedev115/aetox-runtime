@@ -73,45 +73,45 @@ footer{margin-top:56px;padding-top:16px;border-top:1px solid var(--rule);font-si
 
 <header>
 <p class="eyebrow">บันทึกการวัด · 15 ธันวาคม 2026 · aetox-rt v0.3.0 (commit <code>5bd9bbc</code>) · MIKEDEV 16 logical cores</p>
-<h1>startup 23.3 ms ตาม bun ติด — AI-SDK 473 ms (1.44× bun), node:http 0.42× node, install warm 3.42 s เร็วกว่า npm และ bun</h1>
-<p class="lead">วัดเทียบคู่แข่งตัวจริงบนเครื่องเดียว: node v22.23.2, bun 1.4.5, deno 2.9.8 — สี่ด้าน: startup, AI-SDK smoke, <code>node:http</code> และ install 7 dependency. คำตอบสั้น ๆ: startup ตาม bun (1.11×) และเร็วกว่า node/deno ~2.3× · AI-SDK เร็วกว่า node (0.43×) แต่ช้ากว่า bun (1.44×) · <code>node:http</code> แพ้ทั้ง node และ bun · install cold aetox 11.5 s เร็วกว่า npm (14.8 s) และ bun (64.3 s) · warm 3.42 s เร็วกว่า npm (5.31 s) และ bun (9.44 s)</p>
+<h1>startup 20.6 ms เร็วกว่า bun (0.94×) — AI-SDK 385 ms (1.46× bun), node:http 0.42× node, install warm 3.42 s</h1>
+<p class="lead">วัดเทียบคู่แข่งตัวจริงบนเครื่องเดียว: node v22.23.2, bun 1.4.5, deno 2.9.8 — สี่ด้าน: startup, AI-SDK smoke, <code>node:http</code> และ install 7 dependency. คำตอบสั้น ๆ: startup 20.6 / 19.4 ms เร็วกว่า bun (0.94× / 0.76×) และเร็วกว่า node/deno 2.4–4.2× · AI-SDK 385 ms เร็วกว่า node (0.46×) แต่ช้ากว่า bun (1.46×) · <code>node:http</code> แพ้ทั้ง node และ bun · install cold aetox 11.5 s เร็วกว่า npm (14.8 s) และ bun (64.3 s) · warm 3.42 s เร็วกว่า npm (5.31 s) และ bun (9.44 s)</p>
 <div class="callout">
 <span class="tag">สถานะ: วัดในหน้าต่างเงียบแล้ว · ใช้ตัวเลขชุดนี้</span>
 <p>ทั้งสี่ชุดวัดในหน้าต่างที่ปิดเกม/แอปหนักแล้ว (heavy CPU ~0.4 จาก 16 คอร์) และ K6/K7 วัดซ้ำจน spread เหลือ ±10%. รอบแรกของคืนนี้ — ก่อนปิดเกมและตอนเน็ตช้า — ให้ aetox 10.7k–14.0k req/s (K6) และ cold 111.8 s (K7); ตัวเลขนั้นไม่ถูกใช้ เก็บไว้เป็นบันทึกใน log เท่านั้น</p>
 </div>
 </header>
 
-<h2>startup: 23.3 ms (mjs) และ 22.0 ms (ts) — ตาม bun 1.11× เร็วกว่า node/deno ~2.3×</h2>
-<p class="answer">hello.mjs 23.3 ms และ hello.ts 22.0 ms (median, N=30) — bun 21.1 / 19.3 ms, node 54.5 / 81.4 ms, deno 53.3 / 52.7 ms</p>
+<h2>startup: 20.6 ms (mjs) และ 19.4 ms (ts) — เร็วกว่า bun (0.94× / 0.76×) และเร็วกว่า node/deno 2.4–4.2×</h2>
+<p class="answer">hello.mjs 20.6 ms และ hello.ts 19.4 ms (median, N=30) — bun 22.0 / 25.7 ms, node 53.6 / 80.7 ms, deno 55.9 / 55.9 ms</p>
 
 <div class="tw">
 <table>
 <thead><tr><th>runtime</th><th class="n">hello.mjs</th><th class="n">hello.ts</th><th class="n">aetox ÷ runtime (mjs / ts)</th></tr></thead>
 <tbody>
-<tr><td>aetox-rt v0.3.0</td><td class="n">23.3 ms</td><td class="n">22.0 ms</td><td class="n">—</td></tr>
-<tr><td>bun 1.4.5</td><td class="n">21.1 ms</td><td class="n">19.3 ms</td><td class="n">1.11× / 1.14× (bun เร็วกว่า)</td></tr>
-<tr><td>node 22.23.2</td><td class="n">54.5 ms</td><td class="n">81.4 ms</td><td class="n">0.43× / 0.27×</td></tr>
-<tr><td>deno 2.9.8</td><td class="n">53.3 ms</td><td class="n">52.7 ms</td><td class="n">0.44× / 0.42×</td></tr>
+<tr><td>aetox-rt v0.3.0</td><td class="n">20.6 ms</td><td class="n">19.4 ms</td><td class="n">1.00× (ฐาน)</td></tr>
+<tr><td>bun 1.4.5</td><td class="n">22.0 ms</td><td class="n">25.7 ms</td><td class="n">0.94× / 0.76× (aetox เร็วกว่า)</td></tr>
+<tr><td>node 22.23.2</td><td class="n">53.6 ms</td><td class="n">80.7 ms</td><td class="n">0.38× / 0.24×</td></tr>
+<tr><td>deno 2.9.8</td><td class="n">55.9 ms</td><td class="n">55.9 ms</td><td class="n">0.37× / 0.35×</td></tr>
 </tbody>
 </table>
 </div>
-<p class="src">วิธี: <code>python -I verify/bench/startup.py 30</code> — median ของ 30 รันหลัง warmup 3, ไม่มี cargo/rustc/go/link รันอยู่ระหว่างวัด (สคริปต์ปฏิเสธถ้ามี) · p10–p90: aetox 20.6–32.8 / bun 18.0–30.3 / node 47.6–62.7 / deno 48.3–59.6 ms (mjs) · log <code>.aetox-rt/tmp/k5-real-startup.log</code></p>
+<p class="src">วิธี: <code>python -I verify/bench/startup.py 30</code> — median ของ 30 รันหลัง warmup 3, ไม่มี cargo/rustc/go/link รันอยู่ระหว่างวัด (สคริปต์ปฏิเสธถ้ามี) · p10–p90 (mjs / ts): aetox 18.3–23.4 / 16.8–22.0 · bun 16.2–24.5 / 22.2–30.9 · node 45.3–65.4 / 68.2–100.4 · deno 48.1–67.1 / 49.5–69.8 ms · log <code>.aetox-rt/tmp/k5-clean.log</code> (รอบก่อนปิดเกมได้ aetox 23.3 / 22.0 ms — ไม่ใช้)</p>
 
-<h2>AI-SDK smoke: bun 329 ms · aetox-rt 473 ms · node 1,099 ms</h2>
-<p class="answer">โปรเจกต์เดียวกัน 7 dependency เดียวกัน (Anthropic SDK, OpenAI, MCP SDK, zod, vite, typescript, svelte) และ output 5 บรรทัดเหมือนกันทุกไบต์ (sha256 <code>33c521d8…</code>) — aetox เร็วกว่า node 0.43× แต่ช้ากว่า bun 1.44×</p>
+<h2>AI-SDK smoke: bun 264 ms · aetox-rt 385 ms · node 834 ms</h2>
+<p class="answer">โปรเจกต์เดียวกัน 7 dependency เดียวกัน (Anthropic SDK, OpenAI, MCP SDK, zod, vite, typescript, svelte) และ output 5 บรรทัดเหมือนกันทุกไบต์ (sha256 <code>33c521d8…</code>) — aetox เร็วกว่า node 0.46× แต่ช้ากว่า bun 1.46×</p>
 
 <div class="tw">
 <table>
 <thead><tr><th>runtime</th><th class="n">median</th><th class="n">runs</th><th>หมายเหตุ</th></tr></thead>
 <tbody>
-<tr><td>bun 1.4.5</td><td class="n">329 ms</td><td class="n">329 / 316 / 362</td><td>—</td></tr>
-<tr><td>aetox-rt v0.3.0</td><td class="n">473 ms</td><td class="n">482 / 429 / 473</td><td>รันแรก 22,119 ms (cold disk)</td></tr>
-<tr><td>node 22.23.2</td><td class="n">1,099 ms</td><td class="n">775 / 1,227 / 1,099</td><td>รันแรก 1,370 ms</td></tr>
+<tr><td>bun 1.4.5</td><td class="n">264 ms</td><td class="n">271 / 260 / 264</td><td>รันแรก 1,017 ms</td></tr>
+<tr><td>aetox-rt v0.3.0</td><td class="n">385 ms</td><td class="n">366 / 385 / 406</td><td>รันแรก 19,799–22,119 ms — ซ้ำสองรอบด้วยไบนารีเดิม</td></tr>
+<tr><td>node 22.23.2</td><td class="n">834 ms</td><td class="n">830 / 840 / 834</td><td>รันแรก 1,282 ms</td></tr>
 <tr><td>deno 2.9.8</td><td class="n">ไม่มีตัวเลข</td><td class="n">—</td><td>deno resolve npm ของตัวเอง ไม่ใช้ <code>node_modules</code> ก้อนเดียวกัน แล้วค้างเกิน 3 นาที (หยุด)</td></tr>
 </tbody>
 </table>
 </div>
-<p class="src">วิธี: <code>pwsh -File verify/ai-smoke.ps1</code> — median ของ 3 รันหลังทิ้งรันแรก, โปรเจกต์ <code>.aetox-rt/ai-proj</code> ติดตั้งด้วย npm ครั้งเดียว · log <code>.aetox-rt/tmp/k8-real-ai-smoke.log</code></p>
+<p class="src">วิธี: <code>pwsh -File verify/ai-smoke.ps1</code> — median ของ 3 รันหลังทิ้งรันแรก, โปรเจกต์ <code>.aetox-rt/ai-proj</code> ติดตั้งด้วย npm ครั้งเดียว · log <code>.aetox-rt/tmp/k8-rerun-norebuild.log</code> (หน้าต่างเงียบ) · รันแรกของ aetox คือ 19,799 ms แม้รันซ้ำด้วยไบนารีเดิมหนึ่งชั่วโมงถัดมา (22,119 ms ในรอบก่อน) — ไม่ใช่การสแกนไบนารีใหม่ แต่เป็นการจ่ายครั้งแรกต่อการเข้าถึง (OS/Defender สแกน node_modules หรือ cache เย็น) ยังไม่แยกสาเหตุ; steady state คือ median</p>
 
 <h2>node:http: bun 52,635 · node 42,665 · deno 42,064 · aetox-rt 18,108 req/s</h2>
 <p class="answer">aetox ได้ 0.42× ของ node และ 0.34× ของ bun (median ของ 5 รัน × 10 วินาที ในหน้าต่างที่เครื่องว่าง) — spread ต่อ runtime เหลือ ±5–10%</p>
@@ -123,7 +123,7 @@ footer{margin-top:56px;padding-top:16px;border-top:1px solid var(--rule);font-si
 <tr><td>bun 1.4.5</td><td class="n">52,635</td><td class="n">47,383 / 51,728 / 52,635 / 57,419 / 57,585</td><td class="n">56.7–61.4 MB</td><td class="n">0.34×</td></tr>
 <tr><td>node 22.23.2</td><td class="n">42,665</td><td class="n">37,322 / 42,574 / 42,665 / 45,184 / 45,299</td><td class="n">62.4–63.0 MB</td><td class="n">0.42×</td></tr>
 <tr><td>deno 2.9.8</td><td class="n">42,064</td><td class="n">36,755 / 40,913 / 42,064 / 43,779 / 45,116</td><td class="n">121.3–122.0 MB</td><td class="n">0.43×</td></tr>
-<tr><td>aetox-rt v0.3.0</td><td class="n">18,108</td><td class="n">17,881 / 17,986 / 18,108 / 19,058 / 19,352</td><td class="n">67.4–70.1 MB</td><td class="n">—</td></tr>
+<tr><td>aetox-rt v0.3.0</td><td class="n">18,108</td><td class="n">17,881 / 17,986 / 18,108 / 19,058 / 19,352</td><td class="n">67.4–70.1 MB</td><td class="n">1.00× (ฐาน)</td></tr>
 </tbody>
 </table>
 </div>
@@ -137,7 +137,7 @@ footer{margin-top:56px;padding-top:16px;border-top:1px solid var(--rule);font-si
 <thead><tr><th>tool</th><th class="n">cold median</th><th class="n">warm median</th><th class="n">aetox ÷ tool (cold / warm)</th></tr></thead>
 <tbody>
 <tr><td>bun 1.4.5</td><td class="n">64,268 ms</td><td class="n">9,436 ms</td><td class="n">0.18× / 0.36×</td></tr>
-<tr><td>aetox-rt v0.3.0</td><td class="n">11,461 ms</td><td class="n">3,421 ms</td><td class="n">—</td></tr>
+<tr><td>aetox-rt v0.3.0</td><td class="n">11,461 ms</td><td class="n">3,421 ms</td><td class="n">1.00× (ฐาน)</td></tr>
 <tr><td>npm (node 22.23.2)</td><td class="n">14,839 ms</td><td class="n">5,306 ms</td><td class="n">0.77× / 0.64×</td></tr>
 </tbody>
 </table>
@@ -147,10 +147,32 @@ footer{margin-top:56px;padding-top:16px;border-top:1px solid var(--rule);font-si
 
 <h2>เทียบกับบันทึก 12 ธ.ค.</h2>
 <ul>
-<li><strong>startup</strong> แทบไม่ขยับ: aetox 23.2 → 23.3 ms, bun 22.0 → 21.1, node 52.6 → 54.5, deno 51.7 → 53.3 ms — สองรอบห่างกัน 3 วันให้ตัวเลขเดียวกันในกรอบ noise</li>
-<li><strong>AI-SDK</strong> วันนี้ aetox 473 ms เทียบ bun 329 ms = 1.44× (บันทึกก่อนรายงาน 1.74× จากรอบ 10 ธ.ค. และ 1.27× ใน arena — คนละ build และคนละสภาพเครื่อง); node วันนี้ 1,099 ms ซึ่งสูงกว่ารอบก่อน</li>
-<li><strong>node:http</strong> วันนี้ (หน้าต่างเงียบ) aetox 18,108 vs node 42,665 = 0.42× เทียบบันทึก 12 ธ.ค. ที่ 0.62–0.66× — รอบแรกของคืนนี้ที่เครื่องมีเกมรันอยู่ได้ 10.7k–14.0k จึงยังไม่สรุปว่าแย่ลง</li>
+<li><strong>startup</strong> เร็วขึ้น: aetox 23.2 → 20.6 ms (mjs) และ 27.2 → 19.4 ms (ts) · bun 22.0 / 25.7 · node 52.6 → 53.6 · deno 51.7 → 55.9</li>
+<li><strong>AI-SDK</strong> วันนี้ aetox 385 ms เทียบ bun 264 ms = 1.46× (บันทึกก่อนรายงาน 1.74× จากรอบ 10 ธ.ค. และ 1.27× ใน arena — คนละ build และคนละสภาพเครื่อง) · node วันนี้ 834 ms (รอบก่อนปิดแอป 1,099 ms)</li>
+<li><strong>node:http</strong> สัดส่วนต่อ node ลดลงจาก 0.62–0.66× (บันทึก 12 ธ.ค.) เหลือ 0.42× ในหน้าต่างเงียบ — ตัวเลข absolute: aetox 20,304 → 18,108 (−11%), node 31,806 → 42,665 (+34%), bun 42,087 → 52,635 (+25%) จึงต้องตรวจต่อว่าเป็น regression ของ aetox-rt หรือ node/bun ได้ประโยชน์จากเครื่องว่างมากกว่า</li>
 <li><strong>install warm</strong> วันนี้ 3.42 s เทียบ 7.36 s ของรอบ 12 ธ.ค. (เร็วขึ้น 54%) · cold 11.5 s เทียบ 16.1 s</li>
+</ul>
+
+<h2>ทดลองกับ Aetox harness (15 ธ.ค. 2026)</h2>
+<p class="answer">3 ไฟล์ DOM ที่ gate F20 ใช้: vitest ผ่าน 20/20 เทส ใน 17.15 s · aetox-rt ผ่าน 1/3 ไฟล์ ใน 27.4 s</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>runner</th><th class="n">ไฟล์ผ่าน</th><th class="n">เทส</th><th class="n">wall</th><th>หมายเหตุ</th></tr></thead>
+<tbody>
+<tr><td>vitest (harness)</td><td class="n">3/3</td><td class="n">20/20</td><td class="n">17.15 s</td><td>bash <code>node_modules\.bin\vitest run</code></td></tr>
+<tr><td>aetox-rt v0.3.0</td><td class="n">1/3</td><td class="n">—</td><td class="n">27.4 s</td><td><code>aboutYou.test.ts</code> และ <code>chatStatsVisibility.test.ts</code> ล้มด้วย <code>(void 0) is not a function</code> (render <code>Settings.svelte</code> ผ่าน <code>@testing-library/svelte</code>); runner peak RSS 167 MB</td></tr>
+</tbody>
+</table>
+</div>
+<p class="src">วิธี: cwd <code>D:\Aetox\Aetox\desktop\frontend</code> · <code>aetox-rt test --dom=always --timeout=25s src/test/aboutYou.test.ts src/test/busySignal.test.ts src/test/chatStatsVisibility.test.ts</code> (browser Edge) เทียบ <code>vitest run</code> ชุดเดียวกัน · log <code>D:\Temp\harness-aetox-3.log</code>, <code>D:\Temp\harness-vitest-3.log</code> · ยังไม่สรุปทั้ง 599 ไฟล์ — นี่คือตัวอย่าง 3 ไฟล์</p>
+
+<h2>ค้างตรวจ (backlog)</h2>
+<ul>
+<li><strong>K6 peak RSS ของ aetox-rt สูงกว่า node/bun เล็กน้อย</strong> — 67.4–70.1 MB เทียบ bun 56.7–61.4 และ node 62.4–63.0 MB (งาน AI-SDK รายงาน runner peak 167 MB) · จุดขายของโปรเจกต์คือคุม RAM จึงต้องตามดู</li>
+<li><strong>K6 สัดส่วนต่อ node ลดลง 0.62–0.66× → 0.42×</strong> — ตามต้นเหตุว่าเป็น regression หรือเครื่องว่างช่วย node/bun มากกว่า (absolute บอกว่าเกิดขึ้นทั้งคู่)</li>
+<li><strong>Aetox harness: 2 จาก 3 ไฟล์ DOM ล้ม</strong> — ตามหาว่า API ตัวไหนหายใน path ของ <code>@testing-library/svelte</code> (ดูหัวข้อทดลองด้านบน)</li>
+<li><strong>AI-SDK first run ~20 s</strong> — ยังไม่แยกสาเหตุ (OS/Defender สแกน node_modules หรือ cache เย็น) · ซ้ำได้โดยไม่ rebuild</li>
 </ul>
 
 <footer>

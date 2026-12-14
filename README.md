@@ -187,16 +187,18 @@ Six more rows from `docs/ARENA.md` §3 (`--clean`, above, is the seventh), each 
   at 3,004 ms). `job.killed` still carries no source frame — `M7` is red until protocol v0
   gives it one.
 - **`node:http` throughput** — 0.42× node, 0.34× bun (18,108 vs 42,665 vs 52,635 req/s,
-  median of 5 × 10 s on the v0.3.0 build in a quiet window; deno 42,064). A server is
-  Node's and Bun's job.
+  median of 5 × 10 s on the v0.3.0 build in a quiet window; deno 42,064). The ratio to
+  node fell from 0.62–0.66× on 12 Dec while absolute node and bun throughput rose ~30% and
+  aetox fell 11% — under investigation. A server is Node's and Bun's job.
 - **`vite build`** — node 90.62 s, aetox 111.17 s (+22.7%), median of 3; the 375 output
   files are identical.
 - **Node's own test suite** — 1,585 of 3,492 (45.4%) against bun's 76.4% (2,668 of 3,493).
   Compatibility is a floor here, not a race.
-- **standalone process startup** — 23.3 ms against bun's 21.1 ms = 1.11× (node 54.5,
-  deno 53.3; median of 30 runs on the v0.3.0 build). Every call here runs inside a
+- **standalone process startup** — 20.6 ms against bun's 22.0 ms = 0.94× (aetox faster;
+  .ts 19.4 ms against bun's 25.7 = 0.76×), node 53.6 / 80.7 and deno 55.9 / 55.9; median
+  of 30 runs on the v0.3.0 build in a quiet window. Every call here runs inside a
   session.
-- **the AI SDK smoke wall clock** — 473 ms against bun's 329 ms = 1.44× (node 1,099 ms;
+- **the AI SDK smoke wall clock** — 385 ms against bun's 264 ms = 1.46× (node 834 ms;
   median of 3 after a warmup, same project and same `node_modules`). It prints the same
   five lines; the race is not the product.
 
