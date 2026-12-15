@@ -1752,7 +1752,7 @@ fn drain_net(scope: &mut v8::PinScope, j: &Job) -> NetDrain {
         };
         let res = {
             v8::tc_scope!(let tc, scope);
-            match f.call(tc, global.into(), &[id.into(), kind.into(), data.into()]) {
+            match f.call(tc, global.into(), &[id.into(), kind.into(), data]) {
                 Some(_) => Ok(()),
                 None => Err(caught(tc)),
             }
