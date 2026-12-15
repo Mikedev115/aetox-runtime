@@ -90,3 +90,19 @@ no limit. `AETOX_MEMLIMIT_MB` (default 0) sets `GOMEMLIMIT` on that child
 
 The limit buys memory with wall (Go GC thrashing as the limit meets live heap); the
 default stays unset so the 15 Dec wall numbers remain what ships. The RAM gap is open.
+
+## Re-measure on the committed binary (16 Dec, `bin\aetox-rt.exe` sha256 `f34925c6…`)
+
+Same command, same snapshot, quiet window (no build ran):
+
+| run | workers × rounds | differing per round | green→red | wall vitest median | wall ours median | ratio | tree peak vitest / ours |
+|---|---|---|---|---|---|---|---|
+| D | 8 × 1 | 1 | 0 | 464.4 s | 440.2 s | 0.95× | 4,478 / 5,843 MB |
+| E | 14 × 3 | 2, 3, 2 | 0, 0, 0 | 369.4 s | 391.8 s | 1.06× | 5,522 / 6,455 MB |
+
+All 8 differing files are `vitest-red-we-green`: vitest failed them with its own
+`STACK_TRACE_ERROR` (`agentLookSettings.test.ts`, `agentMemorySettings.test.ts`) and
+ours passed; no round has a green→red file. The machine was slower in this window
+(vitest 8 workers 464 s against 334 s on 15 Dec), so `pairs.ps1` exits 2 on
+`-MaxDiffering 0`; `VERDICT` is 1.06× at 14 workers. Logs:
+`.aetox-rt/tmp/pairs-v032-final-8w.log`, `…-final-14w.log`.
