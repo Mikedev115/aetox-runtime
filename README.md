@@ -27,8 +27,8 @@
   <img alt="CLI Rust" src="https://img.shields.io/badge/CLI-Rust-b7410e?style=flat-square&labelColor=16212b">
   <img alt="host Rust + V8" src="https://img.shields.io/badge/host-Rust%20%2B%20V8-b7410e?style=flat-square&labelColor=16212b">
   <img alt="license MIT" src="https://img.shields.io/badge/license-MIT-4cc4f7?style=flat-square&labelColor=16212b">
-  <a href="verify/windows.ps1"><img alt="windows gate F2–F28 16/16 PASS" src="https://img.shields.io/badge/windows%20gate-F2--F28%2016%2F16%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
-  <a href="fixtures/harness-svelte/golden.txt"><img alt="F18 309/309" src="https://img.shields.io/badge/F18-309%2F309-3fb950?style=flat-square&labelColor=16212b"></a>
+  <a href="verify/windows.ps1"><img alt="windows gate F2–F30 18/18 PASS" src="https://img.shields.io/badge/windows%20gate-F2--F30%2018%2F18%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
+  <a href="fixtures/harness-svelte/golden.txt"><img alt="F18 314/314" src="https://img.shields.io/badge/F18-314%2F314-3fb950?style=flat-square&labelColor=16212b"></a>
 </p>
 
 <p align="center">
@@ -39,20 +39,21 @@
 </p>
 
 <p align="center">
-  <b>Status: Slice 1 and its toolchain run — witnessed.</b> <code>verify/windows.ps1</code> on
-  12 Dec 2026 is <b>WINDOWS GATE GREEN, 16 of 16 lines</b> (F2–F28; F26 and F27 measured in a
-  quiet re-run with <code>-Only F26,F27</code>), <code>bin\aetox-rt.exe</code> sha256 <code>52c2af6a…</code>.<br>
-  Earlier, <code>verify/check.sh</code> passed
-  <b>22 of 23 lines</b> at <code>be81e03</code> on 10 Dec 2026 — <code>lines: 22 passed, 1 failed
-  (failed: F18 )</code>, WAVE A GREEN — and <code>verify/windows.ps1</code> on the same tree was
-  <b>WINDOWS GATE GREEN</b>: 15 PASS, 0 FAIL, 0 SKIP, startup and ai-smoke measured
-  (<code>bin\aetox-rt.exe</code> sha256 <code>F5048878…</code>).<br>
-  <b>F18 is green</b> (Wave B): the golden was re-taken on the harness frontend as it stands,
-  <b>309 components</b>, and the node-versus-runtime leg agrees on all of them —
-  <code>309/309 identical — node v22.22.1 and aetox-rt on svelte 5.57.3</code>
-  (<code>fixtures/harness-svelte/golden.txt</code>). The 10 Dec red was that stale fixture, not a
-  runtime difference; the fixture is pinned to the frontend of 12 Dec 02:58 and nothing
-  regenerates it by itself.<br>
+  <b>Status: v0.3.2 — the boundary a job starts is pinned under the OS.</b> <code>verify/windows.ps1</code>
+  on 15 Dec 2026 is <b>WINDOWS GATE GREEN, 18 of 18 lines</b> (F2–F30; F30
+  <code>sandbox-scripts</code> = <code>verify/sandbox.ps1</code>; F26/F27 measured in the quiet
+  window), <code>bin\aetox-rt.exe</code> sha256 <code>6adac8d8…</code>.<br>
+  <code>verify/check.sh</code> on the Linux build (WSL): <b>21 passed, 3 failed</b> — F18
+  <code>GOLDEN-DRIFT</code> (the harness frontend changed outside this repo after the golden was
+  taken), F19/F20 no browser/harness here — WAVE A GREEN, <b>F31 sandbox-children PASS</b>
+  (<code>verify/sandbox.sh</code>: 9 passed, 0 failed, 1 finding).<br>
+  Parity against vitest on the 15 Dec snapshot (594 test files): differing <b>0, 0, 0</b> at 14
+  workers, wall 1.11× vitest (323.5 vs 290.7 s); at 8 workers differing 0, ours 0.92× (307.3 vs
+  333.9 s); tree RAM is higher than vitest's at equal workers (6.46 vs 5.43 GB at 14) —
+  <code>docs/reports/2026-12-16-parity-rebaseline.md</code>.<br>
+  <b>F18 fixture</b>: golden re-taken 14 Dec on the harness frontend as it stands, <b>314
+  components</b>, node v22.22.1 and aetox-rt on svelte 5.56.5 (<code>fixtures/harness-svelte/golden.txt</code>);
+  the harness has since changed outside this repo and the gate reports GOLDEN-DRIFT.<br>
   CLI <code>aetox-rt</code> · npm <code>aetox-runtime</code> · protocol v0 (<code>docs/RUN-01.md</code> §4)
 </p>
 
@@ -60,15 +61,18 @@
 > The Aetox harness is not open source, and nothing in this repository changes that.
 > The runtime and its toolchain are the only things this repository holds.
 
-> **Known gap, stated first.** A job has no OS sandbox around it: a grant is a guardrail,
-> not a boundary, and an allowed job can read what the process can read. Install lifecycle
-> scripts do not run at all unless `--allow-scripts` names their package; a named one runs
-> with its own working directory, environment and temp, and its whole tree is killed at
-> the deadline; on Linux with bubblewrap it also runs in a rebuilt root where a host path
-> it was not granted is absent rather than refused. The Windows AppContainer is a reachable
-> route that nothing calls yet, and Windows, and a Linux without bubblewrap, run an
-> **allowed** script unconfined — one line says so, naming the package and that
-> `--allow-scripts` is why it ran. Measured in `docs/ARENA.md` §4 and
+> **What the OS boundary holds, stated first.** What a job starts is confined where a
+> backend exists: on Linux with bubblewrap a job's child process runs in a rebuilt root
+> where a host path it was not granted is absent rather than refused (`verify/sandbox.sh`
+> S2, F31), and on Windows an `--allow-scripts` package's lifecycle script runs in an
+> AppContainer with one ACE per granted root (`verify/sandbox.ps1`, F30). The job's own
+> isolate is not inside an OS sandbox: a grant is a guardrail, not a boundary, and an
+> allowed job can read what the process can read; Windows job children stay unconfined.
+> Install lifecycle scripts do not run at all unless `--allow-scripts` names their
+> package; a named one runs with its own working directory, environment and temp, and its
+> whole tree is killed at the deadline. A machine with no backend (a Linux without
+> bubblewrap) runs an **allowed** script unconfined — one line says so, naming the
+> package and that `--allow-scripts` is why it ran. Measured in `docs/ARENA.md` §4 and
 > `docs/notes/2026-12-11-S3-appcontainer.md`.
 > Everything else claimed below is enforced by the runtime itself.
 
@@ -95,11 +99,11 @@
   per grant decision, and `aetox-rt replay <audit>:<job>` plays a record back to the same
   stdout, exit code and failure. `aetox-mcp.json` runs several MCP servers inside one
   budget, killing and restarting the one that crosses it while the rest keep answering.
-  A grant is a guardrail, not a boundary: a job has no OS sandbox around it, so an allowed
-  job can read what the process can read, and `cwd` is where a job runs — not a wall
-  (`docs/A1-TOOL-CONTRACT.md` §5.1). Install scripts are the exception: bubblewrap on Linux,
-  and the Windows AppContainer a reachable route nothing calls yet (`docs/ARENA.md` §4,
-  `docs/notes/2026-12-11-S3-appcontainer.md`).
+  A grant is a guardrail, not a boundary: the job's own isolate has no OS sandbox around
+  it, so an allowed job can read what the process can read, and `cwd` is where a job runs
+  — not a wall (`docs/A1-TOOL-CONTRACT.md` §5.1). What a job starts is the exception: its
+  child process under bubblewrap on Linux (F31) and an `--allow-scripts` lifecycle script
+  under bubblewrap or on Windows in an AppContainer (F30) — `docs/ARENA.md` §4.
   The contract is `docs/A1-TOOL-CONTRACT.md` §5, the measurements are
   `docs/reports/2026-12-10-agent-runtime.md`, and the scoreboard is `docs/ARENA.md`.
 - `aetox-rt fetch` — lockfile → store: npm tarballs into
@@ -130,12 +134,12 @@
   a deadline (`--script-timeout`, 300s) and its whole process tree killed when it
   passes it; a failure names the package and prints the end of what it said.
   `--ignore-scripts` stays accepted for npm compatibility and means the default.
-  On Linux with bubblewrap the child is confined to a rebuilt root, where a host
-  path it was not granted is absent rather than refused. Windows, and a Linux
-  without bubblewrap, run an **allowed** script unconfined and say so in one line,
-  naming the package and that `--allow-scripts` is why it ran; the Windows
-  AppContainer is a reachable route nothing calls yet (`docs/ARENA.md` §4,
-  `docs/notes/2026-12-11-S3-appcontainer.md`).
+  On Linux with bubblewrap, and on Windows in an AppContainer, the script is
+  confined to what its package was granted — a rebuilt root (bubblewrap) or a
+  token with no file access beyond one ACE per granted root (AppContainer, F30,
+  `verify/sandbox.ps1`); a host path not granted is absent rather than refused.
+  A Linux without bubblewrap runs an **allowed** script unconfined and says so in
+  one line, naming the package and that `--allow-scripts` is why it ran.
 - The surface: `process`, `console`, `Buffer`, `fs`, `path`, `URL`/`url`,
   timers, `crypto`, `TextEncoder`/`TextDecoder`, `structuredClone`, `atob`/`btoa`,
   `fetch` behind the `net` grant (HTTP/1.1 over `http:` and `https:`), and the

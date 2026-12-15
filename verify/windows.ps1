@@ -16,7 +16,7 @@ $fail = 0
 # `-Only` closes a skipped or red line without paying for the whole gate again.
 # A partial run says so in its summary, so it is never read as the full gate.
 $Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().ToUpper() } | Where-Object { $_ })
-$known = 'F2','F3','F4','F5','F6','F7','F8','F9','F11','F13','F23','F24','F25','F26','F27','F28','F29'
+$known = 'F2','F3','F4','F5','F6','F7','F8','F9','F11','F13','F23','F24','F25','F26','F27','F28','F29','F30'
 $unknown = @($Only | Where-Object { $known -notcontains $_ })
 if ($unknown.Count) { throw "-Only names no such line: $($unknown -join ', ') (lines: $($known -join ', '))" }
 function Want($n) { $Only.Count -eq 0 -or $Only -contains $n }
@@ -305,6 +305,22 @@ if (Want 'F29') {
       Write-Output ($p29self -split "`r?`n" | Select-Object -Last 25)
       Write-Output ($p29pair -split "`r?`n" | Select-Object -Last 10)
     }
+  }
+}
+
+# ------------------------------------------------------------------ F30
+if (Want 'F30') {
+  # A script a job starts is inside an AppContainer, and loses what it was not
+  # granted — with the same script and boundary off printing the secret as the
+  # control (docs/specs/2026-12-15-v0.3.2-boundary.md §2).
+  $sbOut = & pwsh -NoProfile -File verify\sandbox.ps1 2>&1 | Out-String
+  $sbCode = $LASTEXITCODE
+  $sbLast = (($sbOut -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -Last 1)
+  if ($sbCode -eq 2) {
+    "SKIP F30 sandbox-scripts: $sbLast"
+  } else {
+    Record 'F30' ($sbCode -eq 0) "sandbox-scripts: $sbLast"
+    if ($sbCode -ne 0) { Write-Output $sbOut }
   }
 }
 

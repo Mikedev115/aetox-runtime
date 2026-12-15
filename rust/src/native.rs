@@ -6485,9 +6485,15 @@ fn latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|b| *b as char).collect()
 }
 
-fn child_command(exe: &str, args: &[String], opts: &ChildOpts) -> std::process::Command {
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(args);
+fn child_command(
+    j: &Job,
+    exe: &str,
+    args: &[String],
+    opts: &ChildOpts,
+) -> Result<std::process::Command, String> {
+    let argv = child_argv(j, exe, args, opts)?;
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
     if let Some(d) = opts.cwd.as_deref() {
         if !d.is_empty() {
             cmd.current_dir(d);
@@ -6499,7 +6505,81 @@ fn child_command(exe: &str, args: &[String], opts: &ChildOpts) -> std::process::
             cmd.env(k, v);
         }
     }
-    cmd
+    Ok(cmd)
+}
+
+/// A child of a job gets the job's own `fs` and `net` grants and nothing
+/// wider (`docs/specs/2026-12-11-subplan-bwrap-bridge.md` §Decision): on Linux
+/// the command line is wrapped in a rebuilt root when bwrap is the backend.
+#[cfg(target_os = "linux")]
+fn child_argv(j: &Job, exe: &str, args: &[String], opts: &ChildOpts) -> Result<Vec<String>, String> {
+    let mut argv = vec![exe.to_string()];
+    argv.extend(args.iter().cloned());
+    if j.allow_fs_any {
+        say_child_unconfined("the job's fs grant is * (every path)");
+        return Ok(argv);
+    }
+    let (backend, why) = child_backend();
+    if backend != crate::cli::sandbox::Backend::Bwrap {
+        say_child_unconfined(why.as_deref().unwrap_or("no usable Linux backend"));
+        return Ok(argv);
+    }
+    let write: Vec<String> = j
+        .allow_fs
+        .iter()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let dir = match opts.cwd.as_deref() {
+        Some(d) if !d.is_empty() => {
+            let p = std::path::Path::new(d);
+            if p.is_absolute() {
+                d.to_string()
+            } else {
+                j.cwd.join(p).to_string_lossy().into_owned()
+            }
+        }
+        _ => j.cwd.to_string_lossy().into_owned(),
+    };
+    let env: Option<Vec<String>> = opts
+        .env
+        .as_ref()
+        .map(|list| list.iter().map(|(k, v)| format!("{}={}", k, v)).collect());
+    let o = crate::cli::sandbox::Options {
+        write,
+        read: Vec::new(),
+        net: !j.allow_net.is_empty(),
+        dir,
+        env,
+    };
+    let (line, wrapped) = crate::cli::sandbox::wrap(&argv, &o)?;
+    if !wrapped {
+        say_child_unconfined("no usable Linux backend");
+        return Ok(argv);
+    }
+    Ok(line)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn child_argv(_j: &Job, exe: &str, args: &[String], _opts: &ChildOpts) -> Result<Vec<String>, String> {
+    let mut argv = vec![exe.to_string()];
+    argv.extend(args.iter().cloned());
+    Ok(argv)
+}
+
+#[cfg(target_os = "linux")]
+fn child_backend() -> (crate::cli::sandbox::Backend, Option<String>) {
+    static B: std::sync::OnceLock<(crate::cli::sandbox::Backend, Option<String>)> =
+        std::sync::OnceLock::new();
+    B.get_or_init(crate::cli::sandbox::children_backend).clone()
+}
+
+#[cfg(target_os = "linux")]
+fn say_child_unconfined(why: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        eprintln!("aetox-rt: a job's child process ran unconfined: {}", why);
+    });
 }
 
 fn child_reader<R: Read + Send + 'static>(
@@ -6544,7 +6624,14 @@ fn cb_spawn(
         st.push(id, "close", Vec::new());
         return;
     }
-    let mut cmd = child_command(&exe, &args, &opts);
+    let mut cmd = match child_command(j, &exe, &args, &opts) {
+        Ok(c) => c,
+        Err(msg) => {
+            st.push(id, "error", format!("spawn {}: {}", exe, msg).into_bytes());
+            st.push(id, "close", Vec::new());
+            return;
+        }
+    };
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -6693,17 +6780,19 @@ fn cb_spawn_sync(
     let out = if !j.allow_run(&exe) {
         serde_json::json!({"denied": j.denied("run", &exe)})
     } else {
-        let mut cmd = child_command(&exe, &args, &opts);
-        match cmd.output() {
-            Ok(o) => serde_json::json!({
-                "status": o.status.code(),
-                "stdout": latin1(&o.stdout),
-                "stderr": latin1(&o.stderr),
-            }),
-            Err(e) => serde_json::json!({
-                "error": format!("spawn {}: {}", exe, e),
-                "code": if e.kind() == std::io::ErrorKind::NotFound { "ENOENT" } else { "EIO" },
-            }),
+        match child_command(j, &exe, &args, &opts) {
+            Ok(mut cmd) => match cmd.output() {
+                Ok(o) => serde_json::json!({
+                    "status": o.status.code(),
+                    "stdout": latin1(&o.stdout),
+                    "stderr": latin1(&o.stderr),
+                }),
+                Err(e) => serde_json::json!({
+                    "error": format!("spawn {}: {}", exe, e),
+                    "code": if e.kind() == std::io::ErrorKind::NotFound { "ENOENT" } else { "EIO" },
+                }),
+            },
+            Err(e) => serde_json::json!({"error": format!("spawn {}: {}", exe, e), "code": "EACCES"}),
         }
     };
     rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());

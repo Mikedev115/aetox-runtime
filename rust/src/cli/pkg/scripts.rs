@@ -450,7 +450,13 @@ fn confine_script(
     opt: &ScriptOptions,
 ) -> Result<Vec<String>, String> {
     let (backend, why) = script_backend();
-    if backend != sandbox::Backend::Bwrap {
+    let boundary = match backend {
+        sandbox::Backend::Bwrap => true,
+        #[cfg(windows)]
+        sandbox::Backend::AppContainer => true,
+        _ => false,
+    };
+    if !boundary {
         say_unconfined(opt, pkg, why);
         return Ok(argv);
     }

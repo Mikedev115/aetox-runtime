@@ -26,11 +26,12 @@ SKIP_BUILD=0
 
 NPASS=0
 NFAIL=0
+NSKIP=0
 WAVE_A_FAIL=0
 FAILED=""
 WAVE_B=0
 
-record() { # $1=Fn $2=PASS|FAIL $3=detail
+record() { # $1=Fn $2=PASS|FAIL|SKIP $3=detail
   case "$1" in
     F13 | F18 | F19 | F20) WAVE_B=1 ;;
     *) ;;
@@ -38,6 +39,11 @@ record() { # $1=Fn $2=PASS|FAIL $3=detail
   if [ "$2" = PASS ]; then
     NPASS=$((NPASS + 1))
     printf 'PASS %s %s\n' "$1" "$3"
+  elif [ "$2" = SKIP ]; then
+    # The machine lacks the input this line needs; the reason is printed and
+    # the line is neither a pass nor a failure (docs/specs §10).
+    NSKIP=$((NSKIP + 1))
+    printf 'SKIP %s %s\n' "$1" "$3"
   else
     NFAIL=$((NFAIL + 1))
     FAILED="$FAILED $1"
@@ -53,7 +59,7 @@ record() { # $1=Fn $2=PASS|FAIL $3=detail
 summary() {
   printf -- '---\nrun: %s  host: %s  node: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(uname -sr)" \
     "$($NODE --version 2>/dev/null || echo missing)"
-  printf 'lines: %s passed, %s failed%s\n' "$NPASS" "$NFAIL" "${FAILED:+ (failed:$FAILED )}"
+  printf 'lines: %s passed, %s failed, %s skipped%s\n' "$NPASS" "$NFAIL" "$NSKIP" "${FAILED:+ (failed:$FAILED )}"
   printf 'logs: %s (per-line output), %s (one line per failure)\n' "$TMP" "$LOG"
   if [ "$WAVE_A_FAIL" -eq 0 ]; then
     printf 'WAVE A GREEN: every Wave A line passes, F1–F12 and F14–F17 (Wave B F13/F18: %s)\n' \
@@ -88,7 +94,7 @@ if [ -z "$BUILD_WHY" ] && [ ! -x "$AETOX" ]; then
   BUILD_WHY="bin/aetox-rt is not executable (pass --skip-build only when it exists)"
 fi
 if [ -n "$BUILD_WHY" ]; then
-  for n in F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13 F14 F15 F16 F17 F18 F19 F20 F21 F22 F23; do
+  for n in F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13 F14 F15 F16 F17 F18 F19 F20 F21 F22 F23 F31; do
     record "$n" FAIL "not runnable: $BUILD_WHY"
   done
   summary
@@ -508,6 +514,8 @@ else
   f19_rc=$?
   if [ "$f19_rc" -eq 0 ]; then
     record F19 PASS "$(grep -oE '"browser":"[^"]*"' "$TMP/f19.out" | head -1 | cut -d'"' -f4) ran the dom fixture green"
+  elif [ -z "${AETOX_BROWSER:-}" ] && grep -q 'no Edge, Chrome or Chromium found' "$TMP/f19.out"; then
+    record F19 SKIP "no browser on this machine: $(grep -oE 'no Edge, Chrome or Chromium found[^"]*' "$TMP/f19.out" | head -1) (set AETOX_BROWSER to the binary to run it)"
   else
     record F19 FAIL "exit $f19_rc: $(tail -1 "$TMP/f19.out" | cut -c1-200)"
   fi
@@ -519,7 +527,7 @@ fi
 # not part of this repository, so a machine without it records that as the
 # reason it did not run — the same rule as F18.
 if [ -z "${AETOX_HARNESS:-}" ]; then
-  record F20 FAIL "not run: AETOX_HARNESS is not set (the harness frontend lives outside this repository)"
+  record F20 SKIP "no harness frontend on this machine: AETOX_HARNESS is not set (it lives outside this repository)"
 else
   ( cd "$AETOX_HARNESS" && timeout 900 "$AETOX" test --dom=always --timeout=25s \
       src/test/aboutYou.test.ts src/test/busySignal.test.ts src/test/chatStatsVisibility.test.ts ) \
@@ -775,6 +783,20 @@ if [ -z "$f23_bad" ]; then
   record F23 PASS "worker_threads 4, crypto 8, http2 both ways + ALPN + roundtrip, inspector 8/8:$f23_seen -- $f23_lines lines identical to node"
 else
   record F23 FAIL "$f23_bad (logs $TMP/f23-*)"
+fi
+
+# ------------------------------------------------------------------ F31
+# The boundary under a job: a child process the job starts runs in a rebuilt
+# root built from the job's own grants (docs/specs/2026-12-15-v0.3.2-boundary.md
+# §3). verify/sandbox.sh runs S1 (bwrap itself) and S2 (a job's child).
+f31_out=$(bash "$ROOT/verify/sandbox.sh" 2>&1)
+f31_rc=$?
+f31_last=$(printf '%s\n' "$f31_out" | awk 'NF' | tail -n 1)
+if [ "$f31_rc" -eq 0 ]; then
+  record F31 PASS "sandbox-children: $f31_last"
+else
+  record F31 FAIL "sandbox.sh exit $f31_rc: $f31_last (log $TMP/f31-sandbox.log)"
+  printf '%s\n' "$f31_out" >"$TMP/f31-sandbox.log"
 fi
 
 summary

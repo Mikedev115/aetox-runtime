@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 /// The esbuild release the sidecar must be. The Go build linked the same
@@ -577,6 +577,20 @@ pub struct Service {
 
 static SERVICE: OnceLock<Result<Service, String>> = OnceLock::new();
 
+/// The Go soft memory limit the sidecar is started with, in MB (0: none).
+/// The Go tree ran esbuild in-process with `debug.SetMemoryLimit(400 << 20)`
+/// during a test run's batch build and called `runtime.GC()` after each chunk
+/// (`cmd/aetox-rt/main.go` before the Rust-only port). The sidecar has no
+/// limit unless one is set: without it its heap held 2.9 GB of a 4.6 GB tree
+/// at 8 workers, against vitest's 4.1 GB.
+static MEMLIMIT_MB: AtomicUsize = AtomicUsize::new(0);
+
+/// Set GOMEMLIMIT for the sidecar this process starts. Read when the service
+/// starts; an explicit GOMEMLIMIT in the environment wins over it.
+pub fn set_memlimit_mb(mb: usize) {
+    MEMLIMIT_MB.store(mb, Ordering::SeqCst);
+}
+
 /// The process's one sidecar, started on first use.
 pub fn service() -> Result<&'static Service, String> {
     SERVICE
@@ -587,12 +601,17 @@ pub fn service() -> Result<&'static Service, String> {
 
 impl Service {
     pub fn start(bin: &Path) -> Result<Service, String> {
-        let mut child = Command::new(bin)
-            .arg(format!("--service={VERSION}"))
+        let mut cmd = Command::new(bin);
+        cmd.arg(format!("--service={VERSION}"))
             .arg("--ping")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        let mb = MEMLIMIT_MB.load(Ordering::SeqCst);
+        if mb > 0 && std::env::var_os("GOMEMLIMIT").is_none() {
+            cmd.env("GOMEMLIMIT", format!("{mb}MiB"));
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("esbuild sidecar {}: {e}", bin.display()))?;
         let stdin = child.stdin.take().ok_or("esbuild sidecar: no stdin")?;

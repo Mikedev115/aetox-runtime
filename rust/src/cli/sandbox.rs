@@ -1,15 +1,21 @@
-//! The Linux boundary for install lifecycle scripts (internal/sandbox):
-//! bubblewrap with a rebuilt root, its own pid and network namespaces, the
-//! system directories read-only and only the named grants writable. Off
-//! Linux there is no backend, and the caller says so.
+//! The boundary for what a job starts, per platform: Linux is bubblewrap with
+//! a rebuilt root, its own pid and network namespaces, the system directories
+//! read-only and only the named grants writable (a script's or a job's
+//! child); Windows is an AppContainer for a script (`cli::sandbox_win`).
+//! With no backend the caller says so in one line.
 
+#[cfg(not(windows))]
 use std::path::Path;
+#[cfg(not(windows))]
 use std::process::Command;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(windows, allow(dead_code))]
 pub enum Backend {
     Bwrap,
     Unshare,
+    #[cfg(windows)]
+    AppContainer,
     None,
 }
 
@@ -22,8 +28,18 @@ pub struct Options {
     pub env: Option<Vec<String>>,
 }
 
+#[cfg(not(windows))]
 const SYSTEM_DIRS: [&str; 6] = ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc"];
 
+#[cfg(windows)]
+pub fn available() -> (Backend, Option<String>) {
+    match super::sandbox_win::available() {
+        Ok(()) => (Backend::AppContainer, None),
+        Err(e) => (Backend::None, Some(e)),
+    }
+}
+
+#[cfg(not(windows))]
 pub fn available() -> (Backend, Option<String>) {
     if std::env::consts::OS != "linux" {
         return (
@@ -61,6 +77,7 @@ pub fn available() -> (Backend, Option<String>) {
     (Backend::None, Some(format!("no usable Linux backend: {}", why.join("; "))))
 }
 
+#[cfg(not(windows))]
 fn probe_bwrap() -> Result<(), String> {
     let line = wrap_bwrap(
         &[
@@ -77,6 +94,7 @@ fn probe_bwrap() -> Result<(), String> {
     }
 }
 
+#[cfg(not(windows))]
 fn one_line(out: &[u8], err: &str) -> String {
     let s = String::from_utf8_lossy(out).split_whitespace().collect::<Vec<_>>().join(" ");
     if s.is_empty() {
@@ -93,6 +111,16 @@ fn one_line(out: &[u8], err: &str) -> String {
 }
 
 /// The command line `argv` runs under, and whether it was wrapped.
+#[cfg(windows)]
+pub fn wrap(argv: &[String], opts: &Options) -> Result<(Vec<String>, bool), String> {
+    if argv.is_empty() {
+        return Err("sandbox: no command to wrap".into());
+    }
+    super::sandbox_win::wrap(argv, opts)
+}
+
+/// The command line `argv` runs under, and whether it was wrapped.
+#[cfg(not(windows))]
 pub fn wrap(argv: &[String], opts: &Options) -> Result<(Vec<String>, bool), String> {
     if argv.is_empty() {
         return Err("sandbox: no command to wrap".into());
@@ -103,6 +131,25 @@ pub fn wrap(argv: &[String], opts: &Options) -> Result<(Vec<String>, bool), Stri
     wrap_bwrap(argv, opts).map(|l| (l, true))
 }
 
+/// The backend a job's child processes run under. `AETOX_SANDBOX_CHILDREN=0`
+/// switches it off and names itself as the reason, the control a gate uses to
+/// show that the boundary is what stopped the child.
+#[cfg(not(windows))]
+pub fn children_backend() -> (Backend, Option<String>) {
+    if std::env::var("AETOX_SANDBOX_CHILDREN").as_deref() == Ok("0") {
+        return (Backend::None, Some("AETOX_SANDBOX_CHILDREN=0".into()));
+    }
+    let (b, why) = available();
+    if b == Backend::Unshare {
+        return (
+            Backend::None,
+            Some("only unshare is available, which rebuilds no filesystem: a child would still read every file the caller can read".into()),
+        );
+    }
+    (b, why)
+}
+
+#[cfg(not(windows))]
 fn wrap_bwrap(argv: &[String], opts: &Options) -> Result<Vec<String>, String> {
     if argv.is_empty() {
         return Err("sandbox: no command to wrap".into());
@@ -154,6 +201,7 @@ fn wrap_bwrap(argv: &[String], opts: &Options) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+#[cfg(not(windows))]
 fn grants(paths: &[String], kind: &str) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for p in paths {
@@ -182,7 +230,7 @@ fn grants(paths: &[String], kind: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
     #[test]

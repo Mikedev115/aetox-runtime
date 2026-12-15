@@ -105,9 +105,9 @@ Node on the same machine).
 |---|---|---|
 | P0 | Aetox harness: cap test workers | one run under ~1 GB; before/after table |
 | R1 | Runtime core: V8, ES modules, TS strip, console, timers, fs/path; exposed as a Rust crate and driven over protocol v0 from the first commit | every `.svelte` file in the harness compiles, byte-identical to Node |
-| A1 | AI layer: code sandbox (heap cap, time limit, no fs/net), tool runner, MCP | a model-written script cannot reach fs/net it was not granted — shown at the OS level |
+| A1 | AI layer: code sandbox (heap cap, time limit, no fs/net), tool runner, MCP | what a job starts is confined at the OS level where a backend exists: on Linux a job's child process in a rebuilt root (bubblewrap, F31), and an `--allow-scripts` lifecycle script there or in a Windows AppContainer (F30). The job's own isolate is enforced by the runtime, not the OS; a job's child process on Windows stays unconfined (v0.3.2, 15 Dec 2026) |
 | R2 | Dev server + build in Rust on the esbuild sidecar (runtime for Svelte) | dev app runs; `.exe` builds with Node uninstalled |
-| R3 | Test runner: isolates, budget, JSON, permissions | all 559 files pass; RAM and wall time vs vitest on the same machine |
+| R3 | Test runner: isolates, budget, JSON, permissions | every test file of the corpus passes, differing 0 against vitest (594 files on the 15 Dec 2026 snapshot — `docs/releases/v0.3.2.md`), and wall and RAM are reported against vitest on the same machine (RAM is higher at equal workers: 6.4 GB against 5.4 GB at 14 — the esbuild sidecar, see `docs/releases/v0.3.2.md`) |
 | R4 | Daemon, affected-only runs from the import graph, queue | two agents at once inside one 1 GB budget |
 | R5 | Package fetch into a content-addressed store | fresh clone → build + test with only our binaries |
 | R6 | Wider Node compatibility | an outside Svelte project runs; repo goes public |

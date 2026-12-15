@@ -140,6 +140,11 @@ pub fn cmd_test(args: &[String]) -> i32 {
     if !fs.visited("timeout") {
         c.timeout = tests::DEFAULT_TIMEOUT;
     }
+    // The Go CLI bounded its in-process esbuild heap at 400 MB during a test
+    // build; the sidecar port has no limit by default. AETOX_MEMLIMIT_MB opts
+    // back in: 400 cut the 8-worker tree peak 4.6 -> 2.9 GB but wall 0.92x ->
+    // 1.60x, 1024 gave 4.0 GB and 1.21x (docs/reports/2026-12-16-parity-rebaseline.md).
+    bundle::sidecar::set_memlimit_mb(env_num("AETOX_MEMLIMIT_MB", 0));
     let verbose = fs.get_bool("verbose");
     let cov = fs.get_cov("coverage");
     let rest = fs.args().to_vec();

@@ -9,6 +9,7 @@ own tree in `mktemp -d` (ext4, where `chmod 600` means what it says; `/mnt/d` ig
 | `read-secret.sh <path>` | inside, then outside | the same reader, the same file: refused in the sandbox (`S1-a`), printed outside (`S1-b`). The gate keeps the kernel's own line, because "No such file or directory" and "Permission denied" are different claims |
 | `write-outside.sh <path>` | inside, on a read-only bind | a write outside the granted root fails **and** the host file is unchanged afterwards (`S1-c`) |
 | `write-inside.sh <path>` | inside, on a writable bind | the granted root is the disk: the write succeeds, reads back, and is on the host after the run (`S1-d`) |
+| `child-read.mjs read\|write <path>` | a job (`--allow-run=sh`, `--allow-fs=<grant>`) spawns `/bin/sh` | a job's child process runs in the rebuilt root built from the job's own grants: outside the grant it gets `No such file or directory` (`S2-a`), the control with `AETOX_SANDBOX_CHILDREN=0` prints the secret and one unconfined line (`S2-b`), and inside the grant it reads and writes (`S2-c`) |
 
 The symlink case (`S1-e`) uses `read-secret.sh` on a link the gate creates inside the granted root.
 It must fail for the same reason `S1-a` does: the sandbox resolves the link inside its own root,

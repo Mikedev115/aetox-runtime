@@ -912,6 +912,14 @@ const registeredMocks = new Set()
 // the spy's history alone — unlike mockRestore on the mock itself.
 const MOCK_RESTORE = new Set()
 
+// One counter for every mock, not one per spy: `invocationCallOrder` compares
+// calls across two different mocks — a test that asserts A ran before B reads
+// `vi.mocked(A).mock.invocationCallOrder[0] < vi.mocked(B)...` and must see the
+// module-level `invocationCallCounter++` @vitest/spy uses. A per-spy counter
+// gave both callers 1 and the assertion was `1 < 1`
+// (src/test/sshRoom.test.ts:170-171).
+let invocationCounter = 0
+
 function makeSpy(impl) {
   const calls = []
   const results = []
@@ -925,7 +933,6 @@ function makeSpy(impl) {
   const instances = []
   const settledResults = []
   const invocationCallOrder = []
-  let invocation = 0
   // once is the queue mockImplementationOnce fills: one implementation, used by
   // the next call and dropped (@vitest/spy/dist/index.js:90-97, 118-125).
   const once = []
@@ -934,7 +941,7 @@ function makeSpy(impl) {
     calls.push(args)
     contexts.push(this)
     instances.push(this)
-    invocationCallOrder.push(++invocation)
+    invocationCallOrder.push(invocationCounter++)
     const next = once.length ? once.shift() : current
     const settled = { type: 'incomplete', value: undefined }
     settledResults.push(settled)

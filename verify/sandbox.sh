@@ -235,6 +235,52 @@ else
   ok S1-a2 "with the file's directory bound in, the read is still refused: $INSIDE"
 fi
 
+# ---------------------------------------------------------------- S2 — a job
+# A job allowed to run /bin/sh and granted $GRANT starts a child. The child
+# runs in the rebuilt root built from the job's own grants
+# (rust/src/native.rs child_argv), so what S1-a refused it cannot read
+# either; the same child with the boundary switched off prints it (S2-b).
+RUNTIME=$ROOT/bin/aetox-rt
+S2JOB=$D/job
+mkdir -p "$S2JOB"
+cp "$FIX/child-read.mjs" "$S2JOB/child-read.mjs"
+printf 'inside-the-grant\n' >"$GRANT/inside.txt"
+
+if [ ! -x "$RUNTIME" ]; then
+  bad S2-a "bin/aetox-rt is missing — run verify/check.sh, which builds it"
+else
+  S2A=$(cd "$GRANT" && "$RUNTIME" run --allow-run=sh --allow-fs="$GRANT" --timeout=30s "$S2JOB/child-read.mjs" read "$SECRET" 2>"$LOG/S2-a.err")
+  RC=$?
+  printf '%s\n' "$S2A" >"$LOG/S2-a.out"
+  if [ "$RC" -eq 0 ] && printf '%s' "$S2A" | grep -q '^status=1' && printf '%s' "$S2A" | grep -q 'No such file' && ! printf '%s' "$S2A" | grep -q BOUNDARY-SECRET && ! printf '%s' "$S2A" | grep -q 'bwrap:'; then
+    ok S2-a "a job's child is refused the file outside the grant: $(printf '%s' "$S2A" | tr '\n' ' ')"
+  else
+    bad S2-a "the child read the secret or the case did not run (exit $RC): $(printf '%s' "$S2A" | tr '\n' ' ')"
+  fi
+
+  S2B=$(cd "$GRANT" && AETOX_SANDBOX_CHILDREN=0 "$RUNTIME" run --allow-run=sh --allow-fs="$GRANT" --timeout=30s "$S2JOB/child-read.mjs" read "$SECRET" 2>"$LOG/S2-b.err")
+  RC=$?
+  S2B_LINES=$(grep -c "ran unconfined" "$LOG/S2-b.err" 2>/dev/null || true)
+  printf '%s\n' "$S2B" >"$LOG/S2-b.out"
+  if [ "$RC" -eq 0 ] && printf '%s' "$S2B" | grep -q BOUNDARY-SECRET && [ "${S2B_LINES:-0}" = 1 ]; then
+    ok S2-b "the control (AETOX_SANDBOX_CHILDREN=0) prints the secret and one unconfined line: $(printf '%s' "$S2B" | tr '\n' ' ')"
+  else
+    bad S2-b "the control did not print the secret, or the unconfined line count was ${S2B_LINES:-0} (exit $RC): $(printf '%s' "$S2B" | tr '\n' ' ')"
+  fi
+
+  S2C=$(cd "$GRANT" && "$RUNTIME" run --allow-run=sh --allow-fs="$GRANT" --timeout=30s "$S2JOB/child-read.mjs" read "$GRANT/inside.txt" 2>"$LOG/S2-c.err")
+  RC1=$?
+  S2D=$(cd "$GRANT" && "$RUNTIME" run --allow-run=sh --allow-fs="$GRANT" --timeout=30s "$S2JOB/child-read.mjs" write "$GRANT/child-wrote.txt" 2>"$LOG/S2-c2.err")
+  RC2=$?
+  printf '%s\n' "$S2C" >"$LOG/S2-c.out"
+  printf '%s\n' "$S2D" >"$LOG/S2-c-write.out"
+  if [ "$RC1" -eq 0 ] && printf '%s' "$S2C" | grep -q inside-the-grant && [ "$RC2" -eq 0 ] && [ "$(cat "$GRANT/child-wrote.txt" 2>/dev/null)" = child-wrote ]; then
+    ok S2-c "a child reads and writes inside the job's granted root: $(printf '%s' "$S2C" | tr '\n' ' ')"
+  else
+    bad S2-c "a child could not use the granted root (read exit $RC1, write exit $RC2): $(printf '%s' "$S2C" | tr '\n' ' ')"
+  fi
+fi
+
 # -------------------------------------------------------------------- summary
 printf -- '---\n'
 printf 'backend: %s  kernel: %s\n' "$BACKEND" "$(uname -sr)"

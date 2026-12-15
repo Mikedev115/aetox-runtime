@@ -1,6 +1,6 @@
 //! Svelte: components and rune modules compiled in batches inside the host
-//! (`transform.mjs`), cached in memory and on disk by path, mtime and size,
-//! and served to esbuild by the `svelte` plugin.
+//! (`transform.mjs`), cached in memory and on disk by path, mtime, size and
+//! compiler version, and served to esbuild by the `svelte` plugin.
 
 use super::sidecar::{self, LoadResult, Plugin, ResolveResult};
 use super::{base, dir, from_slash, is_abs, is_file, join, strip_ts, to_slash, TS_RAW};
@@ -14,7 +14,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 const TRANSFORM_DRIVER: &str = include_str!("transform.mjs");
-const SVELTE_CACHE_FORMAT: i64 = 1;
+// The entry's shape: v2 adds `compiler`. A disk entry is a compiled component
+// from one svelte compiler version, and an upgrade renames helpers in the
+// generated code (only_child stayed in a 5.56.5 bundle that only exports
+// child, which esbuild turned into `(void 0)(…)`). The compiler's version is
+// therefore part of what makes an entry valid.
+const SVELTE_CACHE_FORMAT: i64 = 2;
 const BATCH_SIZE: usize = 250;
 
 #[derive(Clone, Debug, Default)]
@@ -31,6 +36,8 @@ pub struct SvelteOut {
     pub code: String,
     pub css: String,
     pub warnings: Vec<String>,
+    /// `VERSION` of the svelte compiler that produced `code`.
+    pub compiler: String,
     pub err: String,
 }
 
@@ -120,13 +127,75 @@ pub fn transform(rtd: &str, work_dir: &str, store_root: &str, batch: &[SvelteSou
         #[serde(default, deserialize_with = "super::null_default")]
         warnings: Vec<String>,
         #[serde(default)]
+        compiler: String,
+        #[serde(default)]
         error: String,
     }
     let out: Vec<Out> = serde_json::from_str(last).map_err(|e| format!("svelte transform: {e}"))?;
     Ok(out
         .into_iter()
-        .map(|o| SvelteOut { file: o.file, code: o.code, css: o.css, warnings: o.warnings, err: o.error })
+        .map(|o| SvelteOut {
+            file: o.file,
+            code: o.code,
+            css: o.css,
+            warnings: o.warnings,
+            compiler: o.compiler,
+            err: o.error,
+        })
         .collect())
+}
+
+/// The compiler version the transform job resolves, asked in the same job
+/// shape `transform` uses — so the answer names the compiler the cached
+/// output came from rather than a path guessed in node_modules.
+pub fn compiler_version(rtd: &str, work_dir: &str, store_root: &str) -> Result<String, String> {
+    let base_dir = join(&[work_dir, ".aetox-rt", "tmp"]);
+    std::fs::create_dir_all(&base_dir)
+        .map_err(|e| crate::cli::io_err_op("mkdir", Path::new(&base_dir), &e))?;
+    let tmp = crate::cli::mkdir_temp(Some(Path::new(&base_dir)), "bundle-*")?;
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _gone = Gone(tmp.clone());
+    let tmp = crate::cli::path_string(&tmp);
+    let driver = join(&[&tmp, "transform.mjs"]);
+    std::fs::write(&driver, TRANSFORM_DRIVER)
+        .map_err(|e| crate::cli::io_err_op("open", Path::new(&driver), &e))?;
+    let mut grant = vec![work_dir.to_string()];
+    if store_root != work_dir {
+        grant.push(store_root.to_string());
+    }
+    let said: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = said.clone();
+    let mut rn = Runner::new(runner::Options {
+        rtd_path: PathBuf::from(rtd),
+        cwd: store_root.to_string(),
+        timeout: Duration::from_secs(60),
+        heap_mb: 512,
+        allow_fs: grant,
+        on_event: Some(Arc::new(move |line: &str| {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                if v.get("ev").and_then(|e| e.as_str()) == Some("out") {
+                    let t = v.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string();
+                    sink.lock().unwrap().push(t);
+                }
+            }
+        })),
+        ..Default::default()
+    });
+    let term = rn.job(&driver, &["--version".to_string()]);
+    rn.close();
+    match term.ev.as_str() {
+        "job.result" => {}
+        "job.error" => return Err(format!("svelte compiler version: {}", term.message)),
+        "job.killed" => return Err(format!("svelte compiler version: killed ({})", term.reason)),
+        _ => return Err(format!("svelte compiler version: {}", term.internal)),
+    }
+    let said = said.lock().unwrap();
+    Ok(said.last().map(|s| s.trim().to_string()).unwrap_or_default())
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -136,6 +205,9 @@ struct DiskEntry {
     #[serde(rename = "modUnixN")]
     mod_unix_n: i64,
     size: i64,
+    /// `VERSION` of the svelte compiler that produced `code`.
+    #[serde(default)]
+    compiler: String,
     code: String,
     css: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "super::null_default")]
@@ -165,6 +237,9 @@ pub struct SvelteCache {
     st: Mutex<State>,
     compile: Mutex<()>,
     has_live: AtomicBool,
+    /// The svelte compiler version this cache's disk entries must carry,
+    /// asked of the transform job once per process.
+    compiler: Mutex<Option<String>>,
 }
 
 pub fn is_rune_module(name: &str) -> bool {
@@ -190,7 +265,21 @@ impl SvelteCache {
             st: Mutex::new(State::default()),
             compile: Mutex::new(()),
             has_live: AtomicBool::new(false),
+            compiler: Mutex::new(None),
         }
+    }
+
+    fn compiler(&self) -> Result<String, String> {
+        let mut g = self.compiler.lock().unwrap();
+        if let Some(v) = g.as_ref() {
+            return Ok(v.clone());
+        }
+        let v = compiler_version(&self.rtd, &self.root, &self.store)?;
+        if v.is_empty() {
+            return Err("svelte compiler version: the transform printed nothing".into());
+        }
+        *g = Some(v.clone());
+        Ok(v)
     }
 
     /// The test build's cache: svelte's dev mode, in a cache of its own,
@@ -239,10 +328,20 @@ impl SvelteCache {
         if e.format != SVELTE_CACHE_FORMAT || e.path != to_slash(path) {
             return None;
         }
+        if e.compiler.is_empty() || self.compiler().ok().as_deref() != Some(e.compiler.as_str()) {
+            return None;
+        }
         if e.mod_unix_n != unix_nanos(info.modified().ok()?) || e.size != info.len() as i64 {
             return None;
         }
-        Some(SvelteOut { file: path.to_string(), code: e.code, css: e.css, warnings: e.warnings, err: String::new() })
+        Some(SvelteOut {
+            file: path.to_string(),
+            code: e.code,
+            css: e.css,
+            warnings: e.warnings,
+            compiler: e.compiler,
+            err: String::new(),
+        })
     }
 
     fn read_disk(&self, path: &str) -> Option<SvelteOut> {
@@ -261,6 +360,11 @@ impl SvelteCache {
             path: to_slash(&o.file),
             mod_unix_n: unix_nanos(m),
             size: info.len() as i64,
+            compiler: if o.compiler.is_empty() {
+                self.compiler().unwrap_or_default()
+            } else {
+                o.compiler.clone()
+            },
             code: o.code.clone(),
             css: o.css.clone(),
             warnings: o.warnings.clone(),

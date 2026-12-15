@@ -22,6 +22,8 @@ pub mod replay;
 pub mod report;
 pub mod rtd;
 pub mod sandbox;
+#[cfg(windows)]
+pub mod sandbox_win;
 pub mod run;
 pub mod runner;
 pub mod scripts;
@@ -35,7 +37,7 @@ pub mod watch;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-pub const CLI_VERSION: &str = "0.3.1";
+pub const CLI_VERSION: &str = "0.3.2";
 pub const PROTOCOL_V: i64 = 0;
 
 /// The runtime and its version, on every result line.
@@ -64,6 +66,10 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         "fetch" => install::cmd_fetch(rest),
         "install" => install::cmd_install(rest),
         "mcp" => mcp::cmd_mcp(rest),
+        // The hidden body of sandbox_win::wrap: the command line runs from a
+        // self-exec shim so the parent keeps one argv to start and to kill.
+        #[cfg(windows)]
+        "sandbox-exec" => sandbox_win::cmd_sandbox_exec(rest),
         "version" | "--version" | "-V" => cmd_version(),
         // Where the esbuild sidecar is, fetched into the user cache first when
         // it is nowhere yet: what packaging copies beside the binary.

@@ -18,9 +18,8 @@ param(
   [int]$Workers = 14,
   [int]$Rounds = 3,
   # The most files a round may differ from vitest on. -1 asks for no verdict on
-  # parity: the six files open today are the baseline, so the gate is "no more
-  # than the accepted count" and never a flat zero (that would call a known set
-  # a regression every time).
+  # parity; a gate that states the bar passes -MaxDiffering 0 — parity means
+  # differing 0 (docs/notes/2026-12-14-settings-and-the-wall.md).
   [int]$MaxDiffering = -1,
   [string]$Out = (Join-Path $PSScriptRoot '..\.aetox-rt\tmp\pairs'),
   [string]$Grant = $env:AETOX_TEST_GRANT,

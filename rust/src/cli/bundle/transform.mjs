@@ -5,8 +5,16 @@
 // and rune modules (*.svelte.ts / *.svelte.js, compiled as plain modules). The
 // batch file is the last argument; sources travel inside it rather than on argv
 // so a component with any character in it cannot change the command.
-import { compile, compileModule } from 'svelte/compiler'
+import { compile, compileModule, VERSION } from 'svelte/compiler'
 import { readFileSync } from 'node:fs'
+
+// `--version`: what compiler_version() in svelte.rs asks before it trusts an
+// on-disk cache entry — a component compiled by another compiler version can
+// name helpers this one's svelte/internal/client does not export.
+if (process.argv[process.argv.length - 1] === '--version') {
+  console.log(VERSION)
+  process.exit(0)
+}
 
 const batchPath = process.argv[process.argv.length - 1]
 const items = JSON.parse(readFileSync(batchPath, 'utf8'))
@@ -21,6 +29,7 @@ for (const item of items) {
         code: r.js.code,
         css: '',
         warnings: (r.warnings || []).map((w) => (w.code ? w.code + ': ' : '') + w.message),
+        compiler: VERSION,
       })
       continue
     }
@@ -34,6 +43,7 @@ for (const item of items) {
       code: r.js.code,
       css: r.css ? r.css.code : '',
       warnings: (r.warnings || []).map((w) => (w.code ? w.code + ': ' : '') + w.message),
+      compiler: VERSION,
     })
   } catch (e) {
     // svelte's CompileError carries start/end; a message without the line
