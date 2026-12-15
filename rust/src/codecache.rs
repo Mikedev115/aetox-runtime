@@ -36,11 +36,11 @@ const CEILING: u64 = 256 << 20;
 /// ~10 MB, and past this a miss costs less than the disk it would take.
 const MAX_ENTRY: usize = 16 << 20;
 /// A source smaller than this is neither consulted nor stored. One entry costs
-/// three file syscalls to read and one write-open to touch (~0.3 ms each here,
-/// 6104 entries averaging 3.2 KB), while compiling a module this small costs
-/// ~0.1 ms: below this size a cache entry is a net loss. The measurement that
-/// set it is `.aetox-rt/arena/next/K8-cache-probe.log` — 752 modules, cache on
-/// 263 ms of instantiate against 184 ms with the cache off.
+/// three file syscalls to read (~0.3 ms each here, 6104 entries averaging
+/// 3.2 KB), while compiling a module this small costs ~0.1 ms: below this size
+/// a cache entry is a net loss. The measurement that set it is
+/// `.aetox-rt/arena/next/K8-cache-probe.log` — 752 modules, cache on 263 ms of
+/// instantiate against 184 ms with the cache off.
 const MIN_SOURCE: usize = 32 << 10;
 
 /// Whether a module's source is big enough for an entry to pay for itself.
@@ -54,8 +54,8 @@ struct State {
     /// `None` once `enabled()` has said no, so the check runs once per process.
     dir: Option<Option<PathBuf>>,
     pending: Vec<(String, Vec<u8>)>,
-    /// Keys whose mtime this process already refreshed, so a hot module is one
-    /// syscall per run rather than one per load.
+    /// Keys loaded by this process, so eviction at flush keeps an entry the
+    /// run just used even though a hit no longer rewrites its mtime.
     touched: HashSet<String>,
     hits: u32,
     misses: u32,
@@ -162,19 +162,23 @@ fn entry_path(dir: &std::path::Path, key: &str) -> PathBuf {
 pub fn load(key: &str) -> Option<Vec<u8>> {
     let dir = dir()?;
     let path = entry_path(&dir, key);
+    let timing = std::env::var_os("AETOX_TIMING").is_some();
+    let t_read = std::time::Instant::now();
     let bytes = std::fs::read(&path).ok()?;
+    if timing {
+        crate::module::record_slow_read(
+            t_read.elapsed().as_secs_f64() * 1000.0,
+            &path.display().to_string(),
+        );
+    }
     if bytes.is_empty() || bytes.len() > MAX_ENTRY {
         return None;
     }
     if let Ok(mut st) = state().lock() {
         st.hits += 1;
-        // Refresh the eviction order once per entry per process: a module this
-        // run used is a module the next run is likely to use.
-        if st.touched.insert(key.to_string()) {
-            if let Ok(f) = std::fs::File::options().write(true).open(&path) {
-                let _ = f.set_modified(std::time::SystemTime::now());
-            }
-        }
+        // A hit writes nothing: record it in memory only, so eviction at flush
+        // does not drop an entry this run used. Entries age by store time.
+        st.touched.insert(key.to_string());
     }
     Some(bytes)
 }
@@ -198,9 +202,12 @@ pub fn store(key: String, bytes: &[u8]) {
 /// (`compileCacheStatus.FAILED`).
 pub fn flush() {
     let Some(dir) = dir() else { return };
-    let pending = {
+    let (pending, touched) = {
         let Ok(mut st) = state().lock() else { return };
-        std::mem::take(&mut st.pending)
+        (
+            std::mem::take(&mut st.pending),
+            std::mem::take(&mut st.touched),
+        )
     };
     if pending.is_empty() {
         return;
@@ -222,11 +229,13 @@ pub fn flush() {
             let _ = std::fs::rename(&tmp, &path);
         }
     }
-    evict(&dir);
+    evict(&dir, &touched);
 }
 
-/// Drop the oldest entries until the tree fits under `CEILING`.
-fn evict(dir: &std::path::Path) {
+/// Drop the oldest entries until the tree fits under `CEILING`. Entries loaded
+/// this run (`touched`) are kept and still count toward the total, so a hot
+/// module is not dropped merely because a hit left its mtime old.
+fn evict(dir: &std::path::Path, touched: &HashSet<String>) {
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
     let mut total: u64 = 0;
     let Ok(shards) = std::fs::read_dir(dir) else { return };
@@ -238,10 +247,19 @@ fn evict(dir: &std::path::Path) {
                 continue;
             }
             total += md.len();
+            let path = e.path();
+            if path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|k| touched.contains(k))
+                .unwrap_or(false)
+            {
+                continue;
+            }
             files.push((
                 md.modified().unwrap_or(std::time::UNIX_EPOCH),
                 md.len(),
-                e.path(),
+                path,
             ));
         }
     }

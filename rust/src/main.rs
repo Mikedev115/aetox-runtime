@@ -10,6 +10,7 @@ mod loader;
 mod module;
 mod napi;
 mod native;
+mod netpoll;
 mod nodecompat;
 mod osinfo;
 mod proto;
@@ -56,8 +57,20 @@ enum Cmd {
 /// (verify/arena.ps1: T1 0.32 -> 0.31 ms, T2 0.37 -> 0.34 ms, T3a 6.60 MB,
 /// T3b 66.30 MB, all unchanged), which is what says the cap costs no
 /// throughput a caller waits on.
+///
+/// `AETOX_V8_FLAGS` (space-separated) is appended after the default so one flag
+/// can be overridden for an experiment or a workload; later flags win in V8's
+/// parser, and the value is part of the code-cache key (codecache.rs).
 fn v8_configure() {
-    v8::V8::set_flags_from_string("--max-semi-space-size=1");
+    let mut flags = String::from("--max-semi-space-size=1");
+    if let Ok(extra) = std::env::var("AETOX_V8_FLAGS") {
+        let extra = extra.trim();
+        if !extra.is_empty() {
+            flags.push(' ');
+            flags.push_str(extra);
+        }
+    }
+    v8::V8::set_flags_from_string(&flags);
 }
 
 fn main() {

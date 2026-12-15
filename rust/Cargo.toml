@@ -90,6 +90,15 @@ bytes = "1"
 # traits are used: the socket thread drives the connection future with its own
 # poll loop, so no tokio runtime, reactor or worker is ever started.
 tokio = { version = "1", default-features = false }
+# Plain TCP sockets: one shared poll reactor instead of two OS threads per
+# connection. `mio` (MIT) gives IOCP on Windows and epoll on Linux behind one
+# API — the same reactor shape libuv and tokio use — so the per-connection
+# reader/writer thread pair becomes one poll loop for the whole process.
+# Pinned to the 1.0 line: mio 1.1+ moved to windows-sys 0.61 raw-dylib
+# `ws2_32.dll` imports, whose case-different table collides with
+# rust/build.rs's /DELAYLOAD:WS2_32.dll and crashes MSVC's delay-load helper
+# on the first std::net call. 1.0.4 (windows-sys 0.59 import libs) links cleanly.
+mio = { version = "=1.0.4", features = ["os-poll", "net"] }
 # The module resolver. `exports`/`imports` condition matching, the `main`
 # fields, the extension order, the node_modules walk and the realpath of the
 # answer are one algorithm, and this crate (MIT) is that algorithm — the rule

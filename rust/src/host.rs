@@ -189,6 +189,12 @@ pub struct SockEntry {
     /// path. A job kept alive by a handle nobody can name is an evening spent
     /// guessing, which is what `sockets open: 1` on its own was.
     pub label: Mutex<String>,
+    /// Optional reactor wake hook, installed when a plain TCP socket joins the
+    /// shared poll loop. `send` calls it after queueing a command so the
+    /// reactor wakes at once instead of waiting for its next poll return.
+    /// TLS and other socket users leave it `None`; their own pump thread
+    /// drains the same channel.
+    pub wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl SockEntry {
@@ -198,6 +204,7 @@ impl SockEntry {
             stop: AtomicBool::new(false),
             released: AtomicBool::new(false),
             label: Mutex::new(String::new()),
+            wake: Mutex::new(None),
         })
     }
     pub fn set_label(&self, label: &str) {
@@ -213,14 +220,28 @@ impl SockEntry {
             *slot = Some(tx);
         }
     }
+    pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut slot) = self.wake.lock() {
+            *slot = Some(wake);
+        }
+    }
     /// A socket that is still connecting has no writer thread yet, but the
     /// channel exists from the moment the socket does, so `socket.write()`
     /// before 'connect' is queued and leaves in order — that is Node's
     /// contract, and every HTTP client depends on it.
     pub fn send(&self, cmd: SockCmd) {
-        if let Ok(slot) = self.tx.lock() {
-            if let Some(tx) = slot.as_ref() {
-                let _ = tx.send(cmd);
+        let sent = if let Ok(slot) = self.tx.lock() {
+            match slot.as_ref() {
+                Some(tx) => tx.send(cmd).is_ok(),
+                None => false,
+            }
+        } else {
+            false
+        };
+        if sent {
+            let wake = self.wake.lock().ok().and_then(|w| w.clone());
+            if let Some(w) = wake {
+                w();
             }
         }
     }

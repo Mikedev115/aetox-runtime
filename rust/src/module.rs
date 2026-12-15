@@ -37,6 +37,36 @@ fn virtual_entry(entry: &str) -> Option<PathBuf> {
         .map(|(p, _)| p.clone())
 }
 
+/// Per-file read times for `AETOX_TIMING`: module sources (from `load_one`) and
+/// code-cache entries (from `codecache::load`), merged so the slowest reads of
+/// either kind print together. Cleared after each job's report.
+static SLOW_READS: OnceLock<std::sync::Mutex<Vec<(f64, String)>>> = OnceLock::new();
+
+pub fn record_slow_read(ms: f64, path: &str) {
+    if let Ok(mut v) = SLOW_READS.get_or_init(|| std::sync::Mutex::new(Vec::new())).lock() {
+        v.push((ms, path.to_string()));
+    }
+}
+
+fn print_slow_reads() {
+    let mut all = SLOW_READS
+        .get()
+        .map(|m| match m.lock() {
+            Ok(mut v) => std::mem::take(&mut *v),
+            Err(e) => std::mem::take(&mut *e.into_inner()),
+        })
+        .unwrap_or_default();
+    all.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let count = all.len();
+    let shown = count.min(20);
+    let mut sum = 0.0;
+    for (ms, path) in all.iter().take(shown) {
+        sum += ms;
+        eprintln!("timing slow-read {:.2} {}", ms, path);
+    }
+    eprintln!("timing slow-read-total {:.2} count {} shown {}", sum, count, shown);
+}
+
 /// Tell the prelude a new job started. When the prelude came out of the startup
 /// snapshot, argv, env, cwd and the clock are the only state that has to move:
 /// the prelude reads them lazily through the bridge and memoises them, which is
@@ -179,6 +209,7 @@ pub fn execute(
             crate::loader::RESOLVE_HITS.load(std::sync::atomic::Ordering::Relaxed),
             crate::loader::RESOLVE_MISSES.load(std::sync::atomic::Ordering::Relaxed)
         );
+        print_slow_reads();
     }
     // `--inspect-brk` stops on the first statement of the entry module: this is
     // the last moment before it runs, and the first line of user code.
@@ -1029,8 +1060,11 @@ fn load_one<'s>(
         }
         let t_read = std::time::Instant::now();
         let read = std::fs::read_to_string(abs);
-        j.read_ms
-            .set(j.read_ms.get() + t_read.elapsed().as_secs_f64() * 1000.0);
+        let read_elapsed = t_read.elapsed().as_secs_f64() * 1000.0;
+        j.read_ms.set(j.read_ms.get() + read_elapsed);
+        if std::env::var_os("AETOX_TIMING").is_some() {
+            record_slow_read(read_elapsed, &abs.display().to_string());
+        }
         let raw = match read {
             Ok(s) => s,
             Err(e) => {
@@ -1682,12 +1716,18 @@ enum NetDrain {
 }
 
 /// Hand every queued socket event to `globalThis.__aetoxNetEvent(id, kind,
-/// data)`, on the JS thread, in the loop. The bytes cross as a latin1 string —
-/// one byte per char — which is the same convention `latin1()` and
-/// `raw_bytes()` already use for fs, so no encoding can be applied twice.
+/// data)`, on the JS thread, in the loop. Every payload crosses as a one-byte
+/// string — one byte per char — which is what `latin1()` and `raw_bytes()` use
+/// for fs.
 fn drain_net(scope: &mut v8::PinScope, j: &Job) -> NetDrain {
     while j.net.queued() {
         let Some(ev) = j.net.pop() else { break };
+        // One nested scope per event: the handles made for this event (the
+        // function lookup, `kind`, `data`) are released when the iteration
+        // ends instead of piling up in the job-long scope of a long-lived
+        // server.
+        let pinned = std::pin::pin!(v8::HandleScope::new(scope));
+        let scope = &mut pinned.init();
         let global = scope.get_current_context().global(scope);
         let Some(f) = get_prop(scope, global, "__aetoxNetEvent") else {
             continue;
@@ -1702,9 +1742,13 @@ fn drain_net(scope: &mut v8::PinScope, j: &Job) -> NetDrain {
         // One byte is one character, and the string is made straight from the
         // bytes: `String::new` would decode UTF-8, which is wrong for binary
         // data and scans every byte to do it.
-        let Some(data) = v8::String::new_from_one_byte(scope, &ev.data, v8::NewStringType::Normal)
-        else {
-            continue;
+        let data: v8::Local<v8::Value> = {
+            let Some(s) =
+                v8::String::new_from_one_byte(scope, &ev.data, v8::NewStringType::Normal)
+            else {
+                continue;
+            };
+            s.into()
         };
         let res = {
             v8::tc_scope!(let tc, scope);
@@ -1732,6 +1776,10 @@ fn drain_net(scope: &mut v8::PinScope, j: &Job) -> NetDrain {
 fn drain_io(scope: &mut v8::PinScope, j: &Job) -> NetDrain {
     while j.io.queued() {
         let Some(ev) = j.io.pop() else { break };
+        // One nested scope per event, as in `drain_net`: this event's handles
+        // go when the iteration ends, not at the end of the job.
+        let pinned = std::pin::pin!(v8::HandleScope::new(scope));
+        let scope = &mut pinned.init();
         let global = scope.get_current_context().global(scope);
         let Some(f) = get_prop(scope, global, "__aetoxIoEvent") else {
             continue;

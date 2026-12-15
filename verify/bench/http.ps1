@@ -137,6 +137,7 @@ $names = @('aetox-rt', 'node', 'bun', 'deno')
 if ($Only) { $names = @($Only -split ',') }
 
 $results = @{}
+$peaks = @{}
 $failed = @()
 
 # A runtime whose binary is absent is a named FAIL, not an exception thrown in
@@ -149,7 +150,7 @@ foreach ($n in $names) {
 }
 $names = $present
 if (-not $names.Count) { Write-Host 'FAIL: no runtime left to measure'; exit 1 }
-foreach ($n in $names) { $results[$n] = @() }
+foreach ($n in $names) { $results[$n] = @(); $peaks[$n] = @() }
 
 for ($r = 1; $r -le $Runs; $r++) {
   $order = @()
@@ -189,6 +190,7 @@ for ($r = 1; $r -le $Runs; $r++) {
       $rps = [double]([regex]::Match($line, '(\d+) req/s').Groups[1].Value)
       $errs = [int]([regex]::Match($line, 'errors=(\d+)').Groups[1].Value)
       $results[$name] += $rps
+      $peaks[$name] += $peak
       Write-Host ("http {0,-9} run {1} {2,9:N0} req/s  errors={3}  peak {4,6:N1} MB" -f $name, $r, $rps, $errs, ($peak / 1MB))
       if ($errs -gt 0) { Write-Host "FAIL $name run ${r}: $errs request errors" }
     } finally {
@@ -206,9 +208,22 @@ foreach ($n in $names) {
   $medians[$n] = $med
   Write-Host ("http {0,-9} median {1,9:N0} req/s  N={2}  runs {3}" -f $n, $med, $xs.Count, (($xs | ForEach-Object { '{0:N0}' -f $_ }) -join ' '))
 }
+$peakMedians = @{}
+foreach ($n in $names) {
+  $px = @($peaks[$n] | Sort-Object)
+  if (-not $px.Count) { continue }
+  $pmed = if ($px.Count % 2) { $px[[int][Math]::Floor($px.Count / 2)] } else { ($px[$px.Count / 2 - 1] + $px[$px.Count / 2]) / 2 }
+  $peakMedians[$n] = $pmed
+  Write-Host ("rss  {0,-9} peak median {1,9:N1} MB  N={2}  runs {3}" -f $n, ($pmed / 1MB), $px.Count, (($px | ForEach-Object { '{0:N1}' -f ($_ / 1MB) }) -join ' '))
+}
 foreach ($other in @('node', 'bun')) {
   if ($medians.ContainsKey('aetox-rt') -and $medians.ContainsKey($other) -and $medians[$other] -gt 0) {
     Write-Host ("RATIO http aetox-rt/{0} {1:N2}" -f $other, ($medians['aetox-rt'] / $medians[$other]))
+  }
+}
+foreach ($other in @('node', 'bun')) {
+  if ($peakMedians.ContainsKey('aetox-rt') -and $peakMedians.ContainsKey($other) -and $peakMedians[$other] -gt 0) {
+    Write-Host ("RSS ratio aetox-rt/{0} {1:N2}" -f $other, ($peakMedians['aetox-rt'] / $peakMedians[$other]))
   }
 }
 if ($failed.Count) { Write-Host ("FAIL: {0}" -f (($failed | Sort-Object -Unique) -join ', ')); exit 1 }

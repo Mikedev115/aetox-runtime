@@ -5212,9 +5212,9 @@ fn net_addr(scope: &v8::PinScope, a: &v8::FunctionCallbackArguments) -> (String,
 /// the measurement, and it is the only price. `SOCK_WRITE_CALLS` is bumped once
 /// per `write_all` and `SOCK_READ_CALLS` once per `read`, so each is the syscall
 /// count and not the number of JS chunks that fed it.
-static SOCK_WRITE_CALLS: AtomicU64 = AtomicU64::new(0);
-static SOCK_WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
-static SOCK_READ_CALLS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SOCK_WRITE_CALLS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SOCK_WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SOCK_READ_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// The one line `main` prints at exit under `AETOX_TIMING`:
 /// `timing sockets <writes> write calls, <bytes> write bytes, <reads> read calls`.
@@ -5228,114 +5228,6 @@ pub fn socket_report() -> String {
     )
 }
 
-/// The writer half: one thread per socket draining the command channel. It
-/// owns a duplicate handle, so a blocked `write_all` (peer not reading) parks
-/// this thread and not the event loop.
-///
-/// One `write_all` per wake, not per `Data`: a response's head and body are two
-/// commands queued back to back by the same JS turn, and the peer reads them as
-/// one segment whichever way they are written. So the first `recv` is followed
-/// by a drain of everything already queued, concatenated in channel order into
-/// one buffer. `End`/`Close` are not data: the drain stops at one, and it is
-/// handled after the bytes queued before it have gone out, exactly as before.
-/// `SOCK_WRITE_CALLS` still counts `write_all` calls — the syscall count — and
-/// `SOCK_WRITE_BYTES` the bytes those calls carried, so both stay honest.
-fn spawn_writer(mut s: TcpStream, rx: mpsc::Receiver<SockCmd>) {
-    std::thread::spawn(move || {
-        let mut buf: Vec<u8> = Vec::new();
-        // A command the drain took off the channel that is not data: it is
-        // handled on the next pass, in its place in the order.
-        let mut held: Option<SockCmd> = None;
-        loop {
-            let cmd = match held.take() {
-                Some(c) => c,
-                None => match rx.recv() {
-                    Ok(c) => c,
-                    Err(_) => break,
-                },
-            };
-            match cmd {
-                SockCmd::Data(d) => {
-                    buf.clear();
-                    buf.extend_from_slice(&d);
-                    while let Ok(next) = rx.try_recv() {
-                        match next {
-                            SockCmd::Data(more) => buf.extend_from_slice(&more),
-                            other => {
-                                held = Some(other);
-                                break;
-                            }
-                        }
-                    }
-                    SOCK_WRITE_CALLS.fetch_add(1, Ordering::Relaxed);
-                    if s.write_all(&buf).is_err() {
-                        break;
-                    }
-                    SOCK_WRITE_BYTES.fetch_add(buf.len() as u64, Ordering::Relaxed);
-                }
-                SockCmd::End => {
-                    let _ = s.shutdown(std::net::Shutdown::Write);
-                }
-                SockCmd::Close => {
-                    let _ = s.shutdown(std::net::Shutdown::Both);
-                    break;
-                }
-            }
-        }
-    });
-}
-
-/// The reader half. EOF is 'end' then 'close'; a read error is 'error' then
-/// 'close'. The live count is decremented in exactly one place per socket —
-/// here, for every socket that got this far — so it cannot drift.
-fn spawn_reader(st: Arc<NetState>, id: u32, mut s: TcpStream) {
-    std::thread::spawn(move || {
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match s.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    SOCK_READ_CALLS.fetch_add(1, Ordering::Relaxed);
-                    st.push(id, "data", buf[..n].to_vec())
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    st.push(id, "error", format!("read {}: {}", e.kind(), e).into_bytes());
-                    break;
-                }
-            }
-        }
-        st.push(id, "end", Vec::new());
-        st.push(id, "close", Vec::new());
-        // Whoever is second — this close, or an earlier `unref()` — does not
-        // touch the count again.
-        let counted = st
-            .get(id)
-            .map(|e| !e.released.swap(true, Ordering::SeqCst))
-            .unwrap_or(true);
-        st.forget(id);
-        if counted {
-            st.closed();
-        }
-    });
-}
-
-/// Hands a connected stream to the two threads. `rx` was created with the
-/// socket, so anything written before the connect finished is already in it
-/// and the writer drains it first. Fails only when the duplicate handle cannot
-/// be made.
-fn wire(
-    st: &Arc<NetState>,
-    id: u32,
-    s: TcpStream,
-    rx: mpsc::Receiver<SockCmd>,
-) -> Result<(), String> {
-    let w = s.try_clone().map_err(|e| e.to_string())?;
-    let _ = w.set_nodelay(true);
-    spawn_writer(w, rx);
-    spawn_reader(st.clone(), id, s);
-    Ok(())
-}
 
 /// `netConnect(host, port)` — returns the id at once; open/error arrive later.
 fn cb_net_connect(
@@ -5387,8 +5279,9 @@ fn cb_net_connect(
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
         let rx = rx.take().expect("receiver taken once");
-        match wire(&st2, id, stream, rx) {
-            Ok(_) => st2.push(id, "open", peer.into_bytes()),
+        let events = vec![(id, "open", peer.into_bytes())];
+        match crate::netpoll::register(&st2, id, &entry, stream, rx, events) {
+            Ok(_) => {}
             Err(e) => {
                 st2.push(id, "error", format!("connect {} failed: {}", hostport, e).into_bytes());
                 st2.push(id, "close", Vec::new());
@@ -5675,17 +5568,89 @@ fn cb_net_listen_tls(
     });
 }
 
-/// `netWrite(id, latin1)` — bytes are queued for the socket's writer thread.
+/// The bytes of a `netWrite` payload: a JS string is UTF-8 encoded once, an
+/// ArrayBufferView copies `byteOffset..byteOffset+byteLength` from its backing
+/// store, an ArrayBuffer copies its bytes, and anything else keeps the old
+/// raw_bytes latin1 convention.
+fn net_write_bytes(scope: &mut v8::PinScope, v: v8::Local<v8::Value>) -> Vec<u8> {
+    if v.is_string() {
+        let Ok(s) = v8::Local::<v8::String>::try_from(v) else {
+            return Vec::new();
+        };
+        let len = s.utf8_length(scope);
+        let mut out = vec![0u8; len];
+        if len > 0 {
+            let written = s.write_utf8_v2(
+                scope,
+                &mut out,
+                v8::WriteFlags::kReplaceInvalidUtf8,
+                None,
+            );
+            out.truncate(written);
+        }
+        return out;
+    }
+    if v.is_array_buffer_view() {
+        let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(v) else {
+            return Vec::new();
+        };
+        let len = view.byte_length();
+        if len == 0 {
+            return Vec::new();
+        }
+        if let Some(store) = view.get_backing_store() {
+            let total = store.len();
+            let off = view.byte_offset();
+            let end = off.saturating_add(len).min(total);
+            if off < end {
+                if let Some(data) = store.data() {
+                    let all = unsafe {
+                        std::slice::from_raw_parts(data.as_ptr() as *const u8, total)
+                    };
+                    return all[off..end].to_vec();
+                }
+            }
+        }
+        let mut out = vec![0u8; len];
+        let n = view.copy_contents(&mut out);
+        out.truncate(n);
+        return out;
+    }
+    if v.is_array_buffer() {
+        let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(v) else {
+            return Vec::new();
+        };
+        let len = ab.byte_length();
+        if len == 0 {
+            return Vec::new();
+        }
+        let store = ab.get_backing_store();
+        let n = len.min(store.len());
+        if let Some(data) = store.data() {
+            let all = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, n) };
+            return all.to_vec();
+        }
+        return Vec::new();
+    }
+    raw_bytes(scope, v)
+}
+
+/// `netWrite(id, data)` — data is a JS string (UTF-8), an ArrayBufferView
+/// (Buffer/Uint8Array/DataView, respecting byteOffset/byteLength) or an
+/// ArrayBuffer; bytes are queued for the socket's writer thread. Returns the
+/// byte count so JS can update `bytesWritten` without re-encoding.
 fn cb_net_write(
     scope: &mut v8::PinScope,
     a: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
+    mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = js_str(scope, a.get(0)).parse::<u32>().unwrap_or(0);
-    let data = raw_bytes(scope, a.get(1));
+    let data = net_write_bytes(scope, a.get(1));
+    let n = data.len();
     if let Some(e) = job().net.get(id) {
         e.send(SockCmd::Data(data));
     }
+    rv.set(v8::Number::new(scope, n as f64).into());
 }
 
 fn cb_net_end(
@@ -5804,7 +5769,6 @@ fn cb_net_listen(
                     if shared {
                         st2.wait(1);
                     }
-                    let _ = sock.set_nonblocking(false);
                     let peer_s = peer.to_string();
                     let sid = st2.new_id();
                     let se = SockEntry::new();
@@ -5812,20 +5776,19 @@ fn cb_net_listen(
                     se.set_tx(stx);
                     st2.register(sid, se.clone());
                     st2.opened();
-                    match wire(&st2, sid, sock, srx) {
-                        Ok(_) => {
-                            // 'connection' first: the JS side registers the new
-                            // socket object when it sees this, and only then can
-                            // the 'open' that follows find it. The peer travels
-                            // with it so `remoteAddress` is already right when
-                            // the connection handler runs, as it is in Node.
-                            st2.push(
-                                id,
-                                "connection",
-                                format!("{}|{}", sid, peer_s).into_bytes(),
-                            );
-                            st2.push(sid, "open", peer_s.into_bytes());
-                        }
+                    // 'connection' first: the JS side registers the new
+                    // socket object when it sees this, and only then can the
+                    // 'open' that follows find it. The peer travels with it so
+                    // `remoteAddress` is already right when the connection
+                    // handler runs, as it is in Node. The reactor queues both
+                    // in registration order, before any data the socket
+                    // already holds can be read.
+                    let events = vec![
+                        (id, "connection", format!("{}|{}", sid, peer_s).into_bytes()),
+                        (sid, "open", peer_s.into_bytes()),
+                    ];
+                    match crate::netpoll::register(&st2, sid, &se, sock, srx, events) {
+                        Ok(_) => {}
                         Err(e) => {
                             st2.push(sid, "error", e.into_bytes());
                             st2.push(sid, "close", Vec::new());

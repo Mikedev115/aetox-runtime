@@ -170,7 +170,7 @@
         cp.stderr = cp._err;
         cp.stdin = new stream.Writable({
           write: function (chunk, enc, cb) {
-            if (cp._id) N.netWrite(cp._id, b2s(toBytesOf(chunk)));
+            if (cp._id) N.netWrite(cp._id, toBytesOf(chunk, enc));
             cb();
           },
           final: function (cb) {

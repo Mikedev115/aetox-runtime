@@ -335,9 +335,20 @@
         if (typeof cb === 'function') queueMicrotask(cb);
         return false;
       }
-      var u8 = toBytesOf(chunk, enc);
-      if (this._id) N.netWrite(this._id, b2s(u8));
-      this.bytesWritten += u8.length;
+      var payload;
+      if (typeof chunk === 'string') {
+        var e = enc === null || enc === undefined ? 'utf8' : String(enc).toLowerCase();
+        if (e === 'utf8' || e === 'utf-8') payload = chunk;
+        else payload = toBytesOf(chunk, enc);
+      } else if (chunk instanceof ArrayBuffer || ArrayBuffer.isView(chunk)) {
+        payload = chunk;
+      } else {
+        payload = toBytesOf(chunk, enc);
+      }
+      var n;
+      if (this._id) n = N.netWrite(this._id, payload);
+      else n = toBytesOf(payload, enc).length;
+      this.bytesWritten += n;
       this._rearm();
       if (typeof cb === 'function') queueMicrotask(cb);
       return true;
@@ -428,7 +439,9 @@
       }
       if (kind === 'data') {
         if (this.destroyed) return;
-        var u8 = s2b(data);
+        var u8 = typeof data === 'string'
+          ? s2b(data)
+          : (data instanceof Uint8Array ? data : new Uint8Array(data));
         this.bytesRead += u8.length;
         this._rearm();
         // A socket with no 'data' listener holds its bytes instead of dropping

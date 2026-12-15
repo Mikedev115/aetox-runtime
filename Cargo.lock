@@ -40,6 +40,7 @@ dependencies = [
  "http",
  "libloading 0.9.1",
  "miniz_oxide 0.8.9",
+ "mio",
  "oxc_allocator",
  "oxc_codegen",
  "oxc_diagnostics",
@@ -1058,6 +1059,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
+]
+
+[[package]]
+name = "mio"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78bed444cc8a2160f01cbcf811ef18cac863ad68ae8ca62092e8db51d51c761c"
+dependencies = [
+ "libc",
+ "log",
+ "wasi",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
