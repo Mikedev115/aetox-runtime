@@ -95,14 +95,16 @@ default stays unset so the 15 Dec wall numbers remain what ships. The RAM gap is
 
 Same command, same snapshot, quiet window (no build ran):
 
+First runs of the day (02:20–03:11) had RobloxPlayerBeta running on ~4 cores and are
+discarded: vitest 8 workers took 464 s there against 314 s in the quiet window.
+The quiet window (03:20–04:15, no game, no build):
+
 | run | workers × rounds | differing per round | green→red | wall vitest median | wall ours median | ratio | tree peak vitest / ours |
 |---|---|---|---|---|---|---|---|
-| D | 8 × 1 | 1 | 0 | 464.4 s | 440.2 s | 0.95× | 4,478 / 5,843 MB |
-| E | 14 × 3 | 2, 3, 2 | 0, 0, 0 | 369.4 s | 391.8 s | 1.06× | 5,522 / 6,455 MB |
+| D′ | 8 × 1 | 0 | 0 | 314.3 s | 344.0 s | 1.09× | 4,188 / 6,078 MB |
+| E′ | 14 × 3 | 0, 0, 0 | 0, 0, 0 | 255.5 s | 329.3 s | 1.29× | 5,532 / 6,681 MB |
 
-All 8 differing files are `vitest-red-we-green`: vitest failed them with its own
-`STACK_TRACE_ERROR` (`agentLookSettings.test.ts`, `agentMemorySettings.test.ts`) and
-ours passed; no round has a green→red file. The machine was slower in this window
-(vitest 8 workers 464 s against 334 s on 15 Dec), so `pairs.ps1` exits 2 on
-`-MaxDiffering 0`; `VERDICT` is 1.06× at 14 workers. Logs:
-`.aetox-rt/tmp/pairs-v032-final-8w.log`, `…-final-14w.log`.
+E′ rounds: 1.17× (282.4 / 329.3 s), 1.31× (255.5 / 334.5 s), 1.32× (222.1 / 293.0 s);
+tree peaks 5,635 / 6,681, 5,532 / 6,039, 5,494 / 6,897 MB. `pairs.ps1` exits 1 on the
+VERDICT (ours slower); parity is 0 differing in every round. Logs:
+`.aetox-rt/tmp/pairs-v032-quiet-8w.log`, `…-quiet-14w.log`.
