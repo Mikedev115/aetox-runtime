@@ -224,14 +224,13 @@ job at a time, and each is measured against the cost gates before it stays.
 
 ## Download and run
 
-Every release carries one archive per platform, with the CLI and its host side by side:
+Every release carries one archive per platform — Windows and Linux for now; macOS is
+out of the release matrix until those two are solid:
 
 | platform | archive |
 |---|---|
 | Windows x64 | `aetox-rt-<version>-windows-x64.zip` |
 | Linux x64 | `aetox-rt-<version>-linux-x64.tar.gz` |
-| macOS Apple silicon | `aetox-rt-<version>-macos-arm64.tar.gz` |
-| macOS Intel | `aetox-rt-<version>-macos-x64.tar.gz` |
 
 Unpack it and run from that directory — no Node, no Rust toolchain, no install step:
 
@@ -249,11 +248,10 @@ Where each platform keeps the icon and the display name:
 | platform | what carries it |
 |---|---|
 | Windows | inside `aetox-rt.exe`: Explorer, Task Manager and the file's Properties read the icon and `Aetox Runtime` out of the exe |
-| macOS | `Aetox Runtime.app` in the archive holds the binary, the `esbuild` sidecar and `aetox.icns`; `./aetox-rt` beside it is a symlink into the bundle, and the binary resolves it |
 | Linux | `./install.sh` puts `share/applications/aetox-runtime.desktop` and the `hicolor` icons under `$PREFIX`, which is what the app menu and the dock draw; a bare ELF carries no icon |
 
-All three draw the same mark: `docs/assets/mark.svg`, rendered into the `.ico`,
-the `.icns` and the hicolor tree by `scripts/make-icons.ps1`.
+Both draw the same mark: `docs/assets/mark.svg`, rendered into the `.ico` and the
+hicolor tree by `scripts/make-icons.ps1`.
 
 ## Build and run
 
@@ -372,12 +370,8 @@ pays for type stripping; ours strips in the same pass as the load.
   Windows yet.
 - No daemon and no affected-only runs (`docs/RUN-01.md` §3); `build`, `dev`
   and `check` run one job at a time.
-- On macOS the RSS cap is not enforced: the sampler is a stub there
-  (`rust/src/cli/rtd.rs`), so `--max-rss` neither reports a peak nor
-  kills a job. Linux and Windows enforce it.
-- `--dom` needs a browser: Edge or Chrome on Windows, a PATH entry or an
-  `/Applications` bundle on macOS, Chromium/Chrome on Linux. A machine without
-  one gets a named failure, never a passing file.
+- `--dom` needs a browser: Edge or Chrome on Windows, Chromium/Chrome on
+  Linux. A machine without one gets a named failure, never a passing file.
 
 ## Layout
 
