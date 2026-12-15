@@ -3,7 +3,7 @@
 # HTTP load generator, the write-cost control and the N-API symbol list. None of
 # them ships; aetox-rt is the only binary a release carries.
 name = "aetox-dev-tools"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 publish = false
 license = "MIT"
