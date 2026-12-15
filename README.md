@@ -156,6 +156,7 @@ The v0.3.1 measurements against node, bun and deno — startup, the AI SDK smoke
 `node:http` and install — are in
 [`docs/reports/2026-12-16-http-and-k8.md`](docs/reports/2026-12-16-http-and-k8.md);
 the v0.3.0 page stays beside it for the window it recorded.
+The all-in-one table with the v0.3.0 window beside every row is [`docs/reports/2026-12-16-overview.md`](docs/reports/2026-12-16-overview.md).
 
 | row | aetox | opponent (best) | result |
 |---|---|---|---|
