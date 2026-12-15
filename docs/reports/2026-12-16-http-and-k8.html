@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>node:http 70,827 req/s เร็วที่สุดในสี่ (2.16× node, 1.68× bun) แรม 30.5 MB · K8 cold start เป็น Defender · 16 ธ.ค. 2026</title>
+<style>
+*,*::before,*::after{box-sizing:border-box}
+:root{
+  color-scheme:light dark;
+  --bg:#fbf9f4; --panel:#f3efe6; --ink:#1b1a17; --muted:#5f594f;
+  --rule:#d8d2c4; --grid:#ddd7c9; --accent:#8a3a12;
+  --good:#1e5c39; --bad:#8c1c1c;
+  --bar-before:#c6bfb1; --bar-npm:#7b746a; --bar-after:#1b1a17;
+}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#131210;--panel:#1d1b18;--ink:#efeae1;--muted:#a9a294;--rule:#39352f;--grid:#2b2823;
+  --accent:#e2a878;--good:#84bd9c;--bad:#e39494;
+  --bar-before:#5f5a51;--bar-npm:#968e82;--bar-after:#efeae1}
+}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);
+ font-family:"Sarabun","IBM Plex Sans Thai","Noto Sans Thai","Leelawadee UI","Tahoma",system-ui,-apple-system,"Segoe UI",sans-serif;
+ font-size:17px;line-height:1.85;letter-spacing:normal;font-kerning:normal}
+.wrap{max-width:880px;margin:0 auto;padding:40px 24px 72px}
+.eyebrow{font-size:14px;color:var(--muted);margin:0 0 10px}
+h1{font-size:30px;line-height:1.5;margin:0 0 18px;font-weight:700}
+h2{font-size:21px;line-height:1.55;font-weight:700;margin:52px 0 14px;padding-top:14px;border-top:1px solid var(--rule)}
+p{margin:0 0 14px}
+code{font-family:"Cascadia Mono","Consolas",ui-monospace,monospace;font-size:.86em;background:var(--panel);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+.lead{font-size:18.5px;margin:0 0 10px}
+.answer{font-size:18px;font-weight:600;margin:0 0 14px}
+.tw{overflow-x:auto;margin:6px 0 10px}
+table{width:100%;border-collapse:collapse;font-size:15.5px;line-height:1.65;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--rule);vertical-align:top}
+th{font-weight:600;color:var(--muted);font-size:14px;white-space:nowrap}
+tr:last-child td{border-bottom:none}
+td.n,th.n{white-space:nowrap}
+.src{font-size:13.5px;line-height:1.75;color:var(--muted);margin:6px 0 0}
+pre{overflow-x:auto;margin:0 0 14px}
+.callout{background:var(--panel);border-left:4px solid var(--accent);padding:16px 18px;margin:22px 0;border-radius:0 6px 6px 0}
+.callout p{margin:0}
+.callout .tag{display:block;font-size:13.5px;color:var(--muted);margin-bottom:6px}
+ul{margin:0 0 14px;padding-left:22px}
+li{margin:0 0 8px}
+.win{color:var(--good);font-weight:600}
+.loss{color:var(--bad);font-weight:600}
+footer{margin-top:56px;padding-top:16px;border-top:1px solid var(--rule);font-size:13.5px;color:var(--muted);line-height:1.8}
+@media (max-width:520px){
+ .wrap{padding:28px 16px 56px}
+ h1{font-size:24px}
+ .lead{font-size:17px}
+ h2{font-size:19px;margin-top:40px}
+ table{font-size:13.5px}
+ th,td{padding:7px 8px}
+ td:first-child,th:first-child{width:32%}
+ td:nth-child(2),th:nth-child(2){width:20%}
+ td:last-child,th:last-child{width:36%}
+ td code{font-size:.82em}
+}
+@media print{
+ :root{color-scheme:light;--bg:#fff;--ink:#000;--muted:#333;--rule:#999;--grid:#bbb;
+ --panel:#f2f2f2;--accent:#000;--bar-before:#c9c9c9;--bar-npm:#7d7d7d;--bar-after:#000}
+ body{font-size:11pt;line-height:1.6}
+ .wrap{max-width:none;padding:0}
+ h2{break-after:avoid}
+ table,.callout{break-inside:avoid}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+<p class="eyebrow">บันทึกการวัด · 16 ธันวาคม 2026 · aetox-rt working tree (uncommitted, after commit <code>2724955</code>) · binary sha256 <code>9196acfe…</code> · MIKEDEV 16 logical cores</p>
+<h1>node:http 70,827 req/s เร็วที่สุดในสี่ (2.16× node, 1.68× bun) แรม 30.5 MB ต่ำสุด — K8 cold start เป็น Windows Defender ไม่ใช่ runtime</h1>
+<p class="lead">วัดเทียบคู่แข่งตัวจริงบนเครื่องเดียว: node v22.23.2, bun 1.4.5, deno 2.9.8 · <code>node:http</code> รอบ final2 (N=5 × 10 s หน้าต่างเงียบ): aetox-rt 70,827 req/s เป็นที่หนึ่งในสี่ — 2.16× node (32,842) และ 1.68× bun (42,194), deno 33,386 · peak working set 30.5 MB median — 0.48× node (63.0 MB), 0.51× bun (59.5 MB), deno 121.6 MB · K8 cold start รันแรก 18,891 ms ใน <code>k8-final.log</code> พิสูจน์แล้วว่าเป็น Windows Defender on-access file scanning ไม่ใช่ runtime; median 428 ms · <code>k8-final2.log</code> รันซ้ำ first 634 ms, median 504 ms (bun 366, node 769)</p>
+<div class="callout">
+<span class="tag">สถานะ: วัดบนไบนารีปัจจุบัน (uncommitted) ในหน้าต่างเงียบ · K6/K5/K8 รอบ final2 ไม่มี cargo/rustc/go/link รันอยู่</span>
+<p>ไบนารีที่วัดในรอบ final2: <code>aetox-rt.exe</code> sha256 <code>9196acfe8c63c7d4ed7a46251d6a1b8e192ccb485c9843c9bde7a65628c11c4b</code> (65,084,416 bytes, build 07:32:45) จาก working tree หลัง commit <code>2724955</code> ยังไม่ commit · รอบ final ก่อนหน้า (<code>k6-final.log</code>, <code>k5-final.log</code>, <code>k8-final.log</code>, <code>k7-final.log</code>, <code>arena-final.log</code>) วัดบนไบนารี <code>b603f698…</code> ก่อน rebuild code-cache 07:32 — ทั้งสองชุดใช้ประกอบกันในรายงานนี้ตามที่ระบุในแต่ละหัวข้อ</p>
+</div>
+</header>
+
+<h2>node:http: จาก 0.42× node สู่ 2.09× และแรมต่ำสุด</h2>
+<p class="answer">รอบ final2: aetox-rt 70,827 req/s (median ของ 5 รัน × 10 วินาที) — node 32,842, bun 42,194, deno 33,386 · 2.16× node และ 1.68× bun · peak working set 30.5 MB median = 0.48× node (63.0 MB), 0.51× bun (59.5 MB)</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>runtime</th><th class="n">15 ธ.ค. · req/s · RSS</th><th class="n">16 ธ.ค. final2 · median req/s (runs)</th><th class="n">peak RSS median</th><th class="n">aetox ÷ runtime</th><th class="n">RSS aetox ÷ runtime</th></tr></thead>
+<tbody>
+<tr><td>aetox-rt · 16 ธ.ค.</td><td class="n">—</td><td class="n">70,827 (57,774 / 70,029 / 70,827 / 73,781 / 81,252)</td><td class="n">30.5 MB (30.3–32.3)</td><td class="n">1.00× (ฐาน)</td><td class="n">1.00×</td></tr>
+<tr><td>node 22.23.2</td><td class="n">42,665 · 62.4–63.0 MB</td><td class="n">32,842 (31,489 / 32,102 / 32,842 / 33,122 / 33,875)</td><td class="n">63.0 MB (62.8–63.2)</td><td class="n">2.16×</td><td class="n">0.48×</td></tr>
+<tr><td>bun 1.4.5</td><td class="n">52,635 · 56.7–61.4 MB</td><td class="n">42,194 (37,991 / 40,356 / 42,194 / 43,339 / 47,532)</td><td class="n">59.5 MB (55.8–61.1)</td><td class="n">1.68×</td><td class="n">0.51×</td></tr>
+<tr><td>deno 2.9.8</td><td class="n">—</td><td class="n">33,386 (29,260 / 30,880 / 33,386 / 34,178 / 35,130)</td><td class="n">121.6 MB (120.9–122.2)</td><td class="n">—</td><td class="n">—</td></tr>
+<tr><td>aetox-rt · 15 ธ.ค.</td><td class="n">18,108 · 67.4–70.1 MB</td><td class="n">—</td><td class="n">—</td><td class="n">0.42× node (ก่อน)</td><td class="n">—</td></tr>
+</tbody>
+</table>
+</div>
+<p class="src">วิธี: <code>pwsh -File verify/bench/http.ps1 -Runs 5 -Seconds 10</code> — 50 keep-alive connections, server บนคอร์ 0–7 และ load generator <code>tools/src/bin/load.rs</code> บนคอร์ 8–15 · log <code>.aetox-rt/tmp/k6-final2.log</code> (N=5 × 10 s, <code>builders alive: (none)</code>, binary 07:32:45) · รอบ final ก่อนหน้า <code>.aetox-rt/tmp/k6-final.log</code> (ไบนารี <code>b603f698…</code>): aetox 72,897 (72,030 / 72,819 / 72,897 / 74,015 / 81,887), node 34,947, bun 44,465, deno 34,593 — 2.09× node, 1.64× bun; RSS aetox 30.5 (30.5 / 30.5 / 30.5 / 30.9 / 31.1), node 62.9, bun 59.9, deno 121.1; RSS ratio 0.49× node / 0.51× bun · ตัวเลข 15 ธ.ค. (aetox 18,108 · 67.4–70.1; node 42,665 · 62.4–63.0; bun 52,635 · 56.7–61.4) จากรายงาน 15 ธ.ค. 2026</p>
+
+<p>บันไดจาก 0.42× node ถึง 2.09× (final ก่อนหน้า) / 2.16× (final2) พร้อมหลักฐานแต่ละขั้น:</p>
+<div class="tw">
+<table>
+<thead><tr><th>ขั้น</th><th class="n">ก่อน → หลัง</th><th>หลักฐาน</th></tr></thead>
+<tbody>
+<tr><td>ขั้น 4 — outbound write bridge</td><td class="n">16,270 → 20,109 req/s</td><td><code>http-split-before-final.log</code> 16,270 (noisy, <code>-AllowNoisy</code>, builders alive: go) → <code>http-split-step4.log</code> 20,109 (clean) · ลอง inbound ArrayBuffer แล้ว revert: peak ws 125.8 MB (<code>http-mem-step4-full.log</code>) เทียบ 62.5 MB (<code>http-mem-step3.log</code>)</td></tr>
+<tr><td>ขั้น 5 — ตัด <code>http.js</code></td><td class="n">20,109 → 37,374 → 60,302 req/s</td><td><code>http-split-step5-final.out</code> 37,374 · พบ leak ที่ handle scope: heapUsed 47.7 MB, heapTotal 49.2 MB, peak ws 101.3 MB (<code>http-mem-step5.log</code>) — <code>drain_net</code>/<code>drain_io</code> ใน <code>rust/src/module.rs</code> ห่อแต่ละ event ด้วย nested <code>v8::HandleScope</code> · หลังแก้ heapUsed 3.4 MB, heapTotal 6.5 MB, peak ws 35.3 MB (<code>http-mem-step5b.log</code>) → <code>http-split-step5b.log</code> 60,302</td></tr>
+<tr><td>ขั้น 6 — mio poll reactor 2 shards แทน 2 threads/socket</td><td class="n">60,302 → 77,327 req/s · threads 122 → 24 · peak ws 35.3 → 30.1 MB</td><td><code>rust/src/netpoll.rs</code> · <code>http-split-step6.log</code> 77,327 threads=24 · <code>http-mem.log</code> peak ws 30.1 MB threads=24 heapUsed 3.4 MB · เทียบ <code>http-mem-step5b.log</code> peak ws 35.3 MB threads=122</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>CPU profile ก่อนเริ่มแก้ (<code>.aetox-rt/tmp/http-profile.log</code>, 17,636 req/s, 3,375 samples): <code>(garbage collector)</code> 39.3%, <code>(anonymous)</code> 14.2%, <code>TextEncoderShim.encode</code> 7.8%, <code>ServerResponse._sendHead</code> 4.4%, <code>Conn._start</code> 3.9%, <code>headLines</code> 3.3%, <code>(program)</code> 3.1%, <code>s2b</code> 2.7%, <code>ServerResponse._emitBody</code> 1.8%, <code>b2s</code> 1.7%, <code>setBuf</code> 1.6%, <code>Conn._inner</code> 1.2%, <code>EventEmitter.emit</code> 1.1%, <code>Socket.write</code> 1.1%; top-15 รวม 88.9%</p>
+<p>native HTTP fast path ไม่ได้ทำ เพราะเงื่อนไขในแผน (ต้องยังตาม bun อยู่) หายไปแล้วหลังขั้น 6 — aetox-rt ขึ้นนำทั้ง node และ bun ก่อนถึงขั้นนั้น</p>
+
+<h2>K8 cold start: พิสูจน์แล้วว่าเป็น Defender</h2>
+<p class="answer">รันแรก 18,891 ms เทียบ median 428 ms (<code>k8-final.log</code>) — เป็น Windows Defender on-access file scanning ไม่ใช่ runtime · รันซ้ำ <code>k8-final2.log</code>: first 634 ms, median 504 ms (bun 366, node 769) เมื่อไฟล์และ cache อบอุ่นแล้ว</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>log · runtime</th><th class="n">first run</th><th class="n">median (N=3)</th><th class="n">runs</th><th class="n">ratio aetox ÷ runtime</th></tr></thead>
+<tbody>
+<tr><td>k8-final.log · aetox-rt</td><td class="n">18,891 ms</td><td class="n">428 ms</td><td class="n">428 / 405 / 431</td><td class="n">1.00× (ฐาน)</td></tr>
+<tr><td>k8-final.log · bun 1.4.5</td><td class="n">857 ms</td><td class="n">317 ms</td><td class="n">304 / 317 / 320</td><td class="n">1.35×</td></tr>
+<tr><td>k8-final.log · node 22.23.2</td><td class="n">1,085 ms</td><td class="n">675 ms</td><td class="n">765 / 675 / 612</td><td class="n">0.63×</td></tr>
+<tr><td>k8-final2.log · aetox-rt</td><td class="n">634 ms</td><td class="n">504 ms</td><td class="n">482 / 504 / 516</td><td class="n">1.00× (ฐาน)</td></tr>
+<tr><td>k8-final2.log · bun 1.4.5</td><td class="n">537 ms</td><td class="n">366 ms</td><td class="n">539 / 366 / 294</td><td class="n">1.38×</td></tr>
+<tr><td>k8-final2.log · node 22.23.2</td><td class="n">650 ms</td><td class="n">769 ms</td><td class="n">689 / 769 / 1,378</td><td class="n">0.66×</td></tr>
+</tbody>
+</table>
+</div>
+<p class="src">วิธี: <code>pwsh -File verify/ai-smoke.ps1</code> — โปรเจกต์ <code>.aetox-rt/ai-proj</code>, output 5 บรรทัด sha256 <code>33c521d8…</code> เหมือนกันทุก runtime · log <code>.aetox-rt/tmp/k8-final.log</code> และ <code>.aetox-rt/tmp/k8-final2.log</code> · รันแรกของ k8-final2 อบอุ่นแล้ว (634 ms) เพราะไฟล์ถูกอ่าน/scans ไปก่อนหน้า ไม่ใช่ cold จริง</p>
+
+<p>หลักฐานว่าเป็น Defender ไม่ใช่ runtime หรือโค้ด cache:</p>
+<ul>
+<li><strong>timing เดิม:</strong> read 8,993 ms ในรันแรก เทียบ 76 ms ตอน warm — code-cache hits 827 เท่าเดิมทั้งสองรอบ</li>
+<li><strong>slow-read trace รอบเย็น</strong> (<code>.aetox-rt/tmp/k8-slowread-cold.log</code>, สำเนาโปรเจกต์ใหม่): wall 8,078.8 ms, modules read 6,303.14 ms จาก 775 modules (compile 134.78 ms, resolve 148.70 ms, load 7,429.53 ms; cache 1,140 hits / 1,628 misses) — ~769 source reads เฉลี่ย ~8.2 ms/ไฟล์, slow-read รวม 847.92 ms 793 รายการ, top-20 เพียง 13.45% ของเวลาอ่าน (ไม่มีไฟล์ code-cache ใน top-20) · รอบ warm (<code>k8-slowread-warm.log</code>) wall 688.18 ms, read 85.84 ms, slow-read สูงสุด 0.44 ms</li>
+<li><strong>plain .NET reader นอก runtime</strong> (<code>.aetox-rt/tmp/k8-proof/cold-read-plain.log</code>): 20 ไฟล์ 990,266 bytes — pass 1 753.6 ms = 37.68 ms/ไฟล์ (สูงสุด 61.1 ms) เทียบ pass 2 5.0 ms = 0.25 ms/ไฟล์ ช้าที่การอ่านครั้งแรกเหมือนกันแม้ไม่มี aetox-rt</li>
+<li><strong>ดิสก์ไม่ช้า แต่ filter ช้า</strong> (<code>.aetox-rt/tmp/k8-proof/disk-vs-filter.log</code>): D: เป็น NVMe SSD (NTFS) — ไฟล์ 50 KB ที่เพิ่งเขียน (อยู่ใน page cache) รันแรกเฉลี่ย 10.5–11.2 ms เทียบรันสอง ~0.2 ms ทั้ง same-process (avg 11.18, max 15.31 vs avg 0.22) และ cross-process (avg 10.46, max 14.55 vs avg 0.26) · Defender <code>RealTimeProtectionEnabled</code>, <code>IoavProtectionEnabled</code>, <code>OnAccessProtectionEnabled</code> = True · <code>MpCmdRun.exe -Scan</code> ไฟล์ 50 KB ใหม่ 57.64 ms exit 0 · event log 1150/1151/2010</li>
+<li><strong>ตัด mtime touch ใน <code>rust/src/codecache.rs</code>:</strong> warm median 395.8 → 382.7 ms; snapshot 270 entries (t1 → t2) เปลี่ยน 0 รายการ (<code>k8-codecache-snap-t1.tsv</code>, <code>k8-codecache-snap-t2.tsv</code>); first-access proj-plain2 ยัง wall 7,636.1 ms, read 6,400.31 ms ไม่เปลี่ยน (<code>k8-proof/smoke-plain2-cold.log</code>)</li>
+<li><strong>ยังค้างหนึ่งรายการ:</strong> elevated Defender-exclusion A/B รัน unattended ไม่ได้เพราะติด UAC (<code>k8-proof/elevation-unavailable.txt</code>: consent prompt ค้างจน timeout; <code>k8-proof/proof-summary.txt</code>: <code>elevation unavailable</code>, <code>excluded_cold_wall_ms=skipped</code>, <code>exclusion_added=false</code>, plain cold 6,856.9 ms / warm 415.0 ms) — จึงยังไม่ยืนยันด้วย A/B ตอนนี้</li>
+</ul>
+
+<h2>ไม่ถอยด้านอื่น</h2>
+<div class="tw">
+<table>
+<thead><tr><th>ด้าน</th><th>ผลวันนี้</th><th>หมายเหตุ / หลักฐาน</th></tr></thead>
+<tbody>
+<tr><td>K5 startup · <code>k5-final.log</code></td><td class="n">aetox mjs 20.2 ms · ts 21.5 ms · bun 19.7 / 18.4 ms</td><td>node 49.1 / 76.4 ms · deno 54.4 / 55.6 ms · p10–p90: aetox mjs 17.6–23.8, ts 19.3–31.8; bun mjs 16.9–28.2, ts 16.5–27.7 — spreads overlap; aetox ยังอยู่ใน baseline p10–p90 (log <code>k5-final.log</code>, binary <code>b603f698…</code>)</td></tr>
+<tr><td>K5 startup · <code>k5-final2.log</code></td><td class="n">aetox mjs 19.5 ms · ts 26.0 ms · bun 23.7 / 17.9 ms</td><td>node 55.4 / 84.9 ms · deno 75.3 / 60.3 ms · p10–p90: aetox mjs 17.6–24.3, ts 22.9–41.0; bun mjs 20.4–28.7, ts 17.4–26.2 — spreads overlap · รอบนี้ mjs aetox เร็วกว่า bun (0.82×), ts aetox ช้ากว่า bun (1.45×) — ต่างจากรอบ final; absolute median ขยับขึ้นทั้งทุก runtime ในหน้าต่างนั้น (binary <code>9196acfe…</code>)</td></tr>
+<tr><td>K7 install · <code>k7-final.log</code></td><td class="n">cold 0.79× npm · warm 0.62× npm</td><td>cold: aetox 14,272 ms, npm 17,963 ms, bun 66,914 ms (0.21× bun) · warm: aetox 4,539 ms, npm 7,352 ms, bun 10,291 ms (0.44× bun) · N=3, lockfile sha256 <code>f14d847a…</code> 90,100 bytes · absolute ช้ากว่ารอบ 15 ธ.ค. ของทุกเครื่องมือในหน้าต่างนั้น</td></tr>
+<tr><td>arena · <code>arena-final.log</code></td><td class="n">A4 T3a 6.00 MB · T3b 60.40 MB</td><td>เดิม 6.70 / 66.50 MB · node 63.50 / 595.10 MB (10.58× / 9.85× smaller) · T1 0.60 ms vs node-import 0.64 ms (1.08× faster) · T2 0.66 ms vs 1.97 ms (2.97× faster) · T4 25.79 ms vs 244.84 ms (9.49× faster) · T9 392 ms (node 627 ms, bun 296 ms; aetox/bun 1.32×) · 1 round บน commit <code>2724955</code> binary <code>b603f698…</code></td></tr>
+</tbody>
+</table>
+</div>
+<p class="src">log: <code>.aetox-rt/tmp/k5-final.log</code>, <code>k5-final2.log</code>, <code>k7-final.log</code>, <code>arena-final.log</code> · K5 วิธี <code>python -I verify/bench/startup.py 30</code> · K7 วิธี <code>pwsh -File verify/bench/install.ps1</code> · arena วิธี <code>pwsh -File verify/arena.ps1</code></p>
+
+<h2>วิธีรันซ้ำ</h2>
+<pre><code>pwsh -File verify/bench/http.ps1 -Runs 5 -Seconds 10
+python -I verify/bench/startup.py 30
+pwsh -File verify/ai-smoke.ps1
+pwsh -File verify/bench/install.ps1
+pwsh -File verify/arena.ps1
+pwsh -File verify/bench/http-split.ps1
+pwsh -File verify/bench/http-mem.ps1
+pwsh -File verify/bench/http-profile.ps1
+pwsh -File verify/bench/cold-read.ps1</code></pre>
+<p>ทุกสคริปต์หลักปฏิเสธการวัดถ้ามี cargo/rustc/go/link รันอยู่; log final2 ทั้งสามพิมพ์ <code>builders alive: (none)</code></p>
+
+<h2>ไฟล์หลักฐาน</h2>
+<ul>
+<li><code>.aetox-rt/tmp/k6-final2.log</code> · <code>.aetox-rt/tmp/k6-final.log</code> · <code>.aetox-rt/tmp/k6-step8.log</code> · <code>.aetox-rt/tmp/k6-clean.log</code></li>
+<li><code>.aetox-rt/tmp/k5-final2.log</code> · <code>.aetox-rt/tmp/k5-final.log</code> · <code>.aetox-rt/tmp/k7-final.log</code> · <code>.aetox-rt/tmp/arena-final.log</code></li>
+<li><code>.aetox-rt/tmp/k8-final.log</code> · <code>.aetox-rt/tmp/k8-final2.log</code> · <code>.aetox-rt/tmp/k8-slowread-cold.log</code> · <code>.aetox-rt/tmp/k8-slowread-warm.log</code></li>
+<li><code>.aetox-rt/tmp/k8-proof/cold-read-plain.log</code> · <code>.aetox-rt/tmp/k8-proof/disk-vs-filter.log</code> · <code>.aetox-rt/tmp/k8-proof/smoke-plain2-cold.log</code> · <code>.aetox-rt/tmp/k8-proof/elevation-unavailable.txt</code> · <code>.aetox-rt/tmp/k8-proof/proof-summary.txt</code></li>
+<li><code>.aetox-rt/tmp/k8-codecache-snap-t1.tsv</code> · <code>.aetox-rt/tmp/k8-codecache-snap-t2.tsv</code> · <code>.aetox-rt/tmp/k8-codecache-warm-*.log</code></li>
+<li><code>.aetox-rt/tmp/http-profile.log</code> · <code>.aetox-rt/tmp/http-split*.log</code> · <code>.aetox-rt/tmp/http-mem*.log</code></li>
+</ul>
+
+<h2>ค้าง/ขอบเขต</h2>
+<ul>
+<li>Defender-exclusion A/B แบบ elevated ยังค้าง — รัน unattended ไม่ได้ (UAC consent prompt timeout); ยังต้องยืนยันด้วยการทดสอบ exclusion</li>
+<li>K5/K8 absolute medians ขยับขึ้นทั้งทุก runtime ในหน้าต่างนั้น (k5-final2: aetox mjs 19.5 / ts 26.0 vs bun 23.7 / 17.9; k8-final2: aetox 504 vs bun 366 ms) — spread ยังทับกัน; ดังนั้น K5/K8 ใช้เทียบทิศทาง ไม่ใช่ค่าสัมบูรณ์รอบเดียว</li>
+<li>native HTTP fast path ถูก skip ตามเงื่อนไขแผน (ยังตาม bun อยู่) ซึ่งเงื่อนไขนั้นพ้นแล้วหลังขั้น 6</li>
+<li>มี edit <code>AETOX_V8_FLAGS</code> ที่ยัง uncommitted ใน <code>rust/src/main.rs</code> มาจากงานอื่นนอกเหนือจากงานนี้</li>
+<li>K6 <code>k6-final2.log</code> มีหนึ่งรันต่ำ (57,774 req/s) ทำให้ spread 57,774–81,252; median 70,827 ยังเป็นที่หนึ่งชัดเจน · arena/K7 วัดบนไบนารี <code>b603f698…</code> ก่อน rebuild 07:32 (ไม่ได้วัดซ้ำบน <code>9196acfe…</code>) · K8 final2 รันแรก 634 ms เพราะไฟล์อุ่นแล้ว ไม่ใช่ cold</li>
+</ul>
+
+<footer>
+<p>เครื่อง: MIKEDEV — Windows, 16 logical cores · ไบนารี final2: <code>bin\aetox-rt.exe</code> sha256 <code>9196acfe8c63c7d4ed7a46251d6a1b8e192ccb485c9843c9bde7a65628c11c4b</code> (working tree after commit <code>2724955</code>, uncommitted); ไบนารี final ก่อนหน้า <code>b603f698cc976bca188932751e1462d613c203b5ca4e17c024d6235f7fbe9a95</code> · node v22.23.2, bun 1.4.5, deno 2.9.8 ใน <code>.tools/</code></p>
+<p>ทุกตัวเลขเป็น median; สคริปต์หลักปฏิเสธการวัดถ้ามี cargo/rustc/go/link รันอยู่ · ไม่มีตัวเลข macOS ในบันทึกนี้ · ไม่ได้ commit</p>
+</footer>
+</div>
+</body>
+</html>

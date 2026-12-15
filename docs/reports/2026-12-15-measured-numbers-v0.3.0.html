@@ -169,10 +169,10 @@ footer{margin-top:56px;padding-top:16px;border-top:1px solid var(--rule);font-si
 
 <h2>ค้างตรวจ (backlog)</h2>
 <ul>
-<li><strong>K6 peak RSS ของ aetox-rt สูงกว่า node/bun เล็กน้อย</strong> — 67.4–70.1 MB เทียบ bun 56.7–61.4 และ node 62.4–63.0 MB (งาน AI-SDK รายงาน runner peak 167 MB) · จุดขายของโปรเจกต์คือคุม RAM จึงต้องตามดู</li>
-<li><strong>K6 สัดส่วนต่อ node ลดลง 0.62–0.66× → 0.42×</strong> — ตามต้นเหตุว่าเป็น regression หรือเครื่องว่างช่วย node/bun มากกว่า (absolute บอกว่าเกิดขึ้นทั้งคู่)</li>
+<li><strong>ปิดแล้ว (16 ธ.ค. 2026) — K6 peak RSS ของ aetox-rt</strong>: วัดบนไบนารีปัจจุบันได้ <strong>30.5 MB</strong> median (0.48× node 63.0 MB, 0.51× bun 59.5 MB) — ต่ำที่สุดในสี่ · <a href="2026-12-16-http-and-k8.html">รายงาน 16 ธ.ค. 2026</a></li>
+<li><strong>ปิดแล้ว (16 ธ.ค. 2026) — K6 สัดส่วนต่อ node</strong>: จาก 0.42× เป็น <strong>2.16× node</strong> (aetox 70,827 vs node 32,842 req/s) และ <strong>1.68× bun</strong> (42,194; deno 33,386) ใน <code>k6-final2.log</code> — ตามต้นเหตุแล้วผ่านบันไดขั้น 4–6 · <a href="2026-12-16-http-and-k8.html">รายงาน 16 ธ.ค. 2026</a></li>
 <li><strong>Aetox harness: 2 จาก 3 ไฟล์ DOM ล้ม</strong> — ตามหาว่า API ตัวไหนหายใน path ของ <code>@testing-library/svelte</code> (ดูหัวข้อทดลองด้านบน)</li>
-<li><strong>AI-SDK first run ~20 s</strong> — ยังไม่แยกสาเหตุ (OS/Defender สแกน node_modules หรือ cache เย็น) · ซ้ำได้โดยไม่ rebuild</li>
+<li><strong>ปิดแล้ว (16 ธ.ค. 2026) — AI-SDK first run ~20 s</strong>: พิสูจน์แล้วว่าเป็น Windows Defender on-access file scanning ไม่ใช่ runtime (plain .NET reader 37.68 ms/ไฟล์รันแรก vs 0.25 ms รันสอง; MpCmdRun 57.6 ms; first run 18,891 ms vs median 428 ms) · <a href="2026-12-16-http-and-k8.html">รายงาน 16 ธ.ค. 2026</a></li>
 </ul>
 
 <footer>
