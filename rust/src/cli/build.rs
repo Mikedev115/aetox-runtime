@@ -24,6 +24,7 @@ pub fn cmd_build(args: &[String]) -> i32 {
         rtd,
         store: fs.get_str("store"),
         cache: None,
+        service: None,
     });
     let res = match res {
         Ok(r) => r,

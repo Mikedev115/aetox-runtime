@@ -122,6 +122,7 @@ pub struct SuiteOptions {
     pub dom: String,
     pub dom_root: String,
     pub heap_mb: i64,
+    pub cache: Option<Arc<SvelteCache>>,
 }
 
 pub struct Suite {
@@ -164,7 +165,7 @@ impl Suite {
         Ok(Suite {
             rn,
             dir: suite_dir(&o.root),
-            cache: Arc::new(SvelteCache::new_test(&o.root, "", &o.rtd)),
+            cache: o.cache.unwrap_or_else(|| Arc::new(SvelteCache::new_test(&o.root, "", &o.rtd))),
             root: o.root,
             rtd: o.rtd,
             out,

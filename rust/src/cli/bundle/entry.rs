@@ -22,6 +22,48 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 static BUILD_SEQ: AtomicU64 = AtomicU64::new(0);
+static ENTRY_ESBUILD_NS: AtomicU64 = AtomicU64::new(0);
+static ENTRY_EPOCHS_NS: AtomicU64 = AtomicU64::new(0);
+static ENTRY_WRITE_NS: AtomicU64 = AtomicU64::new(0);
+static ENTRY_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+static ENTRY_N: AtomicU64 = AtomicU64::new(0);
+
+struct Stopwatch {
+    start: std::time::Instant,
+    slot: &'static AtomicU64,
+}
+
+impl Stopwatch {
+    fn new(slot: &'static AtomicU64) -> Self {
+        Self { start: std::time::Instant::now(), slot }
+    }
+}
+
+impl Drop for Stopwatch {
+    fn drop(&mut self) {
+        self.slot.fetch_add(self.start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+struct CallGuard(std::time::Instant);
+
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        ENTRY_TOTAL_NS.fetch_add(self.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        ENTRY_N.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub fn stats_line() -> String {
+    format!(
+        "timing entry-batch esbuild_ms={} epochs_ms={} write_ms={} total_ms={} n_chunks={}",
+        ENTRY_ESBUILD_NS.load(Ordering::Relaxed) / 1_000_000,
+        ENTRY_EPOCHS_NS.load(Ordering::Relaxed) / 1_000_000,
+        ENTRY_WRITE_NS.load(Ordering::Relaxed) / 1_000_000,
+        ENTRY_TOTAL_NS.load(Ordering::Relaxed) / 1_000_000,
+        ENTRY_N.load(Ordering::Relaxed),
+    )
+}
 const SCRATCH_TTL: Duration = Duration::from_secs(60);
 
 pub fn is_runtime_module(spec: &str) -> bool {
@@ -37,7 +79,10 @@ struct Setup {
 fn setup(opt: &Options) -> Setup {
     let root = crate::cli::abs_string(&opt.root);
     let store = if opt.store.is_empty() { root.clone() } else { opt.store.clone() };
-    let cache = opt.cache.clone().unwrap_or_else(|| Arc::new(SvelteCache::new(&root, &store, &opt.rtd)));
+    let cache = opt
+        .cache
+        .clone()
+        .unwrap_or_else(|| Arc::new(SvelteCache::new(&root, &store, &opt.rtd).with_service(&opt.service)));
     Setup { root, store, cache }
 }
 
@@ -53,7 +98,9 @@ fn metafile_wanted() -> bool {
 /// host; returns the path written, a scratch name beside `out_file`.
 pub fn build_entry(opt: &Options, entry: &str, out_file: &str) -> Result<String, String> {
     let s = setup(opt);
-    let loaders = Arc::new(LoaderPlugin::new(&s.root, &dir(out_file), &s.store, opt.minify, s.cache.dev()));
+    let loaders = Arc::new(
+        LoaderPlugin::new(&s.root, &dir(out_file), &s.store, opt.minify, s.cache.dev()).with_service(&opt.service),
+    );
     let cfg = read_config(&s.root)?;
     let entry_src = read_string(entry)?;
     let mut mocks = scan_mocks(&entry_src);
@@ -91,7 +138,7 @@ pub fn build_entry(opt: &Options, entry: &str, out_file: &str) -> Result<String,
     let files = entry_test_files(entry, &entry_src);
     let live = live_targets(&files);
     s.cache.set_live(&live);
-    let probes = probe_mocks(&mocks, &bo);
+    let probes = probe_mocks(&mocks, &bo, &opt.service);
     let mut ps = vec![live_plugin(&live), test_source_plugin(&files, &s.root, s.cache.dev()), mock_plugin(&mocks, &probes)];
     ps.append(&mut bo.plugins);
     bo.plugins = ps;
@@ -99,13 +146,13 @@ pub fn build_entry(opt: &Options, entry: &str, out_file: &str) -> Result<String,
     bo.conditions = esbuild_conditions(s.cache.dev());
     bo.outfile = scratch_out(out_file);
     let out = bo.outfile.clone();
-    let res = sidecar::build(&bo);
+    let res = sidecar::build_for(&opt.service, &bo);
     if !res.errors.is_empty() {
         return Err(sidecar::format_messages(&res.errors));
     }
     write_outputs(&res.output_files)?;
     let plugins = bo.plugins.clone();
-    build_epochs(&s.root, &files, s.cache.dev(), &bo, &|_, _| plugins.clone())?;
+    build_epochs(&s.root, &files, s.cache.dev(), &bo, &|_, _| plugins.clone(), &opt.service)?;
     if !res.metafile.is_empty() && metafile_wanted() {
         let p = format!("{out}.meta.json");
         std::fs::write(&p, &res.metafile).map_err(|e| crate::cli::io_err_op("open", Path::new(&p), &e))?;
@@ -143,12 +190,15 @@ fn sweep_scratch(d: &str, prefix: &str, e: &str, ttl: Duration) {
 /// Many test files in one esbuild call, each behind a one-line wrapper so
 /// two files with one base name cannot collide. Returns entry → bundle.
 pub fn build_entries(opt: &Options, entries: &[String], out_dir: &str) -> Result<BTreeMap<String, String>, String> {
+    let _total = CallGuard(std::time::Instant::now());
     if entries.is_empty() {
         return Ok(BTreeMap::new());
     }
     let s = setup(opt);
     std::fs::create_dir_all(out_dir).map_err(|e| crate::cli::io_err_op("mkdir", Path::new(out_dir), &e))?;
-    let loaders = Arc::new(LoaderPlugin::new(&s.root, out_dir, &s.store, opt.minify, s.cache.dev()));
+    let loaders = Arc::new(
+        LoaderPlugin::new(&s.root, out_dir, &s.store, opt.minify, s.cache.dev()).with_service(&opt.service),
+    );
     let cfg = read_config(&s.root)?;
     let wrap_dir = join(&[out_dir, ".aetox-entries"]);
     std::fs::create_dir_all(&wrap_dir).map_err(|e| crate::cli::io_err_op("mkdir", Path::new(&wrap_dir), &e))?;
@@ -204,7 +254,10 @@ pub fn build_entries(opt: &Options, entries: &[String], out_dir: &str) -> Result
         log_override: log_override(),
         ..Default::default()
     };
-    let res = sidecar::build(&batch);
+    let res = {
+        let _t = Stopwatch::new(&ENTRY_ESBUILD_NS);
+        sidecar::build_for(&opt.service, &batch)
+    };
     if !res.errors.is_empty() {
         return Err(sidecar::format_messages(&res.errors));
     }
@@ -215,11 +268,15 @@ pub fn build_entries(opt: &Options, entries: &[String], out_dir: &str) -> Result
         }
         let mut ps = batch.plugins.clone();
         if !mocks.is_empty() {
-            ps.insert(0, mock_plugin(&mocks, &probe_mocks(&mocks, &batch)));
+            ps.insert(0, mock_plugin(&mocks, &probe_mocks(&mocks, &batch, &opt.service)));
         }
         ps
     };
-    build_epochs(&s.root, &test_files, s.cache.dev(), &batch, &epoch_plugins)?;
+    {
+        let _t = Stopwatch::new(&ENTRY_EPOCHS_NS);
+        build_epochs(&s.root, &test_files, s.cache.dev(), &batch, &epoch_plugins, &opt.service)?;
+    }
+    let _t_write = Stopwatch::new(&ENTRY_WRITE_NS);
     write_outputs(&res.output_files)?;
     let meta = metafile(&res.metafile)?;
     let mut out = BTreeMap::new();
@@ -251,7 +308,9 @@ fn write_outputs(files: &[OutputFile]) -> Result<(), String> {
 /// assets inlined as data URLs, written to `out_file`.
 pub fn build_program(opt: &Options, entry: &str, out_file: &str) -> Result<String, String> {
     let s = setup(opt);
-    let loaders = Arc::new(LoaderPlugin::new(&s.root, &dir(out_file), &s.store, opt.minify, s.cache.dev()));
+    let loaders = Arc::new(
+        LoaderPlugin::new(&s.root, &dir(out_file), &s.store, opt.minify, s.cache.dev()).with_service(&opt.service),
+    );
     let cfg = read_config(&s.root)?;
     let entry_src = read_string(entry)?;
     let mut mocks = scan_mocks(&entry_src);
@@ -283,11 +342,11 @@ pub fn build_program(opt: &Options, entry: &str, out_file: &str) -> Result<Strin
         log_override: log_override(),
         ..Default::default()
     };
-    let probes = probe_mocks(&mocks, &bo);
+    let probes = probe_mocks(&mocks, &bo, &opt.service);
     bo.plugins.insert(0, mock_plugin(&mocks, &probes));
     bo.entry_points = vec![entry.to_string()];
     bo.outfile = out_file.to_string();
-    let res = sidecar::build(&bo);
+    let res = sidecar::build_for(&opt.service, &bo);
     if !res.errors.is_empty() {
         return Err(sidecar::format_messages(&res.errors));
     }

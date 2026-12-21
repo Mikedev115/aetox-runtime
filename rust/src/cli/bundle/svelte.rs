@@ -9,7 +9,7 @@ use crate::cli::runner::{self, Runner};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -21,6 +21,7 @@ const TRANSFORM_DRIVER: &str = include_str!("transform.mjs");
 // therefore part of what makes an entry valid.
 const SVELTE_CACHE_FORMAT: i64 = 2;
 const BATCH_SIZE: usize = 250;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Default)]
 pub struct SvelteSource {
@@ -234,6 +235,7 @@ pub struct SvelteCache {
     rtd: String,
     disk: String,
     dev: bool,
+    svc: Option<sidecar::Service>,
     st: Mutex<State>,
     compile: Mutex<()>,
     has_live: AtomicBool,
@@ -262,11 +264,17 @@ impl SvelteCache {
             rtd: rtd.to_string(),
             disk,
             dev: false,
+            svc: None,
             st: Mutex::new(State::default()),
             compile: Mutex::new(()),
             has_live: AtomicBool::new(false),
             compiler: Mutex::new(None),
         }
+    }
+
+    pub fn with_service(mut self, svc: &Option<sidecar::Service>) -> Self {
+        self.svc = svc.clone();
+        self
     }
 
     fn compiler(&self) -> Result<String, String> {
@@ -374,7 +382,7 @@ impl SvelteCache {
             return;
         }
         let fin = self.disk_file(&o.file);
-        let tmp = format!("{}.{}.tmp", fin, std::process::id());
+        let tmp = format!("{}.{}.{}.tmp", fin, std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed));
         if std::fs::write(&tmp, b).is_err() {
             return;
         }
@@ -386,13 +394,13 @@ impl SvelteCache {
     fn source_of(&self, path: &str) -> Result<SvelteSource, String> {
         let raw = super::read_string(path)?;
         if is_rune_module(&base(path)) {
-            let res = sidecar::transform(&raw, "ts", "es2022", TS_RAW);
+            let res = sidecar::transform_for(&self.svc, &raw, "ts", "es2022", TS_RAW);
             if !res.errors.is_empty() {
                 return Err(format!("{}: {}", path, sidecar::format_messages(&res.errors)));
             }
             return Ok(SvelteSource { file: path.to_string(), source: res.code, kind: "module".into(), dev: self.dev });
         }
-        let js = strip_ts(&raw, path)?;
+        let js = strip_ts(&self.svc, &raw, path)?;
         Ok(SvelteSource { file: path.to_string(), source: js, kind: String::new(), dev: self.dev })
     }
 
@@ -578,4 +586,59 @@ pub fn svelte_plugin(c: Arc<SvelteCache>) -> Plugin {
             let comp = component(&c2, &args.path)?;
             Ok(LoadResult::text(comp.css, "css").watch(&args.path))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn concurrent_write_disk_same_path() {
+        let root = std::env::temp_dir().join(format!("aetox-svelte-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let src = root.join("Comp.svelte");
+        std::fs::write(&src, "<script>let n = 1;</script><p>{n}</p>").unwrap();
+        let root_s = crate::cli::path_string(&root);
+        let src_s = crate::cli::path_string(&src);
+        let mut cache = SvelteCache::new_test(&root_s, "", "");
+        cache.disk = join(&[&root_s, ".aetox-rt", "svelte-cache-dev"]);
+        let cache = Arc::new(cache);
+        let out = SvelteOut {
+            file: src_s.clone(),
+            code: "const marker = 123;".into(),
+            compiler: "test".into(),
+            ..Default::default()
+        };
+        let barrier = Arc::new(Barrier::new(8));
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let c = cache.clone();
+            let o = out.clone();
+            let b = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                b.wait();
+                c.write_disk(&o);
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        let raw = std::fs::read(cache.disk_file(&src_s)).unwrap();
+        let e: DiskEntry = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(e.format, SVELTE_CACHE_FORMAT);
+        assert_eq!(e.path, to_slash(&src_s));
+        assert_eq!(e.compiler, "test");
+        assert_eq!(e.code, "const marker = 123;");
+        let mut tmps = Vec::new();
+        for ent in std::fs::read_dir(&cache.disk).unwrap() {
+            let name = ent.unwrap().file_name().to_string_lossy().into_owned();
+            if name.ends_with(".tmp") {
+                tmps.push(name);
+            }
+        }
+        assert!(tmps.is_empty(), "leftover tmp files: {:?}", tmps);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
