@@ -31,6 +31,11 @@ bun won this row until now (`docs/ARENA.md` K8, 1.35× and 1.38×).
 
 node still wins the first call that brings packages with it.
 
+**On the v0.3.4 release build**, the same command later that day: first call 22.6 → **2.3**, small
+call 0.97 → **0.81** (node 1.12), zod 1.53 → **1.45** (node 1.63), `--clean` 3.49 → **1.43**, with zod
+22.40 → **7.72** (`vm` 34.05), 27.8 → **23.3** MB. `verify/ai-smoke.ps1`, twice: **170 · 179 ms**, bun
+225 · 226, node 468 · 466.
+
 ## What made the difference
 
 - **The host starts with the session**, beside the client's handshake, and builds the isolate

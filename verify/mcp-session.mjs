@@ -324,7 +324,10 @@ async function memory() {
   check('M1 Buffers past the limit stop the job', !hog.ok && hog.failure?.code === 'killed' && hog.failure.reason === 'rss', hog.failure);
   check('M2 the next call is served', (await s.js('ok.mjs')).stdout === 'ok\n');
   check('M3 a job inside the limit runs', (await s.js('fit.mjs')).ok);
-  const low = await s.js('fit.mjs', { max_rss_mb: 40 });
+  // Held, not only touched: the limit is sampled, and a job can be over it and
+  // done between two looks.
+  s.write('hold.mjs', "const b = Buffer.alloc(32 << 20, 1); await new Promise((r) => setTimeout(r, 3000)); console.log(b.length)");
+  const low = await s.js('hold.mjs', { max_rss_mb: 40 });
   const high = await s.js('hog.mjs', { max_rss_mb: 4096 });
   check('M4 the call names its own limit', low.failure?.reason === 'rss' && high.ok, [low.failure, high.failure]);
   s.write('left.mjs', 'globalThis.kept = Buffer.alloc(150 << 20, 1); console.log(1)');

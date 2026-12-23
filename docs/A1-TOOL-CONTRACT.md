@@ -112,7 +112,7 @@ The tool is §1's, with three additions:
 | parameter | type | default | what it is |
 |---|---|---|---|
 | `cwd` | string | the session's `--cwd` | the job's working directory; `entry` resolves against it |
-| `max_rss_mb` | number | 256, or `max_heap_mb` + 192 when that is more | resident-set limit for the whole job, Buffers included; past it the host is killed, the call answers `killed` with reason `rss`, and the next call gets a new host |
+| `max_rss_mb` | number | 256, or `max_heap_mb` + 192 when that is more | resident-set limit for the whole job, Buffers included, looked at every few milliseconds (a job over it for less than that is not stopped); past it the host is killed, the call answers `killed` with reason `rss`, and the next call gets a new host |
 | `max_output_bytes` | number | 32768 | bytes of `stdout`, and of `stderr`, to return; a longer stream keeps its start and its end around one line, `... [aetox-rt: N bytes of output omitted here] ...` |
 
 `entry`, `args`, `timeout_ms`, `max_heap_mb`, `allow_fs`, `allow_net` and
