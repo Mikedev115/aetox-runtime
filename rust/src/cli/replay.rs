@@ -101,7 +101,7 @@ fn drive(h: &Host, id: i64, spec: &protocol::Job) -> i32 {
                 failf("replay: aetox-rtd exited without a terminal event");
                 return 2;
             }
-            Ok(HostEv::Trip(_)) => {}
+            Ok(HostEv::Trip(_) | HostEv::Cancel) => {}
             Err(_) => {
                 if !cancelled {
                     cancelled = true;

@@ -53,8 +53,20 @@ jobs:
             ~/.cargo/git
           key: cargo-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
 
+      # Two passes, as verify/build-windows.ps1 and verify/check.sh do: the first
+      # binary writes the prelude's startup blob and the second compiles it in.
+      # Up to v0.3.2 only the first ran, and every published binary started at
+      # about twice the time of the one the numbers were taken on.
       - name: build the host
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ext=""
+          if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
+          cargo build --release --locked --target ${{ matrix.target }}
+          mkdir -p rust/assets
+          "${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release/aetox-rt$ext" --make-snapshot rust/assets/prelude.snapshot
+          cargo build --release --locked --target ${{ matrix.target }} -p aetox-rtd --features embedded-snapshot
 
       - name: package
         shell: bash

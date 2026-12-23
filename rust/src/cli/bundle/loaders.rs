@@ -13,6 +13,7 @@ pub struct LoaderPlugin {
     minify: bool,
     pub dev: bool,
     workers: Mutex<Vec<String>>,
+    svc: Option<sidecar::Service>,
 }
 
 impl LoaderPlugin {
@@ -24,7 +25,13 @@ impl LoaderPlugin {
             minify,
             dev,
             workers: Mutex::new(Vec::new()),
+            svc: None,
         }
+    }
+
+    pub fn with_service(mut self, svc: &Option<sidecar::Service>) -> LoaderPlugin {
+        self.svc = svc.clone();
+        self
     }
 
     pub fn emitted(&self) -> Vec<String> {
@@ -135,7 +142,7 @@ impl LoaderPlugin {
     }
 
     fn build_worker(&self, file: &str) -> Result<String, String> {
-        let res = sidecar::build(&BuildOptions {
+        let res = sidecar::build_for(&self.svc, &BuildOptions {
             abs_working_dir: self.root.clone(),
             entry_points: vec![file.to_string()],
             outdir: self.outdir.clone(),

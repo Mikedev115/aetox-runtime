@@ -36,7 +36,7 @@ pub fn discover() -> Result<PathBuf, String> {
 /// from it, and the path helpers here split on one leading separator, which
 /// turns `\\?\D:\x` into a nonexistent `\?\D:\x`. Strip the verbatim prefix;
 /// a volume or device path (`\\?\Volume{…}`) keeps it, naming no plain path.
-fn plain_path(s: &str) -> String {
+pub fn plain_path(s: &str) -> String {
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{}", rest);
     }
@@ -60,6 +60,8 @@ pub enum HostEv {
     Eof(Option<String>),
     /// The sampler saw the cap crossed while armed generation `gen`.
     Trip(u64),
+    /// The caller of the job no longer wants it (an MCP cancellation).
+    Cancel,
 }
 
 pub struct Host {
@@ -300,19 +302,32 @@ pub struct Sampler {
     tripped: Arc<AtomicBool>,
     gen: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
+    cap: Arc<AtomicI64>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Sampler {
     /// Watches pid; cap is in bytes and 0 means observe only.
     pub fn start(pid: u32, cap: i64, tx: Sender<HostEv>) -> Sampler {
+        Sampler::spawn(pid, cap, tx, false)
+    }
+
+    /// Watches pid only while a job is armed. A session's host sits idle for
+    /// hours between calls, and nothing there is worth 500 reads a second.
+    pub fn start_parked(pid: u32, tx: Sender<HostEv>) -> Sampler {
+        Sampler::spawn(pid, 0, tx, true)
+    }
+
+    fn spawn(pid: u32, cap: i64, tx: Sender<HostEv>, parked: bool) -> Sampler {
+        let cap = Arc::new(AtomicI64::new(cap));
         let peak = Arc::new(AtomicI64::new(0));
         let armed = Arc::new(AtomicBool::new(false));
         let tripped = Arc::new(AtomicBool::new(false));
         let gen = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let handle = if supported() {
-            let (peak, armed, tripped, gen, stop) = (
+            let (cap, peak, armed, tripped, gen, stop) = (
+                cap.clone(),
                 peak.clone(),
                 armed.clone(),
                 tripped.clone(),
@@ -322,9 +337,14 @@ impl Sampler {
             Some(std::thread::spawn(move || {
                 let mut r = RssReader::new(pid);
                 while !stop.load(Ordering::Relaxed) {
+                    if parked && !armed.load(Ordering::SeqCst) {
+                        std::thread::park();
+                        continue;
+                    }
                     std::thread::sleep(Duration::from_millis(2));
                     let Some(rss) = r.read() else { continue };
                     peak.fetch_max(rss, Ordering::SeqCst);
+                    let cap = cap.load(Ordering::SeqCst);
                     if cap > 0
                         && rss > cap
                         && armed.load(Ordering::SeqCst)
@@ -343,8 +363,15 @@ impl Sampler {
             tripped,
             gen,
             stop,
+            cap,
             handle,
         }
+    }
+
+    /// `arm` with this job's own cap, in bytes.
+    pub fn arm_with(&self, cap: i64) -> u64 {
+        self.cap.store(cap, Ordering::SeqCst);
+        self.arm()
     }
 
     /// Starts enforcing for the job about to run; returns its generation, so a
@@ -353,6 +380,9 @@ impl Sampler {
         self.tripped.store(false, Ordering::SeqCst);
         let g = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.armed.store(true, Ordering::SeqCst);
+        if let Some(h) = &self.handle {
+            h.thread().unpark();
+        }
         g
     }
     pub fn disarm(&self) {
@@ -368,6 +398,7 @@ impl Sampler {
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.handle.take() {
+            h.thread().unpark();
             let _ = h.join();
         }
     }

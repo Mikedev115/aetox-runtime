@@ -12,6 +12,8 @@ pub const DET_CLOCK_MS: i64 = 1_700_000_000_000;
 pub const DET_SEED: i64 = 42;
 const WALL_GRACE: Duration = Duration::from_secs(5);
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
+/// How often a job that can be cancelled looks at its flag.
+const CANCEL_POLL: Duration = Duration::from_millis(25);
 
 pub type EventFn = Arc<dyn Fn(&str) + Send + Sync>;
 pub type ResultFn = Arc<dyn Fn(&TestResult) + Send + Sync>;
@@ -29,6 +31,11 @@ pub struct Options {
     pub allow_env: Vec<String>,
     pub allow_run: Vec<String>,
     pub allow_native: Vec<String>,
+    /// When set, the only names whose values the job gets, whatever `allow_env`
+    /// says: under a `*` grant every other name reads as undefined.
+    pub env_names: Option<Vec<String>>,
+    /// Raised by another thread when nobody wants the job any more.
+    pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub workers: usize,
     pub audit_path: String,
     pub on_event: Option<EventFn>,
@@ -176,7 +183,7 @@ impl Runner {
     /// The job.start body for one entry.
     pub fn spec(&self, entry: &str, argv: &[String]) -> Job {
         let mut env = std::collections::BTreeMap::new();
-        for name in &self.opts.allow_env {
+        for name in self.opts.env_names.as_ref().unwrap_or(&self.opts.allow_env) {
             if name == "*" {
                 for (k, v) in std::env::vars_os() {
                     if let (Some(k), Some(v)) = (k.to_str(), v.to_str()) {
@@ -253,7 +260,15 @@ impl Runner {
         let mut cancelled = false;
         loop {
             let now = Instant::now();
-            let wait = deadline.saturating_duration_since(now);
+            let mut wait = deadline.saturating_duration_since(now);
+            if let Some(c) = &self.opts.cancel {
+                if c.load(std::sync::atomic::Ordering::SeqCst) {
+                    let ms = start.elapsed().as_millis() as i64;
+                    self.kill_host();
+                    return Terminal { ev: "job.killed".into(), reason: "canceled".into(), ms, ..Default::default() };
+                }
+                wait = wait.min(CANCEL_POLL);
+            }
             let got = self.host.as_ref().unwrap().rx.recv_timeout(wait);
             match got {
                 Ok(HostEv::Line(msg)) => {
@@ -317,6 +332,8 @@ impl Runner {
                         ..Default::default()
                     };
                 }
+                Ok(HostEv::Cancel) => {}
+                Err(_) if Instant::now() < deadline => {}
                 Err(_) => {
                     if !cancelled {
                         cancelled = true;
@@ -359,7 +376,7 @@ impl Runner {
                     read_err = e;
                     break;
                 }
-                Ok(HostEv::Trip(_)) => {}
+                Ok(HostEv::Trip(_) | HostEv::Cancel) => {}
                 Err(_) => break,
             }
         }

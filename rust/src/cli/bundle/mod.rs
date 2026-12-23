@@ -27,6 +27,7 @@ pub struct Options {
     pub rtd: String,
     pub store: String,
     pub cache: Option<Arc<SvelteCache>>,
+    pub service: Option<sidecar::Service>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -145,9 +146,14 @@ pub fn build(opt: &Options) -> Result<BuildOut, String> {
     }
     std::fs::create_dir_all(&outdir).map_err(|e| super::io_err_op("mkdir", Path::new(&outdir), &e))?;
     let store = if opt.store.is_empty() { root.clone() } else { opt.store.clone() };
-    let cache = opt.cache.clone().unwrap_or_else(|| Arc::new(SvelteCache::new(&root, &store, &opt.rtd)));
+    let cache = opt
+        .cache
+        .clone()
+        .unwrap_or_else(|| Arc::new(SvelteCache::new(&root, &store, &opt.rtd).with_service(&opt.service)));
     cache.compile_all()?;
-    let loaders = Arc::new(LoaderPlugin::new(&root, &outdir, &store, opt.minify, cache.dev()));
+    let loaders = Arc::new(
+        LoaderPlugin::new(&root, &outdir, &store, opt.minify, cache.dev()).with_service(&opt.service),
+    );
     let bo = BuildOptions {
         abs_working_dir: root.clone(),
         entry_points,
@@ -179,7 +185,7 @@ pub fn build(opt: &Options) -> Result<BuildOut, String> {
         write: true,
         ..Default::default()
     };
-    let res = sidecar::build(&bo);
+    let res = sidecar::build_for(&opt.service, &bo);
     if let Some(e) = errors_of(&res) {
         return Err(e);
     }
@@ -650,7 +656,7 @@ static TS_LANG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)\blang\
 
 /// `<script lang="ts">` bodies through esbuild's TS loader, so the svelte
 /// compiler sees JavaScript.
-pub fn strip_ts(src: &str, name: &str) -> Result<String, String> {
+pub fn strip_ts(svc: &Option<sidecar::Service>, src: &str, name: &str) -> Result<String, String> {
     let spans: Vec<regex::Captures> = SCRIPT_RE.captures_iter(src).collect();
     if spans.is_empty() {
         return Ok(src.to_string());
@@ -661,7 +667,7 @@ pub fn strip_ts(src: &str, name: &str) -> Result<String, String> {
         if !TS_LANG_RE.is_match(attrs) {
             continue;
         }
-        let res = sidecar::transform(&m[2], "ts", "es2022", TS_RAW);
+        let res = sidecar::transform_for(svc, &m[2], "ts", "es2022", TS_RAW);
         if !res.errors.is_empty() {
             return Err(format!("{}: {}", name, sidecar::format_messages(&res.errors)));
         }

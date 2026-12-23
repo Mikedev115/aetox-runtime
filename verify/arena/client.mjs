@@ -107,7 +107,9 @@ async function session() {
   events.push({
     ev: 'session', pid: one.pid, connectMs: one.connectMs, times, reported,
     p50: pct(times, 50), p90: pct(times, 90), min: pct(times, 1), max: pct(times, 100),
-    okCount: bodies.filter((b) => b.ok === true).length,
+    // `ok` alone is not evidence: every arena job prints, so an answer with no
+    // stdout is a call that was not run.
+    okCount: bodies.filter((b) => b.ok === true && b.stdout.trim() !== '').length,
     first: bodies[0], last: bodies[bodies.length - 1],
   });
   if (cfg.holdMs) await sleep(cfg.holdMs);
@@ -133,7 +135,9 @@ async function sessions() {
   const bodies = await Promise.all(pending);
   events.push({
     ev: 'sessions', n: clients.length, calls: cfg.calls, wallMs: ms(started),
-    okCount: bodies.filter((b) => b.ok === true).length,
+    // `ok` alone is not evidence: every arena job prints, so an answer with no
+    // stdout is a call that was not run.
+    okCount: bodies.filter((b) => b.ok === true && b.stdout.trim() !== '').length,
     first: bodies[0],
   });
   if (cfg.holdMs) await sleep(cfg.holdMs);

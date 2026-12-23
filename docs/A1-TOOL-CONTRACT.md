@@ -98,19 +98,35 @@ session's defaults:
 
 `--cwd` is the project root: what every `entry` resolves against. `--audit` is
 §5.4 below. The three `--allow-*` flags are the session's grants — a call may
-narrow them for its own job; nothing in a call widens them.
+narrow them for its own job; nothing in a call widens them. A call that names
+nothing runs with all of them; one that names something outside them is refused
+before it runs, `ok:false` with `denied: <kind> <target> (allowed: …)`. Paths are
+compared as the filesystem knows them, links followed, and a relative
+`--allow-fs` means the project root's whatever `cwd` a call asks for. Up to
+v0.3.2 `run_js` added the call's names to the session's instead of narrowing them.
 
 ### 5.1 `run_js`, and one parameter §1 did not have
 
-The tool is §1's, with one addition:
+The tool is §1's, with three additions:
 
 | parameter | type | default | what it is |
 |---|---|---|---|
 | `cwd` | string | the session's `--cwd` | the job's working directory; `entry` resolves against it |
+| `max_rss_mb` | number | 256, or `max_heap_mb` + 192 when that is more | resident-set limit for the whole job, Buffers included; past it the host is killed, the call answers `killed` with reason `rss`, and the next call gets a new host |
+| `max_output_bytes` | number | 32768 | bytes of `stdout`, and of `stderr`, to return; a longer stream keeps its start and its end around one line, `... [aetox-rt: N bytes of output omitted here] ...` |
 
 `entry`, `args`, `timeout_ms`, `max_heap_mb`, `allow_fs`, `allow_net` and
 `allow_env` keep §1's meanings and defaults exactly; a screen written against §1
 needs no change beyond knowing `cwd` exists.
+
+**Every call runs its entry, and every project file behind it, from what is on
+disk at that moment.** What a session keeps between calls is its packages
+(`node_modules` and the store): they stay loaded until one of their files
+changes, one of them fails while loading, or one of them has imported a project
+file, and then all of them are loaded again. `globalThis` and the built-in
+prototypes also outlive a call; a session that must not share them is started
+with `--clean`, a new isolate per call. Up to v0.3.2 an entry that had run was not
+run again: the call answered `ok:true` with an empty `stdout`.
 
 `cwd` is where a job runs, **not a boundary**. Measured 10 Dec 2026: `cwd` may be
 `C:/Windows` or `<root>/..` and the call is accepted; the grants still decide
@@ -138,7 +154,12 @@ three new tools answer with their own object instead.
 A session serves **one job at a time**. Measured: a call that runs into its
 500 ms timeout takes 923 ms end to end, and two calls sent at once take 1415 ms —
 the second waited for the first's 500 ms. Parallelism is bought with sessions,
-not with calls (ten sessions, five calls each, together peak at 65 MB).
+not with calls.
+
+`notifications/cancelled` stops the running call and drops a queued one; neither
+is answered, as MCP asks. `run_js`, `run_node` and `run_tests` stop at once.
+`run_build` works inside the server process and cannot be interrupted: it finishes,
+unanswered, before the next call starts. `ping` is answered while a call runs.
 
 ### 5.3 The codes §3 did not have
 
@@ -159,7 +180,11 @@ restarted while the other two keep answering.
 `--audit=FILE` writes one JSONL line per decision the host made — `kind`
 (`fs`, `net`, `env`, `run`, `native`), `target`, `decision` (`allow`/`deny`),
 `rule` — plus one `"kind":"job"` record at the start that holds the entry, argv,
-grants, limits and, under `--deterministic`, the clock and seed. Five decisions
+grants, limits, the values of the granted environment names (all of them under
+`--allow-env=*` or `-A`, so the file is as private as they are) and, under
+`--deterministic`, the clock and seed. `run`, with or without `--json`, writes it
+as `mcp` does; up to v0.3.2 a plain `run` wrote the decisions and no record, so
+its file could not be replayed. Five decisions
 give five decision lines and nothing else (measured: three `allow` and two `deny`
 from `fixtures/audit/grants.mjs`, in the order they happened).
 
@@ -168,7 +193,10 @@ grants, same limits, same clock and seed. Measured: a UUID, `Math.random()` and
 `Date.now()` all come back identical, a throwing job's `job.error` comes back
 identical but for `ms`, and a job recorded by `aetox-rt mcp --audit` replays
 through the MCP surface's own record. A record with no `lane` is a host job and
-replays exactly as it always has.
+replays exactly as it always has. A replay prints the event stream and exits as
+`run --json` does, 0 when the job ended well and 1 when it did not: a program that
+ended a plain `run` with 7 through `process.exit(7)` replays with 1, and one that
+only set `process.exitCode` replays with 0.
 
 A job in the **node lane** is audited the same way and answers the same
 question. With `--audit`, `run_node` writes one `"kind":"job"` record before
@@ -227,6 +255,10 @@ what makes it the escape hatch §3's button uses.
 | `allow_fs` | string[] | `[]` | narrows the session's `--allow-fs` for this call |
 | `allow_net` | string[] | `[]` | narrows `--allow-net` |
 | `allow_env` | string[] | `[]` | narrows `--allow-env` |
+
+A test sees the values of the environment names the session grants, plus
+`NODE_ENV`, `CI`, `TZ`, `LANG` and the temporary directory's; any other name reads
+as `undefined`, as an unset one does under vitest.
 
 Every `.ts/.mts/.js/.mjs` file under `dir` is discovered the way `aetox-rt test`
 discovers them (dot-directories and `node_modules` skipped, sorted by path) and

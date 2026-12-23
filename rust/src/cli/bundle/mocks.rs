@@ -310,13 +310,13 @@ pub struct MockProbe {
 
 pub type MockProbes = BTreeMap<String, MockProbe>;
 
-pub fn probe_mocks(mocks: &[Mock], tmpl: &BuildOptions) -> MockProbes {
+pub fn probe_mocks(mocks: &[Mock], tmpl: &BuildOptions, svc: &Option<sidecar::Service>) -> MockProbes {
     let mut out = MockProbes::new();
     for m in mocks {
         if m.dir.is_empty() || out.contains_key(&m.spec) {
             continue;
         }
-        if let Ok(p) = probe_exports(&m.dir, &m.spec, tmpl) {
+        if let Ok(p) = probe_exports(&m.dir, &m.spec, tmpl, svc) {
             if !p.names.is_empty() {
                 out.insert(m.spec.clone(), p);
             }
@@ -325,7 +325,7 @@ pub fn probe_mocks(mocks: &[Mock], tmpl: &BuildOptions) -> MockProbes {
     out
 }
 
-fn probe_exports(d: &str, spec: &str, tmpl: &BuildOptions) -> Result<MockProbe, String> {
+fn probe_exports(d: &str, spec: &str, tmpl: &BuildOptions, svc: &Option<sidecar::Service>) -> Result<MockProbe, String> {
     let src = format!("export * from {}\n", go_quote(spec));
     let resolved: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let (r2, d2, spec2) = (resolved.clone(), d.to_string(), spec.to_string());
@@ -346,7 +346,7 @@ fn probe_exports(d: &str, spec: &str, tmpl: &BuildOptions) -> Result<MockProbe, 
     opt.outfile = "probe.mjs".into();
     opt.write = false;
     opt.metafile = true;
-    let res = sidecar::build(&opt);
+    let res = sidecar::build_for(svc, &opt);
     if !res.errors.is_empty() {
         return Err(sidecar::format_messages(&res.errors));
     }
@@ -1035,6 +1035,7 @@ pub fn build_epochs(
     dev: bool,
     tmpl: &BuildOptions,
     plugins: &dyn Fn(&str, &str) -> Vec<Plugin>,
+    svc: &Option<sidecar::Service>,
 ) -> Result<(), String> {
     for f in files {
         if crate::cli::base(f).starts_with("entry-") {
@@ -1042,12 +1043,12 @@ pub fn build_epochs(
         }
         let Ok(src) = read_string(f) else { continue };
         let Some((_, specs)) = rewrite_epoch_imports(&src, &epoch_file(root, f, dev)) else { continue };
-        build_epoch(root, f, &specs, dev, tmpl, plugins(f, &src)).map_err(|e| format!("epoch bundle for {f}: {e}"))?;
+        build_epoch(root, f, &specs, dev, tmpl, plugins(f, &src), svc).map_err(|e| format!("epoch bundle for {f}: {e}"))?;
     }
     Ok(())
 }
 
-fn build_epoch(root: &str, test_file: &str, specs: &[String], dev: bool, tmpl: &BuildOptions, plugins: Vec<Plugin>) -> Result<(), String> {
+fn build_epoch(root: &str, test_file: &str, specs: &[String], dev: bool, tmpl: &BuildOptions, plugins: Vec<Plugin>, svc: &Option<sidecar::Service>) -> Result<(), String> {
     let out = epoch_file(root, test_file, dev);
     let mut bo = tmpl.clone();
     bo.entry_points = Vec::new();
@@ -1063,7 +1064,7 @@ fn build_epoch(root: &str, test_file: &str, specs: &[String], dev: bool, tmpl: &
         sourcefile: format!("{}.epoch.ts", crate::cli::base(test_file)),
         loader: "ts".into(),
     });
-    let res = sidecar::build(&bo);
+    let res = sidecar::build_for(svc, &bo);
     if !res.errors.is_empty() {
         return Err(sidecar::format_messages(&res.errors));
     }

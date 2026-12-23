@@ -1,7 +1,10 @@
 //! `aetox-rt mcp`: an MCP server over stdio (run_js, run_tests, run_build,
 //! run_node), or, with a config, a supervisor in front of other MCP servers.
 
+mod clip;
+mod control;
 mod digest;
+mod grants;
 mod server;
 mod session;
 mod supervisor;
@@ -10,7 +13,7 @@ mod tools;
 use super::flag::FlagSet;
 use super::{failf, path_string};
 
-pub const VERSION: &str = "0.3.2";
+pub const VERSION: &str = "0.3.3";
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 
 pub fn describe() -> String {
@@ -114,7 +117,7 @@ pub fn cmd_mcp(args: &[String]) -> i32 {
         allow_env: fs.get_list("allow-env"),
         stateful: Some(keep_realm),
     });
-    if let Err(e) = srv.serve(std::io::stdin().lock(), std::io::stdout()) {
+    if let Err(e) = srv.serve(std::io::BufReader::new(std::io::stdin()), std::io::stdout()) {
         failf(format!("mcp: {e}"));
         return 2;
     }

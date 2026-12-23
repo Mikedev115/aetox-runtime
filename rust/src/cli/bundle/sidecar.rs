@@ -12,16 +12,130 @@
 //! plugins into one with a `.*` filter and asks us with the ids whose own
 //! filter matched, in order, so the order holds.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 
 /// The esbuild release the sidecar must be. The Go build linked the same
 /// version as a module, so output hashes do not move with the port.
 pub const VERSION: &str = "0.28.2";
+
+static CB_RESOLVE_N: AtomicU64 = AtomicU64::new(0);
+static CB_RESOLVE_NS: AtomicU64 = AtomicU64::new(0);
+static CB_LOAD_N: AtomicU64 = AtomicU64::new(0);
+static CB_LOAD_NS: AtomicU64 = AtomicU64::new(0);
+static BUILD_N: AtomicU64 = AtomicU64::new(0);
+static BUILD_NS: AtomicU64 = AtomicU64::new(0);
+static TRANSFORM_N: AtomicU64 = AtomicU64::new(0);
+static TRANSFORM_NS: AtomicU64 = AtomicU64::new(0);
+
+pub fn stats_line() -> String {
+    let bu = BUILD_NS.load(Ordering::Relaxed);
+    let tr = TRANSFORM_NS.load(Ordering::Relaxed);
+    let rn = CB_RESOLVE_NS.load(Ordering::Relaxed);
+    let ln = CB_LOAD_NS.load(Ordering::Relaxed);
+    format!(
+        "timing sidecar esbuild_build_ms={} build_n={} esbuild_transform_ms={} transform_n={} resolve_n={} resolve_ms={} load_n={} load_ms={} callback_ms={}",
+        bu / 1_000_000,
+        BUILD_N.load(Ordering::Relaxed),
+        tr / 1_000_000,
+        TRANSFORM_N.load(Ordering::Relaxed),
+        CB_RESOLVE_N.load(Ordering::Relaxed),
+        rn / 1_000_000,
+        CB_LOAD_N.load(Ordering::Relaxed),
+        ln / 1_000_000,
+        (rn + ln) / 1_000_000,
+    )
+}
+
+struct CbJob {
+    svc: Service,
+    id: u32,
+    req: V,
+    resolve: bool,
+    t0: std::time::Instant,
+}
+
+struct CbPool {
+    q: Mutex<VecDeque<CbJob>>,
+    cv: Condvar,
+    threads: AtomicUsize,
+    idle: AtomicUsize,
+    max: usize,
+}
+
+static CB_POOL: OnceLock<Arc<CbPool>> = OnceLock::new();
+
+fn cb_pool() -> &'static Arc<CbPool> {
+    CB_POOL.get_or_init(|| {
+        let base = std::env::var("AETOX_CALLBACK_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(32);
+        let max = base.saturating_mul(32).max(1024);
+        let pool = Arc::new(CbPool {
+            q: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            threads: AtomicUsize::new(0),
+            idle: AtomicUsize::new(0),
+            max,
+        });
+        for _ in 0..base {
+            spawn_cb_worker(&pool);
+        }
+        pool
+    })
+}
+
+fn spawn_cb_worker(pool: &Arc<CbPool>) {
+    let idx = pool.threads.fetch_add(1, Ordering::SeqCst);
+    let p = pool.clone();
+    std::thread::Builder::new()
+        .name(format!("esbuild-cb-{idx}"))
+        .spawn(move || cb_worker(p))
+        .expect("callback pool thread");
+}
+
+fn cb_worker(pool: Arc<CbPool>) {
+    loop {
+        let job = {
+            let mut q = pool.q.lock().unwrap();
+            loop {
+                if let Some(j) = q.pop_front() {
+                    break j;
+                }
+                pool.idle.fetch_add(1, Ordering::SeqCst);
+                q = pool.cv.wait(q).unwrap();
+                pool.idle.fetch_sub(1, Ordering::SeqCst);
+            }
+        };
+        let reply = job.svc.callback(&job.req);
+        let _ = job.svc.write(&packet(job.id, false, &reply));
+        let ns = job.t0.elapsed().as_nanos() as u64;
+        if job.resolve {
+            CB_RESOLVE_N.fetch_add(1, Ordering::Relaxed);
+            CB_RESOLVE_NS.fetch_add(ns, Ordering::Relaxed);
+        } else {
+            CB_LOAD_N.fetch_add(1, Ordering::Relaxed);
+            CB_LOAD_NS.fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+}
+
+fn cb_submit(job: CbJob) {
+    let pool = cb_pool();
+    {
+        pool.q.lock().unwrap().push_back(job);
+    }
+    if pool.idle.load(Ordering::SeqCst) == 0 && pool.threads.load(Ordering::SeqCst) < pool.max {
+        spawn_cb_worker(pool);
+    }
+    pool.cv.notify_one();
+}
 
 // ---------------------------------------------------------------- values
 
@@ -564,10 +678,11 @@ struct Inner {
     stdin: Mutex<ChildStdin>,
     child: Mutex<Child>,
     pending: Mutex<HashMap<u32, mpsc::Sender<V>>>,
-    builds: Mutex<HashMap<u32, Arc<Active>>>,
+    active: Mutex<HashMap<u32, Arc<Active>>>,
     dead: Mutex<Option<String>>,
     next_id: AtomicU32,
     next_key: AtomicU32,
+    builds: AtomicU32,
 }
 
 #[derive(Clone)]
@@ -600,6 +715,12 @@ pub fn service() -> Result<&'static Service, String> {
 }
 
 impl Service {
+    /// A new sidecar process of its own (not the process-global one).
+    pub fn open() -> Result<Service, String> {
+        let p = binary()?;
+        Service::start(&p)
+    }
+
     pub fn start(bin: &Path) -> Result<Service, String> {
         let mut cmd = Command::new(bin);
         cmd.arg(format!("--service={VERSION}"))
@@ -632,10 +753,11 @@ impl Service {
                 stdin: Mutex::new(stdin),
                 child: Mutex::new(child),
                 pending: Mutex::new(HashMap::new()),
-                builds: Mutex::new(HashMap::new()),
+                active: Mutex::new(HashMap::new()),
                 dead: Mutex::new(None),
                 next_id: AtomicU32::new(0),
                 next_key: AtomicU32::new(0),
+                builds: AtomicU32::new(0),
             }),
         };
         let reader = svc.clone();
@@ -719,10 +841,13 @@ impl Service {
             "on-resolve" | "on-load" => {
                 // A callback may call back into esbuild (resolve, a nested
                 // build), so it must not hold the reader.
-                let svc = self.clone();
-                std::thread::spawn(move || {
-                    let reply = svc.callback(&v);
-                    let _ = svc.write(&packet(id, false, &reply));
+                let is_resolve = v.gs("command") == "on-resolve";
+                cb_submit(CbJob {
+                    svc: self.clone(),
+                    id,
+                    req: v,
+                    resolve: is_resolve,
+                    t0: std::time::Instant::now(),
                 });
             }
             _ => {
@@ -733,7 +858,7 @@ impl Service {
 
     fn callback(&self, req: &V) -> V {
         let key = req.get("key").and_then(V::int).unwrap_or(0);
-        let Some(build) = self.inner.builds.lock().unwrap().get(&key).cloned() else {
+        let Some(build) = self.inner.active.lock().unwrap().get(&key).cloned() else {
             return map(vec![]);
         };
         let ids: Vec<u32> = req.get("ids").map(|a| a.arr().iter().filter_map(V::int).collect()).unwrap_or_default();
@@ -799,6 +924,36 @@ impl Service {
 
     /// `api.Build`.
     pub fn build(&self, opt: &BuildOptions) -> BuildResult {
+        let t0 = std::time::Instant::now();
+        let r = self.build_inner(opt);
+        let ns = t0.elapsed().as_nanos() as u64;
+        BUILD_N.fetch_add(1, Ordering::Relaxed);
+        BUILD_NS.fetch_add(ns, Ordering::Relaxed);
+        self.inner.builds.fetch_add(1, Ordering::Relaxed);
+        r
+    }
+
+    /// How many `build` calls this service has completed.
+    pub fn builds(&self) -> u32 {
+        self.inner.builds.load(Ordering::Relaxed)
+    }
+
+    /// Stop the sidecar child and reap it. Every waiter is released with an
+    /// error, and the reader thread sees EOF and ends on its own.
+    pub fn shutdown(&self) {
+        {
+            let mut d = self.inner.dead.lock().unwrap();
+            if d.is_none() {
+                *d = Some("esbuild sidecar shut down".into());
+            }
+        }
+        self.inner.pending.lock().unwrap().clear();
+        let mut child = self.inner.child.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn build_inner(&self, opt: &BuildOptions) -> BuildResult {
         let key = self.inner.next_key.fetch_add(1, Ordering::Relaxed);
         let mut next = 0u32;
         let mut active = Active { resolves: Vec::new(), loads: Vec::new(), data: Mutex::new(Vec::new()) };
@@ -849,9 +1004,9 @@ impl Service {
                 req[6].1 = s.resolve_dir.as_str().into();
             }
         }
-        self.inner.builds.lock().unwrap().insert(key, Arc::new(active));
+        self.inner.active.lock().unwrap().insert(key, Arc::new(active));
         let res = self.request(map(req));
-        self.inner.builds.lock().unwrap().remove(&key);
+        self.inner.active.lock().unwrap().remove(&key);
         let v = match res {
             Ok(v) => v,
             Err(e) => return BuildResult { errors: vec![Message::text(&e)], ..Default::default() },
@@ -877,6 +1032,15 @@ impl Service {
 
     /// `api.Transform` with a loader, a target and a raw tsconfig.
     pub fn transform(&self, input: &str, loader: &str, target: &str, tsconfig_raw: &str) -> TransformResult {
+        let t0 = std::time::Instant::now();
+        let r = self.transform_inner(input, loader, target, tsconfig_raw);
+        let ns = t0.elapsed().as_nanos() as u64;
+        TRANSFORM_N.fetch_add(1, Ordering::Relaxed);
+        TRANSFORM_NS.fetch_add(ns, Ordering::Relaxed);
+        r
+    }
+
+    fn transform_inner(&self, input: &str, loader: &str, target: &str, tsconfig_raw: &str) -> TransformResult {
         let mut flags = vec!["--log-level=silent".to_string(), "--log-limit=0".to_string()];
         if !target.is_empty() {
             flags.push(format!("--target={target}"));
@@ -906,17 +1070,23 @@ impl Service {
     }
 }
 
-/// `api.Build` on the process sidecar; a sidecar that will not start is the
-/// build's one error.
-pub fn build(opt: &BuildOptions) -> BuildResult {
-    match service() {
+/// The `Service` a caller asked for, else the process's one sidecar.
+pub fn pick(svc: &Option<Service>) -> Result<Service, String> {
+    match svc {
+        Some(s) => Ok(s.clone()),
+        None => service().cloned().map_err(|e| e.clone()),
+    }
+}
+
+pub fn build_for(svc: &Option<Service>, opt: &BuildOptions) -> BuildResult {
+    match pick(svc) {
         Ok(s) => s.build(opt),
         Err(e) => BuildResult { errors: vec![Message::text(&e)], ..Default::default() },
     }
 }
 
-pub fn transform(input: &str, loader: &str, target: &str, tsconfig_raw: &str) -> TransformResult {
-    match service() {
+pub fn transform_for(svc: &Option<Service>, input: &str, loader: &str, target: &str, tsconfig_raw: &str) -> TransformResult {
+    match pick(svc) {
         Ok(s) => s.transform(input, loader, target, tsconfig_raw),
         Err(e) => TransformResult { code: String::new(), errors: vec![Message::text(&e)] },
     }

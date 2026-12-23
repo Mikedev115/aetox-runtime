@@ -94,7 +94,7 @@ if [ -z "$BUILD_WHY" ] && [ ! -x "$AETOX" ]; then
   BUILD_WHY="bin/aetox-rt is not executable (pass --skip-build only when it exists)"
 fi
 if [ -n "$BUILD_WHY" ]; then
-  for n in F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13 F14 F15 F16 F17 F18 F19 F20 F21 F22 F23 F31; do
+  for n in F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13 F14 F15 F16 F17 F18 F19 F20 F21 F22 F23 F31 F32; do
     record "$n" FAIL "not runnable: $BUILD_WHY"
   done
   summary
@@ -797,6 +797,19 @@ if [ "$f31_rc" -eq 0 ]; then
 else
   record F31 FAIL "sandbox.sh exit $f31_rc: $f31_last (log $TMP/f31-sandbox.log)"
   printf '%s\n' "$f31_out" >"$TMP/f31-sandbox.log"
+fi
+
+# ------------------------------------------------------------------ F32
+# What one MCP session promises an agent: every call runs the file on disk now,
+# no call raises the session's grants, and memory, output and cancellation are
+# bounded per call.
+timeout 120 node "$ROOT/verify/mcp-session.mjs" "$ROOT/bin/aetox-rt" >"$TMP/f32-mcp-session.log" 2>&1
+f32_rc=$?
+f32_last=$(awk 'NF' "$TMP/f32-mcp-session.log" | tail -n 1)
+if [ "$f32_rc" -eq 0 ]; then
+  record F32 PASS "mcp-session: $f32_last"
+else
+  record F32 FAIL "mcp-session exit $f32_rc: $f32_last (log $TMP/f32-mcp-session.log)"
 fi
 
 summary

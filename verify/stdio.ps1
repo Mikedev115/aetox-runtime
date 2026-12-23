@@ -231,6 +231,25 @@ if (-not (Test-Path $before)) {
   }
 }
 
+# ----------------------------------------------- `run --audit`, then `replay`
+# The plain command, with no --json: the record it leaves must be enough for
+# `replay` to print the same lines and end the same way, pass and fail alike.
+foreach ($r in @(
+    @{ name = 'pass'; entry = 'verify/fixtures/replay/det.mjs'; want = 0; lines = 6 },
+    @{ name = 'fail'; entry = 'verify/fixtures/replay/throws.mjs'; want = 1; lines = 1 })) {
+  $log = Join-Path $work "replay-$($r.name).jsonl"
+  Remove-Item $log -ErrorAction SilentlyContinue
+  $ran = @(& $Aetox run --deterministic "--audit=$log" $r.entry x 'y z' 2>$null)
+  $ranCode = $LASTEXITCODE
+  $events = @(& $Aetox replay "${log}:1" 2>$null | ForEach-Object { $_ | ConvertFrom-Json })
+  $repCode = $LASTEXITCODE
+  $again = @($events | Where-Object { $_.ev -eq 'out' } | ForEach-Object { $_.text })
+  $records = @(Get-Content $log | Where-Object { $_ -match '"kind":"job"' }).Count
+  Case "replay.$($r.name)" ($records -eq 1 -and $ran.Count -eq $r.lines -and ($ran -join "`n") -ceq ($again -join "`n") -and
+    $ranCode -eq $r.want -and $repCode -eq $r.want) `
+    "records $records, exit run=$ranCode replay=$repCode, lines run=$($ran.Count) replay=$($again.Count)"
+}
+
 # -------------------------------------------------------------------- summary
 '---'
 if ($skip -gt 0) { "skipped $skip case(s)" }

@@ -12,8 +12,9 @@ use super::testsuite::{self as tests, DomLookup, Report, Suite, SuiteOptions};
 use super::{base, failf, join, json_line, println_line, runtime_tag, PROTOCOL_V};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(serde::Serialize)]
 struct TestLine<'a> {
@@ -110,6 +111,15 @@ fn env_num(name: &str, def: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(def)
 }
 
+/// Like `env_num`, but an explicit `0` is a value rather than "unset".
+fn env_num0(name: &str, def: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(def)
+}
+
+const DEFAULT_BUILDERS_CAP: usize = 1;
+const DEFAULT_MEMLIMIT_MB: usize = 0;
+const DEFAULT_SIDECAR_RECYCLE: usize = 1;
+
 fn set_env(name: &str) -> bool {
     std::env::var(name).map(|v| !v.is_empty()).unwrap_or(false)
 }
@@ -117,6 +127,60 @@ fn set_env(name: &str) -> bool {
 struct Job {
     index: usize,
     bundled: String,
+}
+
+/// Scratch `aetox-rt test` writes under .aetox-rt/tmp. A finished run removes
+/// its own tests-batch dir and test_entry sweeps old wrappers; whatever is
+/// still older than this came from a run killed before its cleanup.
+const STALE_TMP: Duration = Duration::from_secs(12 * 3600);
+
+fn stale(md: &std::fs::Metadata, now: SystemTime) -> bool {
+    md.modified()
+        .ok()
+        .and_then(|m| now.duration_since(m).ok())
+        .map(|age| age > STALE_TMP)
+        .unwrap_or(false)
+}
+
+fn sweep_stale_tmp(root: &str) {
+    if std::env::var("AETOX_KEEP_TMP")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let tmp = join(&[root, ".aetox-rt", "tmp"]);
+    let now = SystemTime::now();
+    for sub in ["tests-batch", "tests", "browser"] {
+        let Ok(rd) = std::fs::read_dir(join(&[&tmp, sub])) else { continue };
+        for e in rd.flatten() {
+            let Ok(md) = e.metadata() else { continue };
+            if !stale(&md, now) {
+                continue;
+            }
+            if md.is_dir() {
+                let _ = std::fs::remove_dir_all(e.path());
+            } else {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let Ok(rd) = std::fs::read_dir(&tmp) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let digits = name
+            .strip_prefix("bundle-")
+            .or_else(|| name.strip_prefix("esbuild-"))
+            .unwrap_or("");
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(md) = e.metadata() else { continue };
+        if !md.is_dir() || !stale(&md, now) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(e.path());
+    }
 }
 
 pub fn cmd_test(args: &[String]) -> i32 {
@@ -140,11 +204,16 @@ pub fn cmd_test(args: &[String]) -> i32 {
     if !fs.visited("timeout") {
         c.timeout = tests::DEFAULT_TIMEOUT;
     }
-    // The Go CLI bounded its in-process esbuild heap at 400 MB during a test
-    // build; the sidecar port has no limit by default. AETOX_MEMLIMIT_MB opts
-    // back in: 400 cut the 8-worker tree peak 4.6 -> 2.9 GB but wall 0.92x ->
-    // 1.60x, 1024 gave 4.0 GB and 1.21x (docs/reports/2026-12-16-parity-rebaseline.md).
-    bundle::sidecar::set_memlimit_mb(env_num("AETOX_MEMLIMIT_MB", 0));
+    // Defaults from the 16 Dec 8-worker snapshot sweep (.aetox-rt/tmp/s5-configs.tsv):
+    // builders=1, limit=0, recycle=1 ran 384.3 s at 5,553 MB tree peak; builders=1
+    // unlimited with recycle off 369.0 s at 5,631 MB; 4 builders unlimited 395.6 s
+    // at 9,934 MB; 4 builders with GOMEMLIMIT 400-512 and recycle 0/1/8 ran
+    // 553-701 s at 5,058-6,554 MB (Go GC thrashing). The floor above the 3,900 MB
+    // budget is the 16 test hosts plus the process-global sidecar that single-file
+    // DOM builds (Suite::run_file_dom, service None) keep unchecked.
+    // Explicit 0 in AETOX_MEMLIMIT_MB / AETOX_SIDECAR_RECYCLE turns that control off.
+    bundle::sidecar::set_memlimit_mb(env_num0("AETOX_MEMLIMIT_MB", DEFAULT_MEMLIMIT_MB));
+    let recycle = env_num0("AETOX_SIDECAR_RECYCLE", DEFAULT_SIDECAR_RECYCLE) as u32;
     let verbose = fs.get_bool("verbose");
     let cov = fs.get_cov("coverage");
     let rest = fs.args().to_vec();
@@ -182,6 +251,7 @@ pub fn cmd_test(args: &[String]) -> i32 {
         return 2;
     }
     let cwd = super::getwd();
+    sweep_stale_tmp(&cwd);
     let project_env = tests::project_environment(&cwd);
     let mode = fs.get_str("dom");
     let in_host_mode = mode == "host" || mode == "hybrid";
@@ -277,88 +347,140 @@ pub fn cmd_test(args: &[String]) -> i32 {
     let suite = |f: &str| is_suite.get(f).copied().unwrap_or(false);
     let dom = |f: &str| is_dom.get(f).copied().unwrap_or(false);
 
+    let cache = Arc::new(SvelteCache::new_test(&cwd, &cwd, &rtd_s));
     let start = Instant::now();
     let (plain_results, test_err) = rn.test(&plain);
     rn.close();
 
+    let workers = (c.workers.max(1) as usize).min(files.len());
     let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
     let batch_ms = Arc::new(Mutex::new(0i64));
-    let producer = {
-        let files = files.clone();
-        let file_index = file_index.clone();
-        let is_suite = is_suite.clone();
-        let cwd = cwd.clone();
-        let rtd_s = rtd_s.clone();
-        let batch_ms = batch_ms.clone();
-        std::thread::spawn(move || {
-            let send = |i: usize, b: String| {
-                let _ = jobs_tx.send(Job { index: i, bundled: b });
-            };
-            let mut batchable = Vec::new();
-            for f in &files {
-                if !is_suite.get(f).copied().unwrap_or(false) {
-                    continue;
-                }
-                match std::fs::read(f) {
-                    Ok(raw) if !bundle::entry::has_mocks(&String::from_utf8_lossy(&raw)) => batchable.push(f.clone()),
-                    _ => send(file_index[f], String::new()),
-                }
+    let mut builders_used = 0usize;
+    let mut builder_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let mut build_t0: Option<Instant> = None;
+    let mut batchable: Vec<String> = Vec::new();
+    let mut batch_cleanup: Option<String> = None;
+    for f in &files {
+        if !is_suite.get(f).copied().unwrap_or(false) {
+            continue;
+        }
+        match std::fs::read(f) {
+            Ok(raw) if !bundle::entry::has_mocks(&String::from_utf8_lossy(&raw)) => batchable.push(f.clone()),
+            _ => {
+                let _ = jobs_tx.send(Job { index: file_index[f], bundled: String::new() });
             }
-            if set_env("AETOX_NO_BATCH") || batchable.is_empty() {
+        }
+    }
+    if set_env("AETOX_NO_BATCH") || batchable.is_empty() {
+        for f in &batchable {
+            let _ = jobs_tx.send(Job { index: file_index[f], bundled: String::new() });
+        }
+    } else {
+        match tests::entry_files(&cwd, &batchable) {
+            Err(_) => {
                 for f in &batchable {
-                    send(file_index[f], String::new());
+                    let _ = jobs_tx.send(Job { index: file_index[f], bundled: String::new() });
                 }
-                return;
             }
-            let entries = match tests::entry_files(&cwd, &batchable) {
-                Ok(e) => e,
-                Err(_) => {
-                    for f in &batchable {
-                        send(file_index[f], String::new());
-                    }
-                    return;
+            Ok(entries) => {
+                let batch_dir = join(&[&cwd, ".aetox-rt", "tmp", "tests-batch", &std::process::id().to_string()]);
+                batch_cleanup = Some(batch_dir.clone());
+                let chunk = env_num("AETOX_BATCH_CHUNK", 8);
+                let nchunks = entries.len().div_ceil(chunk);
+                let builders = env_num("AETOX_BUILDERS", workers.min(DEFAULT_BUILDERS_CAP)).min(nchunks);
+                builders_used = builders;
+                let entries = Arc::new(entries);
+                let batchable = Arc::new(batchable);
+                let file_index = Arc::new(file_index.clone());
+                let next = Arc::new(AtomicUsize::new(0));
+                let t0 = Instant::now();
+                build_t0 = Some(t0);
+                for bi in 0..builders {
+                    let jobs_tx = jobs_tx.clone();
+                    let cache = cache.clone();
+                    let cwd = cwd.clone();
+                    let rtd_s = rtd_s.clone();
+                    let batch_dir = batch_dir.clone();
+                    let entries = entries.clone();
+                    let batchable = batchable.clone();
+                    let file_index = file_index.clone();
+                    let next = next.clone();
+                    let handle = std::thread::Builder::new()
+                        .name(format!("test-build-{bi}"))
+                        .spawn(move || {
+                            let mut svc = match bundle::sidecar::Service::open() {
+                                Ok(s) => Some(s),
+                                Err(e) => {
+                                    if verbose {
+                                        eprintln!("builder {bi}: esbuild sidecar: {e}");
+                                    }
+                                    None
+                                }
+                            };
+                            let bdir = join(&[&batch_dir, &bi.to_string()]);
+                            loop {
+                                let ci = next.fetch_add(1, Ordering::Relaxed);
+                                if ci >= nchunks {
+                                    break;
+                                }
+                                let first = ci * chunk;
+                                let last = (first + chunk).min(entries.len());
+                                let built = bundle::entry::build_entries(
+                                    &bundle::Options {
+                                        root: cwd.clone(),
+                                        store: cwd.clone(),
+                                        rtd: rtd_s.clone(),
+                                        cache: Some(cache.clone()),
+                                        service: svc.clone(),
+                                        ..Default::default()
+                                    },
+                                    &entries[first..last],
+                                    &bdir,
+                                );
+                                match built {
+                                    Err(e) => {
+                                        if verbose {
+                                            eprintln!("batch build: {e}");
+                                        }
+                                        for i in first..last {
+                                            let _ = jobs_tx.send(Job { index: file_index[&batchable[i]], bundled: String::new() });
+                                        }
+                                    }
+                                    Ok(b) => {
+                                        for i in first..last {
+                                            let _ = jobs_tx.send(Job {
+                                                index: file_index[&batchable[i]],
+                                                bundled: b.get(&entries[i]).cloned().unwrap_or_default(),
+                                            });
+                                        }
+                                    }
+                                }
+                                if recycle > 0 {
+                                    if let Some(s) = svc.as_ref() {
+                                        if s.builds() >= recycle {
+                                            s.shutdown();
+                                            svc = match bundle::sidecar::Service::open() {
+                                                Ok(s) => Some(s),
+                                                Err(e) => {
+                                                    if verbose {
+                                                        eprintln!("builder {bi}: esbuild sidecar: {e}");
+                                                    }
+                                                    None
+                                                }
+                                            };
+                                        }
+                                    }
+                                }
+                                cache.trim();
+                            }
+                        })
+                        .expect("spawn builder");
+                    builder_handles.push(handle);
                 }
-            };
-            let cache = Arc::new(SvelteCache::new_test(&cwd, &cwd, &rtd_s));
-            let batch_dir = join(&[&cwd, ".aetox-rt", "tmp", "tests-batch", &std::process::id().to_string()]);
-            let chunk = env_num("AETOX_BATCH_CHUNK", 8);
-            let t0 = Instant::now();
-            let mut first = 0;
-            while first < entries.len() {
-                let last = (first + chunk).min(entries.len());
-                let built = bundle::entry::build_entries(
-                    &bundle::Options {
-                        root: cwd.clone(),
-                        store: cwd.clone(),
-                        rtd: rtd_s.clone(),
-                        cache: Some(cache.clone()),
-                        ..Default::default()
-                    },
-                    &entries[first..last],
-                    &batch_dir,
-                );
-                match built {
-                    Err(e) => {
-                        if verbose {
-                            eprintln!("batch build: {e}");
-                        }
-                        for f in &batchable[first..] {
-                            send(file_index[f], String::new());
-                        }
-                        break;
-                    }
-                    Ok(b) => {
-                        for i in first..last {
-                            send(file_index[&batchable[i]], b.get(&entries[i]).cloned().unwrap_or_default());
-                        }
-                    }
-                }
-                cache.trim();
-                first = last;
             }
-            *batch_ms.lock().unwrap() = t0.elapsed().as_millis() as i64;
-        })
-    };
+        }
+    }
+    drop(jobs_tx);
 
     let needs_browser = files.iter().any(|f| dom(f) && !host_lib.contains_key(f));
     let mut shared: Option<Arc<browser::Browser>> = None;
@@ -380,7 +502,6 @@ pub fn cmd_test(args: &[String]) -> i32 {
         }
     }
     let loop_from = Instant::now();
-    let workers = (c.workers.max(1) as usize).min(files.len());
     let suite_heap = if fs.visited("max-heap") { c.heap_mb } else { 0 };
     let jobs_rx = Arc::new(Mutex::new(jobs_rx));
     let suite_hosts = Arc::new(Mutex::new(0usize));
@@ -402,6 +523,7 @@ pub fn cmd_test(args: &[String]) -> i32 {
         let suite_hosts = suite_hosts.clone();
         let suite_peak = suite_peak.clone();
         let emit = emit.clone();
+        let cache = cache.clone();
         let timeout = c.timeout;
         handles.push(std::thread::spawn(move || {
             let mut suites: BTreeMap<String, Suite> = BTreeMap::new();
@@ -415,6 +537,8 @@ pub fn cmd_test(args: &[String]) -> i32 {
                         dom: lib.spec.clone(),
                         dom_root: lib.root.clone(),
                         heap_mb: suite_heap,
+                        cache: Some(cache.clone()),
+                        ..Default::default()
                     })?;
                     suites.insert(lib.spec.clone(), s);
                 }
@@ -490,7 +614,15 @@ pub fn cmd_test(args: &[String]) -> i32 {
     for h in handles {
         let _ = h.join();
     }
-    let _ = producer.join();
+    for h in builder_handles {
+        let _ = h.join();
+    }
+    if let Some(t0) = build_t0 {
+        *batch_ms.lock().unwrap() = t0.elapsed().as_millis() as i64;
+    }
+    if let Some(d) = batch_cleanup.as_deref() {
+        let _ = std::fs::remove_dir_all(d);
+    }
     if let Some(b) = &shared {
         b.kill();
     }
@@ -498,11 +630,14 @@ pub fn cmd_test(args: &[String]) -> i32 {
     let wall = start.elapsed().as_millis() as i64;
     if set_env("AETOX_TIMING") {
         eprintln!(
-            "timing test-batch build={} ms loop={} ms wall={} ms",
+            "timing test-batch builders={} build={} ms loop={} ms wall={} ms",
+            builders_used,
             *batch_ms.lock().unwrap(),
             loop_from.elapsed().as_millis(),
             wall
         );
+        eprintln!("{}", bundle::sidecar::stats_line());
+        eprintln!("{}", bundle::entry::stats_line());
     }
     let hosts = rn.hosts() + *suite_hosts.lock().unwrap();
     let peak_host = rn.peak_rss_mb().max(*suite_peak.lock().unwrap());
