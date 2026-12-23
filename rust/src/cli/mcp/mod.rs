@@ -13,7 +13,7 @@ mod tools;
 use super::flag::FlagSet;
 use super::{failf, path_string};
 
-pub const VERSION: &str = "0.3.3";
+pub const VERSION: &str = "0.3.4";
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 
 pub fn describe() -> String {
