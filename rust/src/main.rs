@@ -7,6 +7,7 @@ mod host;
 mod http2;
 mod inspector;
 mod loader;
+mod modcache;
 mod module;
 mod napi;
 mod native;
@@ -20,6 +21,7 @@ mod snapshot;
 mod tls;
 mod transform;
 mod vm;
+mod watchdog;
 mod websocket;
 mod worker;
 mod zlib;
@@ -34,8 +36,9 @@ use std::sync::Arc;
 enum Cmd {
     Start(u64, Box<proto::JobSpec>),
     Cancel(u64),
-    /// `{"op":"prewarm","n":k}`: fill the isolate pool before the jobs come.
-    Prewarm(usize),
+    /// `{"op":"prewarm","n":k}`: fill the isolate pool before the jobs come. With
+    /// a job, for jobs like that one.
+    Prewarm(usize, Option<Box<proto::JobSpec>>),
     Shutdown,
 }
 
@@ -269,8 +272,8 @@ fn main() {
                                 break;
                             }
                         }
-                        Ok(InMsg::Prewarm { n, .. }) => {
-                            if ctx_tx.send(Cmd::Prewarm(n)).is_err() {
+                        Ok(InMsg::Prewarm { n, job, .. }) => {
+                            if ctx_tx.send(Cmd::Prewarm(n, job)).is_err() {
                                 break;
                             }
                         }
@@ -290,7 +293,7 @@ fn main() {
     });
 
     let stdout = std::io::stdout();
-    let mut out = stdout.lock();
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, stdout.lock());
     let _ = writeln!(out, "{}", serde_json::json!({"v":0,"ev":"ready"}));
     let _ = out.flush();
     host::timing("ready", t_main);
@@ -315,6 +318,9 @@ fn main() {
             host::timing("dispatch", t_spawn);
         }
 
+        // Everything said since the last wait goes out in one write: a job's
+        // start, its lines and its result are three events and one syscall.
+        let _ = out.flush();
         // Wait on the channel that can move: a running job's events, or, with
         // none, the next command. Polling the command channel every 10 ms here
         // was the per-file floor itself: the result line waited for the next
@@ -324,7 +330,6 @@ fn main() {
             match ev_rx.recv_timeout(std::time::Duration::from_millis(10)) {
                 Ok(Ev::Line(l)) => {
                     let _ = writeln!(out, "{}", l);
-                    let _ = out.flush();
                     None
                 }
                 Ok(Ev::Done) => {
@@ -357,7 +362,13 @@ fn main() {
                         host::timing("dispatch", t_spawn);
                     }
                 }
-                Cmd::Prewarm(n) => {
+                Cmd::Prewarm(n, job) => {
+                    if let Some(j) = &job {
+                        host::set_pool_heap(j.limits.clone().unwrap_or_default().heap_mb);
+                        if j.stateful == Some(true) {
+                            host::warm_realm(j);
+                        }
+                    }
                     // The answer is a protocol line, not a log: the caller waits
                     // for it to know the pool is ready before it sends a job.
                     let k = host::prewarm(n);
@@ -366,7 +377,6 @@ fn main() {
                         "{}",
                         serde_json::json!({"v":0,"ev":"prewarmed","n":k})
                     );
-                    let _ = out.flush();
                 }
                 Cmd::Cancel(id) => {
                     if let Some((cur, c)) = &current {
@@ -393,7 +403,6 @@ fn main() {
                         match ev {
                             Ev::Line(l) => {
                                 let _ = writeln!(out, "{}", l);
-                                let _ = out.flush();
                             }
                             Ev::Done => {
                                 pending = 0;
@@ -412,7 +421,6 @@ fn main() {
             match ev_rx.try_recv() {
                 Ok(Ev::Line(l)) => {
                     let _ = writeln!(out, "{}", l);
-                    let _ = out.flush();
                 }
                 Ok(Ev::Done) => {
                     pending = 0;
@@ -425,6 +433,7 @@ fn main() {
     }
 
     let _ = out.flush();
+    modcache::finish();
     // The report is written once every job has run: `run` starts one host and
     // `test` starts one per worker, so the numbers have to be gathered from the
     // process that measured them, not from a job.
@@ -965,6 +974,7 @@ fn run_one(spec: proto::JobSpec) -> ! {
             code = 2;
         }
     }
+    modcache::finish();
     timing_sockets();
     host::timing("exit", t_v8);
     std::process::exit(code);

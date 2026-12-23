@@ -1,6 +1,6 @@
 // What one `run_js` call costs in a session, and what the session weighs.
 //
-//   node verify/bench/mcp-calls.mjs [--rounds=3] [--calls=100] [--old=PATH]
+//   node verify/bench/mcp-calls.mjs [--rounds=3] [--calls=100] [--old=PATH] [--think=MS]
 //
 // Two rules keep the numbers honest:
 //
@@ -10,8 +10,11 @@
 //   * memory is the process tree's. The front door and its host are two
 //     processes, and the front door alone is the small one.
 //
-// The arms take turns inside every round, so a slow minute falls on all of
-// them. `--old` adds another aetox-rt binary for a before/after. The node arms
+// `--think` waits that long before every call, the first included, which is what
+// an agent does: it writes a file between two runs. The wait is in no number.
+//
+// Every arm's session is open at once and they take turns call by call, so what
+// else the machine is doing falls on all of them alike. The order rotates. `--old` adds another aetox-rt binary for a before/after. The node arms
 // are verify/arena/node-server.mjs, the arena's own opponent; it needs the MCP
 // SDK in .aetox-rt/ai-proj (pwsh -File verify/ai-smoke.ps1 -InstallOnly).
 
@@ -25,6 +28,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 const opt = Object.fromEntries(process.argv.slice(2).map((a) => a.replace(/^--/, '').split('=')));
 const rounds = Number(opt.rounds || 3);
 const calls = Number(opt.calls || 100);
+const think = Number(opt.think || 0);
 const win = process.platform === 'win32';
 const bin = path.join(root, 'bin', win ? 'aetox-rt.exe' : 'aetox-rt');
 const proj = path.join(root, '.aetox-rt', 'ai-proj');
@@ -42,7 +46,7 @@ fs.copyFileSync(path.join(root, 'verify', 'arena', 'node-server.mjs'), nodeServe
 
 const nodeArm = (engine) => [process.execPath, ['--experimental-vm-modules', '--no-warnings', nodeServer, `--engine=${engine}`]];
 const arms = {
-  ...(opt.old ? { 'aetox old': [opt.old, ['mcp', '--cwd', proj]] } : {}),
+  ...(opt.old ? { 'aetox old': [opt.old, ['mcp', '--cwd', proj]], 'old --clean': [opt.old, ['mcp', '--clean', '--cwd', proj]] } : {}),
   'aetox': [bin, ['mcp', '--cwd', proj]],
   'aetox --clean': [bin, ['mcp', '--clean', '--cwd', proj]],
   'node import': nodeArm('import'),
@@ -63,7 +67,7 @@ function treeRss(pid) {
   return { mb: rows.filter(([p]) => tree.has(p)).reduce((n, r) => n + r[2], 0) / 1048576, procs: tree.size };
 }
 
-async function session([cmd, args], entry) {
+async function open([cmd, args]) {
   const t0 = performance.now();
   const child = spawn(cmd, args, { cwd: proj, stdio: ['pipe', 'pipe', 'ignore'] });
   const waiting = new Map();
@@ -73,47 +77,59 @@ async function session([cmd, args], entry) {
     waiting.get(m.id)?.(m);
   });
   const rpc = (method, params) => new Promise((resolve, reject) => {
-    waiting.set(++id, resolve);
-    setTimeout(() => reject(new Error(`${method}: no answer in 30 s`)), 30_000).unref();
+    const late = setTimeout(() => reject(new Error(`${method}: no answer in 30 s`)), 30_000);
+    waiting.set(++id, (m) => (clearTimeout(late), resolve(m)));
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
   });
-  try {
-    await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'mcp-calls', version: '1' } });
-    const start = performance.now() - t0;
-    child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
-    const ms = [];
-    let ran = 0;
-    let last = '';
-    for (let i = 0; i < calls; i++) {
-      const t = performance.now();
-      const m = await rpc('tools/call', { name: 'run_js', arguments: { entry: `.bench-calls/${entry}` } });
-      ms.push(performance.now() - t);
-      const out = JSON.parse(m.result.content[0].text).stdout.trim();
-      if (/^\d\.\d+/.test(out) && out !== last) ran++;
-      last = out;
-    }
-    return { start, first: ms[0], rest: ms.slice(1), ran, rss: treeRss(child.pid) };
-  } finally {
+  await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'mcp-calls', version: '1' } });
+  const start = performance.now() - t0;
+  child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+  const s = { start, ms: [], ran: 0, last: '' };
+  s.call = async (entry) => {
+    const t = performance.now();
+    const m = await rpc('tools/call', { name: 'run_js', arguments: { entry: `.bench-calls/${entry}` } });
+    s.ms.push(performance.now() - t);
+    const out = JSON.parse(m.result.content[0].text).stdout.trim();
+    if (/^\d\.\d+/.test(out) && out !== s.last) s.ran++;
+    s.last = out;
+  };
+  s.close = async () => {
+    s.rss = treeRss(child.pid);
     child.stdin.end();
     await new Promise((r) => (child.exitCode === null ? (child.once('exit', r), setTimeout(() => child.kill(), 3000).unref()) : r()));
-  }
+  };
+  return s;
 }
 
 const pct = (xs, p) => [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor(xs.length * p))];
 const med = (xs) => pct(xs, 0.5);
-console.log(`${rounds} rounds x ${calls} calls, node ${process.version}, ${process.platform}`);
+const names = Object.keys(arms);
+console.log(`${rounds} rounds x ${calls} calls, ${think} ms before each, node ${process.version}, ${process.platform}`);
 for (const entry of ['hello.mjs', 'zod.mjs']) {
-  const got = Object.fromEntries(Object.keys(arms).map((a) => [a, []]));
-  for (let r = 0; r < rounds; r++) for (const [name, arm] of Object.entries(arms)) got[name].push(await session(arm, entry));
+  const got = Object.fromEntries(names.map((a) => [a, []]));
+  for (let r = 0; r < rounds; r++) {
+    const live = {};
+    for (const n of names) live[n] = await open(arms[n]);
+    for (let i = 0; i < calls; i++) {
+      for (let k = 0; k < names.length; k++) {
+        if (think) await new Promise((r) => setTimeout(r, think));
+        await live[names[(k + i + r) % names.length]].call(entry);
+      }
+    }
+    for (const n of names) {
+      await live[n].close();
+      got[n].push(live[n]);
+    }
+  }
   console.log(`\n${entry}`);
-  console.log(`${'arm'.padEnd(15)}${'ran'.padStart(9)}${'p50 ms'.padStart(9)}${'p90 ms'.padStart(9)}${'first ms'.padStart(10)}${'start ms'.padStart(10)}${'tree MB'.padStart(9)}  p50 per round`);
+  console.log(`${'arm'.padEnd(15)}${'ran'.padStart(9)}${'p50 ms'.padStart(9)}${'p10 ms'.padStart(9)}${'p90 ms'.padStart(9)}${'first ms'.padStart(10)}${'start ms'.padStart(10)}${'tree MB'.padStart(9)}  p50 per round`);
   for (const [name, rs] of Object.entries(got)) {
-    const p50s = rs.map((r) => med(r.rest));
+    const rest = rs.flatMap((r) => r.ms.slice(1));
     console.log(
       name.padEnd(15) + `${rs.reduce((n, r) => n + r.ran, 0)}/${rounds * calls}`.padStart(9) +
-        med(p50s).toFixed(2).padStart(9) + med(rs.map((r) => pct(r.rest, 0.9))).toFixed(2).padStart(9) +
-        med(rs.map((r) => r.first)).toFixed(1).padStart(10) + med(rs.map((r) => r.start)).toFixed(1).padStart(10) +
-        med(rs.map((r) => r.rss.mb)).toFixed(1).padStart(9) + '  ' + p50s.map((x) => x.toFixed(2)).join(' '),
+        med(rest).toFixed(2).padStart(9) + pct(rest, 0.1).toFixed(2).padStart(9) + pct(rest, 0.9).toFixed(2).padStart(9) +
+        med(rs.map((r) => r.ms[0])).toFixed(1).padStart(10) + med(rs.map((r) => r.start)).toFixed(1).padStart(10) +
+        med(rs.map((r) => r.rss.mb)).toFixed(1).padStart(9) + '  ' + rs.map((r) => med(r.ms.slice(1)).toFixed(2)).join(' '),
     );
   }
 }

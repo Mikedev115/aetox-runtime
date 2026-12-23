@@ -13,17 +13,20 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const WALL_GRACE: Duration = Duration::from_secs(5);
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 const READY_WAIT: Duration = Duration::from_secs(2);
-const PREWARM_WAIT: Duration = Duration::from_millis(200);
-const PREWARM_N: i64 = 2;
+/// Isolates a `--clean` session keeps ready. One is taken per call and replaced
+/// beside it; the others are for calls that follow closer than that takes.
+const WARM_ISOLATES: usize = 3;
 /// The resident set one `run_js` may take its host to when the call names no
 /// limit. The V8 cap does not see a Buffer, so without this one a job under a
 /// 64 MB cap can still take the machine's memory.
 const DEFAULT_RSS_MB: i64 = 256;
+const DEFAULT_HEAP_MB: i64 = 64;
 /// What the host itself needs beside a job's V8 heap.
 const HOST_RSS_MB: i64 = 192;
 
@@ -60,13 +63,15 @@ pub struct Session {
     pub stateful: Option<bool>,
     host: Option<Host>,
     samp: Option<Sampler>,
+    /// The host being started ahead of the first call.
+    starting: Option<JoinHandle<Result<Host, String>>>,
     control: Arc<Control>,
     pub next_id: i64,
 }
 
 impl Session {
     pub fn new(rtd_path: String, cwd: String, audit: String, allow: Allow, stateful: Option<bool>, control: Arc<Control>) -> Session {
-        Session { rtd_path, cwd, audit, allow, stateful, host: None, samp: None, control, next_id: 0 }
+        Session { rtd_path, cwd, audit, allow, stateful, host: None, samp: None, starting: None, control, next_id: 0 }
     }
 
     pub fn logf(&self, msg: String) {
@@ -75,53 +80,53 @@ impl Session {
 
     pub fn close(&mut self) {
         self.samp = None;
-        if let Some(h) = self.host.take() {
+        let starting = self.starting.take().and_then(|t| t.join().ok()).and_then(|r| r.ok());
+        if let Some(h) = self.host.take().or(starting) {
             h.close(Duration::from_secs(2));
         }
+    }
+
+    /// Start the host now, beside whatever the client is still saying: an agent
+    /// asks for its first call seconds after it connects, and V8 can be ready
+    /// by then.
+    pub fn start_ahead(&mut self) {
+        if self.host.is_some() || self.starting.is_some() {
+            return;
+        }
+        let rtd = self.rtd_path.clone();
+        let warm = self.warm_op();
+        self.starting = Some(std::thread::spawn(move || start_host(&rtd, &warm)));
+    }
+
+    /// What the host is told to have ready: this session's own kind of job, as a
+    /// call that names nothing runs it.
+    fn warm_op(&self) -> String {
+        let cwd = if self.cwd.is_empty() { crate::cli::getwd() } else { self.cwd.clone() };
+        let kept = self.stateful.unwrap_or(false);
+        let job = Job {
+            cwd,
+            allow: self.allow.clone(),
+            limits: Limits { heap_mb: DEFAULT_HEAP_MB, timeout_ms: 0 },
+            stateful: Some(kept),
+            ..Default::default()
+        };
+        crate::cli::json_line(&serde_json::json!({
+            "v": 0, "op": "prewarm", "n": if kept { 0 } else { WARM_ISOLATES }, "job": job,
+        }))
     }
 
     fn ensure(&mut self) -> Result<(), String> {
         if self.host.is_some() {
             return Ok(());
         }
-        let h = Host::start(Path::new(&self.rtd_path))?;
-        let until = Instant::now() + READY_WAIT;
-        loop {
-            let left = until.saturating_duration_since(Instant::now());
-            match h.rx.recv_timeout(left) {
-                Ok(HostEv::Line(m)) if m.ev.ev == "ready" => break,
-                Ok(HostEv::Eof(_)) | Err(RecvTimeoutError::Disconnected) => {
-                    return Err("host exited before it was ready".into());
-                }
-                Ok(_) => {}
-                Err(RecvTimeoutError::Timeout) => break,
-            }
-        }
-        h.send(r#"{"v":0,"op":"prewarm","n":2}"#).map_err(|e| e.to_string())?;
-        let _ = PREWARM_N;
-        let until = Instant::now() + PREWARM_WAIT;
-        let res = loop {
-            let left = until.saturating_duration_since(Instant::now());
-            match h.rx.recv_timeout(left) {
-                Ok(HostEv::Line(m)) if m.ev.ev == "prewarmed" => break Ok(()),
-                Ok(HostEv::Eof(_)) | Err(RecvTimeoutError::Disconnected) => {
-                    break Err("host exited during prewarm".to_string());
-                }
-                Ok(_) => {}
-                Err(RecvTimeoutError::Timeout) => {
-                    self.logf(format!(
-                        "aetox-rt: host did not answer prewarm in {}; running without a warm pool",
-                        super::go_duration(PREWARM_WAIT.as_millis() as i64)
-                    ));
-                    break Ok(());
-                }
-            }
+        self.start_ahead();
+        let h = match self.starting.take().map(JoinHandle::join) {
+            Some(Ok(r)) => r?,
+            _ => return Err("the host's starter thread is gone".into()),
         };
-        if res.is_ok() {
-            self.samp = Some(Sampler::start_parked(h.pid, h.tx.clone()));
-            self.host = Some(h);
-        }
-        res
+        self.samp = Some(Sampler::start_parked(h.pid, h.tx.clone()));
+        self.host = Some(h);
+        Ok(())
     }
 
     pub fn run(&mut self, mut c: Call) -> Result<JsResult, RuntimeError> {
@@ -132,7 +137,7 @@ impl Session {
             c.timeout_ms = 30000;
         }
         if c.max_heap_mb <= 0 {
-            c.max_heap_mb = 64;
+            c.max_heap_mb = DEFAULT_HEAP_MB;
         }
         if c.max_rss_mb <= 0 {
             c.max_rss_mb = DEFAULT_RSS_MB.max(c.max_heap_mb.saturating_add(HOST_RSS_MB));
@@ -334,4 +339,24 @@ fn entry_for_host(p: &str) -> String {
         return p.to_string();
     }
     format!("./{p}")
+}
+
+/// A host that is up and has been told what to warm. Its `prewarmed` line is
+/// nobody's event and is skipped by the first call that reads past it.
+fn start_host(rtd: &str, warm: &str) -> Result<Host, String> {
+    let h = Host::start(Path::new(rtd))?;
+    let until = Instant::now() + READY_WAIT;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match h.rx.recv_timeout(left) {
+            Ok(HostEv::Line(m)) if m.ev.ev == "ready" => break,
+            Ok(HostEv::Eof(_)) | Err(RecvTimeoutError::Disconnected) => {
+                return Err("host exited before it was ready".into());
+            }
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => break,
+        }
+    }
+    h.send(warm).map_err(|e| e.to_string())?;
+    Ok(h)
 }

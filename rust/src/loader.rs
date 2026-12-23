@@ -254,23 +254,150 @@ pub fn is_dir_c<P: AsRef<Path>>(p: P) -> bool {
 
 // ---- package.json --------------------------------------------------------
 
-/// Parsed package.json for a directory, cached for the life of the process.
-fn pkg_json(dir: &Path) -> Option<Value> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<Value>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let path = dir.join("package.json");
-    if let Ok(g) = cache.lock() {
-        if let Some(v) = g.get(&path) {
+type PkgJson = std::sync::Arc<Option<Value>>;
+
+fn pkg_cache() -> &'static Mutex<HashMap<PathBuf, PkgJson>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PkgJson>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Parsed package.json for a directory, cached until `new_call`. Shared, not
+/// copied: every module of a package asks for the same one.
+fn pkg_json(dir: &Path) -> PkgJson {
+    if let Ok(g) = pkg_cache().lock() {
+        if let Some(v) = g.get(dir) {
             return v.clone();
         }
     }
-    let val = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
-    if let Ok(mut g) = cache.lock() {
-        g.insert(path, val.clone());
+    let val: PkgJson = std::sync::Arc::new(
+        std::fs::read_to_string(dir.join("package.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok()),
+    );
+    if let Ok(mut g) = pkg_cache().lock() {
+        g.insert(dir.to_path_buf(), val.clone());
     }
     val
+}
+
+/// A session's call starts: what the last one learned about where a specifier
+/// leads and what a `package.json` says is not evidence any more. Between two
+/// calls an agent edits, installs and deletes, and none of that passes through
+/// this process, so nothing here would hear of it (`FS_GEN` counts only what
+/// jobs write). `run`, `test` and `build` keep both for as long as they live:
+/// theirs is one look at one tree.
+pub fn new_call() {
+    if let Ok(mut g) = pkg_cache().lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = resolve_cache().lock() {
+        g.clear();
+    }
+    if let Some(Ok(mut g)) = esm_files().get().map(|s| s.lock()) {
+        g.clear();
+    }
+    SESSION.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A session is asking: answers are kept with what they rest on (`Proven`).
+static SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Where a specifier led, and what the filesystem looked like in the places that
+/// decided it. While every one of them looks the same the answer is the same, and
+/// looking costs a tenth of resolving: a session asks for its entry and its few
+/// packages on every call.
+struct Proven {
+    path: PathBuf,
+    esm: bool,
+    rests_on: Vec<(PathBuf, Option<crate::host::FileStamp>)>,
+}
+
+fn proven() -> &'static Mutex<HashMap<ResolveKey, Proven>> {
+    static P: OnceLock<Mutex<HashMap<ResolveKey, Proven>>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn still_proven(key: &ResolveKey) -> Option<PathBuf> {
+    let mut g = proven().lock().ok()?;
+    let p = g.get(key)?;
+    if p.rests_on.iter().any(|(f, s)| crate::host::file_stamp(f) != *s) {
+        g.remove(key);
+        return None;
+    }
+    if p.esm {
+        mark_esm(&p.path);
+    }
+    Some(p.path.clone())
+}
+
+fn prove(key: ResolveKey, path: &Path) {
+    let from = key.importer.clone().unwrap_or_else(|| key.cwd.clone());
+    let Some(places) = decided_by(&key.spec, &from, path) else { return };
+    let rests_on: Vec<_> = places.into_iter().map(|p| (crate::host::file_stamp(&p), p)).map(|(s, p)| (p, s)).collect();
+    // git's rule for its index: what changed this moment may have changed between
+    // the answer and the look, and would then be taken for what was answered.
+    if rests_on.iter().any(|(_, s)| s.as_ref().is_some_and(crate::host::stamped_just_now)) {
+        return;
+    }
+    if let Ok(mut g) = proven().lock() {
+        if g.len() >= 1 << 14 {
+            g.clear();
+        }
+        g.insert(key, Proven { path: path.to_path_buf(), esm: known_esm(path), rests_on });
+    }
+}
+
+/// The places whose change could make `spec` lead somewhere else, or `None` when
+/// this cannot name them all. A directory's stamp moves when an entry in it
+/// comes or goes, which is what probing for an extension or an index asks about.
+fn decided_by(spec: &str, from: &Path, path: &Path) -> Option<Vec<PathBuf>> {
+    let plain = |p: &Path| p.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    if spec.starts_with('#') || spec.starts_with('/') || is_drive_abs(spec) {
+        return None;
+    }
+    if spec.starts_with('.') || !path.iter().any(|c| c == "node_modules") {
+        let base = normalize(&from.join(spec));
+        let (dir, asked) = (path.parent()?, base.parent()?);
+        // Through a link the answer is somewhere else, and so is what decides it.
+        if plain(dir) == plain(asked) {
+            // Not the file: what is in it does not say where it is.
+            return Some(vec![dir.to_path_buf()]);
+        }
+        if plain(dir) == plain(&base) {
+            return Some(vec![base.join("package.json"), asked.to_path_buf(), base]);
+        }
+        return None;
+    }
+    let mut parts = spec.splitn(3, '/');
+    let mut name = parts.next()?.to_string();
+    if name.starts_with('@') {
+        name = format!("{name}/{}", parts.next()?);
+    }
+    let mut out = Vec::new();
+    for d in from.ancestors().filter(|d| d.file_name().is_none_or(|n| n != "node_modules")) {
+        // Each nearer directory that has no such package, and the one that does.
+        let root = d.join("node_modules").join(&name);
+        let found = crate::host::file_stamp(&root).is_some();
+        out.push(root.clone());
+        if !found {
+            continue;
+        }
+        out.push(root.join("package.json"));
+        let mut at = path.parent()?;
+        if !plain(path).starts_with(&plain(&root)) {
+            // A linked package: the link is above, this is where it leads.
+            let real = path.ancestors().skip(1).find(|a| a.join("package.json").is_file())?;
+            out.push(real.join("package.json"));
+            out.push(real.to_path_buf());
+        }
+        // Two levels, for `name/dir` that may be `dir.js` or `dir/index.js`.
+        for _ in 0..2 {
+            out.push(at.to_path_buf());
+            at = at.parent()?;
+        }
+        return Some(out);
+    }
+    None
 }
 
 /// Files the resolver reached through an `import`-side field (`exports`
@@ -342,7 +469,7 @@ pub fn format_of(abs: &Path) -> Format {
         {
             break;
         }
-        if let Some(v) = pkg_json(dir) {
+        if let Some(v) = pkg_json(dir).as_ref() {
             return match v.get("type").and_then(|t| t.as_str()) {
                 Some("module") => Format::Esm,
                 _ => Format::Cjs,
@@ -465,6 +592,12 @@ pub fn resolve(
             Err(format!("Cannot find module '{}'", spec))
         };
     }
+    // A package's own `./file.js`, there under exactly that name: the answer is
+    // that file whatever the rest of the rules say (the resolver tries the exact
+    // name first), and it is nearly every import inside a package.
+    if let Some(p) = importer.and_then(|i| beside_in_package(spec, i)) {
+        return Ok(Resolved::File(p));
+    }
     // The importer's *directory*, not the file: node_modules is walked from
     // the directory, so two files in one folder ask the same question and were
     // paying for the same walk twice. Keyed by file (the first version) the
@@ -489,14 +622,40 @@ pub fn resolve(
             }
         }
     }
-    RESOLVE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let out = resolve_uncached(spec, importer, cwd, store);
+    let session = SESSION.load(std::sync::atomic::Ordering::Relaxed);
+    let known = if session { still_proven(&key) } else { None };
+    let out = match known {
+        Some(p) => Ok(Resolved::File(p)),
+        None => {
+            RESOLVE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let out = resolve_uncached(spec, importer, cwd, store);
+            if let (true, Ok(Resolved::File(p))) = (session, &out) {
+                prove(key.clone(), p);
+            }
+            out
+        }
+    };
     if let Ok(Resolved::File(p)) = &out {
         if let Ok(mut g) = resolve_cache().lock() {
             g.insert(key, (p.clone(), gen));
         }
     }
     out
+}
+
+fn beside_in_package(spec: &str, importer: &Path) -> Option<PathBuf> {
+    if !(spec.starts_with("./") || spec.starts_with("../")) || spec.contains(['?', '#', '%', '\\']) {
+        return None;
+    }
+    if !matches!(Path::new(spec).extension()?.to_str()?, "js" | "mjs" | "cjs") {
+        return None;
+    }
+    if !importer.iter().any(|c| c == "node_modules") {
+        return None;
+    }
+    let p = normalize(&importer.parent()?.join(spec));
+    // A link's answer is the file it leads to, which is the resolver's to find.
+    crate::host::job().known_plain(&p).then_some(p)
 }
 
 fn resolve_uncached(

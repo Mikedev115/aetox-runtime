@@ -144,6 +144,7 @@ impl Server {
     pub fn serve(&mut self, input: impl BufRead + Send + 'static, out: impl Write + Send + 'static) -> Result<(), String> {
         let out: Out = Arc::new(Mutex::new(Box::new(out)));
         self.out = Some(out.clone());
+        self.sess.start_ahead();
         let (tx, rx) = mpsc::channel();
         let control = self.control.clone();
         std::thread::spawn(move || read_client(input, out, control, tx));
