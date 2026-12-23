@@ -102,7 +102,7 @@
   a `run_js` call has a limit on its time, its memory (Buffers included) and the output it
   returns, and can be cancelled (F32, `verify/mcp-session.mjs`). `--audit=FILE` writes one JSONL line
   per grant decision, and `aetox-rt replay <audit>:<job>` plays a record back to the same
-  stdout, exit code and failure. `aetox-mcp.json` runs several MCP servers inside one
+  stdout, failure and `--json` exit code (0 or 1). `aetox-mcp.json` runs several MCP servers inside one
   budget, killing and restarting the one that crosses it while the rest keep answering.
   A grant is a guardrail, not a boundary: the job's own isolate has no OS sandbox around
   it, so an allowed job can read what the process can read, and `cwd` is where a job runs

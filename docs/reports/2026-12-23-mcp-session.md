@@ -21,6 +21,10 @@ One more was found by the gate itself: a job that started right after another wa
 could be handed to the realm that was closing, and was never run or answered. The realm is
 now forgotten before the stopped job reports that it is done.
 
+`aetox-rt run --audit` also wrote no job record in v0.3.2, so `aetox-rt replay` of a CLI run
+answered `no job record` (`verify/mcp-server.ps1` C). It writes one now, before the job
+starts; F25 and section C check it.
+
 ## The numbers
 
 `node verify/bench/mcp-calls.mjs --rounds=3 --calls=60 --old=<v0.3.2 aetox-rt.exe>` on
@@ -86,7 +90,5 @@ counts an answer with no output as not ok.
 
 ## Still open
 
-- `aetox-rt run --audit` writes no job record, so `aetox-rt replay` of a CLI run answers
-  `no job record` (`verify/mcp-server.ps1` C, red on v0.3.2 as well).
 - `globalThis` and the built-in prototypes still outlive a call in the default session.
 - `run_build` cannot be interrupted, and `run_tests` has no memory limit of its own.
