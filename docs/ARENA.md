@@ -55,7 +55,7 @@ The kill row's debt is paid and the row still stays here: **M7 PASS in both roun
 
 - one audit line per grant decision, allow and deny, with the rule that matched (`--audit`)
 - per-job `fs`/`net`/`env`/`run` grants, refused with a named error: `denied: fs <path> (allowed: nothing — no fs grant)`
-- `aetox-rt replay <audit>:<job>`, fixed clock and seed
+- `aetox-rt replay <audit>:<job>`, fixed clock and seed, from a record `run --audit` or `mcp --audit` wrote
 - a supervisor that runs several MCP servers inside one budget (`aetox-mcp.json`)
 
 What these are not: for a job there is still no OS sandbox — no AppContainer on Windows, no

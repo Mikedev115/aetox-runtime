@@ -159,7 +159,11 @@ restarted while the other two keep answering.
 `--audit=FILE` writes one JSONL line per decision the host made — `kind`
 (`fs`, `net`, `env`, `run`, `native`), `target`, `decision` (`allow`/`deny`),
 `rule` — plus one `"kind":"job"` record at the start that holds the entry, argv,
-grants, limits and, under `--deterministic`, the clock and seed. Five decisions
+grants, limits, the values of the granted environment names (all of them under
+`--allow-env=*` or `-A`, so the file is as private as they are) and, under
+`--deterministic`, the clock and seed. `run`, with or without `--json`, writes it
+as `mcp` does; up to v0.3.2 a plain `run` wrote the decisions and no record, so
+its file could not be replayed. Five decisions
 give five decision lines and nothing else (measured: three `allow` and two `deny`
 from `fixtures/audit/grants.mjs`, in the order they happened).
 
@@ -168,7 +172,10 @@ grants, same limits, same clock and seed. Measured: a UUID, `Math.random()` and
 `Date.now()` all come back identical, a throwing job's `job.error` comes back
 identical but for `ms`, and a job recorded by `aetox-rt mcp --audit` replays
 through the MCP surface's own record. A record with no `lane` is a host job and
-replays exactly as it always has.
+replays exactly as it always has. A replay prints the event stream and exits as
+`run --json` does, 0 when the job ended well and 1 when it did not: a program that
+ended a plain `run` with 7 through `process.exit(7)` replays with 1, and one that
+only set `process.exitCode` replays with 0.
 
 A job in the **node lane** is audited the same way and answers the same
 question. With `--audit`, `run_node` writes one `"kind":"job"` record before

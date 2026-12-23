@@ -896,6 +896,13 @@ fn run_cli(args: &[String]) -> ! {
         // memory nobody gets back.
         stateful: Some(false),
     };
+    // The record `replay` reads, on disk before the job starts: a job that hangs
+    // or takes the process down is the one worth replaying.
+    if let Some(path) = spec.audit.as_deref().filter(|p| !p.is_empty()) {
+        if let Err(e) = cli::audit::write_job(path, 1, &cli::audit::job_of(&spec)) {
+            eprintln!("aetox-rt: audit record {}: {}", path, e);
+        }
+    }
 
     run_one(spec)
 }

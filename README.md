@@ -99,7 +99,7 @@
   agent already ran is not run again (`--stateful`, on by default); `--clean` asks for a
   fresh isolate per call instead, and pays for it. `--audit=FILE` writes one JSONL line
   per grant decision, and `aetox-rt replay <audit>:<job>` plays a record back to the same
-  stdout, exit code and failure. `aetox-mcp.json` runs several MCP servers inside one
+  stdout, failure and `--json` exit code (0 or 1). `aetox-mcp.json` runs several MCP servers inside one
   budget, killing and restarting the one that crosses it while the rest keep answering.
   A grant is a guardrail, not a boundary: the job's own isolate has no OS sandbox around
   it, so an allowed job can read what the process can read, and `cwd` is where a job runs
