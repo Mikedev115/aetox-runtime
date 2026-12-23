@@ -132,7 +132,7 @@ with `--clean`, a new isolate per call. Up to v0.3.2 an entry that had run was n
 run again: the call answered `ok:true` with an empty `stdout`.
 
 The host starts with the session, not with the first call, so a session that never
-calls `run_js` holds one too (about 20 MB). What a package file compiled to is kept
+calls `run_js` holds one too (about 5 MB resident on Windows and 16 private). What a package file compiled to is kept
 on disk per project, beside the code cache (`rust/src/modcache.rs`), and used only
 for the file it was made from; `AETOX_DISABLE_COMPILE_CACHE=1` turns both off.
 
