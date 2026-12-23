@@ -13,7 +13,7 @@ use crate::cli::{dir, join, npmfetch, report};
 
 pub const DEFAULT_REGISTRY: &str = "https://registry.npmjs.org";
 const PACKUMENT_ACCEPT: &str = "application/vnd.npm.install-v1+json";
-const USER_AGENT: &str = "aetox-rt/0.3.4";
+const USER_AGENT: &str = "aetox-rt/0.3.5";
 const MAX_PACKUMENT: usize = 128 << 20;
 const RETRY_ATTEMPTS: u32 = 4;
 const RETRY_BASE: Duration = Duration::from_millis(250);
