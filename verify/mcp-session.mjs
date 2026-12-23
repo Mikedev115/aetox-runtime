@@ -1,0 +1,309 @@
+// What one `aetox-rt mcp` session promises an agent, checked on the real binary:
+//
+//   R  a call runs the file that is on disk now, every time
+//   G  the session's --allow-* flags are a ceiling no call can raise
+//   M  a job is stopped at its memory limit, Buffers included
+//   O  output is bounded, and says so when it was cut
+//   C  a running call can be cancelled, and `ping` answers beside it
+//   T  run_tests holds the same ceiling and counts what passed
+//
+//   node verify/mcp-session.mjs [path to aetox-rt]
+//
+// The client is this file and nothing else, so the gate needs no npm package.
+// Exit 1 when a case fails.
+
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const exe = process.platform === 'win32' ? 'aetox-rt.exe' : 'aetox-rt';
+const bin = path.resolve(process.argv[2] || path.join(root, 'bin', exe));
+const work = path.join(root, '.aetox-rt', 'tmp', `mcp-session-${process.pid}`);
+const outside = path.join(work, 'outside');
+const SECRET = 'AETOX_SESSION_SECRET';
+
+let failed = 0;
+let passed = 0;
+function check(name, ok, detail = '') {
+  if (ok) passed++;
+  else failed++;
+  console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail === '' ? '' : ' ' + (typeof detail === 'string' ? detail : JSON.stringify(detail))}`);
+}
+
+// One group that breaks is one red case; the others still report.
+const guarded = (p) => p.catch((e) => check('a group broke', false, String(e?.stack || e)));
+const children = [];
+
+class Session {
+  constructor(name, flags = []) {
+    this.dir = path.join(work, name);
+    fs.mkdirSync(this.dir, { recursive: true });
+    this.child = spawn(bin, ['mcp', '--cwd', this.dir, ...flags], {
+      cwd: this.dir,
+      env: { ...process.env, [SECRET]: 's3cret' },
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    children.push(this.child);
+    this.waiting = new Map();
+    this.answered = [];
+    this.next = 0;
+    readline.createInterface({ input: this.child.stdout }).on('line', (l) => {
+      const m = JSON.parse(l);
+      this.answered.push(m.id);
+      this.waiting.get(m.id)?.(m);
+    });
+  }
+  write(file, text) {
+    const p = path.join(this.dir, file);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, text);
+  }
+  notify(method, params) {
+    this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+  }
+  send(method, params) {
+    const id = ++this.next;
+    // A server that never answers is a failed case, not a gate that hangs.
+    const answer = new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`${method} ${JSON.stringify(params)}: no answer in 20 s`)), 20_000);
+      t.unref();
+      this.waiting.set(id, (m) => (clearTimeout(t), resolve(m)));
+    });
+    answer.catch(() => {});
+    this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    return { id, answer };
+  }
+  async tool(name, args) {
+    const m = await this.send('tools/call', { name, arguments: args }).answer;
+    return JSON.parse(m.result.content[0].text);
+  }
+  js(entry, args = {}) {
+    return this.tool('run_js', { entry, ...args });
+  }
+  close() {
+    this.child.stdin.end();
+    return new Promise((r) => (this.child.exitCode === null ? this.child.once('exit', r) : r()));
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const denied = (r, kind) => r.ok === false && String(r.failure?.code).startsWith(`denied: ${kind} `);
+
+async function reruns(label, flags) {
+  const s = new Session(`rerun-${label}`, flags);
+  const out = async (entry, args) => (await s.js(entry, args)).stdout.trim();
+
+  s.write('e.mjs', "console.log('A', process.argv[2])");
+  const a = [await out('e.mjs', { args: ['x'] }), await out('e.mjs', { args: ['x'] }), await out('e.mjs', { args: ['y'] })];
+  check(`R1.${label} the entry runs on every call`, a.join() === 'A x,A x,A y', a);
+  s.write('e.mjs', "console.log('B', process.argv[2])");
+  check(`R2.${label} an edited entry`, (await out('e.mjs', { args: ['x'] })) === 'B x');
+
+  s.write('deep.mjs', 'export const v = 1');
+  s.write('mid.mjs', "export { v } from './deep.mjs'");
+  s.write('u.mjs', "import { v } from './mid.mjs'; console.log(v)");
+  const d1 = await out('u.mjs');
+  s.write('deep.mjs', 'export const v = 2');
+  check(`R3.${label} an edited dependency two imports away`, d1 === '1' && (await out('u.mjs')) === '2');
+
+  s.write('c.cjs', 'module.exports = { v: 1 }');
+  s.write('data.json', '{"v":1}');
+  s.write('uc.cjs', "console.log(require('./c.cjs').v, require('./data.json').v)");
+  s.write('ue.mjs', "import c from './c.cjs'; const l = await import('./lazy.mjs'); console.log(c.v, l.v)");
+  s.write('lazy.mjs', 'export const v = 1');
+  const c1 = [await out('uc.cjs'), await out('ue.mjs')];
+  s.write('c.cjs', 'module.exports = { v: 2 }');
+  s.write('data.json', '{"v":2}');
+  s.write('lazy.mjs', 'export const v = 2');
+  const c2 = [await out('uc.cjs'), await out('ue.mjs')];
+  check(`R4.${label} CommonJS, JSON and import()`, c1.join() === '1 1,1 1' && c2.join() === '2 2,2 2', [c1, c2]);
+
+  s.write('bug.ts', "const n: number = 1; throw new Error('bug ' + n)");
+  const b1 = await s.js('bug.ts');
+  const b2 = await s.js('bug.ts');
+  s.write('bug.ts', "const n: number = 1; console.log('fixed', n)");
+  const b3 = await s.js('bug.ts');
+  check(`R5.${label} a failure repeats, and its fix is seen`, !b1.ok && !b2.ok && b3.ok && b3.stdout === 'fixed 1\n', b3);
+
+  s.write('node_modules/pkg/package.json', '{"name":"pkg","version":"1.0.0","type":"module","exports":"./index.js"}');
+  s.write('node_modules/pkg/index.js', "export { v } from './inner.js'");
+  s.write('node_modules/pkg/inner.js', 'export const v = 1');
+  s.write('node_modules/cj/index.js', "exports.v = require('./inner.json').v");
+  s.write('node_modules/cj/inner.json', '{"v":1}');
+  s.write('p.mjs', "import { v } from 'pkg'; import cj from 'cj'; console.log(v, cj.v)");
+  const p1 = [await out('p.mjs'), await out('p.mjs')];
+  s.write('node_modules/pkg/inner.js', 'export const v = 2');
+  const p2 = await out('p.mjs');
+  s.write('node_modules/cj/inner.json', '{"v":2}');
+  const p3 = await out('p.mjs');
+  check(`R6.${label} an edited package file`, p1.join() === '1 1,1 1' && p2 === '2 1' && p3 === '2 2', [p1, p2, p3]);
+
+  // A package that reaches back into the project: tailwind, vite and jest all
+  // load the project's own config this way.
+  s.write('cfg.mjs', 'export default 1');
+  s.write('node_modules/reach/index.js', "exports.load = () => import(process.cwd() + '/cfg.mjs')");
+  s.write('node_modules/reach-static/package.json', '{"type":"module","exports":"./i.js"}');
+  s.write('node_modules/reach-static/i.js', "import v from '../../cfg.mjs'; export default v");
+  s.write('r.mjs', "import r from 'reach'; import st from 'reach-static'; console.log(String((await r.load().catch((e) => ({ default: e.message }))).default), st)");
+  const r1 = await out('r.mjs');
+  s.write('cfg.mjs', 'export default 2');
+  const r2 = await out('r.mjs');
+  check(`R7.${label} a package that imports a project file`, r1.endsWith(' 1') && r2.endsWith(' 2'), [r1, r2]);
+
+  s.write('node_modules/boom/index.js', "if (!globalThis.ready) throw new Error('not ready'); exports.v = 1");
+  s.write('boom.mjs', "import b from 'boom'; console.log(b.v)");
+  s.write('boom2.mjs', "globalThis.ready = true; const b = await import('boom'); console.log(b.default.v); delete globalThis.ready");
+  const m1 = await s.js('boom.mjs');
+  const m2 = await s.js('boom2.mjs');
+  check(`R8.${label} a package that threw is loaded again`, !m1.ok && m2.ok && m2.stdout === '1\n', m2);
+
+  s.write('env.mjs', "console.log('LEFT' in process.env); process.env.LEFT = 'over'");
+  const env = [await out('env.mjs'), await out('env.mjs')];
+  check(`R10.${label} a write to process.env does not outlive the call`, env.join() === 'false,false', env);
+
+  s.write('exit.mjs', "process.on('exit', () => console.log('bye'))");
+  const x = [await s.js('exit.mjs'), await s.js('exit.mjs'), await s.js('exit.mjs')].map((r) => r.stdout);
+  check(`R9.${label} an exit listener belongs to its own call`, x.every((t) => t === x[0]) && x[0].split('bye').length <= 2, x);
+  await s.close();
+}
+
+async function grants() {
+  fs.mkdirSync(outside, { recursive: true });
+  const secret = path.join(outside, 'secret.txt');
+  fs.writeFileSync(secret, 'OUTSIDE');
+  const files = (s) => {
+    s.write('read.mjs', "import fs from 'node:fs'; console.log(fs.readFileSync(process.argv[2], 'utf8'))");
+    s.write('env.mjs', `console.log(process.env.${SECRET})`);
+    s.write('mine.txt', 'MINE');
+    s.write('sub/mine.txt', 'SUB');
+  };
+  const s = new Session('grants-none');
+  files(s);
+  check('G1 a call cannot grant itself fs', denied(await s.js('read.mjs', { args: [secret], allow_fs: [outside] }), 'fs'));
+  check('G2 nor every path', denied(await s.js('read.mjs', { args: [secret], allow_fs: ['*'] }), 'fs'));
+  const e = [await s.js('env.mjs', { allow_env: [SECRET] }), await s.js('env.mjs', { allow_env: ['*'] })];
+  check('G3 nor env', e.every((r) => denied(r, 'env') && !JSON.stringify(r).includes('s3cret')));
+  const n = [await s.js('env.mjs', { allow_net: ['*'] }), await s.js('env.mjs', { allow_net: ['example.com:443'] })];
+  check('G4 nor net', n.every((r) => denied(r, 'net')));
+  await s.close();
+
+  const g = new Session('grants-some', ['--allow-fs=.', `--allow-env=${SECRET}`, '--allow-env=PATH']);
+  files(g);
+  const mine = path.join(g.dir, 'mine.txt');
+  const sub = path.join(g.dir, 'sub', 'mine.txt');
+  check('G5 the session grant is the default', (await g.js('read.mjs', { args: [mine] })).stdout === 'MINE\n' && (await g.js('env.mjs')).stdout === 's3cret\n');
+  const narrow = await g.js('read.mjs', { args: [mine], allow_fs: ['sub'] });
+  check('G6 a call narrows it', denied(narrow, 'fs') && (await g.js('read.mjs', { args: [sub], allow_fs: ['sub'] })).stdout === 'SUB\n', narrow.failure?.code);
+  const hidden = await g.js('env.mjs', { allow_env: ['PATH'] });
+  check('G7 narrowing env hides the rest', !hidden.ok && String(hidden.failure?.message).includes(`denied: env ${SECRET}`), hidden.failure?.message);
+  check('G8 `..` does not climb out', denied(await g.js('read.mjs', { args: [secret], allow_fs: ['../outside'] }), 'fs'));
+  // --allow-fs=. is the project, whatever directory a call asks to run in.
+  const moved = await g.js(path.join(g.dir, 'read.mjs'), { args: [secret], cwd: outside });
+  check('G9 a relative grant does not follow the call\'s cwd', denied(moved, 'fs'), moved.failure?.code);
+  let link = false;
+  try {
+    fs.symlinkSync(outside, path.join(g.dir, 'link'), 'junction');
+    link = true;
+  } catch {}
+  if (link) check('G10 nor a link inside the grant', denied(await g.js('read.mjs', { args: [secret], allow_fs: ['link'] }), 'fs'));
+  g.write('site/index.html', '<!doctype html><title>x</title><p>x</p>');
+  const built = await g.tool('run_build', { dir: 'site', out: path.join(outside, 'dist') });
+  check('G11 run_build writes under the ceiling only', denied(built, 'fs') && !fs.existsSync(path.join(outside, 'dist')), built.failure?.code);
+  await g.close();
+}
+
+async function memory() {
+  const s = new Session('memory');
+  s.write('hog.mjs', "const k = []; for (let i = 0; i < 24; i++) k.push(Buffer.alloc(64 << 20, 1)); console.log('allocated')");
+  s.write('fit.mjs', "console.log(Buffer.alloc(32 << 20, 1).length)");
+  s.write('ok.mjs', "console.log('ok')");
+  const hog = await s.js('hog.mjs');
+  check('M1 Buffers past the limit stop the job', !hog.ok && hog.failure?.code === 'killed' && hog.failure.reason === 'rss', hog.failure);
+  check('M2 the next call is served', (await s.js('ok.mjs')).stdout === 'ok\n');
+  check('M3 a job inside the limit runs', (await s.js('fit.mjs')).ok);
+  const low = await s.js('fit.mjs', { max_rss_mb: 40 });
+  const high = await s.js('hog.mjs', { max_rss_mb: 4096 });
+  check('M4 the call names its own limit', low.failure?.reason === 'rss' && high.ok, [low.failure, high.failure]);
+  s.write('left.mjs', 'globalThis.kept = Buffer.alloc(150 << 20, 1); console.log(1)');
+  await s.js('left.mjs');
+  const after = [];
+  for (let i = 0; i < 3; i++) after.push(await s.js('fit.mjs'));
+  check('M5 what an earlier call left behind is not charged to the next', after.every((r) => r.ok));
+  await s.close();
+}
+
+async function output() {
+  const s = new Session('output');
+  s.write('loud.mjs', "for (let i = 0; i < 100000; i++) console.log('line ' + i); console.error('the end')");
+  s.write('one.mjs', "console.log('x'.repeat(5_000_000))");
+  s.write('fits.mjs', "for (let i = 0; i < 500; i++) console.log('line ' + i)");
+  const r = await s.js('loud.mjs');
+  check('O1 a flood keeps both ends', r.ok && r.stdout.length < 34_000 && r.stdout.startsWith('line 0\n') && r.stdout.endsWith('line 99999\n') && /\d+ bytes of output omitted/.test(r.stdout) && r.stderr === 'the end\n', r.stdout.length);
+  check('O2 one endless line is cut too', (await s.js('one.mjs')).stdout.length < 34_000);
+  const f = await s.js('fits.mjs');
+  check('O3 ordinary output is whole', f.stdout.split('\n').length === 501 && !f.stdout.includes('omitted'));
+  check('O4 the call names its own limit', (await s.js('loud.mjs', { max_output_bytes: 2_000_000 })).stdout.split('\n').length === 100_001);
+  await s.close();
+}
+
+async function cancel() {
+  const s = new Session('cancel');
+  s.write('wait.mjs', "await new Promise((r) => setTimeout(r, 8000)); console.log('waited')");
+  s.write('spin.mjs', 'for (;;) {}');
+  s.write('ok.mjs', "console.log('ok')");
+  await s.js('ok.mjs');
+  for (const [name, call] of [
+    ['C1 an awaiting job', ['run_js', { entry: 'wait.mjs' }]],
+    ['C2 a spinning job', ['run_js', { entry: 'spin.mjs' }]],
+    ['C3 a node job', ['run_node', { entry: 'spin.mjs' }]],
+  ]) {
+    const { id } = s.send('tools/call', { name: call[0], arguments: call[1] });
+    const queued = s.send('tools/call', { name: 'run_js', arguments: { entry: 'spin.mjs' } }).id;
+    await sleep(300);
+    const t = performance.now();
+    await s.send('ping', {}).answer;
+    const ping = performance.now() - t;
+    s.notify('notifications/cancelled', { requestId: queued });
+    s.notify('notifications/cancelled', { requestId: id });
+    const t2 = performance.now();
+    const next = await s.js('ok.mjs');
+    const stop = performance.now() - t2;
+    check(`${name} is stopped, and the queued one never runs`, next.stdout === 'ok\n' && stop < 2500 && !s.answered.includes(id) && !s.answered.includes(queued), `next answer after ${stop.toFixed(0)} ms`);
+    check(`${name.slice(0, 2)}p ping answers beside it`, ping < 250, `${ping.toFixed(0)} ms`);
+  }
+  s.notify('notifications/cancelled', { requestId: 1 });
+  check('C4 a late cancel touches nothing', (await s.js('ok.mjs')).stdout === 'ok\n');
+  await s.close();
+}
+
+async function tests() {
+  const s = new Session('tests', ['--allow-fs=.', '--allow-env=GRANTED_NAME']);
+  s.write('t/a.test.ts', `import { test, expect } from 'vitest'
+test('one', () => expect(1).toBe(1))
+test('two', () => expect(process.env.${SECRET}).toBeUndefined())
+test('three', () => expect(1).toBe(2))
+`);
+  const r = await s.tool('run_tests', { dir: 't' });
+  check('T1 the secret is not in the tests, and passes are counted', /^2 passed, 1 failed /.test(r.digest), r.digest.split('\n')[0]);
+  check('T2 a call cannot grant its tests env', denied(await s.tool('run_tests', { dir: 't', allow_env: [SECRET] }), 'env'));
+  await s.close();
+}
+
+fs.mkdirSync(work, { recursive: true });
+const started = performance.now();
+try {
+  // Sessions share nothing but the machine; the memory and cancel groups time
+  // things, so they get it to themselves.
+  await Promise.all([reruns('kept', []), reruns('clean', ['--clean']), grants(), output(), tests()].map(guarded));
+  await guarded(memory());
+  await guarded(cancel());
+} finally {
+  for (const c of children) if (c.exitCode === null) c.kill();
+}
+if (!failed) fs.rmSync(work, { recursive: true, force: true });
+else console.log(`kept ${work}`);
+console.log(`${failed ? 'MCP SESSION RED' : 'MCP SESSION GREEN'}: ${passed} passed, ${failed} failed in ${((performance.now() - started) / 1000).toFixed(1)} s`);
+process.exit(failed ? 1 : 0);

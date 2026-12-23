@@ -16,7 +16,7 @@ $fail = 0
 # `-Only` closes a skipped or red line without paying for the whole gate again.
 # A partial run says so in its summary, so it is never read as the full gate.
 $Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().ToUpper() } | Where-Object { $_ })
-$known = 'F2','F3','F4','F5','F6','F7','F8','F9','F11','F13','F23','F24','F25','F26','F27','F28','F29','F30'
+$known = 'F2','F3','F4','F5','F6','F7','F8','F9','F11','F13','F23','F24','F25','F26','F27','F28','F29','F30','F32'
 $unknown = @($Only | Where-Object { $known -notcontains $_ })
 if ($unknown.Count) { throw "-Only names no such line: $($unknown -join ', ') (lines: $($known -join ', '))" }
 function Want($n) { $Only.Count -eq 0 -or $Only -contains $n }
@@ -322,6 +322,18 @@ if (Want 'F30') {
     Record 'F30' ($sbCode -eq 0) "sandbox-scripts: $sbLast"
     if ($sbCode -ne 0) { Write-Output $sbOut }
   }
+}
+
+# ------------------------------------------------------------------ F32
+if (Want 'F32') {
+  # What one MCP session promises an agent: every call runs the file on disk now,
+  # no call raises the session's grants, and memory, output and cancellation are
+  # bounded per call.
+  $msOut = & node verify\mcp-session.mjs $AETOX 2>&1 | Out-String
+  $msCode = $LASTEXITCODE
+  $msLast = (($msOut -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -Last 1)
+  Record 'F32' ($msCode -eq 0) "mcp-session: $msLast"
+  if ($msCode -ne 0) { ($msOut -split "`r?`n") -match '^FAIL' }
 }
 
 # ------------------------------------------------------------------ summary

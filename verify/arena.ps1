@@ -119,6 +119,29 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class ArenaMem {
+  // A server's memory is its tree's: aetox-rt's front door is one process and
+  // the host that holds V8 is its child.
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct PE {
+    public uint size, usage, pid; public IntPtr heap; public uint module, threads, parent;
+    public int pri; public uint flags;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string exe;
+  }
+  [DllImport("kernel32.dll")] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32FirstW(IntPtr h, ref PE e);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr h, ref PE e);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  public static int[] Tree(int[] roots) {
+    var all = new System.Collections.Generic.List<uint[]>();
+    var h = CreateToolhelp32Snapshot(2, 0);
+    var e = new PE(); e.size = (uint)Marshal.SizeOf(typeof(PE));
+    for (bool ok = Process32FirstW(h, ref e); ok; ok = Process32NextW(h, ref e)) all.Add(new uint[] { e.pid, e.parent });
+    CloseHandle(h);
+    var tree = new System.Collections.Generic.List<int>(roots);
+    for (int i = 0; i < tree.Count; i++)
+      foreach (var p in all) if (p[1] == (uint)tree[i] && !tree.Contains((int)p[0])) tree.Add((int)p[0]);
+    return tree.ToArray();
+  }
   [StructLayout(LayoutKind.Sequential)]
   public struct PMC {
     public uint cb; public uint PageFaultCount;
@@ -211,6 +234,7 @@ function Invoke-Sampled([string]$tag, $srv, [hashtable]$row, [int]$maxMs = 18000
       if (Test-Path $f) { $pids = @([System.IO.File]::ReadAllText($f) | ConvertFrom-Json) }
     } catch { }
     if ($pids.Count) {
+      $pids = [ArenaMem]::Tree([int[]]$pids)
       $sum = 0.0
       # $pid is PowerShell's own current-process id and cannot be assigned, so the
       # child's id is $childPid — a loop variable named $pid aborts the whole run.

@@ -538,6 +538,7 @@ pub fn cmd_test(args: &[String]) -> i32 {
                         dom_root: lib.root.clone(),
                         heap_mb: suite_heap,
                         cache: Some(cache.clone()),
+                        ..Default::default()
                     })?;
                     suites.insert(lib.spec.clone(), s);
                 }

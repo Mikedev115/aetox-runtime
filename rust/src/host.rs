@@ -632,7 +632,12 @@ pub struct Job {
     pub heap_peak: Cell<usize>,
     pub modules: RefCell<HashMap<PathBuf, v8::Global<v8::Module>>>,
     pub cjs: RefCell<HashMap<PathBuf, v8::Global<v8::Object>>>,
-    pub cjs_by_sid: RefCell<HashMap<u32, v8::Global<v8::Value>>>,
+    pub cjs_by_sid: RefCell<HashMap<u32, (PathBuf, v8::Global<v8::Value>)>>,
+    /// Whether this job's module tables outlive it (a session's realm). Only
+    /// such a job pays for the two fields below.
+    pub keeps_realm: Cell<bool>,
+    pub stamps: RefCell<HashMap<PathBuf, FileStamp>>,
+    pub tainted: Cell<bool>,
     pub pending: RefCell<Vec<Pending>>,
     pub mod_ids: RefCell<HashMap<i32, PathBuf>>,
     pub abs_by_display: RefCell<HashMap<String, PathBuf>>,
@@ -855,6 +860,9 @@ impl Job {
             modules: RefCell::new(HashMap::new()),
             cjs: RefCell::new(HashMap::new()),
             cjs_by_sid: RefCell::new(HashMap::new()),
+            keeps_realm: Cell::new(false),
+            stamps: RefCell::new(HashMap::new()),
+            tainted: Cell::new(false),
             pending: RefCell::new(Vec::new()),
             mod_ids: RefCell::new(HashMap::new()),
             abs_by_display: RefCell::new(HashMap::new()),
@@ -2345,13 +2353,18 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
 //
 // What a kept realm promises, and what it does not:
 //
-//   * an entry that already ran in the realm is not run again: the call answers
-//     with the module namespace that is already there. That is node's module
-//     cache — a second `import()` of the same specifier in one process does not
-//     re-execute the file — and it is why `console.log` of an entry prints once
-//     per realm and not once per call;
-//   * a dependency that is already instantiated is not loaded again;
-//   * a new entry runs at once, with the cached modules behind it;
+//   * every call runs its entry, and every project file behind it, from what is
+//     on disk now. A session is an agent that edits a file and runs it again:
+//     answering the second run from the first one's module table reports `ok`
+//     for code that never ran (`module::settle_realm`);
+//   * a package — `node_modules` or the store — that is already evaluated is not
+//     loaded again, unless one of its files changed, it reached back into a
+//     project file, or one of them failed part way. Any of those empties the
+//     whole table, because a kept module holds its own imports by reference and
+//     cannot be given a new one;
+//   * `globalThis` and the built-in prototypes are the realm's, so what one call
+//     writes there the next one sees. A caller that wants neither asks for
+//     `stateful: false` (`aetox-rt mcp --clean`);
 //   * a job stopped by its timeout is stopped with `TerminateExecution`, which
 //     V8 cannot undo: the realm goes with it and the next call builds a new one
 //     with an empty module graph. That is the same loss a killed `vm` context
@@ -2363,13 +2376,58 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
 //     always was: sockets, files, children, workers, timers. A realm keeps
 //     code, never a handle.
 
+/// A file's size and modification time: what says a kept module is still the
+/// file on disk.
+pub type FileStamp = (u64, u64);
+
+#[cfg(not(windows))]
+pub fn file_stamp(p: &Path) -> Option<FileStamp> {
+    let m = std::fs::metadata(p).ok()?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((m.len(), t.as_nanos() as u64))
+}
+
+/// A session asks this of every package file on every call, and
+/// `std::fs::metadata` opens each one to answer: 5 ms for zod's modules, most of
+/// the call. This query opens nothing. The loader's paths have their links
+/// followed already, which is the one thing it would not do.
+#[cfg(windows)]
+pub fn file_stamp(p: &Path) -> Option<FileStamp> {
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    #[derive(Default)]
+    struct AttributeData {
+        attributes: u32,
+        created: [u32; 2],
+        accessed: [u32; 2],
+        written: [u32; 2],
+        size_high: u32,
+        size_low: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileAttributesExW(name: *const u16, level: i32, out: *mut AttributeData) -> i32;
+    }
+    let name: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let mut d = AttributeData::default();
+    if unsafe { GetFileAttributesExW(name.as_ptr(), 0, &mut d) } == 0 {
+        return None;
+    }
+    let wide = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+    Some((wide(d.size_high, d.size_low), wide(d.written[1], d.written[0])))
+}
+
 /// The module tables a realm keeps between jobs. Every map here holds V8
 /// globals, so all of them are dropped before the isolate they point into.
 #[derive(Default)]
 pub struct RealmTables {
     modules: HashMap<PathBuf, v8::Global<v8::Module>>,
     cjs: HashMap<PathBuf, v8::Global<v8::Object>>,
-    cjs_by_sid: HashMap<u32, v8::Global<v8::Value>>,
+    cjs_by_sid: HashMap<u32, (PathBuf, v8::Global<v8::Value>)>,
+    /// What each kept package file looked like when it was read.
+    stamps: HashMap<PathBuf, FileStamp>,
+    /// The packages in the table cannot be trusted for another call.
+    tainted: bool,
     /// Script id to file: a stack trace from a cached module in a later call
     /// still names the line the person wrote.
     mod_ids: HashMap<i32, PathBuf>,
@@ -2653,6 +2711,7 @@ fn run_in(
     let jp = open_job(&spec, id, cancel.clone(), tx.clone(), t_job);
     let limits = spec.limits.clone().unwrap_or_default();
     let heap_max = unsafe { &*jp }.heap_ceiling();
+    let key = realm.is_some().then(|| realm_key(&spec));
     let (ctx_global, mut tables) = match realm {
         Some((c, t)) => (Some(c), Some(t)),
         None => (None, None),
@@ -2665,6 +2724,9 @@ fn run_in(
         *j.modules.borrow_mut() = t.modules.clone();
         *j.cjs.borrow_mut() = t.cjs.clone();
         *j.cjs_by_sid.borrow_mut() = t.cjs_by_sid.clone();
+        *j.stamps.borrow_mut() = std::mem::take(&mut t.stamps);
+        j.tainted.set(t.tainted);
+        j.keeps_realm.set(true);
         *j.mod_ids.borrow_mut() = t.mod_ids.clone();
         *j.abs_by_display.borrow_mut() = t.abs_by_display.clone();
         j.next_sid.set(t.next_sid);
@@ -2789,6 +2851,8 @@ fn run_in(
             t.modules = std::mem::take(&mut *j.modules.borrow_mut());
             t.cjs = std::mem::take(&mut *j.cjs.borrow_mut());
             t.cjs_by_sid = std::mem::take(&mut *j.cjs_by_sid.borrow_mut());
+            t.stamps = std::mem::take(&mut *j.stamps.borrow_mut());
+            t.tainted = j.tainted.get();
             t.mod_ids = std::mem::take(&mut *j.mod_ids.borrow_mut());
             t.abs_by_display = std::mem::take(&mut *j.abs_by_display.borrow_mut());
             t.next_sid = j.next_sid.get();
@@ -2801,6 +2865,18 @@ fn run_in(
     unsafe {
         drop(Box::from_raw(jp));
     }
+    // A terminated job takes its realm with it. Both flags are set by the code
+    // that asks V8 to stop, so neither can be a job that simply ended: a job
+    // that timed out or was cancelled, and a job the heap guard stopped, left
+    // scripts in the isolate that can never run again.
+    let keep = !(cancel.timed_out.load(Ordering::SeqCst)
+        || cancel.heap_out.load(Ordering::SeqCst)
+        || cancel.cancelled.load(Ordering::SeqCst));
+    // Forgotten before `Done`: that event is what lets the next job start, and
+    // one handed to a realm on its way out is a job nobody runs or answers.
+    if let (false, Some(k)) = (keep, &key) {
+        forget_realm(k);
+    }
     let t_resp = std::time::Instant::now();
     if let Some(ev) = outcome {
         tx.send(Ev::Line(with_runtime(ev).to_string())).ok();
@@ -2809,13 +2885,7 @@ fn run_in(
     timing("respond", t_resp);
     JOBTOTAL_NS.fetch_add(t_job.elapsed().as_nanos() as u64, Ordering::SeqCst);
 
-    // A terminated job takes its realm with it. Both flags are set by the code
-    // that asks V8 to stop, so neither can be a job that simply ended: a job
-    // that timed out or was cancelled, and a job the heap guard stopped, left
-    // scripts in the isolate that can never run again.
-    !(cancel.timed_out.load(Ordering::SeqCst)
-        || cancel.heap_out.load(Ordering::SeqCst)
-        || cancel.cancelled.load(Ordering::SeqCst))
+    keep
 }
 
 /// One job on one isolate of its own. `owned` is a prewarmed isolate from the

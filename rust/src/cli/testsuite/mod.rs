@@ -123,6 +123,10 @@ pub struct SuiteOptions {
     pub dom_root: String,
     pub heap_mb: i64,
     pub cache: Option<Arc<SvelteCache>>,
+    pub allow_net: Vec<String>,
+    /// `None` hands the tests this process's whole environment, as vitest does.
+    pub env_names: Option<Vec<String>>,
+    pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 pub struct Suite {
@@ -152,7 +156,10 @@ impl Suite {
             timeout,
             heap_mb: heap,
             allow_fs: suite_grant(&o.root, &o.dom_root, &extra),
+            allow_net: o.allow_net,
             allow_env: vec!["*".into()],
+            env_names: o.env_names,
+            cancel: o.cancel,
             on_event: Some(Arc::new(move |line: &str| {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
                     if v.get("ev").and_then(|e| e.as_str()) == Some("out") {

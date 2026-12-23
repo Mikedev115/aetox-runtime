@@ -85,6 +85,80 @@ fn reset_job(scope: &mut v8::PinScope) {
     let _ = hook.call(scope, v8::undefined(scope).into(), &[]);
 }
 
+/// A file a kept realm may answer from memory: the runtime's own modules and a
+/// package's. Everything else is the project, which the caller is editing.
+fn is_package(p: &Path, store: &Path) -> bool {
+    p.iter().any(|c| c == "node_modules") || under(p, store)
+}
+
+/// Record what a package file looks like, before it is read: a write that lands
+/// between the two then reads as a change, never as the version that was kept.
+fn note_stamp(j: &Job, abs: &Path) {
+    if j.keeps_realm.get() && is_package(abs, &j.store) {
+        if let Some(s) = file_stamp(abs) {
+            j.stamps.borrow_mut().insert(abs.to_path_buf(), s);
+        }
+    }
+}
+
+/// A package that imports a project file holds that file's module by reference,
+/// so it is only as fresh as the call that linked it.
+fn note_edge(j: &Job, importer: &Path, target: &Path) {
+    if j.keeps_realm.get() && is_package(importer, &j.store) && !is_package(target, &j.store) {
+        j.tainted.set(true);
+    }
+}
+
+/// Decide what a kept realm's tables may answer for the call about to run.
+///
+/// Project files never: they are forgotten and loaded again from disk, so the
+/// entry runs on every call and an edit is seen by the next one. Packages do,
+/// as long as every one of them is still the file that was read — one that is
+/// not empties the table, because the modules beside it were linked against it.
+/// A module that did not finish, or whose graph awaits, is not kept either: its
+/// importers share that state, so what stays is always closed under `import`.
+fn settle_realm(scope: &mut v8::PinScope, entry: &Path) {
+    let j = job();
+    let stale = j.tainted.get()
+        || is_package(entry, &j.store)
+        || j.stamps
+            .borrow()
+            .iter()
+            .any(|(p, s)| file_stamp(p).as_ref() != Some(s));
+    j.tainted.set(false);
+    let builtin = |p: &Path| p.to_string_lossy().starts_with("builtin:");
+    j.modules.borrow_mut().retain(|p, g| {
+        if builtin(p) {
+            return true;
+        }
+        if stale || !is_package(p, &j.store) {
+            return false;
+        }
+        let m = v8::Local::new(scope, &*g);
+        m.get_status() == v8::ModuleStatus::Evaluated && !m.is_graph_async()
+    });
+    // A native addon stays: its library is mapped into the process and V8 has
+    // no second copy of it to give.
+    j.cjs.borrow_mut().retain(|p, _| {
+        p.extension().is_some_and(|e| e == "node") || (!stale && is_package(p, &j.store))
+    });
+    let modules = j.modules.borrow();
+    let cjs = j.cjs.borrow();
+    j.cjs_by_sid.borrow_mut().retain(|_, (p, _)| modules.contains_key(p));
+    j.mod_ids.borrow_mut().retain(|_, p| modules.contains_key(p));
+    if stale {
+        j.stamps.borrow_mut().clear();
+    } else {
+        // A `.json` a package required is in neither table; its stamp stays, so
+        // editing it still counts.
+        j.stamps.borrow_mut().retain(|p, _| {
+            modules.contains_key(p)
+                || cjs.contains_key(p)
+                || p.extension().is_some_and(|e| e == "json")
+        });
+    }
+}
+
 pub fn execute(
     scope: &mut v8::PinScope,
     spec: &JobSpec,
@@ -152,29 +226,11 @@ pub fn execute(
     // empties (see `reset_project_modules`).
     *j.entry_file.borrow_mut() = Some(entry_abs.clone());
 
-    // A realm keeps the module it ran. The same entry in the same realm answers
-    // with what is already there instead of running its top level again, which
-    // is node's module cache: a second `import()` of one specifier in one
-    // process executes the file once. `console.log` of a cached entry therefore
-    // prints once per realm and not once per call — that is the behaviour being
-    // followed, not a print that went missing.
-    //
-    // A module that is in the table but never finished — `Errored`, or still
-    // `Instantiated` because a job was stopped while it evaluated — is not a
-    // hit: the call below retries it, which is what node does with a module
-    // whose top level threw.
-    let cached_entry = j.modules.borrow().get(&entry_abs).cloned();
-    if let Some(g) = cached_entry {
-        let m = v8::Local::new(scope, &g);
-        if m.get_status() == v8::ModuleStatus::Evaluated {
-            crate::host::timing("cached", t_exec);
-            j.sample_heap(scope);
-            if j.cancel.timed_out.load(std::sync::atomic::Ordering::SeqCst) {
-                return Some(killed_event(j, "timeout"));
-            }
-            return Some(json!({"v":0,"ev":"job.result","id":j.id,"ok":true,
-                "ms":j.ms(),"peak_heap_mb":j.peak_mb()}));
-        }
+    // A session's realm brings the last call's modules with it. What may answer
+    // this call from there is decided once, before anything is loaded.
+    if j.keeps_realm.get() {
+        settle_realm(scope, &entry_abs);
+        crate::host::timing("settle", t_exec);
     }
 
     let module = match load_one_checked(scope, &entry_abs, Some(&spec.entry)) {
@@ -456,6 +512,7 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
         throw_code(scope, &msg, &msg);
         return None;
     }
+    note_stamp(j, abs);
     let raw = match std::fs::read_to_string(abs) {
         Ok(s) => s,
         Err(e) => {
@@ -606,6 +663,9 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
         // happened (rollup's native binding, whose `require` fails inside a
         // try/catch that re-throws with the real cause). Node removes it too.
         j.cjs.borrow_mut().remove(abs);
+        // A cycle may have handed those half-built exports to a module that
+        // stayed in the table; a kept realm must not serve it to another call.
+        j.tainted.set(true);
         // `caught` has already formatted the text as "<name>: <message>", so
         // passing it whole to a new Error makes the outer catch print
         // "Error: Error: …". Our own throw_full is the source of a rethrow
@@ -711,6 +771,7 @@ pub(crate) fn cb_cjs_require(
         throw_code(scope, &resolve_code(&spec), &msg);
         return;
     };
+    note_edge(j, &from, &p);
     let ext = p
         .extension()
         .map(|e| e.to_string_lossy().to_string())
@@ -737,6 +798,7 @@ pub(crate) fn cb_cjs_require(
             throw_code(scope, &msg, &msg);
             return;
         }
+        note_stamp(j, &p);
         let text = match std::fs::read_to_string(&p) {
             Ok(t) => t,
             Err(e) => {
@@ -847,7 +909,7 @@ pub fn cb_cjs_exports(
         return;
     }
     let j = job();
-    if let Some(g) = j.cjs_by_sid.borrow().get(&(sid as u32)) {
+    if let Some((_, g)) = j.cjs_by_sid.borrow().get(&(sid as u32)) {
         rv.set(v8::Local::new(scope, g));
     }
 }
@@ -861,7 +923,7 @@ fn cjs_wrapper_source(scope: &mut v8::PinScope, abs: &Path) -> Option<String> {
     j.next_sid.set(sid + 1);
     j.cjs_by_sid
         .borrow_mut()
-        .insert(sid as u32, v8::Global::new(scope, exports));
+        .insert(sid as u32, (abs.to_path_buf(), v8::Global::new(scope, exports)));
     let mut src = format!(
         "const m = globalThis.__aetox.cjsExports({});\nexport default m;\n",
         sid
@@ -1058,6 +1120,7 @@ fn load_one<'s>(
             throw_code(scope, &msg, &msg);
             return None;
         }
+        note_stamp(j, abs);
         let t_read = std::time::Instant::now();
         let read = std::fs::read_to_string(abs);
         let read_elapsed = t_read.elapsed().as_secs_f64() * 1000.0;
@@ -1371,7 +1434,12 @@ pub fn dyn_import_cb<'s>(
     let promise = resolver.get_promise(scope);
     let abs = match loader::resolve(&spec, importer.as_deref(), &j.cwd, &j.store) {
         Ok(Resolved::Builtin(b)) => PathBuf::from(format!("builtin:{}", b)),
-        Ok(Resolved::File(p)) => p,
+        Ok(Resolved::File(p)) => {
+            if let Some(from) = importer.as_deref() {
+                note_edge(j, from, &p);
+            }
+            p
+        }
         Err(_) => {
             let msg = loader::unimplemented(&spec)
                 .unwrap_or_else(|| format!("Cannot find module '{}' imported from {}", spec, name));
@@ -1463,7 +1531,12 @@ fn resolve_cb<'s>(
     let t_load = std::time::Instant::now();
     let out = match resolved {
         Ok(Resolved::Builtin(b)) => load_one(scope, Path::new(&format!("builtin:{}", b)), None),
-        Ok(Resolved::File(p)) => load_one(scope, &p, None),
+        Ok(Resolved::File(p)) => {
+            if let Some(from) = importer_abs.as_deref() {
+                note_edge(j, from, &p);
+            }
+            load_one(scope, &p, None)
+        }
         Err(_) => {
             // The display name costs a scan of every module seen so far, so it
             // is built only on the path that turns it into an error message.

@@ -95,9 +95,12 @@
   `"hosts":N`, `"execution":"parallel"` — the peak it prints is the sum over
   those hosts, so it scales with N.
 - `aetox-rt mcp` — the agent's door, MCP over stdio: one tool, `run_js`, and a session
-  that keeps its realm — isolate, context and module graph — across calls, so a file the
-  agent already ran is not run again (`--stateful`, on by default); `--clean` asks for a
-  fresh isolate per call instead, and pays for it. `--audit=FILE` writes one JSONL line
+  that keeps its packages loaded across calls (`--stateful`, on by default). Every call
+  runs the entry and the project files behind it from what is on disk now, so an edit is
+  seen by the next call; `--clean` asks for a fresh isolate per call instead, and pays for
+  it. The session's `--allow-*` flags are a ceiling a call can narrow and never raise, and
+  a `run_js` call has a limit on its time, its memory (Buffers included) and the output it
+  returns, and can be cancelled (F32, `verify/mcp-session.mjs`). `--audit=FILE` writes one JSONL line
   per grant decision, and `aetox-rt replay <audit>:<job>` plays a record back to the same
   stdout, exit code and failure. `aetox-mcp.json` runs several MCP servers inside one
   budget, killing and restarting the one that crosses it while the rest keep answering.
@@ -166,19 +169,22 @@ The all-in-one table with the v0.3.0 window beside every row is [`docs/reports/2
 
 | row | aetox | opponent (best) | result |
 |---|---|---|---|
-| one call in a session vs one process per call | 0.33–0.35 ms | 18.9–19.5 ms (a fresh process each) | 54–59× faster |
-| a small call, p50 of 200 in one session | **0.30 ms** | 0.54 ms (node-import) | 1.80× faster (node-vm 0.91 ms) |
-| a call that imports zod, p50 (calls 2–50 the same) | **0.35 ms** | 0.96 ms (node-import) | 2.75× faster (node-vm 38.93 ms) |
-| peak RSS, one session · ten sessions at once | **6.70 MB · 66.50 MB** | 65.60 MB · 615.40 MB | 9.79× · 9.25× smaller |
-| cold start, spawn → initialize | **36.42 ms** | 190.14 ms | 5.22× faster (node-vm 192.93 ms) |
+| a small call in one session, p50, two runs | **0.45 · 0.92 ms** | 0.62 · 1.16 ms (node-import) | 1.38× · 1.26× faster (node-vm 1.09 · 1.75 ms) |
+| a call that imports zod, p50 | 1.03 · 2.88 ms | 0.99 · 2.75 ms (node-import) | a draw (node-vm 39.25 · 90.23 ms) |
+| memory of one session, whole process tree | **27.8 · 27.9 MB** | 56.4 · 56.5 MB (node-import) | 2.0× smaller |
+| cold start, spawn → initialize | **10.5 · 14.5 ms** | 221.9 · 433.8 ms (node-import) | 21× · 30× faster |
 | replay of a recorded call | identical 3/3 | — | nothing to compare |
 | MCP servers under one budget | 168 MB peak; the hog killed in 16 ms, restarted | one uncapped process each | capped |
 | cold install, 7-dep AI project | **16,067 ms** | 20,513 ms (npm, cold, same project) | 1.28× faster (**0.78×** npm) |
 | `node:http` hello server, 50 keep-alive connections | **70,827 req/s · 30.5 MB** | 42,194 req/s · 59.5 MB (bun) | 1.68× bun, 2.16× node (32,842 · 63.0 MB); RSS 0.51× bun, 0.48× node |
 
-with `--clean`, 3.40 ms/call — isolation per call, and node takes the row back (0.54 ms).
-The first call of a stateful session pays for its module graph once (101.3 ms on the zod
-fixture); every call after it is the row above. `docs/ARENA.md` §2 is the same table with
+The first four rows are `node verify/bench/mcp-calls.mjs` on 23 Dec 2026, run twice (the
+quieter one first), and only calls that ran are counted. They replace 0.30 ms, 0.35 ms and 6.70 MB, which were wrong: up to
+v0.3.2 a session answered a repeated file without running it, and the memory left out the
+host process (`docs/reports/2026-12-23-mcp-session.md`). With `--clean`, 3.45 · 5.43 ms/call —
+isolation per call, and node takes the row back. The first call of a session pays for its
+module graph (23–38 ms, 62–243 ms with zod) and node's is faster (4–7 and 6–11 ms).
+`docs/ARENA.md` §2 is the same table with
 its evidence column. A8 is the install row, and not a session: 16,067 ms cold against
 npm's 20,513 ms on the same 7-dependency project, `pwsh -File verify/bench/install.ps1
 -Phase cold -Only aetox-rt` on the tree of `821c891`, one cold run each side (N=1, said

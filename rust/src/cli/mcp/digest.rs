@@ -1,6 +1,7 @@
 //! The digest a tool answers with: a summary line, the program's output, the
 //! first failure in full with source lines around it, one line per other.
 
+use super::clip;
 use crate::cli::protocol::Loc;
 use regex::Regex;
 use std::sync::OnceLock;
@@ -50,7 +51,8 @@ pub fn build(spec: Spec) -> String {
     if hidden > 0 {
         b.push_str(&format!("\n({hidden} more failures not listed)"));
     }
-    b
+    // The caps above count lines, and one line can be a megabyte.
+    clip::clip(b, clip::DEFAULT_MAX)
 }
 
 fn failure_line(f: &DFailure, first: bool) -> String {

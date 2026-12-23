@@ -2,6 +2,7 @@
 //! run_node (run_js is the session's).
 
 use super::digest::{self, rel_to, DFailure, Spec};
+use super::grants;
 use super::server::Server;
 use crate::cli::protocol::{Job, Limits, Loc};
 use crate::cli::testsuite::{self as tests, Report, Suite, SuiteOptions};
@@ -55,6 +56,9 @@ pub const RUN_BUILD: &str = "run_build";
 pub const RUN_NODE: &str = "run_node";
 pub const LANE_ISOLATE: &str = "isolate";
 const LANE_NODE: &str = "node";
+/// Environment names a test run always has a value for: what a test reads to
+/// know where it is, none of them a secret.
+const TEST_ENV: &[&str] = &["NODE_ENV", "CI", "TZ", "LANG", "TMPDIR", "TEMP", "TMP"];
 
 const RUN_JS_DESCRIPTION: &str = "Run a JavaScript or TypeScript file on the Aetox runtime and return its output.
 
@@ -64,8 +68,16 @@ runtime's own code (unimplemented:<module>, denied: <kind> <target>,
 unsupported-syntax:<what>, module:not-found) and, when the host killed the job,
 code \"killed\" with a reason (timeout | rss | heap).
 
-Nothing is granted unless allow_fs / allow_net / allow_env name it. The job
-cannot read process.env names that allow_env does not list.";
+Every call runs the file again from what is on disk now. Packages stay loaded
+between calls until one of their files changes.
+
+The job runs with what the session was started with (--allow-fs, --allow-net,
+--allow-env). allow_fs / allow_net / allow_env narrow that for this call; a call
+that asks for more is refused with code \"denied: ...\". Reading a process.env
+name that is not granted throws.
+
+A stream longer than max_output_bytes keeps its start and its end, with one line
+between them saying how much was left out.";
 
 const RUN_TESTS_DESCRIPTION: &str = "Run a directory of test files on the Aetox runtime and return one object: {ok, lane, ms, rss_peak, digest, failure}.
 
@@ -101,9 +113,11 @@ fn run_js_schema() -> Value {
             "args": str_list("process.argv.slice(2), exactly as node."),
             "timeout_ms": {"type": "number", "default": 30000, "description": "Per-job wall limit in milliseconds; the host kills the job, not the process."},
             "max_heap_mb": {"type": "number", "default": 64, "description": "Per-isolate V8 heap cap in MB."},
-            "allow_fs": str_list("Directories the job may read and write."),
-            "allow_net": str_list("host[:port] the job may reach."),
-            "allow_env": str_list("Environment names the job may read."),
+            "max_rss_mb": {"type": "number", "default": 256, "description": "Memory limit for the whole job in MB, Buffers included; past it the job is killed with reason rss. Rises with max_heap_mb when only that is given."},
+            "max_output_bytes": {"type": "number", "default": 32768, "description": "Bytes of stdout, and of stderr, to return."},
+            "allow_fs": str_list("Directories this call may read and write, narrowing the session's --allow-fs."),
+            "allow_net": str_list("host[:port] this call may reach, narrowing the session's --allow-net."),
+            "allow_env": str_list("Environment names this call may read, narrowing the session's --allow-env."),
             "cwd": {"type": "string", "description": "Project root for this call; defaults to the server's own working directory."},
         },
         "required": ["entry"],
@@ -183,10 +197,8 @@ pub struct RunTestsArgs {
     #[serde(default, deserialize_with = "bundle::null_default")]
     allow_fs: Vec<String>,
     #[serde(default, deserialize_with = "bundle::null_default")]
-    #[allow(dead_code)]
     allow_net: Vec<String>,
     #[serde(default, deserialize_with = "bundle::null_default")]
-    #[allow(dead_code)]
     allow_env: Vec<String>,
 }
 
@@ -223,39 +235,6 @@ pub fn resolve_path(base: &str, p: &str) -> String {
     crate::cli::clean(&join(&[base, p]))
 }
 
-fn narrow(call: &[String], ceiling: &[String]) -> Vec<String> {
-    if call.is_empty() {
-        return ceiling.to_vec();
-    }
-    call.iter().filter(|c| under_dir(c, ceiling)).cloned().collect()
-}
-
-fn under_dir(target: &str, dirs: &[String]) -> bool {
-    for d in dirs {
-        if d == "*" {
-            return true;
-        }
-        if d.is_empty() {
-            continue;
-        }
-        let (mut t, mut dd) = (crate::cli::clean(target), crate::cli::clean(d));
-        if cfg!(windows) {
-            t = t.to_lowercase();
-            dd = dd.to_lowercase();
-        }
-        if t == dd {
-            return true;
-        }
-        if let Ok(r) = crate::cli::rel(&dd, &t) {
-            let sep = if cfg!(windows) { "..\\" } else { "../" };
-            if r != "." && r != ".." && !r.starts_with(sep) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn dir_exists(p: &str) -> bool {
     std::fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false)
 }
@@ -278,19 +257,15 @@ impl Server {
     }
 
     fn grants_fail(&self, target: &str, call: &[String]) -> Option<Failure> {
-        let effective = narrow(call, &self.opts.allow_fs);
-        if under_dir(target, &effective) {
+        let root = self.project_root();
+        let effective = match grants::narrow_fs(call, &self.opts.allow_fs, &root) {
+            Ok(g) => g,
+            Err(f) => return Some(*f),
+        };
+        if grants::covers_fs(&grants::real(&root, target), &effective) {
             return None;
         }
-        let mut allowed = effective.join(", ");
-        if allowed.is_empty() {
-            allowed = "none".into();
-        }
-        Some(Failure {
-            code: format!("denied: fs {target} (allowed: {allowed})"),
-            message: format!("the session grants fs to {allowed}, and this call asked for {target}"),
-            ..Default::default()
-        })
+        Some(*grants::refusal("fs", target, &effective))
     }
 
     fn refused(&self, mut res: ToolResult, start: Instant, dir: &str, fail: Failure) -> ToolResult {
@@ -324,6 +299,16 @@ impl Server {
         if let Some(f) = self.grants_fail(&dir, &a.allow_fs) {
             return self.refused(res, start, &dir, f);
         }
+        let names = grants::narrow_net(&a.allow_net, &self.opts.allow_net)
+            .and_then(|net| Ok((net, grants::narrow_env(&a.allow_env, &self.opts.allow_env)?)));
+        let (allow_net, mut env_names) = match names {
+            Ok(n) => n,
+            Err(f) => return self.refused(res, start, &dir, *f),
+        };
+        // Under vitest a name that is not set reads as undefined, and a test is
+        // written against that. So every name may be asked for, and only these
+        // have a value.
+        env_names.extend(TEST_ENV.iter().map(|s| s.to_string()));
         let mut files = match crate::cli::runner::discover(&dir) {
             Ok(f) => f,
             Err(e) => return self.refused(res, start, &dir, Failure { code: "invalid-arguments".into(), message: e, ..Default::default() }),
@@ -346,6 +331,9 @@ impl Server {
             rtd,
             root: dir.clone(),
             timeout: Duration::from_millis(a.timeout_ms as u64),
+            allow_net,
+            env_names: Some(env_names),
+            cancel: Some(self.control.flag()),
             ..Default::default()
         }) {
             Ok(s) => s,
@@ -354,7 +342,11 @@ impl Server {
                 return self.refused(res, start, &dir, Failure { code: "invalid-arguments".into(), message: e, ..Default::default() });
             }
         };
-        let outcomes: Vec<(String, Result<Report, String>)> = files.iter().map(|f| (f.clone(), suite.run_file_dom(f, false))).collect();
+        let outcomes: Vec<(String, Result<Report, String>)> = files
+            .iter()
+            .take_while(|_| !self.control.is_cancelled())
+            .map(|f| (f.clone(), suite.run_file_dom(f, false)))
+            .collect();
         suite.close();
         restore();
         let hosts = suite.hosts();
@@ -374,6 +366,7 @@ impl Server {
                     fails.push(DFailure { name, message: r.load_error.clone(), loc: digest::loc_in(&r.load_error, &dir) });
                 }
                 Ok(r) if r.failed > 0 => {
+                    passed += r.passed;
                     failed += r.failed;
                     for tf in &r.failures {
                         fails.push(DFailure { name: format!("{name}: {}", tf.name), message: tf.message.clone(), loc: failure_loc(&dir, tf) });
@@ -419,6 +412,9 @@ impl Server {
         let mut out_abs = if bundle::is_abs(&out) { out.clone() } else { join(&[&dir, &out]) };
         if !bundle::is_abs(&out_abs) {
             out_abs = crate::cli::abs_string(&out_abs);
+        }
+        if let Some(f) = self.grants_fail(&out_abs, &[]) {
+            return self.refused(res, start, &dir, f);
         }
         let rtd = self.rtd_path();
         let store = if dir_exists(&join(&[&root, ".aetox-rt", "store", "node_modules"])) { root.clone() } else { String::new() };
@@ -548,12 +544,17 @@ impl Server {
             let _ = wtx.send(child.wait());
         });
         let mut timed_out = false;
-        let status = match wrx.recv_timeout(Duration::from_millis(a.timeout_ms as u64)) {
-            Ok(s) => s.ok(),
-            Err(_) => {
-                timed_out = true;
-                crate::cli::rtd::kill_pid(pid);
-                wrx.recv_timeout(Duration::from_secs(2)).ok().and_then(|s| s.ok())
+        let until = Instant::now() + Duration::from_millis(a.timeout_ms as u64);
+        let status = loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match wrx.recv_timeout(left.min(Duration::from_millis(25))) {
+                Ok(s) => break s.ok(),
+                Err(_) if Instant::now() < until && !self.control.is_cancelled() => {}
+                Err(_) => {
+                    timed_out = true;
+                    crate::cli::rtd::kill_pid(pid);
+                    break wrx.recv_timeout(Duration::from_secs(2)).ok().and_then(|s| s.ok());
+                }
             }
         };
         stop.store(true, Ordering::SeqCst);
