@@ -62,7 +62,17 @@ Memory is the whole process tree's.
 | node, `import()` | 180/180 | 0.62 | 4.4 | 221.9 | 56.4 | 180/180 | **0.99** | 6.4 | 62.0 |
 | node, `vm` | 180/180 | 1.09 | 5.1 | 216.8 | 63.7 | 180/180 | 39.25 | 35.9 | 262.2 |
 
-What they say:
+**A third run**, 24 Dec 2026, on the v0.3.3 release build (`bin\aetox-rt.exe` sha256
+`3513773c…`), which also carries the replay fix:
+
+| arm | `hello` ran | p50 ms | first ms | start ms | tree MB | `zod` ran | p50 ms | first ms | tree MB |
+|---|---|---|---|---|---|---|---|---|---|
+| aetox 0.3.3 | 180/180 | **0.51** | 28.4 | 13.2 | **27.9** | 180/180 | **1.71** | 73.9 | **35.0** |
+| aetox 0.3.3, `--clean` | 180/180 | 4.23 | 29.9 | 11.5 | 26.1 | 180/180 | 45.17 | 72.4 | 32.6 |
+| node, `import()` | 180/180 | 0.75 | 5.8 | 300.9 | 56.3 | 180/180 | 2.07 | 9.1 | 61.8 |
+| node, `vm` | 180/180 | 1.54 | 7.3 | 320.3 | 63.8 | 180/180 | 70.03 | 55.0 | 266.1 |
+
+What the first two say (the third agrees, but for a zod row it wins by 1.21×):
 
 - a small call: 1.26× and 1.38× faster than node's `import()`;
 - a call that imports zod: a draw both times, inside 5%. Part of it is asking whether zod's

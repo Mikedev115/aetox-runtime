@@ -27,7 +27,7 @@
   <img alt="CLI Rust" src="https://img.shields.io/badge/CLI-Rust-b7410e?style=flat-square&labelColor=16212b">
   <img alt="host Rust + V8" src="https://img.shields.io/badge/host-Rust%20%2B%20V8-b7410e?style=flat-square&labelColor=16212b">
   <img alt="license MIT" src="https://img.shields.io/badge/license-MIT-4cc4f7?style=flat-square&labelColor=16212b">
-  <a href="verify/windows.ps1"><img alt="windows gate F2–F30 18/18 PASS" src="https://img.shields.io/badge/windows%20gate-F2--F30%2018%2F18%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
+  <a href="verify/windows.ps1"><img alt="windows gate F2–F32 19/19 PASS" src="https://img.shields.io/badge/windows%20gate-F2--F32%2019%2F19%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
   <a href="fixtures/harness-svelte/golden.txt"><img alt="F18 315/315" src="https://img.shields.io/badge/F18-315%2F315-3fb950?style=flat-square&labelColor=16212b"></a>
 </p>
 
@@ -38,26 +38,26 @@
   deterministic mode that replays a failure exactly.
 </p>
 
-<p align="center">
-  <b>Status: v0.3.2 — the boundary a job starts is pinned under the OS.</b> <code>verify/windows.ps1</code>
-  on 16 Dec 2026 is <b>WINDOWS GATE GREEN, 18 of 18 lines</b> (F2–F30; F30
-  <code>sandbox-scripts</code> = <code>verify/sandbox.ps1</code>; F26/F27 measured in the quiet
-  window), <code>bin\aetox-rt.exe</code> sha256 <code>f34925c6…</code>.<br>
-  <code>verify/check.sh --skip-build</code> on the Linux build (WSL): <b>23 passed, 0 failed,
-  1 skipped</b> — F18 <b>315/315 identical</b> against the golden pinned to the parity
-  snapshot, F19 PASS in Chromium, F20 SKIP (no <code>AETOX_HARNESS</code> here) — WAVE A
-  GREEN, <b>F31 sandbox-children PASS</b> (<code>verify/sandbox.sh</code>: 9 passed, 0 failed,
-  1 finding).<br>
-  Parity against vitest on the 15 Dec snapshot (595 test files, quiet window 16 Dec): differing
-  <b>0, 0, 0</b> at 14 workers, wall 1.29× vitest (329.3 vs 255.5 s median); at 8 workers
-  differing 0, ours 1.09× (344.0 vs 314.3 s); tree RAM is higher than vitest's at equal workers
-  (6.68 vs 5.53 GB at 14) — <code>docs/reports/2026-12-16-parity-rebaseline.md</code>.<br>
-  <b>F18 fixture</b>: golden re-taken 16 Dec on the parity snapshot (<code>fe-snapshot-b99689</code>),
-  <b>315 components</b>, node v22.22.1 and aetox-rt on svelte 5.56.5
-  (<code>fixtures/harness-svelte/golden.txt</code>), 315/315 identical; the live harness
-  frontend was edited again at 05:25 (SecretsPane.svelte), which the gate reports as GOLDEN-DRIFT.<br>
-  CLI <code>aetox-rt</code> · npm <code>aetox-runtime</code> · protocol v0 (<code>docs/RUN-01.md</code> §4)
-</p>
+## v0.3.3 in numbers
+
+| | aetox-rt | node 22 MCP server | |
+|---|---|---|---|
+| **A small call, p50** | **0.51 ms** | 0.75 ms | **1.47× faster** |
+| **Memory, one session** | **27.9 MB** | 56.3 MB | **2.0× smaller** |
+| **Session start** | **13.2 ms** | 300.9 ms | **23× faster** |
+| **Repeated calls that really ran** | **180 of 180** | 180 of 180 | v0.3.2 ran 3 |
+| A call that imports zod, p50 | 1.71 ms | 2.07 ms | about even |
+| The first call of a session | 28.4 ms | **5.8 ms** | node wins |
+
+<sub>Windows 11, 16 logical cores, 24 Dec 2026, `node verify/bench/mcp-calls.mjs --rounds=3 --calls=60`;
+node's fastest server shape, `import()`; memory of the whole process tree. What changed and what
+is still open: [`docs/releases/v0.3.3.md`](docs/releases/v0.3.3.md).</sub>
+
+**Gates:** Windows 19 of 19 lines · Linux 23 passed, 0 failed, 2 skipped · MCP session 49 of 49 on both. Test parity with
+vitest was last measured on v0.3.2: 0 files differ of 595, wall 1.29× vitest's at 14 workers and
+1.09× at 8, with more memory (`docs/reports/2026-12-16-parity-rebaseline.md`).
+
+CLI `aetox-rt` · npm `aetox-runtime` · protocol v0 (`docs/RUN-01.md` §4)
 
 > Aetox Runtime is a separate, open-source project.
 > The Aetox harness is not open source, and nothing in this repository changes that.
@@ -169,21 +169,21 @@ The all-in-one table with the v0.3.0 window beside every row is [`docs/reports/2
 
 | row | aetox | opponent (best) | result |
 |---|---|---|---|
-| a small call in one session, p50, two runs | **0.45 · 0.92 ms** | 0.62 · 1.16 ms (node-import) | 1.38× · 1.26× faster (node-vm 1.09 · 1.75 ms) |
-| a call that imports zod, p50 | 1.03 · 2.88 ms | 0.99 · 2.75 ms (node-import) | a draw (node-vm 39.25 · 90.23 ms) |
-| memory of one session, whole process tree | **27.8 · 27.9 MB** | 56.4 · 56.5 MB (node-import) | 2.0× smaller |
-| cold start, spawn → initialize | **10.5 · 14.5 ms** | 221.9 · 433.8 ms (node-import) | 21× · 30× faster |
+| a small call in one session, p50 | **0.51 ms** | 0.75 ms (node-import) | 1.47× faster (node-vm 1.54 ms) |
+| a call that imports zod, p50 | 1.71 ms | 2.07 ms (node-import) | about even: a draw in two earlier runs (node-vm 70.03 ms) |
+| memory of one session, whole process tree | **27.9 MB** | 56.3 MB (node-import) | 2.0× smaller |
+| cold start, spawn → initialize | **13.2 ms** | 300.9 ms (node-import) | 23× faster |
 | replay of a recorded call | identical 3/3 | — | nothing to compare |
 | MCP servers under one budget | 168 MB peak; the hog killed in 16 ms, restarted | one uncapped process each | capped |
 | cold install, 7-dep AI project | **16,067 ms** | 20,513 ms (npm, cold, same project) | 1.28× faster (**0.78×** npm) |
 | `node:http` hello server, 50 keep-alive connections | **70,827 req/s · 30.5 MB** | 42,194 req/s · 59.5 MB (bun) | 1.68× bun, 2.16× node (32,842 · 63.0 MB); RSS 0.51× bun, 0.48× node |
 
-The first four rows are `node verify/bench/mcp-calls.mjs` on 23 Dec 2026, run twice (the
-quieter one first), and only calls that ran are counted. They replace 0.30 ms, 0.35 ms and 6.70 MB, which were wrong: up to
+The first four rows are `node verify/bench/mcp-calls.mjs` on v0.3.3, 24 Dec 2026, and only
+calls that ran are counted; two earlier runs put the small call at 1.26× and 1.38×. They replace 0.30 ms, 0.35 ms and 6.70 MB, which were wrong: up to
 v0.3.2 a session answered a repeated file without running it, and the memory left out the
-host process (`docs/reports/2026-12-23-mcp-session.md`). With `--clean`, 3.45 · 5.43 ms/call —
+host process (`docs/reports/2026-12-23-mcp-session.md`). With `--clean`, 4.23 ms/call —
 isolation per call, and node takes the row back. The first call of a session pays for its
-module graph (23–38 ms, 62–243 ms with zod) and node's is faster (4–7 and 6–11 ms).
+module graph (28.4 ms, 73.9 ms with zod) and node's is faster (5.8 and 9.1 ms).
 `docs/ARENA.md` §2 is the same table with
 its evidence column. A8 is the install row, and not a session: 16,067 ms cold against
 npm's 20,513 ms on the same 7-dependency project, `pwsh -File verify/bench/install.ps1
