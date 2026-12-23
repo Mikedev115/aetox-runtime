@@ -23,6 +23,10 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+/// The prelude's text and its load order, from the one place they are written.
+#[path = "src/nodecompat.rs"]
+mod nodecompat;
+
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let manifest = root.join("napi").join("symbols.json");
@@ -63,6 +67,11 @@ fn main() {
     }
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     std::fs::write(out.join("napi_stubs.rs"), &stubs).expect("write napi_stubs.rs");
+    // The prelude as V8 reads it out of the binary (`host::prelude_resource`). Its
+    // files are `include_str!`ed above, so cargo rebuilds this script, and runs
+    // it, when one of them changes.
+    std::fs::write(out.join("prelude.ascii.js"), nodecompat::ascii_js(nodecompat::PRELUDE))
+        .expect("write prelude.ascii.js");
     // A stubbed symbol is worth a line in the build output, because it is a
     // call an addon can reach and this host cannot answer yet. A complete table
     // is the normal state and says nothing: a `cargo:warning` here would print

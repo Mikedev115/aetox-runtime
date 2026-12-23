@@ -103,7 +103,7 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| crate::codecache::enabled() && dir().is_some())
 }
 
-fn dir() -> Option<PathBuf> {
+pub fn dir() -> Option<PathBuf> {
     static D: OnceLock<Option<PathBuf>> = OnceLock::new();
     D.get_or_init(|| crate::codecache::default_dir().map(|d| d.with_file_name("packs"))).clone()
 }

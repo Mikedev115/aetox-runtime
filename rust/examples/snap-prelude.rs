@@ -28,7 +28,11 @@ mod nodecompat;
 /// The prelude as `host.rs` builds it: one script, one separator. The list of
 /// files and their order is the crate's own (`src/nodecompat.rs`), so this
 /// example measures exactly the text the host embeds.
-const PRELUDE: &str = nodecompat::PRELUDE;
+fn prelude() -> &'static v8::OneByteConst {
+    let text: &'static str = nodecompat::ascii_js(nodecompat::PRELUDE).leak();
+    // SAFETY: `ascii_js` answers ASCII.
+    Box::leak(Box::new(unsafe { v8::String::create_external_onebyte_const_unchecked(text.as_bytes()) }))
+}
 
 fn ms(d: std::time::Duration) -> f64 {
     d.as_secs_f64() * 1000.0
@@ -53,7 +57,7 @@ fn probe(scope: &mut v8::PinScope) -> String {
 }
 
 fn main() {
-    println!("prelude source: {} bytes", PRELUDE.len());
+    println!("prelude source: {} bytes", prelude().len());
 
     let platform = v8::new_default_platform(0, false).make_shared();
     v8::V8::initialize_platform(platform);
@@ -61,7 +65,7 @@ fn main() {
 
     // ---------------------------------------------------------------- (a) blob
     let t = Instant::now();
-    let blob = snapshot::create(PRELUDE);
+    let blob = snapshot::create(prelude());
     let create_ms = ms(t.elapsed());
     let Some(blob) = blob else {
         println!("(a) create: create_blob returned None — there is no snapshot to measure");
@@ -122,7 +126,7 @@ fn main() {
 
     // `module::run_prelude`'s path: an unbound script with a ScriptOrigin, bound
     // to the context and run.
-    let src = v8::String::new(scope, PRELUDE).unwrap();
+    let src = v8::String::new_from_onebyte_const(scope, prelude()).unwrap();
     let name = v8::String::new(scope, "<aetox:prelude>").unwrap();
     let origin = v8::ScriptOrigin::new(
         scope, name.into(), 0, 0, false, 0, None, false, false, false, None,

@@ -14,14 +14,28 @@ use std::time::{Duration, Instant};
 /// then the node-compat prelude. Both the text and its load order are
 /// `nodecompat::PRELUDE` -- one file per module under `js/node/`, which is
 /// what this used to spell as a single `js/nodecompat.js`.
-pub const PRELUDE: &str = crate::nodecompat::PRELUDE;
+///
+/// It is compiled in as ASCII (`build.rs`), so V8 can read it where it lies: an
+/// external string, on whose text no isolate spends heap or time. As a V8 string
+/// it was half of the startup snapshot, copied into every isolate restored from
+/// it.
+static PRELUDE: v8::OneByteConst = unsafe {
+    // SAFETY: `ascii_js` wrote the file.
+    v8::String::create_external_onebyte_const_unchecked(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/prelude.ascii.js"
+    )))
+};
 
-/// `PRELUDE` as V8 is handed it: one byte per character
-/// (`nodecompat::latin1_js`). Every place that compiles the prelude — the
-/// snapshot creator and the no-snapshot path — takes it from here.
+/// `PRELUDE` for the places that compile it, and for the external reference
+/// table: a snapshot names the text by its place there.
+pub fn prelude_resource() -> &'static v8::OneByteConst {
+    &PRELUDE
+}
+
+#[cfg(test)]
 pub fn prelude_source() -> &'static str {
-    static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SOURCE.get_or_init(|| crate::nodecompat::latin1_js(PRELUDE).into_owned())
+    PRELUDE.as_ref()
 }
 
 /// Jobs this process has run. The second one is where the prelude's context is
@@ -65,13 +79,22 @@ pub(crate) fn snapshot_bytes() -> Option<&'static [u8]> {
     SNAPSHOT
         .get_or_init(|| {
             let blob = crate::snapshot::create_with(
-                prelude_source(),
+                prelude_resource(),
                 crate::native::external_references(),
                 crate::native::install_bridge,
             )?;
             Some(crate::snapshot::bytes(&blob))
         })
         .as_deref()
+    }
+}
+
+/// Map the blob's pages ahead of the thread that is about to read them all, one
+/// fault at a time.
+pub fn touch_snapshot() {
+    #[cfg(feature = "embedded-snapshot")]
+    for page in EMBEDDED.chunks(4096) {
+        std::hint::black_box(unsafe { std::ptr::read_volatile(page.as_ptr()) });
     }
 }
 
@@ -638,9 +661,17 @@ pub struct Job {
     pub keeps_realm: Cell<bool>,
     pub stamps: RefCell<HashMap<PathBuf, FileStamp>>,
     pub tainted: Cell<bool>,
+    /// What the session's rehearsal linked, until a call imports of it.
+    pub linked: RefCell<Vec<Linked>>,
     /// Package modules this job compiled from their files, to be packed when it
     /// has ended (`modcache`).
     pub compiled: RefCell<Vec<Compiled>>,
+    /// The packages this call's own files imported (`ahead::remember`).
+    pub imports: RefCell<Vec<crate::ahead::Import>>,
+    /// This job is a session's rehearsal: it loads packages as far as linking
+    /// them, from the pack, and stops when a call comes. The count is the bytes
+    /// it has loaded.
+    pub rehearsed: Cell<Option<usize>>,
     /// Which file a module is, by V8's hash of it: a graph asks once per import.
     pub by_hash: RefCell<HashMap<i32, PathBuf>>,
     pub pending: RefCell<Vec<Pending>>,
@@ -745,7 +776,7 @@ pub fn current_isolate() -> *mut v8::Isolate {
 /// The directory a job runs in: its own `cwd` when it names one, else the
 /// host's, normalised once. The realm key and the `Job` both read it from
 /// here, so a job cannot be filed under one directory and run in another.
-fn job_cwd(spec: &JobSpec) -> PathBuf {
+pub fn job_cwd(spec: &JobSpec) -> PathBuf {
     let cwd = match &spec.cwd {
         Some(c) if !c.is_empty() => {
             let p = PathBuf::from(c);
@@ -758,6 +789,21 @@ fn job_cwd(spec: &JobSpec) -> PathBuf {
         _ => std::env::current_dir().unwrap_or_default(),
     };
     norm(&cwd)
+}
+
+fn entry_at(entry: &str, cwd: &Path) -> PathBuf {
+    let e = PathBuf::from(entry);
+    if e.is_absolute() {
+        e
+    } else {
+        cwd.join(e)
+    }
+}
+
+/// Ask the filesystem now what `Job::new` will ask it (`cached_real`).
+pub fn prime_paths(entry: &str, cwd: &Path) {
+    cached_real(cwd);
+    cached_real(&entry_at(entry, cwd));
 }
 
 impl Job {
@@ -810,8 +856,7 @@ impl Job {
         // its siblings, while an import of any other path outside the cwd
         // and the grants is refused.
         let entry_dir = {
-            let e = PathBuf::from(&spec.entry);
-            let e = if e.is_absolute() { e } else { cwd.join(e) };
+            let e = entry_at(&spec.entry, &cwd);
             // The entry's directory is a grant root, like the cwd and the fs
             // grants below it, and it is memoised the same way: a session asks
             // for the same entry fifty times and `canonicalize` opens the file
@@ -868,7 +913,10 @@ impl Job {
             keeps_realm: Cell::new(false),
             stamps: RefCell::new(HashMap::new()),
             tainted: Cell::new(false),
+            linked: RefCell::new(Vec::new()),
             compiled: RefCell::new(Vec::new()),
+            imports: RefCell::new(Vec::new()),
+            rehearsed: Cell::new(None),
             by_hash: RefCell::new(HashMap::new()),
             pending: RefCell::new(Vec::new()),
             mod_ids: RefCell::new(HashMap::new()),
@@ -2514,6 +2562,14 @@ fn pack(iso: &mut v8::OwnedIsolate, made: Vec<Compiled>, store: &Path) {
     crate::modcache::put(units, store);
 }
 
+/// One graph of packages linked and not run (`module::rehearse`), with what says
+/// they are still the files on disk. Two graphs share no module.
+pub struct Linked {
+    pub modules: HashMap<PathBuf, v8::Global<v8::Module>>,
+    pub mod_ids: HashMap<i32, PathBuf>,
+    pub stamps: Arc<HashMap<PathBuf, FileStamp>>,
+}
+
 /// The module tables a realm keeps between jobs. Every map here holds V8
 /// globals, so all of them are dropped before the isolate they point into.
 #[derive(Default)]
@@ -2525,6 +2581,7 @@ pub struct RealmTables {
     stamps: HashMap<PathBuf, FileStamp>,
     /// The packages in the table cannot be trusted for another call.
     tainted: bool,
+    linked: Vec<Linked>,
     /// Script id to file: a stack trace from a cached module in a later call
     /// still names the line the person wrote.
     mod_ids: HashMap<i32, PathBuf>,
@@ -2616,7 +2673,7 @@ fn realms_lock() -> std::sync::MutexGuard<'static, Vec<RealmSlot>> {
 
 /// The sender of the realm this key names: the one already kept, else a new
 /// thread, with the least recently used realm retired to make room.
-fn realm_for(key: RealmKey) -> mpsc::Sender<Queued> {
+fn realm_for(key: RealmKey, warm: Option<&JobSpec>) -> mpsc::Sender<Queued> {
     let mut g = realms_lock();
     let stamp = REALM_USE.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(i) = g.iter().position(|s| s.key == key) {
@@ -2640,7 +2697,8 @@ fn realm_for(key: RealmKey) -> mpsc::Sender<Queued> {
     }
     let heap_max = key.heap_max;
     let (tx, rx) = mpsc::channel::<Queued>();
-    std::thread::spawn(move || realm_thread(rx, heap_max));
+    let warm = warm.cloned();
+    std::thread::spawn(move || realm_thread(rx, heap_max, warm));
     g.push(RealmSlot {
         key,
         tx: tx.clone(),
@@ -2664,38 +2722,43 @@ fn new_context(iso: &mut v8::OwnedIsolate) -> v8::Global<v8::Context> {
 /// Build the realm a session's calls will ask for, before the first one does.
 /// Its thread makes the isolate; nobody waits for it.
 pub fn warm_realm(spec: &JobSpec) {
-    drop(realm_for(realm_key(spec)));
+    drop(realm_for(realm_key(spec), Some(spec)));
+}
+
+/// Jobs handed to a realm that its thread has not taken up yet: what a rehearsal
+/// looks at to know it is in somebody's way.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+pub fn somebody_waits() -> bool {
+    WAITING.load(Ordering::SeqCst) > 0
 }
 
 /// One realm's whole life: build the isolate, then serve jobs on this thread
 /// until the sender goes away or a job leaves V8 terminated.
-fn realm_thread(rx: mpsc::Receiver<Queued>, heap_max: usize) {
-    let Some(bytes) = snapshot_bytes() else {
+fn realm_thread(rx: mpsc::Receiver<Queued>, heap_max: usize, warm: Option<JobSpec>) {
+    let Some(mut realm) = make_realm(heap_max) else {
         return;
     };
-    let heap_init = (heap_max / 8).max(1024 * 1024);
-    let mut iso = crate::snapshot::isolate_bytes(
-        bytes,
-        crate::native::external_references(),
-        heap_init,
-        heap_max,
-    );
-    // Per isolate, once: the callbacks a module reaches through, and the two
-    // profilers, which belong to an isolate and would be detached by the next
-    // job's teardown.
-    iso.add_near_heap_limit_callback(near_limit, std::ptr::null_mut());
-    iso.set_host_initialize_import_meta_object_callback(crate::module::import_meta_cb);
-    iso.set_host_import_module_dynamically_callback(crate::module::dyn_import_cb);
-    iso.set_promise_reject_callback(crate::module::promise_reject_cb);
-    crate::inspector::attach(&mut iso);
-    crate::coverage::attach(&mut iso);
-    let ctx = new_context(&mut iso);
-    let mut realm = Realm {
-        tables: RealmTables::default(),
-        ctx,
-        iso,
-    };
+    if let Some(spec) = warm {
+        let mut fit = rehearse(&mut realm, spec.clone());
+        if fit && !somebody_waits() {
+            // All of V8's startup is in memory now and a call needs a third of
+            // it. Going through the motions once more, with the rest given back,
+            // leaves what a call touches.
+            crate::ahead::rest();
+            fit = rehearse(&mut realm, spec);
+        }
+        if !fit {
+            // Its isolate was stopped. A call may be in the channel already, so
+            // this thread stays and serves it from another.
+            match make_realm(heap_max) {
+                Some(r) => realm = r,
+                None => return,
+            }
+        }
+    }
     while let Ok(q) = rx.recv() {
+        WAITING.fetch_sub(1, Ordering::SeqCst);
         let t_job = Instant::now();
         timing_mark(t_job);
         let keep = run_in(
@@ -2715,13 +2778,50 @@ fn realm_thread(rx: mpsc::Receiver<Queued>, heap_max: usize) {
     }
 }
 
+/// Run the job that is nobody's, for what it leaves warm. Its events go to a
+/// channel nobody reads. Answers whether the realm can still be used.
+fn rehearse(realm: &mut Realm, mut spec: JobSpec) -> bool {
+    spec.entry = crate::ahead::REHEARSAL.into();
+    let t_job = Instant::now();
+    timing_mark(t_job);
+    let (tx, _) = mpsc::channel();
+    run_in(&mut realm.iso, Some(&realm.ctx), Some(&mut realm.tables), spec, 0, Cancel::new(), tx, true, t_job)
+}
+
+fn make_realm(heap_max: usize) -> Option<Realm> {
+    let bytes = snapshot_bytes()?;
+    let heap_init = (heap_max / 8).max(1024 * 1024);
+    let mut iso = crate::snapshot::isolate_bytes(
+        bytes,
+        crate::native::external_references(),
+        heap_init,
+        heap_max,
+    );
+    // Per isolate, once: the callbacks a module reaches through, and the two
+    // profilers, which belong to an isolate and would be detached by the next
+    // job's teardown.
+    iso.add_near_heap_limit_callback(near_limit, std::ptr::null_mut());
+    iso.set_host_initialize_import_meta_object_callback(crate::module::import_meta_cb);
+    iso.set_host_import_module_dynamically_callback(crate::module::dyn_import_cb);
+    iso.set_promise_reject_callback(crate::module::promise_reject_cb);
+    crate::inspector::attach(&mut iso);
+    crate::coverage::attach(&mut iso);
+    let ctx = new_context(&mut iso);
+    Some(Realm {
+        tables: RealmTables::default(),
+        ctx,
+        iso,
+    })
+}
+
 /// Hand a job to the realm its key names. A realm whose thread is gone (it was
 /// retired, or it died with a terminated job) is replaced; if even a fresh one
 /// cannot take the job, it runs the way it would without a session — slower,
 /// never skipped.
 fn run_job_realm(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>) {
     let key = realm_key(&spec);
-    let first = realm_for(key.clone());
+    let first = realm_for(key.clone(), None);
+    WAITING.fetch_add(1, Ordering::SeqCst);
     let q = Queued {
         spec: Box::new(spec),
         id,
@@ -2729,12 +2829,15 @@ fn run_job_realm(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<E
         tx,
     };
     match first.send(q) {
-        Ok(()) => {}
+        Ok(()) => crate::ahead::look_at_linked(id),
         Err(mpsc::SendError(q)) => {
             forget_realm(&key);
-            match realm_for(key).send(q) {
+            match realm_for(key, None).send(q) {
                 Ok(()) => {}
-                Err(mpsc::SendError(q)) => run_job_with(None, *q.spec, q.id, q.cancel, q.tx),
+                Err(mpsc::SendError(q)) => {
+                    WAITING.fetch_sub(1, Ordering::SeqCst);
+                    run_job_with(None, *q.spec, q.id, q.cancel, q.tx)
+                }
             }
         }
     }
@@ -2834,6 +2937,7 @@ fn run_in(
         *j.cjs_by_sid.borrow_mut() = std::mem::take(&mut t.cjs_by_sid);
         *j.stamps.borrow_mut() = std::mem::take(&mut t.stamps);
         j.tainted.set(t.tainted);
+        *j.linked.borrow_mut() = std::mem::take(&mut t.linked);
         j.keeps_realm.set(true);
         *j.mod_ids.borrow_mut() = std::mem::take(&mut t.mod_ids);
         *j.abs_by_display.borrow_mut() = std::mem::take(&mut t.abs_by_display);
@@ -2941,6 +3045,7 @@ fn run_in(
             t.cjs_by_sid = std::mem::take(&mut *j.cjs_by_sid.borrow_mut());
             t.stamps = std::mem::take(&mut *j.stamps.borrow_mut());
             t.tainted = j.tainted.get();
+            t.linked = std::mem::take(&mut *j.linked.borrow_mut());
             t.mod_ids = std::mem::take(&mut *j.mod_ids.borrow_mut());
             t.abs_by_display = std::mem::take(&mut *j.abs_by_display.borrow_mut());
             t.next_sid = j.next_sid.get();
@@ -2948,9 +3053,10 @@ fn run_in(
             j.modules.borrow_mut().clear();
         }
     }
-    let (made, store) = {
+    let (made, store, imports) = {
         let j = unsafe { &*jp };
-        (std::mem::take(&mut *j.compiled.borrow_mut()), j.store.clone())
+        let imports = std::mem::take(&mut *j.imports.borrow_mut());
+        (std::mem::take(&mut *j.compiled.borrow_mut()), j.store.clone(), (j.cwd.clone(), imports))
     };
     clear_job();
     timing("job-end", t_job);
@@ -2984,6 +3090,9 @@ fn run_in(
     if packs {
         pack(iso, made, &store);
         timing("pack", t_resp);
+    }
+    if !imports.1.is_empty() {
+        crate::ahead::remember(&imports.0, imports.1);
     }
 
     keep

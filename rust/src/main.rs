@@ -1,5 +1,6 @@
 //! aetox-rtd — the V8 host. Speaks protocol v0 on stdio.
 
+mod ahead;
 mod cli;
 mod codecache;
 mod coverage;
@@ -74,6 +75,20 @@ fn v8_configure() {
         }
     }
     v8::V8::set_flags_from_string(&flags);
+}
+
+/// Threads V8 may compile and collect on beside the isolate's own: node's
+/// default (`--v8-pool-size=4`). V8's is one per core, each of them made at
+/// startup and nearly all of them asleep for the life of a job.
+const V8_THREADS: u32 = 4;
+
+fn start_v8(t0: std::time::Instant) {
+    v8_configure();
+    let platform = v8::new_default_platform(V8_THREADS, false).make_shared();
+    host::timing("platform", t0);
+    v8::V8::initialize_platform(platform);
+    v8::V8::initialize();
+    host::timing("v8-init", t0);
 }
 
 fn main() {
@@ -206,11 +221,7 @@ fn main() {
     }
 
     let t_main = std::time::Instant::now();
-    v8_configure();
-    let platform = v8::new_default_platform(0, false).make_shared();
-    v8::V8::initialize_platform(platform);
-    v8::V8::initialize();
-    host::timing("v8-init", t_main);
+    start_v8(t_main);
 
     // --make-snapshot <path>: build the prelude's startup blob with this
     // build's own bridge and reference table, for `embedded-snapshot` to carry.
@@ -219,7 +230,7 @@ fn main() {
     // restore. `verify/build-windows.ps1` runs this between its two builds.
     if argv.len() == 3 && argv[1] == "--make-snapshot" {
         match crate::snapshot::create_with(
-            host::prelude_source(),
+            host::prelude_resource(),
             crate::native::external_references(),
             crate::native::install_bridge,
         ) {
@@ -931,19 +942,24 @@ fn timing_sockets() {
 /// apart in how a job is started or how its status is read.
 fn run_one(spec: proto::JobSpec) -> ! {
     let t_v8 = std::time::Instant::now();
-    v8_configure();
-    let platform = v8::new_default_platform(0, false).make_shared();
-    host::timing("platform", t_v8);
-    v8::V8::initialize_platform(platform);
-    v8::V8::initialize();
-    host::timing("v8-init", t_v8);
-
     // Raw mode is a property of the job, and it is read before the spec moves
     // into the job's thread: everything else in this loop follows from it.
     let raw = spec.raw;
     let (tx, rx) = mpsc::channel::<Ev>();
     let cancel = Cancel::new();
-    std::thread::spawn(move || host::run_job(spec, 1, cancel, tx));
+    let entry = spec.entry.clone();
+    let cwd = host::job_cwd(&spec);
+    ahead::expect_entry();
+    // V8 starts on the job's thread, and every thread that uses it descends from
+    // that one (`new_default_platform` asks for that). This thread has nothing
+    // to do until the first event, so it gets the entry ready.
+    std::thread::spawn(move || {
+        start_v8(t_v8);
+        host::run_job(spec, 1, cancel, tx)
+    });
+    host::touch_snapshot();
+    host::prime_paths(&entry, &cwd);
+    ahead::prepare_entry(&entry, &cwd);
     let mut code = 2;
     while let Ok(ev) = rx.recv() {
         match ev {

@@ -6,6 +6,7 @@
 //   O  output is bounded, and says so when it was cut
 //   C  a running call can be cancelled, and `ping` answers beside it
 //   P  what a session compiled of a package serves the next one, unless it changed
+//   A  what a session gets ready before its first call changes no answer
 //   T  run_tests holds the same ceiling and counts what passed
 //
 //   node verify/mcp-session.mjs [path to aetox-rt]
@@ -270,6 +271,78 @@ async function packs() {
   await s.close();
 }
 
+// A session links the packages the project's last calls imported, before its
+// first call. Nobody may be able to tell, except by the clock.
+async function ahead() {
+  const open = async (wait, flags) => {
+    const s = new Session('ahead', flags);
+    if (wait) await sleep(wait);
+    return s;
+  };
+  const once = async (wait, entry, before = () => {}) => {
+    const s = await open(wait);
+    before(s);
+    const r = await s.js(entry);
+    await s.close();
+    return r;
+  };
+  let s = await open(0);
+  const pkg = (name) => s.write(`node_modules/${name}/package.json`, '{"type":"module","exports":"./i.js"}');
+  ['loud', 'left', 'right', 'both'].forEach(pkg);
+  s.write('node_modules/both/i.js', 'export const same = {};\n');
+  s.write('node_modules/left/i.js', "export { same } from 'both'; export const v = 1;\n");
+  s.write('node_modules/right/i.js', "export { same } from 'both'; export const v = 1; export const boom = () => { throw new Error('in right') };\n");
+  s.write('node_modules/loud/i.js', "globalThis.loud = (globalThis.loud || 0) + 1; console.log('loud'); export const url = import.meta.url;\n");
+  s.write('loud.mjs', "import { url } from 'loud'; console.log(globalThis.loud, url.endsWith('/node_modules/loud/i.js'))");
+  s.write('quiet.mjs', 'console.log(typeof globalThis.loud)');
+  s.write('left.mjs', "import { same, v } from 'left'; globalThis.kept = same; console.log(v)");
+  s.write('right.mjs', "import * as l from 'left'; import * as r from 'right'; console.log(l.same === r.same, l.v, r.v)");
+  s.write('both.mjs', "import { same } from 'both'; globalThis.kept = same; console.log('both')");
+  s.write('kept.mjs', "import { same } from 'right'; console.log(globalThis.kept === same)");
+  s.write('boom.mjs', "import { boom } from 'right'; try { boom() } catch (e) { console.log(e.stack.split('\\n')[1].trim()) }");
+  // Twice: what is packed after the first is what a later session links.
+  for (const e of ['loud.mjs', 'right.mjs', 'both.mjs', 'boom.mjs']) await s.js(e);
+  await s.close();
+
+  const r1 = [await once(700, 'loud.mjs'), await once(0, 'loud.mjs')].map((r) => r.stdout);
+  check('A1 a package runs once, in the call that imports it', r1.every((t) => t === 'loud\n1 true\n'), r1);
+  const r2 = await once(700, 'quiet.mjs');
+  check('A2 and not in a call that does not', r2.stdout === 'undefined\n', r2.stdout);
+
+  s = await open(700);
+  const r3 = [];
+  for (const e of ['both.mjs', 'kept.mjs', 'right.mjs', 'boom.mjs']) r3.push((await s.js(e)).stdout.trim());
+  await s.close();
+  check('A3 one instance of a shared package, and its own name in a trace', r3.slice(0, 3).join() === 'both,true,true 1 1' && /right.i\.js:1/.test(r3[3]), r3);
+
+  // Two graphs: the one a call does not import is still told changed later.
+  s = await open(700);
+  const r7 = [(await s.js('loud.mjs')).stdout];
+  s.write('node_modules/right/i.js', "export { same } from 'both'; export const v = 7; export const boom = () => { throw new Error('in right') };\n");
+  r7.push((await s.js('right.mjs')).stdout, (await s.js('right.mjs')).stdout);
+  await s.close();
+  check('A7 a package edited after a call that imported another', r7.join('') === 'loud\n1 true\ntrue 1 7\ntrue 1 7\n', r7);
+  s = new Session('ahead');
+  s.write('node_modules/right/i.js', "export { same } from 'both'; export const v = 1; export const boom = () => { throw new Error('in right') };\n");
+  await s.js('right.mjs');
+  await s.close();
+
+  // Linked, then changed under the waiting session: a file, and a nearer copy.
+  const r4 = await once(700, 'right.mjs', (s) => s.write('node_modules/left/i.js', "export { same } from 'both'; export const v = 2;\n"));
+  check('A4 a package edited while the session waited', r4.stdout === 'true 2 1\n', r4.stdout);
+  await once(0, 'right.mjs');
+  const r5 = await once(700, 'right.mjs', (s) => {
+    s.write('node_modules/right/node_modules/both/package.json', '{"type":"module","exports":"./i.js"}');
+    s.write('node_modules/right/node_modules/both/i.js', 'export const same = {};\n');
+  });
+  check('A5 a nearer copy installed while it waited', r5.stdout === 'false 2 1\n', r5.stdout);
+  s = await open(700, ['--allow-fs=.']);
+  s.write('self.mjs', "import fs from 'node:fs'; fs.writeFileSync('node_modules/left/i.js', \"export const same = 0, v = 3;\\n\"); console.log((await import('left')).v)");
+  const r6 = await s.js('self.mjs');
+  await s.close();
+  check('A6 a package the call itself rewrote', r6.stdout === '3\n', r6);
+}
+
 async function grants() {
   fs.mkdirSync(outside, { recursive: true });
   const secret = path.join(outside, 'secret.txt');
@@ -400,7 +473,7 @@ const started = performance.now();
 try {
   // Sessions share nothing but the machine; the memory and cancel groups time
   // things, so they get it to themselves.
-  await Promise.all([reruns('kept', []), reruns('clean', ['--clean']), packs(), grants(), output(), tests()].map(guarded));
+  await Promise.all([reruns('kept', []), reruns('clean', ['--clean']), packs(), ahead(), grants(), output(), tests()].map(guarded));
   await guarded(memory());
   await guarded(cancel());
 } finally {

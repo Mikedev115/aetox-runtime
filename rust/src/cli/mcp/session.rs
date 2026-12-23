@@ -98,6 +98,13 @@ impl Session {
         self.starting = Some(std::thread::spawn(move || start_host(&rtd, &warm)));
     }
 
+    /// Take the host over from the thread that started it, so that the first call
+    /// does not have to. One that failed to start is that call's to report, and
+    /// to try again.
+    pub fn settle_in(&mut self) {
+        let _ = self.ensure();
+    }
+
     /// What the host is told to have ready: this session's own kind of job, as a
     /// call that names nothing runs it.
     fn warm_op(&self) -> String {
