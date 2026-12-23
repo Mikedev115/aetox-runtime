@@ -5,9 +5,7 @@ use crate::loader::{self, Resolved};
 use crate::proto::JobSpec;
 use crate::transform;
 use serde_json::json;
-#[cfg(windows)]
-use std::path::Component;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 /// The program a `compile`d executable carries: the path it is run under and
@@ -91,14 +89,76 @@ fn is_package(p: &Path, store: &Path) -> bool {
     p.iter().any(|c| c == "node_modules") || under(p, store)
 }
 
+/// `…/node_modules/name` or `…/node_modules/@scope/name` of a file inside it.
+fn package_root(abs: &Path) -> Option<PathBuf> {
+    let parts: Vec<Component> = abs.components().collect();
+    let at = parts.iter().rposition(|c| c.as_os_str() == "node_modules")?;
+    let scoped = parts.get(at + 1)?.as_os_str().to_string_lossy().starts_with('@');
+    let end = at + if scoped { 3 } else { 2 };
+    (end < parts.len()).then(|| parts[..end].iter().collect())
+}
+
+/// Whether every file still looks as it did when it was read. A few hundred
+/// queries is where splitting them pays for the threads.
+fn unchanged(stamps: &std::collections::HashMap<PathBuf, FileStamp>) -> bool {
+    let same = |(p, s): &(&PathBuf, &FileStamp)| file_stamp(p).as_ref() == Some(*s);
+    if stamps.len() < 256 {
+        return stamps.iter().all(|e| same(&e));
+    }
+    let all: Vec<_> = stamps.iter().collect();
+    std::thread::scope(|t| {
+        let parts: Vec<_> = all.chunks(all.len().div_ceil(4)).map(|c| t.spawn(move || c.iter().all(same))).collect();
+        parts.into_iter().all(|p| p.join().unwrap_or(false))
+    })
+}
+
 /// Record what a package file looks like, before it is read: a write that lands
 /// between the two then reads as a change, never as the version that was kept.
-fn note_stamp(j: &Job, abs: &Path) {
-    if j.keeps_realm.get() && is_package(abs, &j.store) {
-        if let Some(s) = file_stamp(abs) {
-            j.stamps.borrow_mut().insert(abs.to_path_buf(), s);
-        }
+/// Answers the stamps of a package file, for the pack it may be in.
+fn note_stamp(j: &Job, abs: &Path) -> Option<crate::modcache::Stamps> {
+    if !is_package(abs, &j.store) {
+        return None;
     }
+    let stamps = stamps_of(j, abs);
+    if stamps.is_none() {
+        // Nothing would tell the next call that this one changed.
+        j.tainted.set(true);
+    }
+    stamps.filter(|_| !j.deterministic && crate::modcache::enabled())
+}
+
+fn stamps_of(j: &Job, abs: &Path) -> Option<crate::modcache::Stamps> {
+    let mut stamps = j.stamps.borrow_mut();
+    // The directory's own time moves when an entry in it is replaced, which
+    // is how an installer writes: a file with the old one's length and time
+    // is still seen to be another file.
+    let dir = abs.parent()?;
+    let of_dir = match stamps.get(dir) {
+        Some(s) => *s,
+        None => {
+            let s = file_stamp(dir)?;
+            stamps.insert(dir.to_path_buf(), s);
+            // Where a package's imports lead is its package.json's to say,
+            // and a dependency of its own arrives as an entry in its root.
+            if let Some(root) = package_root(abs) {
+                for p in [root.join("package.json"), root] {
+                    if let (false, Some(s)) = (stamps.contains_key(&p), file_stamp(&p)) {
+                        stamps.insert(p, s);
+                    }
+                }
+            }
+            s
+        }
+    };
+    let of_file = match stamps.get(abs) {
+        Some(s) => *s,
+        None => {
+            let s = plain_stamp(abs)?;
+            stamps.insert(abs.to_path_buf(), s);
+            s
+        }
+    };
+    Some((of_file, of_dir))
 }
 
 /// A package that imports a project file holds that file's module by reference,
@@ -121,10 +181,7 @@ fn settle_realm(scope: &mut v8::PinScope, entry: &Path) {
     let j = job();
     let stale = j.tainted.get()
         || is_package(entry, &j.store)
-        || j.stamps
-            .borrow()
-            .iter()
-            .any(|(p, s)| file_stamp(p).as_ref() != Some(s));
+        || !unchanged(&j.stamps.borrow());
     j.tainted.set(false);
     let builtin = |p: &Path| p.to_string_lossy().starts_with("builtin:");
     j.modules.borrow_mut().retain(|p, g| {
@@ -143,19 +200,10 @@ fn settle_realm(scope: &mut v8::PinScope, entry: &Path) {
         p.extension().is_some_and(|e| e == "node") || (!stale && is_package(p, &j.store))
     });
     let modules = j.modules.borrow();
-    let cjs = j.cjs.borrow();
     j.cjs_by_sid.borrow_mut().retain(|_, (p, _)| modules.contains_key(p));
     j.mod_ids.borrow_mut().retain(|_, p| modules.contains_key(p));
     if stale {
         j.stamps.borrow_mut().clear();
-    } else {
-        // A `.json` a package required is in neither table; its stamp stays, so
-        // editing it still counts.
-        j.stamps.borrow_mut().retain(|p, _| {
-            modules.contains_key(p)
-                || cjs.contains_key(p)
-                || p.extension().is_some_and(|e| e == "json")
-        });
     }
 }
 
@@ -512,8 +560,10 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
         throw_code(scope, &msg, &msg);
         return None;
     }
-    note_stamp(j, abs);
-    let raw = match std::fs::read_to_string(abs) {
+    let stamps = note_stamp(j, abs);
+    let packed = stamps.as_ref().and_then(|s| crate::modcache::get(abs, &j.store, crate::modcache::Kind::Cjs, s));
+    let raw = if packed.is_some() { Ok(String::new()) } else { std::fs::read_to_string(abs) };
+    let raw = match raw {
         Ok(s) => s,
         Err(e) => {
             throw_code(
@@ -561,11 +611,18 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
         }
     }
     let filename = v8::String::new(scope, &abs.display().to_string())?;
-    let wrapped = format!(
-        "(function (exports, require, module, __filename, __dirname) {{\n{}\n}})",
-        raw
-    );
-    let src = v8::String::new(scope, &wrapped)?;
+    let made;
+    let wrapped: &str = match &packed {
+        Some(u) => &u.text,
+        None => {
+            made = format!(
+                "(function (exports, require, module, __filename, __dirname) {{\n{}\n}})",
+                raw
+            );
+            &made
+        }
+    };
+    let src = v8::String::new(scope, wrapped)?;
     // The wrapper carries the file as its script origin, and the same name is
     // registered as this module's display name. Without both, an `import()`
     // inside a CommonJS module has no referrer — svelte-preprocess loads its
@@ -585,19 +642,20 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
         false,
         None,
     );
-    crate::coverage::note_source(&display, &wrapped);
+    crate::coverage::note_source(&display, wrapped);
     job()
         .abs_by_display
         .borrow_mut()
         .insert(display, abs.to_path_buf());
     // The CommonJS half of the on-disk cache: the key is the wrapped source,
     // which is the text V8 compiles.
-    let cache_key = (crate::codecache::enabled() && crate::codecache::worth(wrapped.len()))
-        .then(|| crate::codecache::key(&wrapped, "cjs", job().deterministic));
+    let cache_key = (stamps.is_none() && crate::codecache::enabled() && crate::codecache::worth(wrapped.len()))
+        .then(|| crate::codecache::key(wrapped, "cjs", job().deterministic));
     let fail = {
         v8::tc_scope!(let tc, scope);
-        let cached = cache_key.as_deref().and_then(crate::codecache::load);
-        let mut source_ = match &cached {
+        let from_file = cache_key.as_deref().and_then(crate::codecache::load);
+        let cached = packed.as_ref().map(|u| &u.code[..]).or(from_file.as_deref());
+        let mut source_ = match cached {
             Some(bytes) => v8::script_compiler::Source::new_with_cached_data(
                 src,
                 Some(&origin),
@@ -616,11 +674,20 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
             opts,
             v8::script_compiler::NoCacheReason::NoReason,
         );
+        let rejected = source_
+            .get_cached_data()
+            .map(|c| c.rejected())
+            .unwrap_or(false);
+        if let (Some(stamps), Some(s), true) = (stamps, &script, packed.is_none() || rejected) {
+            let u = s.get_unbound_script(tc);
+            job().compiled.borrow_mut().push(Compiled {
+                abs: abs.to_path_buf(),
+                stamps,
+                text: wrapped.to_string(),
+                script: CompiledScript::Cjs(v8::Global::new(tc, u)),
+            });
+        }
         if let Some(k) = &cache_key {
-            let rejected = source_
-                .get_cached_data()
-                .map(|c| c.rejected())
-                .unwrap_or(false);
             if cached.is_none() || rejected {
                 if let Some(s) = &script {
                     if let Some(cc) = s.get_unbound_script(tc).create_code_cache() {
@@ -1102,6 +1169,9 @@ fn load_one<'s>(
         .to_str()
         .and_then(|s| s.strip_prefix("builtin:"))
         .map(|s| s.to_string());
+    // A package file's stamps, and its entry in the project's pack.
+    let mut stamps = None;
+    let mut packed = None;
     let (display, source) = if let Some(name) = builtin {
         (format!("node:{}", name), builtin_esm_source(scope, &name))
     } else {
@@ -1115,14 +1185,15 @@ fn load_one<'s>(
                 (display, s)
             }
         } else {
+        let t_read = std::time::Instant::now();
+        stamps = note_stamp(j, abs);
         if !is_entry && !j.allow_module(abs) {
             let msg = j.denied("fs", &abs.display().to_string());
             throw_code(scope, &msg, &msg);
             return None;
         }
-        note_stamp(j, abs);
-        let t_read = std::time::Instant::now();
-        let read = std::fs::read_to_string(abs);
+        packed = stamps.as_ref().and_then(|s| crate::modcache::get(abs, &j.store, crate::modcache::Kind::Esm, s));
+        let read = if packed.is_some() { Ok(String::new()) } else { std::fs::read_to_string(abs) };
         let read_elapsed = t_read.elapsed().as_secs_f64() * 1000.0;
         j.read_ms.set(j.read_ms.get() + read_elapsed);
         if std::env::var_os("AETOX_TIMING").is_some() {
@@ -1143,7 +1214,7 @@ fn load_one<'s>(
             .extension()
             .map(|e| e.to_string_lossy().to_string())
             .unwrap_or_default();
-        let stripped = if matches!(ext.as_str(), "ts" | "mts" | "tsx") {
+        let stripped = if packed.is_none() && matches!(ext.as_str(), "ts" | "mts" | "tsx") {
             match transform::transform(&raw, abs, &display) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1166,10 +1237,11 @@ fn load_one<'s>(
     // `--coverage` measures offsets into this exact text, so it is this text
     // that has to be handed to the report: a .ts file's coverage is its
     // transform's, and re-reading the file would put every line elsewhere.
-    crate::coverage::note_source(&display, &source);
+    let text: &str = packed.as_ref().map(|u| u.text.as_str()).unwrap_or(&source);
+    crate::coverage::note_source(&display, text);
     let sid = j.next_sid.get();
     j.next_sid.set(sid + 1);
-    let src = v8::String::new(scope, &source)?;
+    let src = v8::String::new(scope, text)?;
     let name = v8::String::new(scope, &display)?;
     let origin = v8::ScriptOrigin::new(
         scope, name.into(), 0, 0, false, sid, None, false, false, true, None,
@@ -1177,12 +1249,13 @@ fn load_one<'s>(
     // The key is the text V8 is about to see: a `.ts` file's transform is part
     // of it, which is what makes the entry valid for the JavaScript this job
     // actually compiled.
-    let cache_key = (crate::codecache::enabled() && crate::codecache::worth(source.len()))
-        .then(|| crate::codecache::key(&source, "esm", j.deterministic));
+    let cache_key = (stamps.is_none() && crate::codecache::enabled() && crate::codecache::worth(text.len()))
+        .then(|| crate::codecache::key(text, "esm", j.deterministic));
     let compiled = {
         v8::tc_scope!(let tc, scope);
-        let cached = cache_key.as_deref().and_then(crate::codecache::load);
-        let mut source_ = match &cached {
+        let from_file = cache_key.as_deref().and_then(crate::codecache::load);
+        let cached = packed.as_ref().map(|u| &u.code[..]).or(from_file.as_deref());
+        let mut source_ = match cached {
             Some(bytes) => v8::script_compiler::Source::new_with_cached_data(
                 src,
                 Some(&origin),
@@ -1212,6 +1285,15 @@ fn load_one<'s>(
                     .get_cached_data()
                     .map(|c| c.rejected())
                     .unwrap_or(false);
+                if let (Some(stamps), true) = (stamps, packed.is_none() || rejected) {
+                    let u = m.get_unbound_module_script(tc);
+                    j.compiled.borrow_mut().push(Compiled {
+                        abs: abs.to_path_buf(),
+                        stamps,
+                        text: text.to_string(),
+                        script: CompiledScript::Esm(v8::Global::new(tc, u)),
+                    });
+                }
                 if let Some(k) = &cache_key {
                     if cached.is_none() || rejected {
                         let u = m.get_unbound_module_script(tc);
@@ -1239,6 +1321,9 @@ fn load_one<'s>(
     j.abs_by_display
         .borrow_mut()
         .insert(display, abs.to_path_buf());
+    j.by_hash
+        .borrow_mut()
+        .insert(module.get_identity_hash().get(), abs.to_path_buf());
     j.modules
         .borrow_mut()
         .insert(abs.to_path_buf(), v8::Global::new(scope, module));
@@ -1251,6 +1336,12 @@ fn importer_of<'s>(
 ) -> Option<PathBuf> {
     let j = job();
     let mods = j.modules.borrow();
+    let hash = module.get_identity_hash().get();
+    if let Some(p) = j.by_hash.borrow().get(&hash) {
+        if mods.get(p).is_some_and(|g| v8::Local::new(scope, g) == module) {
+            return Some(p.clone());
+        }
+    }
     for (p, g) in mods.iter() {
         let m = v8::Local::new(scope, g);
         if m == module {

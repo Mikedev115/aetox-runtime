@@ -112,7 +112,7 @@ The tool is §1's, with three additions:
 | parameter | type | default | what it is |
 |---|---|---|---|
 | `cwd` | string | the session's `--cwd` | the job's working directory; `entry` resolves against it |
-| `max_rss_mb` | number | 256, or `max_heap_mb` + 192 when that is more | resident-set limit for the whole job, Buffers included; past it the host is killed, the call answers `killed` with reason `rss`, and the next call gets a new host |
+| `max_rss_mb` | number | 256, or `max_heap_mb` + 192 when that is more | resident-set limit for the whole job, Buffers included, looked at every few milliseconds (a job over it for less than that is not stopped); past it the host is killed, the call answers `killed` with reason `rss`, and the next call gets a new host |
 | `max_output_bytes` | number | 32768 | bytes of `stdout`, and of `stderr`, to return; a longer stream keeps its start and its end around one line, `... [aetox-rt: N bytes of output omitted here] ...` |
 
 `entry`, `args`, `timeout_ms`, `max_heap_mb`, `allow_fs`, `allow_net` and
@@ -123,10 +123,18 @@ needs no change beyond knowing `cwd` exists.
 disk at that moment.** What a session keeps between calls is its packages
 (`node_modules` and the store): they stay loaded until one of their files
 changes, one of them fails while loading, or one of them has imported a project
-file, and then all of them are loaded again. `globalThis` and the built-in
+file, and then all of them are loaded again. A change is a file's size or times,
+its directory's, or its package's `package.json` and root. Where a specifier leads
+and what a `package.json` says are asked again on every call, with `--clean` as
+well; v0.3.3 remembered both for the life of the session. `globalThis` and the built-in
 prototypes also outlive a call; a session that must not share them is started
 with `--clean`, a new isolate per call. Up to v0.3.2 an entry that had run was not
 run again: the call answered `ok:true` with an empty `stdout`.
+
+The host starts with the session, not with the first call, so a session that never
+calls `run_js` holds one too (about 20 MB). What a package file compiled to is kept
+on disk per project, beside the code cache (`rust/src/modcache.rs`), and used only
+for the file it was made from; `AETOX_DISABLE_COMPILE_CACHE=1` turns both off.
 
 `cwd` is where a job runs, **not a boundary**. Measured 10 Dec 2026: `cwd` may be
 `C:/Windows` or `<root>/..` and the call is accepted; the grants still decide

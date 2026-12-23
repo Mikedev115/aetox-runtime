@@ -638,6 +638,11 @@ pub struct Job {
     pub keeps_realm: Cell<bool>,
     pub stamps: RefCell<HashMap<PathBuf, FileStamp>>,
     pub tainted: Cell<bool>,
+    /// Package modules this job compiled from their files, to be packed when it
+    /// has ended (`modcache`).
+    pub compiled: RefCell<Vec<Compiled>>,
+    /// Which file a module is, by V8's hash of it: a graph asks once per import.
+    pub by_hash: RefCell<HashMap<i32, PathBuf>>,
     pub pending: RefCell<Vec<Pending>>,
     pub mod_ids: RefCell<HashMap<i32, PathBuf>>,
     pub abs_by_display: RefCell<HashMap<String, PathBuf>>,
@@ -863,6 +868,8 @@ impl Job {
             keeps_realm: Cell::new(false),
             stamps: RefCell::new(HashMap::new()),
             tainted: Cell::new(false),
+            compiled: RefCell::new(Vec::new()),
+            by_hash: RefCell::new(HashMap::new()),
             pending: RefCell::new(Vec::new()),
             mod_ids: RefCell::new(HashMap::new()),
             abs_by_display: RefCell::new(HashMap::new()),
@@ -1039,12 +1046,33 @@ impl Job {
             format!("denied: {} {} (allowed: {})", kind, what, allowed.join(", "))
         }
     }
+    /// A regular file that is no link, asked once per job: the answer is its
+    /// stamp, which the loader needs next.
+    pub fn known_plain(&self, p: &Path) -> bool {
+        if self.modules.borrow().contains_key(p) || self.stamps.borrow().contains_key(p) {
+            return true;
+        }
+        match plain_stamp(p) {
+            Some(s) => {
+                self.stamps.borrow_mut().insert(p.to_path_buf(), s);
+                true
+            }
+            None => false,
+        }
+    }
     /// Module sources come from the job's cwd, its granted roots, or the
     /// directory of the entry the caller asked to run. The loader is the
     /// largest reader in the runtime; before this gate it could read any file
     /// the process could and run it.
     pub fn allow_module(&self, p: &Path) -> bool {
-        match real_path_cached(p) {
+        // A file already seen to be no link is where its directory is.
+        let known = self
+            .stamps
+            .borrow()
+            .contains_key(p)
+            .then(|| Some(real_path_cached_dir(p.parent()?)?.join(p.file_name()?)))
+            .flatten();
+        match known.or_else(|| real_path_cached(p)) {
             Some(rp) => {
                 rp.starts_with(&self.cwd_real)
                     || self.fs_grant(&rp).is_some()
@@ -1344,6 +1372,17 @@ pub fn real_path_cached(p: &Path) -> Option<PathBuf> {
     real_path_and_attr(p).0
 }
 
+/// `real_path_cached` of a directory, which is asked for once per directory and
+/// not once per file in it.
+pub fn real_path_cached_dir(dir: &Path) -> Option<PathBuf> {
+    if let Some(hit) = cache_get(dir) {
+        return Some(hit);
+    }
+    let real = real_path(dir)?;
+    cache_put(dir, &real);
+    Some(real)
+}
+
 /// What a `stat` needs, from the cheapest call that answers it.
 ///
 /// `std::fs::metadata` opens the file and asks the handle; measured on this
@@ -1529,12 +1568,7 @@ pub fn real_path_and_attr(p: &Path) -> (Option<PathBuf>, Option<Attr>) {
 
 #[cfg(windows)]
 fn dir_real(dir: &Path) -> Option<PathBuf> {
-    if let Some(hit) = cache_get(dir) {
-        return Some(hit);
-    }
-    let real = real_path(dir)?;
-    cache_put(dir, &real);
-    Some(real)
+    real_path_cached_dir(dir)
 }
 
 /// On unix `canonicalize` is one cheap syscall chain (statx/lstat per
@@ -1723,7 +1757,7 @@ fn note_kill_frame(file: &str, line: usize, col: usize) {
 
 /// What an interrupt runs on the isolate's own thread, where the stack is:
 /// report it, then let the termination through so the job still ends.
-unsafe extern "C" fn stack_then_stop(_raw: v8::UnsafeRawIsolatePtr, _data: *mut std::ffi::c_void) {
+pub unsafe extern "C" fn stack_then_stop(_raw: v8::UnsafeRawIsolatePtr, _data: *mut std::ffi::c_void) {
     let p = current_isolate();
     if p.is_null() {
         return;
@@ -2232,18 +2266,22 @@ fn make_slot(heap_max: usize) -> Option<Slot> {
     let (tx, rx) = mpsc::channel::<Queued>();
     let (ready_tx, ready_rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
-        let owned = crate::snapshot::isolate_bytes(
+        let mut owned = crate::snapshot::isolate_bytes(
             bytes,
             crate::native::external_references(),
             heap_init,
             heap_max,
         );
+        let ctx = new_context(&mut owned);
         let _ = ready_tx.send(());
         if let Ok(q) = rx.recv() {
             if std::env::var_os("AETOX_TIMING").is_some() {
                 eprintln!("timing pool-serve job {}", q.id);
             }
-            run_job_with(Some(owned), *q.spec, q.id, q.cancel, q.tx);
+            run_job_with(Some((owned, ctx)), *q.spec, q.id, q.cancel, q.tx);
+        } else {
+            drop(ctx);
+            drop(owned);
         }
     });
     ready_rx.recv().ok()?;
@@ -2290,16 +2328,13 @@ pub fn prewarm(n: usize) -> usize {
             g.pop();
         }
     }
-    let mut ready = pool_len();
-    while ready < target {
-        match make_slot(heap_max) {
-            Some(s) => {
-                pool_lock().push(s);
-                ready += 1;
-            }
-            // V8 refused the blob: there is no pool to have, and every job
-            // compiles the prelude itself, which is where it was before.
-            None => break,
+    // Side by side: the first job is waiting for the first of them, not for all.
+    // V8 refusing the blob leaves the pool empty, and every job compiles the
+    // prelude itself, which is where it was before.
+    let making: Vec<_> = (pool_len()..target).map(|_| std::thread::spawn(move || make_slot(heap_max))).collect();
+    for m in making {
+        if let Ok(Some(s)) = m.join() {
+            pool_lock().push(s);
         }
     }
     pool_len().min(target)
@@ -2378,13 +2413,39 @@ pub fn run_job(spec: JobSpec, id: u64, cancel: Arc<Cancel>, tx: mpsc::Sender<Ev>
 
 /// A file's size and modification time: what says a kept module is still the
 /// file on disk.
-pub type FileStamp = (u64, u64);
+/// The third number is when the file came to be (Windows) or its inode last
+/// changed (elsewhere). npm's archives give every file one modification time,
+/// so a version bump that leaves a file's length alone leaves the first two
+/// numbers alone as well.
+pub type FileStamp = (u64, u64, u64);
+
+pub fn file_stamp(p: &Path) -> Option<FileStamp> {
+    stamp_and_kind(p).map(|(s, _)| s)
+}
+
+/// Whether anything about the file is younger than a second.
+pub fn stamped_just_now(s: &FileStamp) -> bool {
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else { return true };
+    // The units each `stamp_and_kind` below answers in: 100 ns since 1601 on
+    // Windows, ns since 1970 elsewhere.
+    #[cfg(windows)]
+    let (now, second) = ((now.as_nanos() / 100) as u64 + 116_444_736_000_000_000, 10_000_000);
+    #[cfg(not(windows))]
+    let (now, second) = (now.as_nanos() as u64, 1_000_000_000);
+    s.1.max(s.2) > now.saturating_sub(second)
+}
+
+/// The stamp of a regular file that is not a link; nothing for anything else.
+pub fn plain_stamp(p: &Path) -> Option<FileStamp> {
+    stamp_and_kind(p).filter(|(_, plain)| *plain).map(|(s, _)| s)
+}
 
 #[cfg(not(windows))]
-pub fn file_stamp(p: &Path) -> Option<FileStamp> {
-    let m = std::fs::metadata(p).ok()?;
-    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some((m.len(), t.as_nanos() as u64))
+fn stamp_and_kind(p: &Path) -> Option<(FileStamp, bool)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(p).ok()?;
+    let ns = |s: i64, n: i64| (s as u64).wrapping_mul(1_000_000_000).wrapping_add(n as u64);
+    Some(((m.len(), ns(m.mtime(), m.mtime_nsec()), ns(m.ctime(), m.ctime_nsec())), m.is_file()))
 }
 
 /// A session asks this of every package file on every call, and
@@ -2392,7 +2453,9 @@ pub fn file_stamp(p: &Path) -> Option<FileStamp> {
 /// the call. This query opens nothing. The loader's paths have their links
 /// followed already, which is the one thing it would not do.
 #[cfg(windows)]
-pub fn file_stamp(p: &Path) -> Option<FileStamp> {
+fn stamp_and_kind(p: &Path) -> Option<(FileStamp, bool)> {
+    const DIRECTORY: u32 = 0x10;
+    const REPARSE_POINT: u32 = 0x400;
     use std::os::windows::ffi::OsStrExt;
     #[repr(C)]
     #[derive(Default)]
@@ -2414,7 +2477,41 @@ pub fn file_stamp(p: &Path) -> Option<FileStamp> {
         return None;
     }
     let wide = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
-    Some((wide(d.size_high, d.size_low), wide(d.written[1], d.written[0])))
+    let stamp = (wide(d.size_high, d.size_low), wide(d.written[1], d.written[0]), wide(d.created[1], d.created[0]));
+    Some((stamp, d.attributes & (DIRECTORY | REPARSE_POINT) == 0))
+}
+
+/// A package module V8 compiled from its file: what `modcache` stores of it.
+pub struct Compiled {
+    pub abs: PathBuf,
+    pub stamps: crate::modcache::Stamps,
+    pub text: String,
+    pub script: CompiledScript,
+}
+
+pub enum CompiledScript {
+    Esm(v8::Global<v8::UnboundModuleScript>),
+    Cjs(v8::Global<v8::UnboundScript>),
+}
+
+/// Turn what a job compiled into entries. After the job's answer, so nobody
+/// waits for it; after its code ran, so the bytecode has the functions it used.
+fn pack(iso: &mut v8::OwnedIsolate, made: Vec<Compiled>, store: &Path) {
+    let units = {
+        let scope = std::pin::pin!(v8::HandleScope::new(iso));
+        let scope = &mut scope.init();
+        made.into_iter()
+            .filter_map(|c| {
+                use crate::modcache::Kind;
+                let (kind, code) = match &c.script {
+                    CompiledScript::Esm(s) => (Kind::Esm, v8::Local::new(scope, s).create_code_cache()?),
+                    CompiledScript::Cjs(s) => (Kind::Cjs, v8::Local::new(scope, s).create_code_cache()?),
+                };
+                Some((c.abs, kind, c.stamps, crate::modcache::Unit { text: c.text, code: code.to_vec() }))
+            })
+            .collect()
+    };
+    crate::modcache::put(units, store);
 }
 
 /// The module tables a realm keeps between jobs. Every map here holds V8
@@ -2557,6 +2654,19 @@ fn forget_realm(key: &RealmKey) {
     realms_lock().retain(|s| &s.key != key);
 }
 
+fn new_context(iso: &mut v8::OwnedIsolate) -> v8::Global<v8::Context> {
+    let scope = std::pin::pin!(v8::HandleScope::new(iso));
+    let scope = &mut scope.init();
+    let context = v8::Context::new(scope, Default::default());
+    v8::Global::new(scope, context)
+}
+
+/// Build the realm a session's calls will ask for, before the first one does.
+/// Its thread makes the isolate; nobody waits for it.
+pub fn warm_realm(spec: &JobSpec) {
+    drop(realm_for(realm_key(spec)));
+}
+
 /// One realm's whole life: build the isolate, then serve jobs on this thread
 /// until the sender goes away or a job leaves V8 terminated.
 fn realm_thread(rx: mpsc::Receiver<Queued>, heap_max: usize) {
@@ -2579,12 +2689,7 @@ fn realm_thread(rx: mpsc::Receiver<Queued>, heap_max: usize) {
     iso.set_promise_reject_callback(crate::module::promise_reject_cb);
     crate::inspector::attach(&mut iso);
     crate::coverage::attach(&mut iso);
-    let ctx = {
-        let scope = std::pin::pin!(v8::HandleScope::new(&mut iso));
-        let scope = &mut scope.init();
-        let context = v8::Context::new(scope, Default::default());
-        v8::Global::new(scope, context)
-    };
+    let ctx = new_context(&mut iso);
     let mut realm = Realm {
         tables: RealmTables::default(),
         ctx,
@@ -2595,7 +2700,8 @@ fn realm_thread(rx: mpsc::Receiver<Queued>, heap_max: usize) {
         timing_mark(t_job);
         let keep = run_in(
             &mut realm.iso,
-            Some((&realm.ctx, &mut realm.tables)),
+            Some(&realm.ctx),
+            Some(&mut realm.tables),
             *q.spec,
             q.id,
             q.cancel,
@@ -2661,6 +2767,11 @@ fn open_job(
         audit_configure(p);
     }
     crate::loader::clear_probes();
+    // Only a session says which kind of realm it wants (`JobSpec::stateful`), and
+    // only between a session's jobs does somebody else change the tree.
+    if spec.stateful.is_some() {
+        crate::loader::new_call();
+    }
     crate::vm::clear();
     crate::module::clear_rejects();
     // A frame kept for the previous job on this thread is the previous job's
@@ -2690,16 +2801,18 @@ fn open_job(
 // the channel/timing it answers on — and a struct would rename them without
 // removing one.
 #[allow(clippy::too_many_arguments)]
-/// One job on an isolate that already exists. `iso` is the job's own when
-/// `realm` is `None`, and a session's when it is `Some`: the realm's tables
-/// seed this job's module table, and what the job adds goes back to them.
+/// One job on an isolate that already exists, in `ctx_global` when somebody made
+/// a context for it ahead of time. `iso` is the job's own when `tables` is
+/// `None`, and a session's when it is `Some`: the realm's tables seed this job's
+/// module table, and what the job adds goes back to them.
 ///
 /// Answers whether the isolate can take another job. A terminated isolate
 /// cannot: `TerminateExecution` leaves every script in it dead, so the caller
 /// drops the realm and the next call builds a new one.
 fn run_in(
     iso: &mut v8::OwnedIsolate,
-    realm: Option<(&v8::Global<v8::Context>, &mut RealmTables)>,
+    ctx_global: Option<&v8::Global<v8::Context>>,
+    mut tables: Option<&mut RealmTables>,
     spec: JobSpec,
     id: u64,
     cancel: Arc<Cancel>,
@@ -2711,24 +2824,19 @@ fn run_in(
     let jp = open_job(&spec, id, cancel.clone(), tx.clone(), t_job);
     let limits = spec.limits.clone().unwrap_or_default();
     let heap_max = unsafe { &*jp }.heap_ceiling();
-    let key = realm.is_some().then(|| realm_key(&spec));
-    let (ctx_global, mut tables) = match realm {
-        Some((c, t)) => (Some(c), Some(t)),
-        None => (None, None),
-    };
-    // The realm's tables become this job's: a global is one reference more and
-    // not a copy of the module, and the job's own tables are what the realm is
+    let key = tables.is_some().then(|| realm_key(&spec));
+    // The realm's tables become this job's, and the job's are what the realm is
     // set back from at the end.
     if let Some(t) = tables.as_deref_mut() {
         let j = unsafe { &*jp };
-        *j.modules.borrow_mut() = t.modules.clone();
-        *j.cjs.borrow_mut() = t.cjs.clone();
-        *j.cjs_by_sid.borrow_mut() = t.cjs_by_sid.clone();
+        *j.modules.borrow_mut() = std::mem::take(&mut t.modules);
+        *j.cjs.borrow_mut() = std::mem::take(&mut t.cjs);
+        *j.cjs_by_sid.borrow_mut() = std::mem::take(&mut t.cjs_by_sid);
         *j.stamps.borrow_mut() = std::mem::take(&mut t.stamps);
         j.tainted.set(t.tainted);
         j.keeps_realm.set(true);
-        *j.mod_ids.borrow_mut() = t.mod_ids.clone();
-        *j.abs_by_display.borrow_mut() = t.abs_by_display.clone();
+        *j.mod_ids.borrow_mut() = std::mem::take(&mut t.mod_ids);
+        *j.abs_by_display.borrow_mut() = std::mem::take(&mut t.abs_by_display);
         j.next_sid.set(t.next_sid);
         timing("seed", t_job);
     }
@@ -2749,27 +2857,8 @@ fn run_in(
     });
     crate::napi::async_work::install(unsafe { &*jp }.napi.clone());
 
-    // watchdog: the host's own time limit, enforced off the isolate thread
-    let (dtx, drx) = mpsc::channel::<()>();
-    let c2 = cancel.clone();
-    let h2 = handle.clone();
-    let timeout_ms = limits.timeout_ms;
-    let watchdog = std::thread::spawn(move || {
-        if timeout_ms == 0 {
-            return;
-        }
-        if let Err(mpsc::RecvTimeoutError::Timeout) =
-            drx.recv_timeout(Duration::from_millis(timeout_ms))
-        {
-            c2.timed_out.store(true, Ordering::SeqCst);
-            // The stack has to be taken before the termination lands, and an
-            // interrupt callback is the only code that runs on the isolate's
-            // own thread while that thread is busy: a limit that stops a job
-            // and says nothing leaves the next person with a log that ends
-            // mid-line, which is what a 45 s Vite build left us.
-            let _ = h2.request_interrupt(stack_then_stop, std::ptr::null_mut());
-        }
-    });
+    // The host's own time limit, enforced off the isolate thread.
+    let limit = crate::watchdog::arm(limits.timeout_ms, &cancel, &handle);
 
     let outcome: Option<serde_json::Value>;
     {
@@ -2804,12 +2893,11 @@ fn run_in(
     // A profiler that was attached once for the realm must not be detached by
     // one job in the middle of it; a job's own isolate detaches as it always
     // has, before it is dropped.
-    if ctx_global.is_none() {
+    if key.is_none() {
         crate::inspector::detach();
         crate::coverage::detach();
     }
-    drop(dtx);
-    let _ = watchdog.join();
+    drop(limit);
     if let Ok(mut g) = cancel.handle.lock() {
         *g = None;
     }
@@ -2860,6 +2948,10 @@ fn run_in(
             j.modules.borrow_mut().clear();
         }
     }
+    let (made, store) = {
+        let j = unsafe { &*jp };
+        (std::mem::take(&mut *j.compiled.borrow_mut()), j.store.clone())
+    };
     clear_job();
     timing("job-end", t_job);
     unsafe {
@@ -2877,6 +2969,11 @@ fn run_in(
     if let (false, Some(k)) = (keep, &key) {
         forget_realm(k);
     }
+    // A terminated isolate can run nothing more, this included.
+    let packs = keep && !made.is_empty();
+    if packs {
+        crate::modcache::expect();
+    }
     let t_resp = std::time::Instant::now();
     if let Some(ev) = outcome {
         tx.send(Ev::Line(with_runtime(ev).to_string())).ok();
@@ -2884,6 +2981,10 @@ fn run_in(
     tx.send(Ev::Done).ok();
     timing("respond", t_resp);
     JOBTOTAL_NS.fetch_add(t_job.elapsed().as_nanos() as u64, Ordering::SeqCst);
+    if packs {
+        pack(iso, made, &store);
+        timing("pack", t_resp);
+    }
 
     keep
 }
@@ -2892,7 +2993,7 @@ fn run_in(
 /// pool; `None` makes one here, which is the only path a process without
 /// `prewarm` takes.
 pub fn run_job_with(
-    owned_iso: Option<v8::OwnedIsolate>,
+    warm: Option<(v8::OwnedIsolate, v8::Global<v8::Context>)>,
     spec: JobSpec,
     id: u64,
     cancel: Arc<Cancel>,
@@ -2919,11 +3020,13 @@ pub fn run_job_with(
     // Owned so the drop can be timed: `teardown` is the number the per-file
     // floor is made of, and a borrow would put it past the end of the function
     // where nothing can measure it.
-    let mut owned = match owned_iso {
-        // A prewarmed isolate was restored from the same blob and carries the
-        // same context, so the job runs the path a second job already takes.
-        Some(iso) => {
+    let mut ctx = None;
+    let mut owned = match warm {
+        // A prewarmed isolate was restored from the same blob, and its context
+        // is already made: the job starts at its own file.
+        Some((iso, c)) => {
             from_snapshot = true;
+            ctx = Some(c);
             iso
         }
         None => match blob {
@@ -2954,6 +3057,7 @@ pub fn run_job_with(
 
     run_in(
         &mut owned,
+        ctx.as_ref(),
         None,
         spec,
         id,
@@ -2963,6 +3067,8 @@ pub fn run_job_with(
         t_job,
     );
     let t_teardown = std::time::Instant::now();
+    // A global belongs to its isolate and goes first.
+    drop(ctx);
     drop(owned);
     TEARDOWN_NS.fetch_add(t_teardown.elapsed().as_nanos() as u64, Ordering::SeqCst);
     timing("drop-iso", t_teardown);

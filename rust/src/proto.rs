@@ -128,6 +128,11 @@ pub enum InMsg {
         v: u32,
         #[serde(default)]
         n: usize,
+        /// What the coming jobs look like: their heap ceiling, which an isolate
+        /// is built for, and, when it is `stateful`, the realm they will run in.
+        /// Its entry is not read.
+        #[serde(default)]
+        job: Option<Box<JobSpec>>,
     },
     #[serde(rename = "shutdown")]
     Shutdown {

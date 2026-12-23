@@ -5,6 +5,7 @@
 //   M  a job is stopped at its memory limit, Buffers included
 //   O  output is bounded, and says so when it was cut
 //   C  a running call can be cancelled, and `ping` answers beside it
+//   P  what a session compiled of a package serves the next one, unless it changed
 //   T  run_tests holds the same ceiling and counts what passed
 //
 //   node verify/mcp-session.mjs [path to aetox-rt]
@@ -160,6 +161,77 @@ async function reruns(label, flags) {
   const m2 = await s.js('boom2.mjs');
   check(`R8.${label} a package that threw is loaded again`, !m1.ok && m2.ok && m2.stdout === '1\n', m2);
 
+  // npm's archives give every file the same time, so an upgrade can swap a file
+  // for one of the same length and the same time.
+  const swap = (v) => {
+    const f = path.join(s.dir, 'node_modules/swap/index.js');
+    fs.rmSync(f, { force: true });
+    s.write('node_modules/swap/index.js', `exports.v = ${v}`);
+    fs.utimesSync(f, new Date('1985-10-26T08:15:00Z'), new Date('1985-10-26T08:15:00Z'));
+  };
+  swap(1);
+  s.write('swap.mjs', "import p from 'swap'; console.log(p.v)");
+  const w1 = await out('swap.mjs');
+  swap(2);
+  check(`R11.${label} a package file swapped for its twin in size and time`, w1 === '1' && (await out('swap.mjs')) === '2');
+
+  // Where a specifier leads, and what a file is, are the tree's to say too.
+  s.write('typed/t.js', 'console.log(typeof require)');
+  const t1 = await out('typed/t.js');
+  s.write('typed/package.json', '{"type":"module"}');
+  check(`R12.${label} a package.json that turns a file into a module`, t1 === 'function' && (await out('typed/t.js')) === 'undefined', t1);
+
+  s.write('which.ts', "export const v: string = 'ts'");
+  s.write('w.mjs', "import { v } from './which'; console.log(v)");
+  const x1 = await out('w.mjs');
+  fs.rmSync(path.join(s.dir, 'which.ts'));
+  s.write('which.mjs', "export const v = 'mjs'");
+  check(`R13.${label} a file replaced by one of another extension`, x1 === 'ts' && (await out('w.mjs')) === 'mjs', x1);
+
+  s.write('node_modules/moves/package.json', '{"exports":"./a.mjs"}');
+  s.write('node_modules/moves/a.mjs', "export default 'a'");
+  s.write('node_modules/moves/b.mjs', "export default 'b'");
+  s.write('node_modules/over/index.mjs', "export { default } from 'moves'");
+  s.write('node_modules/over/package.json', '{"exports":"./index.mjs"}');
+  s.write('m.mjs', "import v from 'moves'; import o from 'over'; console.log(v, o)");
+  const e1 = await out('m.mjs');
+  s.write('node_modules/moves/package.json', '{"exports":"./b.mjs"}');
+  const e2 = await out('m.mjs');
+  check(`R14.${label} exports that point elsewhere, from the project and a package`, e1 === 'a a' && e2 === 'b b', [e1, e2]);
+
+  s.write('node_modules/near/index.js', "module.exports = 'far'");
+  s.write('node_modules/asks/index.js', "module.exports = require('near')");
+  s.write('in/n.mjs', "import v from 'near'; import a from 'asks'; console.log(v, a)");
+  const n1 = await out('in/n.mjs');
+  s.write('in/node_modules/near/index.js', "module.exports = 'near'");
+  s.write('node_modules/asks/node_modules/near/index.js', "module.exports = 'nested'");
+  const n2 = await out('in/n.mjs');
+  check(`R15.${label} a nearer copy of a package`, n1 === 'far far' && n2 === 'near nested', [n1, n2]);
+
+  // The same questions once the answers are old enough to be remembered: every
+  // place an answer rests on, changed one at a time.
+  s.write('old/x.ts', "export const v: string = 'ts'");
+  s.write('old/i.mjs', "import { v } from './x'; import p from 'aged'; import q from 'aged/sub'; console.log(v, p, q)");
+  s.write('node_modules/aged/index.js', "module.exports = 'p1'");
+  s.write('node_modules/aged/sub/index.js', "module.exports = 'q1'");
+  await out('old/i.mjs');
+  await sleep(1300);
+  const aged = [await out('old/i.mjs'), await out('old/i.mjs')];
+  s.write('old/x.tsx', "export const v: string = 'tsx'");
+  fs.rmSync(path.join(s.dir, 'old/x.ts'));
+  aged.push(await out('old/i.mjs'));
+  s.write('node_modules/aged/sub.js', "module.exports = 'q2'");
+  aged.push(await out('old/i.mjs'));
+  s.write('node_modules/aged/package.json', '{"main":"./main2.js"}');
+  s.write('node_modules/aged/main2.js', "module.exports = 'p2'");
+  aged.push(await out('old/i.mjs'));
+  s.write('old/node_modules/aged/index.js', "module.exports = 'p3'");
+  s.write('old/node_modules/aged/sub.js', "module.exports = 'q3'");
+  aged.push(await out('old/i.mjs'));
+  fs.rmSync(path.join(s.dir, 'old/node_modules'), { recursive: true });
+  aged.push(await out('old/i.mjs'));
+  check(`R16.${label} remembered answers, one place changed at a time`, aged.join() === 'ts p1 q1,ts p1 q1,tsx p1 q1,tsx p1 q2,tsx p2 q2,tsx p3 q3,tsx p2 q2', aged);
+
   s.write('env.mjs', "console.log('LEFT' in process.env); process.env.LEFT = 'over'");
   const env = [await out('env.mjs'), await out('env.mjs')];
   check(`R10.${label} a write to process.env does not outlive the call`, env.join() === 'false,false', env);
@@ -167,6 +239,34 @@ async function reruns(label, flags) {
   s.write('exit.mjs', "process.on('exit', () => console.log('bye'))");
   const x = [await s.js('exit.mjs'), await s.js('exit.mjs'), await s.js('exit.mjs')].map((r) => r.stdout);
   check(`R9.${label} an exit listener belongs to its own call`, x.every((t) => t === x[0]) && x[0].split('bye').length <= 2, x);
+  await s.close();
+}
+
+// What one session compiled, the next one may read from the project's pack.
+async function packs() {
+  const open = () => new Session('packs');
+  let s = open();
+  s.write('node_modules/esm/package.json', '{"type":"module","exports":"./i.js"}');
+  s.write('node_modules/esm/i.js', "import { d } from './d.js'; export const f = (x) => `${d}:${x}:\u0e01`;\n");
+  s.write('node_modules/esm/d.js', "export const d = 'esm';\n");
+  s.write('node_modules/cj/index.js', "#!/usr/bin/env node\nmodule.exports = { f: (x) => 'cjs:' + x, where: __filename.length > 0, boom() {\n  throw new Error('in cj') } }");
+  s.write('a.mjs', "import { f } from 'esm'; import c from 'cj'; console.log(f(1), c.f(2), c.where)");
+  s.write('boom.mjs', "import c from 'cj'; try { c.boom() } catch (e) { console.log(e.stack.split('\\n')[1].trim()) }");
+  const want = 'esm:1:\u0e01 cjs:2 true\n';
+  const got = [];
+  for (let i = 0; i < 3; i++) {
+    if (i) s = open();
+    got.push((await s.js('a.mjs')).stdout, (await s.js('boom.mjs')).stdout);
+    await s.close();
+  }
+  const where = got[1];
+  check('P1 later sessions answer as the first', /index\.js:\d+/.test(where) && got.join() === [want, where, want, where, want, where].join(), got);
+  s = open();
+  s.write('node_modules/esm/d.js', "export const d = 'new';\n");
+  const edited = (await s.js('a.mjs')).stdout;
+  await s.close();
+  s = open();
+  check('P2 a package edited between sessions', edited.startsWith('new:1') && (await s.js('a.mjs')).stdout === edited, edited);
   await s.close();
 }
 
@@ -224,7 +324,10 @@ async function memory() {
   check('M1 Buffers past the limit stop the job', !hog.ok && hog.failure?.code === 'killed' && hog.failure.reason === 'rss', hog.failure);
   check('M2 the next call is served', (await s.js('ok.mjs')).stdout === 'ok\n');
   check('M3 a job inside the limit runs', (await s.js('fit.mjs')).ok);
-  const low = await s.js('fit.mjs', { max_rss_mb: 40 });
+  // Held, not only touched: the limit is sampled, and a job can be over it and
+  // done between two looks.
+  s.write('hold.mjs', "const b = Buffer.alloc(32 << 20, 1); await new Promise((r) => setTimeout(r, 3000)); console.log(b.length)");
+  const low = await s.js('hold.mjs', { max_rss_mb: 40 });
   const high = await s.js('hog.mjs', { max_rss_mb: 4096 });
   check('M4 the call names its own limit', low.failure?.reason === 'rss' && high.ok, [low.failure, high.failure]);
   s.write('left.mjs', 'globalThis.kept = Buffer.alloc(150 << 20, 1); console.log(1)');
@@ -297,7 +400,7 @@ const started = performance.now();
 try {
   // Sessions share nothing but the machine; the memory and cancel groups time
   // things, so they get it to themselves.
-  await Promise.all([reruns('kept', []), reruns('clean', ['--clean']), grants(), output(), tests()].map(guarded));
+  await Promise.all([reruns('kept', []), reruns('clean', ['--clean']), packs(), grants(), output(), tests()].map(guarded));
   await guarded(memory());
   await guarded(cancel());
 } finally {

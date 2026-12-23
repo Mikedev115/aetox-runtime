@@ -38,22 +38,33 @@
   deterministic mode that replays a failure exactly.
 </p>
 
-## v0.3.3 in numbers
+## v0.3.4 in numbers
 
-| | aetox-rt | node 22 MCP server | |
+**Where it wins**
+
+| | aetox-rt | the other | |
 |---|---|---|---|
-| **A small call, p50** | **0.51 ms** | 0.75 ms | **1.47× faster** |
-| **Memory, one session** | **27.9 MB** | 56.3 MB | **2.0× smaller** |
-| **Session start** | **13.2 ms** | 300.9 ms | **23× faster** |
-| **Repeated calls that really ran** | **180 of 180** | 180 of 180 | v0.3.2 ran 3 |
-| A call that imports zod, p50 | 1.71 ms | 2.07 ms | about even |
-| The first call of a session | 28.4 ms | **5.8 ms** | node wins |
+| **Run a script that loads the AI SDKs** | **170 ms** | 225 ms, bun 1.4.5 · 468 ms, node | **1.3× · 2.8× faster** |
+| **First call of an agent's session** | **2.3 ms** | 3.6 ms, node MCP server | **1.6× faster** |
+| **Every call after it** | **0.81 ms** | 1.12 ms, node MCP server | **1.4× faster** |
+| **The same, importing zod** | **1.45 ms** | 1.63 ms, node MCP server | **1.1× faster** |
+| **A new isolate for every call, importing zod** | **7.7 ms** | 34.1 ms, node `vm` | **4.4× faster** |
+| **Memory of a session** | **23.3 MB** | 55.9 MB, node MCP server | **2.4× smaller** |
 
-<sub>Windows 11, 16 logical cores, 24 Dec 2026, `node verify/bench/mcp-calls.mjs --rounds=3 --calls=60`;
-node's fastest server shape, `import()`; memory of the whole process tree. What changed and what
-is still open: [`docs/releases/v0.3.3.md`](docs/releases/v0.3.3.md).</sub>
+**Where it does not**
 
-**Gates:** Windows 19 of 19 lines · Linux 23 passed, 0 failed, 2 skipped · MCP session 49 of 49 on both. Test parity with
+| | aetox-rt | the other | |
+|---|---|---|---|
+| The first call, when it imports zod | 10.4 ms | **4.1 ms**, node MCP server | node is 2.5× faster |
+| Start a one-line script | 22–28 ms | **15–25 ms**, bun 1.4.5 | bun was faster in 3 runs of 4 (node 62–99 ms) |
+| A session that has not run anything yet | about 20 MB | about 5 MB, v0.3.3 | V8 is started ahead of the first call |
+
+<sub>Windows 11, 16 logical cores, node 22, 24 Dec 2026: `node verify/bench/mcp-calls.mjs --rounds=5 --calls=30 --think=10`,
+`pwsh -File verify/ai-smoke.ps1`, `python verify/bench/startup.py 30`. Every counted call was checked to have
+run; memory is the whole process tree. bun 1.5 was not measured. What changed and what is still open:
+[`docs/releases/v0.3.4.md`](docs/releases/v0.3.4.md).</sub>
+
+**Gates:** Windows 19 of 19 lines · Linux 23 passed, 0 failed, 2 skipped · MCP session 63 of 63 on both. Test parity with
 vitest was last measured on v0.3.2: 0 files differ of 595, wall 1.29× vitest's at 14 workers and
 1.09× at 8, with more memory (`docs/reports/2026-12-16-parity-rebaseline.md`).
 
@@ -169,21 +180,22 @@ The all-in-one table with the v0.3.0 window beside every row is [`docs/reports/2
 
 | row | aetox | opponent (best) | result |
 |---|---|---|---|
-| a small call in one session, p50 | **0.51 ms** | 0.75 ms (node-import) | 1.47× faster (node-vm 1.54 ms) |
-| a call that imports zod, p50 | 1.71 ms | 2.07 ms (node-import) | about even: a draw in two earlier runs (node-vm 70.03 ms) |
-| memory of one session, whole process tree | **27.9 MB** | 56.3 MB (node-import) | 2.0× smaller |
-| cold start, spawn → initialize | **13.2 ms** | 300.9 ms (node-import) | 23× faster |
+| a small call in one session, p50 | **0.81 ms** | 1.12 ms (node-import) | 1.38× faster (node-vm 1.58 ms) |
+| a call that imports zod, p50 | **1.45 ms** | 1.63 ms (node-import) | 1.12× faster (node-vm 34.1 ms) |
+| the first call of a session | **2.3 ms** | 3.6 ms (node-import) | 1.6× faster |
+| a script that loads the AI SDKs, `run` | **170 · 179 ms** | 225 · 226 ms (bun 1.4.5) | 1.3× faster (node 468 · 466 ms) |
+| memory of one session, whole process tree | **23.3 MB** | 55.9 MB (node-import) | 2.4× smaller |
+| cold start, spawn → initialize | **9.3 ms** | 188 ms (node-import) | 20× faster |
 | replay of a recorded call | identical 3/3 | — | nothing to compare |
 | MCP servers under one budget | 168 MB peak; the hog killed in 16 ms, restarted | one uncapped process each | capped |
 | cold install, 7-dep AI project | **16,067 ms** | 20,513 ms (npm, cold, same project) | 1.28× faster (**0.78×** npm) |
 | `node:http` hello server, 50 keep-alive connections | **70,827 req/s · 30.5 MB** | 42,194 req/s · 59.5 MB (bun) | 1.68× bun, 2.16× node (32,842 · 63.0 MB); RSS 0.51× bun, 0.48× node |
 
-The first four rows are `node verify/bench/mcp-calls.mjs` on v0.3.3, 24 Dec 2026, and only
-calls that ran are counted; two earlier runs put the small call at 1.26× and 1.38×. They replace 0.30 ms, 0.35 ms and 6.70 MB, which were wrong: up to
-v0.3.2 a session answered a repeated file without running it, and the memory left out the
-host process (`docs/reports/2026-12-23-mcp-session.md`). With `--clean`, 4.23 ms/call —
-isolation per call, and node takes the row back. The first call of a session pays for its
-module graph (28.4 ms, 73.9 ms with zod) and node's is faster (5.8 and 9.1 ms).
+The session rows are `node verify/bench/mcp-calls.mjs` on v0.3.4, 24 Dec 2026, and only calls
+that ran are counted. Before v0.3.3 this table held 0.30 ms, 0.35 ms and 6.70 MB, which were
+wrong: a session answered a repeated file without running it, and the memory left out the host
+process (`docs/reports/2026-12-23-mcp-session.md`). With `--clean`, a small call is 1.43 ms and one
+that imports zod 7.7 ms: isolation per call, faster than node's `vm` and behind its `import()`.
 `docs/ARENA.md` §2 is the same table with
 its evidence column. A8 is the install row, and not a session: 16,067 ms cold against
 npm's 20,513 ms on the same 7-dependency project, `pwsh -File verify/bench/install.ps1
@@ -194,7 +206,7 @@ plainly). On the v0.3.1 tree (16 Dec 2026, N=3, same project, quiet window) cold
 
 ## What it does not compete on
 
-Five more rows from `docs/ARENA.md` §3 (`--clean`, above, is the sixth), each with the number that keeps it out:
+Four more rows from `docs/ARENA.md` §3 (`--clean`, above, is the fifth), each with the number that keeps it out:
 
 - **a call that will not stop at 500 ms** — aetox stops it at 579 ms and answers the next
   call in 4.9 ms; node's `vm` server stops it at 516 ms and answers in 2.0 ms, so this is
@@ -205,13 +217,10 @@ Five more rows from `docs/ARENA.md` §3 (`--clean`, above, is the sixth), each w
   files are identical.
 - **Node's own test suite** — 1,585 of 3,492 (45.4%) against bun's 76.4% (2,668 of 3,493).
   Compatibility is a floor here, not a race.
-- **standalone process startup** — 19.5 ms against bun's 23.7 = 0.82× (aetox faster;
-  .ts 26.0 ms against bun's 17.9 = 1.45× in that window), node 55.4 / 84.9 and deno
-  75.3 / 60.3; median of 30 runs on the v0.3.1 tree in a quiet window (16 Dec 2026).
+- **standalone process startup** — `.mjs` 21.6 and 27.9 ms against bun's 14.5 and 24.5, `.ts`
+  22.8 and 27.4 against 25.3 and 17.0; node 62–74 and 85–99, deno 52–67 and 58–72; medians
+  of 30, two runs on v0.3.4 (24 Dec 2026), bun 1.4.5.
   Every call here runs inside a session.
-- **the AI SDK smoke wall clock** — 504 ms against bun's 366 ms = 1.38× (node 769 ms;
-  median of 3 after a warmup, same project and same `node_modules`, 16 Dec 2026). It
-  prints the same five lines; the race is not the product.
 
 ## Also in the box
 

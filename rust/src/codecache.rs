@@ -92,7 +92,7 @@ pub fn enabled() -> bool {
 
 /// `%LOCALAPPDATA%\aetox-rt\code-cache` on Windows,
 /// `$XDG_CACHE_HOME/aetox-rt/code-cache` (or `~/.cache/...`) elsewhere.
-fn default_dir() -> Option<PathBuf> {
+pub fn default_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         std::env::var_os("LOCALAPPDATA")
