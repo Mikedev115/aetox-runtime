@@ -22,6 +22,8 @@ use std::sync::Once;
 
 use super::sandbox::Options;
 
+pub mod spawn;
+
 type Handle = *mut c_void;
 type Psid = *mut c_void;
 

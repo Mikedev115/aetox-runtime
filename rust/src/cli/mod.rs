@@ -18,6 +18,7 @@ pub mod mcp;
 pub mod npmfetch;
 pub mod pkg;
 pub mod protocol;
+pub mod py;
 pub mod replay;
 pub mod report;
 pub mod rtd;
@@ -66,6 +67,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         "fetch" => install::cmd_fetch(rest),
         "install" => install::cmd_install(rest),
         "mcp" => mcp::cmd_mcp(rest),
+        "py" => py::cmd_py(rest),
         // The hidden body of sandbox_win::wrap: the command line runs from a
         // self-exec shim so the parent keeps one argv to start and to kill.
         #[cfg(windows)]
@@ -550,6 +552,14 @@ pub const USAGE: &str = r#"aetox-rt — run JavaScript and TypeScript on the Aet
                 [--allow-net=HOST[:PORT]]... [--allow-env=NAME]...
                 serve run_js to an MCP client over stdio (JSON-RPC 2.0, one
                 JSON object per line); the result is docs/A1-TOOL-CONTRACT.md
+  aetox-rt py   [--with=PACKAGE,...] [--preload=MODULE,...] [--timeout=30s]
+                [--max-memory=1024MB] [--max-procs=1] [--allow-fs=DIR]...
+                [--allow-env=NAME]... [--cwd=DIR] [--python=python]
+                <file.py> | -c <code> | --session  [args...]
+                run Python in an AppContainer (Windows only, a prototype):
+                no network, no files but --allow-fs, a fresh process per job.
+                --session reads job.start lines and keeps the next process
+                ready with --preload already imported (docs/adr/0006)
   aetox-rt replay <audit-file>:<job>
                 run one job again from the record aetox-rt run --audit or
                 aetox-rt mcp --audit wrote: same entry, argv, grants, limits and
