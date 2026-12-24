@@ -387,6 +387,7 @@ pub struct Ctx<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct Resolved {
     pub path: String,
+    pub namespace: String,
 }
 
 impl Ctx<'_> {
@@ -403,11 +404,11 @@ impl Ctx<'_> {
         match self.svc.request(req) {
             Ok(r) => {
                 if r.get("error").is_some() {
-                    return Resolved { path: String::new() };
+                    return Resolved::default();
                 }
-                Resolved { path: r.gs("path") }
+                Resolved { path: r.gs("path"), namespace: r.gs("namespace") }
             }
-            Err(_) => Resolved { path: String::new() },
+            Err(_) => Resolved::default(),
         }
     }
 }

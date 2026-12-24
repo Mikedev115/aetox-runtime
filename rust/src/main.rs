@@ -62,11 +62,18 @@ enum Cmd {
 /// T3b 66.30 MB, all unchanged), which is what says the cap costs no
 /// throughput a caller waits on.
 ///
+/// `--maglev-disable-builtin-reducers`: Maglev's inlined `Array.prototype.sort`
+/// asks a comparator in another order than the builtin does, so a seeded shuffle
+/// (`sort(() => rnd() - 0.5)`) changes its answer when the code around it gets
+/// hot, and a run does not replay. `fixtures/engine/sort-comparator.test.mjs`
+/// fails without it. Six micro benchmarks (math, push, callbacks, strings, maps,
+/// sort) moved by less than their noise.
+///
 /// `AETOX_V8_FLAGS` (space-separated) is appended after the default so one flag
 /// can be overridden for an experiment or a workload; later flags win in V8's
 /// parser, and the value is part of the code-cache key (codecache.rs).
 fn v8_configure() {
-    let mut flags = String::from("--max-semi-space-size=1");
+    let mut flags = String::from("--max-semi-space-size=1 --maglev-disable-builtin-reducers");
     if let Ok(extra) = std::env::var("AETOX_V8_FLAGS") {
         let extra = extra.trim();
         if !extra.is_empty() {

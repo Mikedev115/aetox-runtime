@@ -217,11 +217,14 @@ pub fn cmd_test(args: &[String]) -> i32 {
     let verbose = fs.get_bool("verbose");
     let cov = fs.get_cov("coverage");
     let rest = fs.args().to_vec();
-    if rest.is_empty() {
-        failf("test: want a <dir> or one or more files");
-        return 2;
-    }
     let mut files: Vec<String> = Vec::new();
+    if rest.is_empty() {
+        files = bundle::viteconf::tests_of(&super::getwd());
+        if files.is_empty() {
+            failf("test: no *.test.* or *.spec.* file below this folder; name a <dir> or files");
+            return 2;
+        }
+    }
     for a in &rest {
         let st = match std::fs::metadata(a) {
             Ok(s) => s,

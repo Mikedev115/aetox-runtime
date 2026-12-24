@@ -108,6 +108,9 @@ fn suite_grant(root: &str, dom_root: &str, extra: &[String]) -> Vec<String> {
     if !dom_root.is_empty() && !dom_root.starts_with(root) {
         add(dom_root);
     }
+    if let Some(p) = bundle::linked_modules(root) {
+        add(&p);
+    }
     for p in extra {
         add(p);
     }
@@ -646,5 +649,33 @@ mod tests {
     fn grant() {
         assert!(parse_test_grant("a/b").is_err());
         assert!(parse_test_grant("/a/*").is_err());
+    }
+
+    #[test]
+    fn a_borrowed_node_modules_is_granted_and_an_own_one_is_not() {
+        let t = super::super::mkdir_temp(None, "linked-*").unwrap();
+        let (own, other) = (t.join("own"), t.join("main").join("node_modules").join("pkg"));
+        std::fs::create_dir_all(own.join("node_modules").join("a")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let s = |p: &Path| super::super::path_string(p);
+        assert_eq!(bundle::linked_modules(&s(&own)), None);
+        let link = |to: &Path, at: &Path| {
+            #[cfg(windows)]
+            let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(to).output().unwrap().status.success();
+            #[cfg(not(windows))]
+            let ok = std::os::unix::fs::symlink(to, at).is_ok();
+            assert!(ok);
+        };
+        let want = Some(std::fs::canonicalize(t.join("main").join("node_modules")).unwrap());
+        let got = |r: &Path| bundle::linked_modules(&s(r)).map(|p| std::fs::canonicalize(p).unwrap());
+        link(&other, &own.join("node_modules").join("b"));
+        assert_eq!(got(&own), want, "a package that is a link");
+        let tree = t.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        link(&t.join("main").join("node_modules"), &tree.join("node_modules"));
+        assert_eq!(got(&tree), want, "the folder is a link");
+        let _ = std::fs::remove_dir(own.join("node_modules").join("b")).or_else(|_| std::fs::remove_file(own.join("node_modules").join("b")));
+        let _ = std::fs::remove_dir(tree.join("node_modules")).or_else(|_| std::fs::remove_file(tree.join("node_modules")));
+        let _ = std::fs::remove_dir_all(&t);
     }
 }
