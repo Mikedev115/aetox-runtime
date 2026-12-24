@@ -33,6 +33,24 @@ fn main() {
     println!("cargo:rerun-if-changed={}", manifest.display());
     println!("cargo:rerun-if-changed={}", root.join("src").join("napi").display());
 
+    // The blob of the other system compiles, starts, and tells every program on
+    // Windows that it runs on Linux. One checkout is built from both.
+    if std::env::var_os("CARGO_FEATURE_EMBEDDED_SNAPSHOT").is_some() {
+        let mark = root.join("assets").join("prelude.snapshot.target");
+        println!("cargo:rerun-if-changed={}", mark.display());
+        let want = format!(
+            "{}-{}",
+            std::env::var("CARGO_CFG_TARGET_OS").expect("target os"),
+            std::env::var("CARGO_CFG_TARGET_ARCH").expect("target arch")
+        );
+        let have = std::fs::read_to_string(&mark).unwrap_or_else(|_| "an unknown system".into());
+        assert!(
+            have.trim() == want,
+            "assets/prelude.snapshot was made on {have}, this build is for {want}: build without \
+             the feature first and run aetox-rt --make-snapshot (verify/build-windows.ps1, verify/check.sh)"
+        );
+    }
+
     let text = std::fs::read_to_string(&manifest).expect("read napi/symbols.json");
     let json: serde_json::Value = serde_json::from_str(&text).expect("parse napi/symbols.json");
     let mut names: Vec<String> = json["symbols"]

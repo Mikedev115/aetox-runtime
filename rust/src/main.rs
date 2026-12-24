@@ -236,7 +236,13 @@ fn main() {
         ) {
             Some(blob) => {
                 let bytes = crate::snapshot::bytes(&blob);
-                if let Err(e) = std::fs::write(&argv[2], &bytes) {
+                // Beside it, the system it was made on: the prelude has asked
+                // for process.platform by now, and the answer is in the blob.
+                // build.rs refuses one from another system.
+                let made_on = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+                if let Err(e) = std::fs::write(&argv[2], &bytes)
+                    .and_then(|()| std::fs::write(format!("{}.target", argv[2]), made_on))
+                {
                     eprintln!("aetox-rtd: write {}: {}", argv[2], e);
                     std::process::exit(2);
                 }
