@@ -42,6 +42,7 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "mio",
  "oxc_allocator",
+ "oxc_ast",
  "oxc_codegen",
  "oxc_diagnostics",
  "oxc_parser",

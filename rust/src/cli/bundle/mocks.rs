@@ -21,27 +21,27 @@ pub struct Mock {
     pub outer: Vec<String>,
 }
 
-/// The mocks of one test file, placed and with the names they take from it.
+/// The mocks of one test file, placed, with their factories asking the file for
+/// the names they take from it.
 pub fn mocks_in(file: &str, src: &str) -> Vec<Mock> {
     let mut found = scan_mocks(src);
-    // A mock module runs the vi.hoisted factories its own factory uses, so what
-    // those take from the file is needed there too.
-    let factories: Vec<String> = found
-        .iter()
-        .map(|m| {
-            let mut all: Vec<String> = hoisted_for(&m.factory, &m.hoisted).into_iter().map(|h| h.factory).collect();
-            all.push(m.factory.clone());
-            all.retain(|f| !f.is_empty());
-            all.join("), (")
-        })
-        .collect();
-    let outer = super::scopes::outer(file, src, &factories.iter().map(String::as_str).collect::<Vec<_>>());
-    for (m, mut o) in found.iter_mut().zip(outer) {
-        let own = hoisted_for(&m.factory, &m.hoisted);
-        o.retain(|n| !own.iter().any(|h| h.names().contains(&n.as_str())));
+    let top = if found.iter().all(|m| m.factory.is_empty()) { BTreeSet::new() } else { super::scopes::top_names(file, src) };
+    for m in &mut found {
+        // A mock's module runs the vi.hoisted factories its own factory uses.
+        let hoisted = hoisted_for(&m.factory, &m.hoisted);
+        let mut own: Vec<&str> = hoisted.iter().flat_map(|h| h.names()).collect();
+        own.push("vi");
+        let mut outer = BTreeSet::new();
+        let mut ask = |f: &str| {
+            let (f, used) = super::scopes::reach(file, f, &top, &own);
+            outer.extend(used);
+            f
+        };
+        m.factory = ask(&m.factory);
+        m.hoisted = hoisted.iter().map(|h| Hoisted { factory: ask(&h.factory), ..h.clone() }).collect();
         m.dir = dir(file);
         m.file = file.to_string();
-        m.outer = o;
+        m.outer = outer.into_iter().collect();
     }
     found
 }
@@ -625,12 +625,11 @@ fn mock_module_source(t: &MockTarget) -> String {
         js.push_str(", __aetoxHoist");
     }
     js.push_str(" } from 'vitest'\n");
+    if !m.outer.is_empty() {
+        js.push_str(&super::scopes::asks(&m.file));
+    }
     for h in &hoisted {
         js.push_str(&format!("const {} = __aetoxHoist({}, {})\n", h.name, h.index, h.factory));
-    }
-    if !m.outer.is_empty() {
-        let list: Vec<String> = m.outer.iter().map(|n| format!("{} as {n}", super::scopes::exported(n))).collect();
-        js.push_str(&format!("import {{ {} }} from {}\n", list.join(", "), go_quote(&m.file)));
     }
     if !t.resolved.is_empty() {
         js.push_str(&format!("import * as __aetoxOriginal from {}\n", go_quote(&original)));
@@ -695,8 +694,7 @@ pub fn test_source_plugin(files: &BTreeSet<String>, root: &str, dev: bool) -> Pl
             changed = true;
         }
         if !given.is_empty() {
-            let list: Vec<String> = given.iter().map(|n| format!("{n} as {}", super::scopes::exported(n))).collect();
-            out.push_str(&format!("\nexport {{ {} }}\n", list.join(", ")));
+            out.insert_str(0, &super::scopes::gives(&args.path, &given));
             changed = true;
         }
         if !changed {
