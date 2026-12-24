@@ -703,6 +703,7 @@ fn is_verb(s: &str) -> bool {
             | "serve"
             | "mcp"
             | "py"
+            | "go"
             | "sandbox"
             | "x"
     ) || s.starts_with('-')

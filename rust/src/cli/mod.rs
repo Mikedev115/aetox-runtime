@@ -11,6 +11,7 @@ pub mod compile;
 pub mod dev;
 pub mod eval;
 pub mod flag;
+pub mod golang;
 pub mod gotime;
 pub mod http;
 pub mod install;
@@ -68,6 +69,8 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         "install" => install::cmd_install(rest),
         "mcp" => mcp::cmd_mcp(rest),
         "py" => py::cmd_py(rest),
+        "go" => golang::cmd_go(rest),
+        golang::TOOL_VERB => golang::cmd_go_tool(rest),
         // The hidden body of sandbox_win::wrap: the command line runs from a
         // self-exec shim so the parent keeps one argv to start and to kill.
         #[cfg(windows)]
@@ -560,6 +563,11 @@ pub const USAGE: &str = r#"aetox-rt — run JavaScript and TypeScript on the Aet
                 no network, no files but --allow-fs, a fresh process per job.
                 --session reads job.start lines and keeps the next process
                 ready with --preload already imported (docs/adr/0006)
+  aetox-rt go [--cores=N] <go command and its arguments>
+                the go on PATH with less CPU: its compiler, linker and vet get
+                half the logical cores and a larger garbage limit, a test or a
+                program gets neither. go test -count=N of one package and
+                go run keep what they linked (docs/adr/0006)
   aetox-rt replay <audit-file>:<job>
                 run one job again from the record aetox-rt run --audit or
                 aetox-rt mcp --audit wrote: same entry, argv, grants, limits and
