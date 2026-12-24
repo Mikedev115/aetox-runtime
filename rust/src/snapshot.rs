@@ -205,7 +205,7 @@ pub fn install_stub_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>
 ///
 /// V8 must already be initialized (`V8::initialize_platform` + `V8::initialize`),
 /// and the caller keeps the blob for the life of the process.
-pub fn create(prelude: &str) -> Option<v8::StartupData> {
+pub fn create(prelude: &'static v8::OneByteConst) -> Option<v8::StartupData> {
     create_with(prelude, stub_refs(), install_stub_bridge)
 }
 
@@ -213,7 +213,7 @@ pub fn create(prelude: &str) -> Option<v8::StartupData> {
 /// must be the reference table that names its callbacks — the same table is
 /// needed again at `isolate`.
 pub fn create_with(
-    prelude: &str,
+    prelude: &'static v8::OneByteConst,
     refs: impl Into<Cow<'static, [v8::ExternalReference]>>,
     setup: impl FnOnce(&mut v8::PinScope, v8::Local<v8::Context>),
 ) -> Option<v8::StartupData> {
@@ -233,7 +233,7 @@ pub fn create_with(
         {
             let scope = &mut v8::ContextScope::new(scope, context);
             setup(&mut *scope, context);
-            let src = v8::String::new(scope, prelude)?;
+            let src = v8::String::new_from_onebyte_const(scope, prelude)?;
             let name = v8::String::new(scope, "<aetox:prelude>")?;
             let origin = v8::ScriptOrigin::new(
                 scope, name.into(), 0, 0, false, 0, None, false, false, false, None,

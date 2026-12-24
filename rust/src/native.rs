@@ -7198,6 +7198,11 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
     refs.push(v8::ExternalReference { function: cb_tty_fd.map_fn_to() });
     refs.push(v8::ExternalReference { function: cb_stdin_start.map_fn_to() });
     refs.push(v8::ExternalReference { function: cb_stdin_ref.map_fn_to() });
+    // Last, because no callback of the bridge is it: the prelude's own text, which
+    // a snapshot refers to instead of carrying.
+    refs.push(v8::ExternalReference {
+        pointer: crate::host::prelude_resource() as *const v8::OneByteConst as *mut std::ffi::c_void,
+    });
     refs
 }
 

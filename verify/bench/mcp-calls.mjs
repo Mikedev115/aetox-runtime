@@ -1,12 +1,15 @@
 // What one `run_js` call costs in a session, and what the session weighs.
 //
-//   node verify/bench/mcp-calls.mjs [--rounds=3] [--calls=100] [--old=PATH] [--think=MS]
+//   node verify/bench/mcp-calls.mjs [--rounds=3] [--calls=100] [--old=PATH] [--think=MS] [--idle=MS]
 //
 // Two rules keep the numbers honest:
 //
 //   * a call counts only when it ran. The job prints a fresh random number, so an
 //     answer that repeats the last one, or prints nothing, is a call that did not
 //     run, and `ran` says how many did;
+//   * zod is measured twice. The MCP SDK the node arms run on imports the
+//     project's zod for itself, so for them `zod.mjs` imports a package that is
+//     already loaded. `zod-own.mjs` imports a copy no server has loaded;
 //   * memory is the process tree's. The front door and its host are two
 //     processes, and the front door alone is the small one.
 //
@@ -40,6 +43,11 @@ if (!fs.existsSync(path.join(proj, 'node_modules', 'zod'))) {
 fs.mkdirSync(dir, { recursive: true });
 fs.writeFileSync(path.join(dir, 'hello.mjs'), 'console.log(Math.random());\n');
 fs.writeFileSync(path.join(dir, 'zod.mjs'), "import { z } from 'zod'; console.log(z.number().parse(Math.random()));\n");
+fs.writeFileSync(path.join(dir, 'zod-own.mjs'), "import { z } from 'zod-own'; console.log(z.number().parse(Math.random()));\n");
+const own = path.join(dir, 'node_modules', 'zod-own');
+fs.cpSync(fs.realpathSync(path.join(proj, 'node_modules', 'zod')), own, { recursive: true });
+const manifest = path.join(own, 'package.json');
+fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, 'utf8')), name: 'zod-own' }));
 // Beside node_modules, where its own `import '@modelcontextprotocol/sdk'` resolves.
 const nodeServer = path.join(dir, 'node-server.mjs');
 fs.copyFileSync(path.join(root, 'verify', 'arena', 'node-server.mjs'), nodeServer);
@@ -84,7 +92,7 @@ async function open([cmd, args]) {
   await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'mcp-calls', version: '1' } });
   const start = performance.now() - t0;
   child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
-  const s = { start, ms: [], ran: 0, last: '' };
+  const s = { start, ms: [], ran: 0, last: '', pid: child.pid };
   s.call = async (entry) => {
     const t = performance.now();
     const m = await rpc('tools/call', { name: 'run_js', arguments: { entry: `.bench-calls/${entry}` } });
@@ -104,8 +112,18 @@ async function open([cmd, args]) {
 const pct = (xs, p) => [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor(xs.length * p))];
 const med = (xs) => pct(xs, 0.5);
 const names = Object.keys(arms);
+if (opt.idle) {
+  // A session that is connected and waiting: nothing has been called.
+  const live = {};
+  for (const n of names) live[n] = await open(arms[n]);
+  await new Promise((r) => setTimeout(r, Number(opt.idle)));
+  for (const n of names) live[n].idle = treeRss(live[n].pid);
+  console.log(`tree MB of a session ${opt.idle} ms after it connected, no call made`);
+  for (const n of names) console.log(`${n.padEnd(15)}${live[n].idle.mb.toFixed(1).padStart(9)}`);
+  for (const n of names) await live[n].close();
+}
 console.log(`${rounds} rounds x ${calls} calls, ${think} ms before each, node ${process.version}, ${process.platform}`);
-for (const entry of ['hello.mjs', 'zod.mjs']) {
+for (const entry of ['hello.mjs', 'zod.mjs', 'zod-own.mjs']) {
   const got = Object.fromEntries(names.map((a) => [a, []]));
   for (let r = 0; r < rounds; r++) {
     const live = {};

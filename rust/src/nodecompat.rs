@@ -24,6 +24,7 @@
 //! runs at load, and the property order it gives `__aetoxBuiltins` is what
 //! `Object.keys` on it returns, so the registration block keeps its position
 //! and its internal order too.
+#[allow(dead_code)]
 pub const PRELUDE: &str = concat!(
     include_str!("js/prelude.js"),
     "\n;\n",
@@ -108,24 +109,21 @@ pub const PRELUDE: &str = concat!(
     include_str!("js/node/registrations-final.js"),
 );
 
-/// `src` with every character above U+00FF written as a `\uXXXX` escape (two,
+/// `src` with every character above U+007F written as a `\uXXXX` escape (two,
 /// for one outside the BMP).
 ///
-/// V8 stores a script's source in the narrowest form that holds every
-/// character, so one em dash in a comment turns the whole prelude into a
-/// two-byte string: 714 KB of text became 1.4 MB in the startup snapshot and in
-/// every isolate restored from it. An escape means the same thing in a string,
-/// template, regular expression, identifier or comment, and keeps the text one
-/// byte per character. The only reader who could tell is `Function.prototype
-/// .toString` on a prelude function, which shows the escape instead.
-pub fn latin1_js(src: &str) -> std::borrow::Cow<'_, str> {
-    if src.chars().all(|c| (c as u32) <= 0xFF) {
-        return std::borrow::Cow::Borrowed(src);
-    }
+/// `build.rs` runs this over `PRELUDE` and the result is compiled into the
+/// binary, where V8 reads it in place (`host::prelude_resource`): an external
+/// string resource holds ASCII only. An escape means the same thing in a string,
+/// template, regular expression, identifier or comment. The only reader who
+/// could tell is `Function.prototype.toString` on a prelude function, which
+/// shows the escape instead.
+#[allow(dead_code)]
+pub fn ascii_js(src: &str) -> String {
     let mut out = String::with_capacity(src.len() + 64);
     let mut units = [0u16; 2];
     for c in src.chars() {
-        if (c as u32) <= 0xFF {
+        if c.is_ascii() {
             out.push(c);
         } else {
             for u in c.encode_utf16(&mut units) {
@@ -133,7 +131,7 @@ pub fn latin1_js(src: &str) -> std::borrow::Cow<'_, str> {
             }
         }
     }
-    std::borrow::Cow::Owned(out)
+    out
 }
 
 #[cfg(test)]
@@ -141,19 +139,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn latin1_js_leaves_latin1_alone() {
-        let s = "var a = 'caf\u{e9}'; // \u{ff}";
-        assert!(matches!(latin1_js(s), std::borrow::Cow::Borrowed(_)));
+    fn ascii_js_leaves_ascii_alone() {
+        assert_eq!(ascii_js("var a = 'cafe'; // ~"), "var a = 'cafe'; // ~");
     }
 
     #[test]
-    fn latin1_js_escapes_bmp_and_astral() {
-        assert_eq!(latin1_js("a \u{2014} b"), "a \\u2014 b");
-        assert_eq!(latin1_js("'\u{1F600}'"), "'\\ud83d\\ude00'");
+    fn ascii_js_escapes_latin1_bmp_and_astral() {
+        assert_eq!(ascii_js("a \u{e9} \u{2014} b"), "a \\u00e9 \\u2014 b");
+        assert_eq!(ascii_js("'\u{1F600}'"), "'\\ud83d\\ude00'");
     }
 
     #[test]
-    fn prelude_is_latin1_once_escaped() {
-        assert!(latin1_js(PRELUDE).chars().all(|c| (c as u32) <= 0xFF));
+    fn the_built_prelude_is_this_one() {
+        assert_eq!(ascii_js(PRELUDE), crate::host::prelude_source());
     }
 }

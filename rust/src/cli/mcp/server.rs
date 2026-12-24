@@ -11,7 +11,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// How long a client says nothing before its session is taken to be waiting.
+const QUIET: Duration = Duration::from_millis(250);
 
 pub struct Options {
     pub rtd_path: String,
@@ -148,11 +153,23 @@ impl Server {
         let (tx, rx) = mpsc::channel();
         let control = self.control.clone();
         std::thread::spawn(move || read_client(input, out, control, tx));
+        // The first quiet moment is the client's own start being over; what this
+        // process needed for it is given back while the agent thinks.
+        let mut quiet = Some(QUIET);
         let end = loop {
-            match rx.recv() {
+            let input = match quiet {
+                Some(d) => rx.recv_timeout(d),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match input {
                 Ok(Input::Line(t)) => self.handle(&t),
                 Ok(Input::End(e)) => break e,
-                Err(_) => break None,
+                Err(RecvTimeoutError::Timeout) => {
+                    quiet = None;
+                    self.sess.settle_in();
+                    crate::ahead::rest();
+                }
+                Err(RecvTimeoutError::Disconnected) => break None,
             }
         };
         self.sess.close();

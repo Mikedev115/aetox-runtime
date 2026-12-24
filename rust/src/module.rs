@@ -100,7 +100,7 @@ fn package_root(abs: &Path) -> Option<PathBuf> {
 
 /// Whether every file still looks as it did when it was read. A few hundred
 /// queries is where splitting them pays for the threads.
-fn unchanged(stamps: &std::collections::HashMap<PathBuf, FileStamp>) -> bool {
+pub fn unchanged(stamps: &std::collections::HashMap<PathBuf, FileStamp>) -> bool {
     let same = |(p, s): &(&PathBuf, &FileStamp)| file_stamp(p).as_ref() == Some(*s);
     if stamps.len() < 256 {
         return stamps.iter().all(|e| same(&e));
@@ -163,9 +163,18 @@ fn stamps_of(j: &Job, abs: &Path) -> Option<crate::modcache::Stamps> {
 
 /// A package that imports a project file holds that file's module by reference,
 /// so it is only as fresh as the call that linked it.
-fn note_edge(j: &Job, importer: &Path, target: &Path) {
-    if j.keeps_realm.get() && is_package(importer, &j.store) && !is_package(target, &j.store) {
-        j.tainted.set(true);
+fn note_edge(j: &Job, importer: &Path, imported: Option<&str>, target: &Path) {
+    if !j.keeps_realm.get() {
+        return;
+    }
+    match (is_package(importer, &j.store), is_package(target, &j.store)) {
+        (true, false) => j.tainted.set(true),
+        (false, true) => {
+            if let Some(spec) = imported {
+                j.imports.borrow_mut().push(crate::ahead::Import(importer.to_path_buf(), spec.to_string()))
+            }
+        }
+        _ => {}
     }
 }
 
@@ -207,6 +216,44 @@ fn settle_realm(scope: &mut v8::PinScope, entry: &Path) {
     }
 }
 
+/// Take in the graph a rehearsal linked this package file into, now that a call
+/// imports it; the others stay aside, and cost the call nothing. All of the graph
+/// or none, because its modules hold each other by reference, and none when one
+/// of them changed since, or is in the table already as another instance.
+fn adopt_linked(scope: &mut v8::PinScope, abs: &Path) {
+    let j = job();
+    let Some(i) = j.linked.borrow().iter().position(|l| l.modules.contains_key(abs)) else { return };
+    let l = j.linked.borrow_mut().swap_remove(i);
+    let mut modules = j.modules.borrow_mut();
+    if !crate::ahead::linked_still_true(j.id, &l.stamps) || l.modules.keys().any(|p| modules.contains_key(p)) {
+        return;
+    }
+    let mut hashes = j.by_hash.borrow_mut();
+    for (p, g) in l.modules {
+        hashes.insert(v8::Local::new(scope, &g).get_identity_hash().get(), p.clone());
+        modules.insert(p, g);
+    }
+    j.stamps.borrow_mut().extend(l.stamps.iter().map(|(p, s)| (p.clone(), *s)));
+    j.mod_ids.borrow_mut().extend(l.mod_ids);
+}
+
+/// The other way: the graph a rehearsal has linked leaves the table, whose rule
+/// is that what stays in it has run (`settle_realm`). One that shares a module
+/// with an earlier graph has taken that one in, and the two are one from here.
+fn set_linked_aside() {
+    let j = job();
+    let store = &j.store;
+    let modules: std::collections::HashMap<_, _> =
+        j.modules.borrow_mut().extract_if(|p, _| is_package(p, store)).collect();
+    let mod_ids = j.mod_ids.borrow_mut().extract_if(|_, p| modules.contains_key(p)).collect();
+    let stamps = std::sync::Arc::new(std::mem::take(&mut *j.stamps.borrow_mut()));
+    // Tainted: one of them leads into the project, or cannot be told changed.
+    if !j.tainted.replace(false) && !modules.is_empty() {
+        crate::ahead::linked(stamps.clone());
+        j.linked.borrow_mut().push(Linked { modules, mod_ids, stamps });
+    }
+}
+
 pub fn execute(
     scope: &mut v8::PinScope,
     spec: &JobSpec,
@@ -241,12 +288,20 @@ pub fn execute(
         }
         crate::host::timing("prelude", t_exec);
     }
+    if spec.entry == crate::ahead::REHEARSAL {
+        rehearse(scope);
+        crate::host::timing("rehearse", t_exec);
+        return None;
+    }
 
     // A compiled program's entry is a path that may not exist: its source is
     // the bundle this process carries, not a file to resolve.
     let entry_abs = match virtual_entry(&spec.entry) {
         Some(p) => p,
-        None => match loader::resolve(&spec.entry, None, &j.cwd, &j.store) {
+        None => match crate::ahead::entry_path(&spec.entry)
+            .map(|p| Ok(Resolved::File(p)))
+            .unwrap_or_else(|| loader::resolve(&spec.entry, None, &j.cwd, &j.store))
+        {
         Ok(Resolved::File(p)) => p,
         Ok(Resolved::Builtin(_)) => {
             return Some(j.error_event(Caught {
@@ -420,7 +475,7 @@ pub(crate) fn killed_check(j: &Job) -> Option<serde_json::Value> {
 static PRELUDE_CACHE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 
 fn run_prelude(scope: &mut v8::PinScope) -> Option<String> {
-    let src = v8::String::new(scope, prelude_source())?;
+    let src = v8::String::new_from_onebyte_const(scope, prelude_resource())?;
     let name = v8::String::new(scope, "<aetox:prelude>")?;
     let origin = v8::ScriptOrigin::new(
         scope, name.into(), 0, 0, false, 0, None, false, false, false, None,
@@ -838,7 +893,7 @@ pub(crate) fn cb_cjs_require(
         throw_code(scope, &resolve_code(&spec), &msg);
         return;
     };
-    note_edge(j, &from, &p);
+    note_edge(j, &from, None, &p);
     let ext = p
         .extension()
         .map(|e| e.to_string_lossy().to_string())
@@ -1156,12 +1211,73 @@ fn js_string_literal(s: &str) -> String {
     out
 }
 
+/// A file's text as V8 takes it: TypeScript without its types, anything else as
+/// it is.
+pub fn strip_types(raw: String, abs: &Path, display: &str) -> Result<String, transform::TransformError> {
+    match abs.extension().and_then(|e| e.to_str()) {
+        Some("ts" | "mts" | "tsx") => transform::transform(&raw, abs, display),
+        _ => Ok(raw),
+    }
+}
+
+/// Unwinds V8's walk of a graph that a rehearsal leaves where it is.
+fn rehearsal_stops<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Module>> {
+    throw_code(scope, "rehearsal", "left for the call that imports it");
+    None
+}
+
+/// What a session's first call would otherwise be the first to do: run a line of
+/// JavaScript through the loader, the console and the event loop, and link the
+/// packages the project's last calls imported. Nothing of the project's runs, no
+/// package is evaluated, and what cannot be linked is left to the call.
+fn rehearse(scope: &mut v8::PinScope) {
+    let j = job();
+    settle_realm(scope, Path::new(crate::ahead::REHEARSAL));
+    let module = {
+        v8::tc_scope!(let tc, scope);
+        let line = "console.log(0.5, 'a', { a: [1, 'b'], c: null }); console.error('');";
+        (|| {
+            let src = v8::String::new(tc, line)?;
+            let name = v8::String::new(tc, crate::ahead::REHEARSAL)?;
+            let origin = v8::ScriptOrigin::new(tc, name.into(), 0, 0, false, 0, None, false, false, true, None);
+            let m = v8::script_compiler::compile_module(
+                tc,
+                &mut v8::script_compiler::Source::new(src, Some(&origin)),
+            )?;
+            m.instantiate_module(tc, resolve_cb)?;
+            m.evaluate(tc)
+        })()
+    };
+    let promise = module.and_then(|v| v8::Local::<v8::Promise>::try_from(v).ok());
+    let _ = pump(scope, promise);
+    crate::host::timing("motions", j.started);
+
+    j.rehearsed.set(Some(0));
+    for crate::ahead::Import(importer, spec) in crate::ahead::recent(&j.cwd) {
+        if somebody_waits() {
+            break;
+        }
+        let Ok(Resolved::File(p)) = loader::resolve(&spec, Some(&importer), &j.cwd, &j.store) else { continue };
+        if !is_package(&p, &j.store) || j.linked.borrow().iter().any(|l| l.modules.contains_key(&p)) {
+            continue;
+        }
+        v8::tc_scope!(let tc, scope);
+        if let Some(m) = load_one(tc, &p, None) {
+            if m.get_status() == v8::ModuleStatus::Uninstantiated {
+                let _ = m.instantiate_module(tc, resolve_cb);
+            }
+        }
+        set_linked_aside();
+    }
+}
+
 fn load_one<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     abs: &Path,
     entry_spelling: Option<&str>,
 ) -> Option<v8::Local<'s, v8::Module>> {
     let j = job();
+    adopt_linked(scope, abs);
     if let Some(g) = j.modules.borrow().get(abs) {
         return Some(v8::Local::new(scope, g));
     }
@@ -1181,6 +1297,10 @@ fn load_one<'s>(
             (display, bundled)
         } else if loader::format_of(abs) == loader::Format::Cjs {
             {
+                // Its names are known by running it.
+                if j.rehearsed.get().is_some() {
+                    return rehearsal_stops(scope);
+                }
                 let s = cjs_wrapper_source(scope, abs)?;
                 (display, s)
             }
@@ -1193,7 +1313,17 @@ fn load_one<'s>(
             return None;
         }
         packed = stamps.as_ref().and_then(|s| crate::modcache::get(abs, &j.store, crate::modcache::Kind::Esm, s));
-        let read = if packed.is_some() { Ok(String::new()) } else { std::fs::read_to_string(abs) };
+        if let Some(sum) = j.rehearsed.get() {
+            // Only what is packed: a file compiled here would be packed without
+            // the functions a call is about to compile.
+            let sum = sum + packed.as_ref().map_or(usize::MAX / 2, |u| u.text.len() + u.code.len());
+            if somebody_waits() || sum > crate::ahead::MOST_BYTES || j.module_count.get() >= crate::ahead::MOST_MODULES {
+                return rehearsal_stops(scope);
+            }
+            j.rehearsed.set(Some(sum));
+        }
+        let ready = if is_entry { crate::ahead::entry_text(abs) } else { None };
+        let read = if packed.is_some() || ready.is_some() { Ok(String::new()) } else { std::fs::read_to_string(abs) };
         let read_elapsed = t_read.elapsed().as_secs_f64() * 1000.0;
         j.read_ms.set(j.read_ms.get() + read_elapsed);
         if std::env::var_os("AETOX_TIMING").is_some() {
@@ -1210,12 +1340,10 @@ fn load_one<'s>(
                 return None;
             }
         };
-        let ext = abs
-            .extension()
-            .map(|e| e.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let stripped = if packed.is_none() && matches!(ext.as_str(), "ts" | "mts" | "tsx") {
-            match transform::transform(&raw, abs, &display) {
+        let stripped = if let Some(text) = ready {
+            text
+        } else if packed.is_none() {
+            match strip_types(raw, abs, &display) {
                 Ok(s) => s,
                 Err(e) => {
                     throw_full(
@@ -1527,7 +1655,7 @@ pub fn dyn_import_cb<'s>(
         Ok(Resolved::Builtin(b)) => PathBuf::from(format!("builtin:{}", b)),
         Ok(Resolved::File(p)) => {
             if let Some(from) = importer.as_deref() {
-                note_edge(j, from, &p);
+                note_edge(j, from, Some(&spec), &p);
             }
             p
         }
@@ -1624,7 +1752,7 @@ fn resolve_cb<'s>(
         Ok(Resolved::Builtin(b)) => load_one(scope, Path::new(&format!("builtin:{}", b)), None),
         Ok(Resolved::File(p)) => {
             if let Some(from) = importer_abs.as_deref() {
-                note_edge(j, from, &p);
+                note_edge(j, from, Some(&spec), &p);
             }
             load_one(scope, &p, None)
         }
