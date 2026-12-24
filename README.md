@@ -28,7 +28,7 @@
   <img alt="host Rust + V8" src="https://img.shields.io/badge/host-Rust%20%2B%20V8-b7410e?style=flat-square&labelColor=16212b">
   <img alt="license MIT" src="https://img.shields.io/badge/license-MIT-4cc4f7?style=flat-square&labelColor=16212b">
   <a href="verify/windows.ps1"><img alt="windows gate F2–F32 19/19 PASS" src="https://img.shields.io/badge/windows%20gate-F2--F32%2019%2F19%20PASS-3fb950?style=flat-square&labelColor=16212b"></a>
-  <a href="fixtures/harness-svelte/golden.txt"><img alt="F18 315/315" src="https://img.shields.io/badge/F18-315%2F315-3fb950?style=flat-square&labelColor=16212b"></a>
+  <a href="fixtures/harness-svelte/golden.txt"><img alt="F18 339/339" src="https://img.shields.io/badge/F18-339%2F339-3fb950?style=flat-square&labelColor=16212b"></a>
 </p>
 
 <p align="center">
@@ -45,27 +45,28 @@
 | | aetox-rt | the other | |
 |---|---|---|---|
 | **Run a script that loads the AI SDKs** | **170 ms** | 225 ms, bun 1.4.5 · 468 ms, node | **1.3× · 2.8× faster** |
-| **Start a one-line script** | **13.5 ms** | 15.1 ms, bun 1.4.5 | **1.1× faster** |
-| **First call of an agent's session** | **2.3 ms** | 3.6 ms, node MCP server | **1.6× faster** |
-| **Every call after it** | **0.81 ms** | 1.12 ms, node MCP server | **1.4× faster** |
-| **The same, importing zod** | **1.45 ms** | 1.63 ms, node MCP server | **1.1× faster** |
-| **A new isolate for every call, importing zod** | **7.7 ms** | 34.1 ms, node `vm` | **4.4× faster** |
-| **Memory of a session** | **23.3 MB** | 55.9 MB, node MCP server | **2.4× smaller** |
+| **Start a one-line script** | **22.4 ms** | 25.3 ms, bun 1.4.5 | **1.1× faster** |
+| **First call of an agent's session** | **3.1 ms** | 4.8 ms, node MCP server | **1.5× faster** |
+| **Every call after it** | **1.13 ms** | 1.65 ms, node MCP server | **1.5× faster** |
+| **A new isolate for every call, importing zod** | **15.6 ms** | 70.7 ms, node `vm` | **4.5× faster** |
+| **Memory of a session** | **8.4 MB** | 46.7 MB, node MCP server | **5.6× smaller** |
+| **Memory of one that has not run anything** | **5.6 MB** | 55.3 MB, node MCP server | **9.9× smaller** |
 
 **Where it does not**
 
 | | aetox-rt | the other | |
 |---|---|---|---|
-| The first call, when it imports zod | 5–6 ms | **4.5–5.3 ms**, node MCP server | level at best; node's server has loaded that zod for itself |
-| A session that has not run anything yet | 5.1–5.7 MB resident, about 16 MB private | 5.4 MB resident, v0.3.3 | V8 is started ahead of the first call |
+| The first call, when it imports zod | 8.2 ms | 8.2 ms, node MCP server | level; node's server has loaded that zod for itself. One it has not: 9.0 against 93.7 |
+| A call that imports zod, p50 | 2.65 ms | 2.79 ms, node MCP server | too close to call |
+| Private memory of a waiting session | about 16 MB | about 10 MB, v0.3.4 | the packages it has ready |
 
-<sub>Windows 11, 16 logical cores, node 22, 24 Dec 2026: `node verify/bench/mcp-calls.mjs --rounds=5 --calls=30 --think=10`,
-`pwsh -File verify/ai-smoke.ps1`, `python verify/bench/startup.py 30`. Every counted call was checked to have
-run; memory is the whole process tree. bun 1.5 was not measured. **The startup, zod-first-call and waiting-session
-rows are v0.3.5's code; the others were taken on v0.3.4 and not again.** What changed and what is still open:
-[`docs/releases/v0.3.5.md`](docs/releases/v0.3.5.md).</sub>
+<sub>Windows 11, 16 logical cores, node 22, 24 Dec 2026, on a machine doing other work:
+`node verify/bench/mcp-calls.mjs --rounds=5 --calls=30 --think=10 --idle=3000`, and 49 interleaved rounds for
+startup. Every counted call was checked to have run; memory is the resident set of the whole process tree.
+The AI SDK row is v0.3.4's and was not taken again. bun 1.5 was not measured. What changed and what is
+still open: [`docs/releases/v0.3.5.md`](docs/releases/v0.3.5.md).</sub>
 
-**Gates:** Windows 17 of 19 lines, 2 timing lines not run · Linux 20 passed, 3 failed, 2 skipped, all explained in the release notes · MCP session 70 of 70 on both. Test parity with
+**Gates:** Windows 19 of 19 lines · Linux 23 passed, 0 failed, 2 skipped · MCP session 70 of 70 on both. Test parity with
 vitest was last measured on v0.3.2: 0 files differ of 595, wall 1.29× vitest's at 14 workers and
 1.09× at 8, with more memory (`docs/reports/2026-12-16-parity-rebaseline.md`).
 
@@ -218,9 +219,9 @@ Four more rows from `docs/ARENA.md` §3 (`--clean`, above, is the fifth), each w
   files are identical.
 - **Node's own test suite** — 1,585 of 3,492 (45.4%) against bun's 76.4% (2,668 of 3,493).
   Compatibility is a floor here, not a race.
-- **standalone process startup** — ahead of bun since v0.3.5, by a tenth: `.mjs` 13.5 ms against
-  15.1, `.ts` 13.8 against 15.2, medians of 230 rounds (24 Dec 2026), bun 1.4.5. A margin that size
-  is not a reason to choose a runtime, and every call here runs inside a session.
+- **standalone process startup** — ahead of bun since v0.3.5, by an eighth: `.mjs` 22.4 ms against
+  25.3, `.ts` 22.7 against 25.8 (24 Dec 2026, bun 1.4.5). A margin that size is not a reason to
+  choose a runtime, and every call here runs inside a session.
 
 ## Also in the box
 

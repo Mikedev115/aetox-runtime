@@ -55,9 +55,23 @@ the packages' pages back on another thread: none moved a number.
 Windows 19 of 19 lines, unit tests 55 of 55, MCP session 70 of 70 on Windows and Linux. A1–A7 are new;
 with the look at the files taken out, A4, A5 and A6 fail.
 
-`verify/check.sh` on Linux: 20 passed, 3 failed, 2 skipped, on the build before the last change; the
-final one was built there and passed clippy and the MCP session. The three:
+`verify/check.sh` on Linux first read 20 passed, 3 failed, 2 skipped, and none of the three was this work:
 
 - F18, the golden is older than the harness frontend. Compared by hand: 341 of 341 files the same as node's.
 - F23, node answered `terminated 0` once under load. Six runs of each since: the same answer.
 - F31, `/tmp` was full. With a temporary directory elsewhere: 9 passed, 0 failed.
+
+## The release build, later that day
+
+v0.3.5, `bin\aetox-rt.exe`: Linux 23 passed, 0 failed, 2 skipped, with a temporary directory that has room
+and F18's golden taken again from commit `227f751d4` of the harness (339 of 339). Windows 19 of 19.
+
+Interleaved, all from `D:`, 49 quiet rounds: `.mjs` 22.4 ms, bun 25.3, v0.3.4 25.3; `.ts` 22.7, 25.8, 26.4.
+First call with zod 8.2 against node's 8.2; with a zod of its own 9.0 against 93.7. Waiting 5.6 MB, after its
+calls 8.4 (v0.3.4: 20.2 and 23.0).
+
+**One path on this machine is slow.** The same bytes start 5 ms later as `bin\aetox-rt.exe` than under any
+other name or directory, `version` included and with the same page faults, and the file that was there is
+fast once moved away. So it is the path, and not the program; what does it was not found. It makes
+`verify/bench/startup.py` answer for bun by default (17 rows of 18). Pointed at the same bytes beside it,
+`--rtd bin\zz-copy.exe`, it answers for aetox-rt in 7 of 8.
