@@ -6,6 +6,7 @@
 pub mod entry;
 pub mod loaders;
 pub mod mocks;
+pub mod scopes;
 pub mod sidecar;
 pub mod svelte;
 pub mod viteconf;

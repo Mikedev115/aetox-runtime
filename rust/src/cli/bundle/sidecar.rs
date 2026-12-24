@@ -536,6 +536,8 @@ pub struct BuildOptions {
     pub external: Vec<String>,
     pub define: BTreeMap<String, String>,
     pub conditions: Option<Vec<String>>,
+    /// esbuild's `--jsx`; empty leaves it to the project's tsconfig.
+    pub jsx: String,
     pub write: bool,
     pub metafile: bool,
     pub preserve_symlinks: bool,
@@ -561,6 +563,9 @@ impl BuildOptions {
         }
         if !self.platform.is_empty() {
             push(format!("--platform={}", self.platform));
+        }
+        if !self.jsx.is_empty() {
+            push(format!("--jsx={}", self.jsx));
         }
         if self.minify_whitespace {
             push("--minify-whitespace".into());

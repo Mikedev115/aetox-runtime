@@ -16,13 +16,52 @@ pub struct Mock {
     pub factory: String,
     pub dir: String,
     pub hoisted: Vec<Hoisted>,
+    /// The test file, and what the factory uses of it.
+    pub file: String,
+    pub outer: Vec<String>,
+}
+
+/// The mocks of one test file, placed and with the names they take from it.
+pub fn mocks_in(file: &str, src: &str) -> Vec<Mock> {
+    let mut found = scan_mocks(src);
+    // A mock module runs the vi.hoisted factories its own factory uses, so what
+    // those take from the file is needed there too.
+    let factories: Vec<String> = found
+        .iter()
+        .map(|m| {
+            let mut all: Vec<String> = hoisted_for(&m.factory, &m.hoisted).into_iter().map(|h| h.factory).collect();
+            all.push(m.factory.clone());
+            all.retain(|f| !f.is_empty());
+            all.join("), (")
+        })
+        .collect();
+    let outer = super::scopes::outer(file, src, &factories.iter().map(String::as_str).collect::<Vec<_>>());
+    for (m, mut o) in found.iter_mut().zip(outer) {
+        let own = hoisted_for(&m.factory, &m.hoisted);
+        o.retain(|n| !own.iter().any(|h| h.names().contains(&n.as_str())));
+        m.dir = dir(file);
+        m.file = file.to_string();
+        m.outer = o;
+    }
+    found
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Hoisted {
     pub index: usize,
+    /// What stands between `const` and `=`: a name, or a pattern of names.
     pub name: String,
     pub factory: String,
+}
+
+impl Hoisted {
+    fn names(&self) -> Vec<&str> {
+        let list = self.name.trim_start_matches('{').trim_end_matches('}');
+        list.split(',')
+            .map(|p| p.split('=').next().unwrap_or("").rsplit(':').next().unwrap_or("").trim().trim_start_matches("..."))
+            .filter(|n| !n.is_empty())
+            .collect()
+    }
 }
 
 const VITEST_MOCK_NAMESPACE: &str = "aetox-vitest-mock";
@@ -38,7 +77,7 @@ pub fn scan_mocks(src: &str) -> Vec<Mock> {
         let start = i + j + "vi.mock(".len();
         let (spec, factory, end) = parse_mock_args(src, start);
         if !spec.is_empty() {
-            out.push(Mock { spec, factory, dir: String::new(), hoisted: hoisted.clone() });
+            out.push(Mock { spec, factory, dir: String::new(), hoisted: hoisted.clone(), ..Default::default() });
         }
         if end <= start {
             return out;
@@ -114,8 +153,16 @@ fn hoisted_name(s: &str, at: usize) -> String {
         i -= 1;
     }
     let end = (i + 1) as usize;
-    while i >= 0 && is_ident_byte(b[i as usize]) {
+    if i >= 0 && b[i as usize] == b'}' {
+        // `const { a, b: c } = vi.hoisted(...)`: the whole pattern.
+        while i >= 0 && b[i as usize] != b'{' {
+            i -= 1;
+        }
         i -= 1;
+    } else {
+        while i >= 0 && is_ident_byte(b[i as usize]) {
+            i -= 1;
+        }
     }
     let name = &s[(i + 1) as usize..end];
     if name.is_empty() {
@@ -250,11 +297,7 @@ pub fn entry_mocks(entry_src: &str) -> Vec<Mock> {
     for m in ENTRY_IMPORT.captures_iter(entry_src) {
         let p = from_slash(&m[1]);
         let Ok(src) = read_string(&p) else { continue };
-        let mut found = scan_mocks(&src);
-        for f in &mut found {
-            f.dir = dir(&p);
-        }
-        out.extend(found);
+        out.extend(mocks_in(&p, &src));
     }
     out
 }
@@ -383,28 +426,17 @@ fn clean_path(p: &str) -> String {
     }
 }
 
-const JS_RESERVED: [&str; 38] = [
-    "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else",
-    "enum", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "let",
-    "new", "null", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void",
-    "while",
-];
-
 static JS_IDENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_$][\w$]*$").unwrap());
 const MOCK_LOCAL: &str = "__aetoxMock";
-
-fn reserved(n: &str) -> bool {
-    JS_RESERVED.contains(&n) || n == "with" || n == "yield"
-}
 
 fn write_exports(js: &mut String, names: &[String], default_expr: &str) {
     for (i, n) in names.iter().enumerate() {
         if n == "default" {
             continue;
         }
-        if JS_IDENT.is_match(n) && !reserved(n) {
-            js.push_str(&format!("export const {} = {}[{}]\n", n, MOCK_LOCAL, go_quote(n)));
-        } else if JS_IDENT.is_match(n) {
+        // Never declared under its own name: the factory above may use that name
+        // for something of the test's.
+        if JS_IDENT.is_match(n) {
             js.push_str(&format!("const __m{i} = {}[{}]\nexport {{ __m{i} as {} }}\n", MOCK_LOCAL, go_quote(n), n));
         }
     }
@@ -450,7 +482,6 @@ pub fn spec_tails(spec: &str) -> Vec<String> {
 struct MockState {
     by_path: HashMap<String, MockTarget>,
     resolved: HashMap<String, String>,
-    resolving: BTreeSet<String>,
 }
 
 pub fn mock_plugin(mocks: &[Mock], probes: &MockProbes) -> Plugin {
@@ -517,25 +548,15 @@ pub fn mock_plugin(mocks: &[Mock], probes: &MockProbes) -> Plugin {
                 return Ok(ResolveResult::default());
             }
             let key = format!("{}\x00{}", d, args.path);
-            let (cached, busy) = {
-                let mut s = st.lock().unwrap();
-                let cached = s.resolved.get(&key).cloned();
-                let busy = s.resolving.contains(&key);
-                if cached.is_none() && !busy {
-                    s.resolving.insert(key.clone());
-                }
-                (cached, busy)
-            };
-            if busy {
-                return Ok(ResolveResult::default());
-            }
+            // Two files of one folder may ask for the same name at once; both
+            // get the answer. The question below comes back here without an
+            // importer and is let through above.
+            let cached = st.lock().unwrap().resolved.get(&key).cloned();
             let abs = match cached {
                 Some(a) => a,
                 None => {
                     let r = ctx.resolve(&args.path, &d, "entry-point");
-                    let mut s = st.lock().unwrap();
-                    s.resolved.insert(key.clone(), r.path.clone());
-                    s.resolving.remove(&key);
+                    st.lock().unwrap().resolved.insert(key, r.path.clone());
                     r.path
                 }
             };
@@ -568,7 +589,10 @@ pub fn mock_plugin(mocks: &[Mock], probes: &MockProbes) -> Plugin {
         .load(".*", VITEST_MOCK_NAMESPACE, move |args, _| {
             let t = st2.lock().unwrap().by_path.get(&args.path).cloned().unwrap_or_default();
             let out = mock_module_source(&t);
-            Ok(LoadResult::text(out, "ts").dir(&t.dir()))
+            // Only a factory that holds JSX is read as such: there a `<T>x` is a tag.
+            let f = &t.mock.factory;
+            let loader = if f.contains("/>") || f.contains("</") { "tsx" } else { "ts" };
+            Ok(LoadResult::text(out, loader).dir(&t.dir()))
         })
 }
 
@@ -596,20 +620,17 @@ fn mock_module_source(t: &MockTarget) -> String {
         return js;
     }
     let hoisted = hoisted_for(&m.factory, &m.hoisted);
-    let mut factory = m.factory.clone();
-    for h in &hoisted {
-        if !names.is_empty() && names.contains(&h.name) {
-            factory = rename_word(&factory, &h.name, &format!("__aetoxHoisted_{}", h.name));
-        }
-    }
     js.push_str("import { vi, __aetoxRegisterActual");
     if !hoisted.is_empty() {
         js.push_str(", __aetoxHoist");
     }
     js.push_str(" } from 'vitest'\n");
     for h in &hoisted {
-        let name = if !names.is_empty() && names.contains(&h.name) { format!("__aetoxHoisted_{}", h.name) } else { h.name.clone() };
-        js.push_str(&format!("const {} = __aetoxHoist({}, {})\n", name, h.index, h.factory));
+        js.push_str(&format!("const {} = __aetoxHoist({}, {})\n", h.name, h.index, h.factory));
+    }
+    if !m.outer.is_empty() {
+        let list: Vec<String> = m.outer.iter().map(|n| format!("{} as {n}", super::scopes::exported(n))).collect();
+        js.push_str(&format!("import {{ {} }} from {}\n", list.join(", "), go_quote(&m.file)));
     }
     if !t.resolved.is_empty() {
         js.push_str(&format!("import * as __aetoxOriginal from {}\n", go_quote(&original)));
@@ -619,10 +640,11 @@ fn mock_module_source(t: &MockTarget) -> String {
     }
     js.push_str(&format!("__aetoxRegisterActual({}, __aetoxImportOriginal)\n", go_quote(&m.spec)));
     js.push_str(&format!("const {MOCK_LOCAL} = await ("));
-    js.push_str(&factory);
+    js.push_str(&m.factory);
     js.push_str(")(__aetoxImportOriginal)\n");
     names.push("default".into());
-    write_exports(&mut js, &unique_sorted(names), MOCK_LOCAL);
+    let default = format!("({MOCK_LOCAL} && typeof {MOCK_LOCAL} === \"object\" && \"default\" in {MOCK_LOCAL} ? {MOCK_LOCAL}.default : {MOCK_LOCAL})");
+    write_exports(&mut js, &unique_sorted(names), &default);
     js
 }
 
@@ -631,11 +653,7 @@ fn word_re(name: &str) -> Regex {
 }
 
 fn hoisted_for(factory: &str, all: &[Hoisted]) -> Vec<Hoisted> {
-    all.iter().filter(|h| !h.name.is_empty() && !h.factory.is_empty() && word_re(&h.name).is_match(factory)).cloned().collect()
-}
-
-fn rename_word(src: &str, from: &str, to: &str) -> String {
-    word_re(from).replace_all(src, format!("${{1}}{to}${{2}}").as_str()).into_owned()
+    all.iter().filter(|h| !h.factory.is_empty() && h.names().iter().any(|n| word_re(n).is_match(factory))).cloned().collect()
 }
 
 fn json_array(names: &[String]) -> String {
@@ -660,6 +678,7 @@ pub fn test_source_plugin(files: &BTreeSet<String>, root: &str, dev: bool) -> Pl
         }
         let src = read_string(&args.path)?;
         let mut changed = false;
+        let given: BTreeSet<String> = mocks_in(&args.path, &src).into_iter().flat_map(|m| m.outer).collect();
         let mut out = match rewrite_hoisted(&src) {
             Some(o) => {
                 changed = true;
@@ -673,6 +692,11 @@ pub fn test_source_plugin(files: &BTreeSet<String>, root: &str, dev: bool) -> Pl
         }
         if let Some((ep, _)) = rewrite_epoch_imports(&out, &epoch_file(&root, &args.path, dev)) {
             out = ep;
+            changed = true;
+        }
+        if !given.is_empty() {
+            let list: Vec<String> = given.iter().map(|n| format!("{n} as {}", super::scopes::exported(n))).collect();
+            out.push_str(&format!("\nexport {{ {} }}\n", list.join(", ")));
             changed = true;
         }
         if !changed {

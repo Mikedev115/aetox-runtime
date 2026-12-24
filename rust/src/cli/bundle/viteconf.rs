@@ -276,6 +276,21 @@ fn run(root: &str, file: &str, home: &str, id: &str) -> Result<Said, String> {
     said.last().ok_or("it said nothing".to_string()).and_then(|l| serde_json::from_str(l).map_err(|e| e.to_string()))
 }
 
+/// `automatic` where the project does not import React for its JSX: its config has
+/// the React plugin, or its tsconfig leaves JSX to somebody else, as Next's does.
+pub fn jsx(root: &str) -> &'static str {
+    static SEEN: LazyLock<Mutex<BTreeMap<String, bool>>> = LazyLock::new(Default::default);
+    static TS: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#""jsx"\s*:\s*"(?:preserve|react-jsx|react-jsxdev)""#).unwrap());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let yes = *seen.entry(root.to_string()).or_insert_with(|| {
+        let has = |f: &str, t: &dyn Fn(&str) -> bool| std::fs::read_to_string(f).is_ok_and(|s| t(&s));
+        find(root).is_some_and(|f| has(&f, &|s| s.contains("plugin-react")))
+            || ["tsconfig.json", "tsconfig.app.json"].iter().any(|f| has(&join(&[root, f]), &|s| TS.is_match(s)))
+    });
+    if yes { "automatic" } else { "" }
+}
+
 /// Whether vitest would take `rel` (slashes) as a test of the project.
 pub fn takes(c: &TestConfig, rel: &str) -> bool {
     let hit = |list: &[String]| list.iter().filter_map(|g| glob(g)).any(|r| r.is_match(rel));

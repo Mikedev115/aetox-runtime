@@ -1309,7 +1309,24 @@ function installFakeTimers(options) {
       backend.clear(handle)
     }
   }
-  clock = { backend, saved, toFake, startAt, kind: 'time' }
+  const mine = { backend, saved, toFake, startAt, kind: 'time', shouldAdvanceTime: opts.shouldAdvanceTime, advanceTimeDelta: opts.advanceTimeDelta }
+  clock = mine
+  // sinon's `shouldAdvanceTime`: the fake clock follows the real one, a step at
+  // a time, for as long as it is this one. Testing Library's waitFor stands
+  // still without it.
+  if (opts.shouldAdvanceTime) {
+    const step = opts.advanceTimeDelta || 20
+    const turn = () => {
+      if (clock !== mine) return
+      backend.tick(backend.now() + step)
+      arm()
+    }
+    const arm = () => {
+      const h = realSetTimeout(turn, step)
+      if (h && h.unref) h.unref()
+    }
+    arm()
+  }
   return vi
 }
 
@@ -1413,7 +1430,7 @@ async function advanceToNextTimerAsync(steps) {
 // instant it started at (chunks/test.DNmyFkvJ.js:3310-3314, 2730-2736).
 function clearAllTimers() {
   if (!clock || clock.kind !== 'time') return
-  installFakeTimers({ toFake: clock.toFake, now: clock.startAt })
+  installFakeTimers({ toFake: clock.toFake, now: clock.startAt, shouldAdvanceTime: clock.shouldAdvanceTime, advanceTimeDelta: clock.advanceTimeDelta })
 }
 
 // setSystemTime moves the clock when time is faked, and otherwise fakes Date
