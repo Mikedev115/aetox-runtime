@@ -14,7 +14,7 @@ export const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'icon
 const list = [
   ['svelte', 'Svelte', 'SvelteKit|svelte-check|Svelte'], ['next', 'Next.js', 'Next\\.js'], ['react', 'React', 'React'],
   ['vitest', 'Vitest', 'vitest'], ['vite', 'Vite', 'vite'], ['ts', 'TypeScript', 'TypeScript|tsc|\\.ts'], ['js', 'JavaScript', 'JavaScript|\\.mjs'],
-  ['python', 'Python', 'CPython|[Pp]ython'], ['numpy', 'NumPy', 'numpy'], ['rust', 'Rust', 'Rust|cargo'],
+  ['python', 'Python', 'CPython|[Pp]ython'], ['numpy', 'NumPy', 'numpy'], ['opencv', 'OpenCV', 'OpenCV'], ['rust', 'Rust', 'Rust|cargo'],
   ['mcp', 'MCP', 'MCP'], ['node', 'Node', 'node:http|[Nn]ode'], ['bun', 'Bun', '[Bb]un'], ['deno', 'Deno', '[Dd]eno'], ['npm', 'npm', 'npm'],
   ['aetox', 'Aetox Harness', 'Aetox Harness'], ['codex', 'Codex', 'Codex'], ['antigravity', 'Antigravity', 'Antigravity'], ['opencode', 'OpenCode', 'OpenCode'], ['hermes', 'Hermes Agent', 'Hermes Agent'], ['cursor', 'Cursor', 'Cursor'],
   ['zod', 'Zod', 'zod'], ['claude', 'Claude', 'Claude'], ['openai', 'OpenAI', 'OpenAI'], ['anthropic', 'Anthropic', 'Anthropic'], ['v8', 'V8', 'V8'], ['html', 'HTML', 'DOM'], ['github', 'GitHub', 'GitHub'],
