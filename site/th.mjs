@@ -36,10 +36,13 @@ export default {
     ],
   },
   agents: {
-    title: 'ให้ agent ใช้ผ่าน MCP',
-    text: 'aetox-rt mcp เปิด session ค้างไว้ package จึงโหลดพร้อมใช้ระหว่างแต่ละคำสั่ง ทุกครั้งยังรันไฟล์ล่าสุดบนดิสก์ และถ้าถูกปฏิเสธจะบอกว่าปฏิเสธอะไร',
-    windows: 'บน Windows ถ้าติดตั้งผ่าน npm:',
-    example: 'ตัวอย่างคำสั่งและคำตอบ',
+    title: 'ต่อเข้ากับ agent ที่คุณใช้อยู่',
+    text: 'คัดลอกคำสั่งเดียวไปรัน agent ของคุณจะรันโค้ด เทสต์ และ build ได้เองผ่าน MCP โดยไม่ต้องเปลี่ยนไปใช้ agent ตัวใหม่',
+    windows: 'ใช้ Windows และติดตั้งผ่าน npm',
+    own: 'มาในแอปตั้งแต่รุ่นถัดจาก 1.11.106 กดติดตั้งที่ ตั้งค่า › เกี่ยวกับ ไม่ต้องใช้คำสั่ง', get: 'ดาวน์โหลด',
+    any: 'Cursor และ agent อื่นที่อ่าน mcpServers',
+    folder: '--allow-fs=. คือโฟลเดอร์ที่ agent เปิดทำงานอยู่ ถ้าอยากระบุเอง ให้ใส่ path เต็มแทนจุด',
+    gets: 'agent จะได้ 5 เครื่องมือ', example: 'ตัวอย่างคำสั่งและคำตอบ',
     tools: [['run_js', 'ไฟล์ JavaScript หรือ TypeScript', ['js', 'ts']], ['run_tests', 'โฟลเดอร์ของ test', ['vitest']], ['run_build', 'project เว็บ', ['vite']], ['run_python', 'Python ใน sandbox', ['python']], ['run_node', 'ไฟล์บน Node ในเครื่องคุณ', ['node']]],
   },
   limits: {
@@ -59,8 +62,9 @@ export default {
     ],
   },
   start: {
-    title: 'ติดตั้ง', text: 'npm จะโหลดโปรแกรมของระบบคุณให้ ประมาณ 30 MB ส่วนไฟล์ที่ดาวน์โหลดเองจะเริ่มทำงานเร็วกว่า เพราะไม่ต้องผ่าน Node',
-    archives: 'ไฟล์สำหรับ Windows และ Linux', notes: 'Release notes', docs: 'เอกสาร',
+    title: 'ติดตั้ง', npm: 'ผ่าน npm', npmText: 'เลือกโปรแกรมที่ตรงกับระบบของคุณให้เอง ขนาดประมาณ 30 MB',
+    own: 'ดาวน์โหลดเอง', ownText: 'แตกไฟล์แล้วใช้ได้เลย และเริ่มทำงานเร็วกว่า เพราะไม่ต้องผ่าน Node',
+    notes: 'Release notes', docs: 'เอกสาร',
   },
   issues: 'แจ้งปัญหา',
 };
