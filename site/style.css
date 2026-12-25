@@ -86,7 +86,7 @@ dt code { font-weight: 600; }
 .links a { display: block; padding-block: 10px; }
 footer { background: var(--ink); color: #b9cade; padding-block: 28px; font-size: 15px; }
 
-@media (max-width: 1000px) { .mark { height: 62%; right: -150px; top: auto; bottom: -70px; translate: none; opacity: .75; } .hero { min-height: 0; } .lead { padding-bottom: 200px; } }
+@media (max-width: 1240px) { .mark { height: 62%; right: -150px; top: auto; bottom: -70px; translate: none; opacity: .75; } .hero { min-height: 0; } .lead { padding-bottom: 200px; } }
 @media (max-width: 760px) {
   .rows, .langs, .agents, .plain { grid-template-columns: minmax(0, 1fr); }
   nav ul { gap: 0 18px; }
