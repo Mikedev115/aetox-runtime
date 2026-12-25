@@ -2,11 +2,13 @@
 
 This document is the source of truth for what we build and in what order.
 It replaces the first draft of 6 Dec 2026. Every decision below was made on
-6 Dec 2026 unless marked otherwise.
+6 Dec 2026 unless marked otherwise. For what a release does today, start at
+[`docs/README.md`](README.md).
 
 ## 1. What this is for
 
-A runtime an AI agent uses to run, test and build JavaScript — and a base that
+A runtime an AI agent uses to run, test and build JavaScript, to run Python in a
+sandbox, and to wait less for Go and Rust (since v0.4.0, ADR 0006) — and a base that
 other people's frameworks can embed. Two goals, in this order:
 
 - **C — a base.** Embeddable from day one: a Rust crate, and a versioned
@@ -57,7 +59,7 @@ frameworks have to be able to use it without the Aetox harness.
   2 ms (`/proc/<pid>/statm` on Linux, `GetProcessMemoryInfo` on Windows) and the
   process is killed when the tree crosses it. cgroup v2 is not delegated to the
   user on the reference machine, so no cgroup backs this; the report says
-  `"mechanism":"watchdog"` and `README.md` says the same.
+  `"mechanism":"watchdog"` and `docs/COMMANDS.md` says the same.
 - **Soft cap at the isolate** (V8 heap limit), with a clear thrown error.
 - A job that trips its cap dies alone; the queue reschedules the rest.
 
@@ -76,7 +78,8 @@ first failure in full, the rest one line each.
 Per job: `fs`, `net`, `env`, `run`. `run` names the programs `child_process`
 may start — a base name (`node`, `git`) or `*`. Denied calls return a named error
 (`denied: net api.example.com`), never a hang. Documented honestly: this is a
-guardrail; the security boundary is the OS-level process sandbox.
+guardrail; the security boundary is the OS-level process sandbox. Python has one
+around the job itself; a JavaScript job does not.
 
 ## 4. The compatibility bar
 
@@ -127,7 +130,7 @@ DOM tests (R3): 372 of 559 files need a DOM. Both routes are measured —
 | D1 | Build the runtime on V8 in Rust, toolchain in Rust too (ADR 0005, 14 Dec 2026 — superseded the Go toolchain of 6 Dec 2026) | runtime ≠ engine; V8 matches the engine the shipped app already uses |
 | D2 | Embeddable from R1; freeze the extension API at 1.0 only after a real embedder has shipped on it | a base nobody can call is a slogan |
 | D3 | Name: **Aetox Runtime**, npm `aetox-runtime`, CLI `aetox-rt` | borrows the brand's trust; renaming later is cheaper than starting anonymous |
-| D4 | Licence: MIT OR Apache-2.0 | the Rust norm; fits V8 (BSD), the `v8` crate and esbuild (MIT) |
+| D4 | Licence: MIT, the `LICENSE` file (6 Dec 2026 said MIT OR Apache-2.0) | fits V8 (BSD), the `v8` crate and esbuild (MIT) |
 | D5 | One repository; the runtime is the only project here | the framework was dropped on 6 Dec 2026, so there is no second codebase to name |
 | D6 | QuickJS-ng deferred to P2; own engine research has no date | neither helps "replaces Node"; they cost months |
 | D7 | P0 ships immediately, independent of this project | it is the actual RAM pain, and it is one config line |

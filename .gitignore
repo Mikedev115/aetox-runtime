@@ -46,3 +46,4 @@ Thumbs.db
 
 # Python caches from verify/
 __pycache__/
+/site/dist/

@@ -58,28 +58,22 @@ The kill row's debt is paid and the row still stays here: **M7 PASS in both roun
 - `aetox-rt replay <audit>:<job>`, fixed clock and seed, from a record `run --audit` or `mcp --audit` wrote
 - a supervisor that runs several MCP servers inside one budget (`aetox-mcp.json`)
 
-What these are not: for a job there is still no OS sandbox — no AppContainer on Windows, no
-namespace on Linux around the runtime's own jobs or the Rust host's `run`-grant children — so
-a grant is a **guardrail, not a boundary**, and an allowed job can read what the process can
-read: `run_node` is the system node with the machine's own permissions
-(`docs/A1-TOOL-CONTRACT.md:277-279`), and `internal/sandbox` is reached from one file only,
-`internal/pkg/scripts.go:70`. The boundary that does exist confines **install lifecycle
-scripts**: on Linux with bubblewrap 0.11.1 (`.aetox-rt/compete/S1/sandbox-run.txt:4`) a script
-runs in a rebuilt root where a host path it was not granted is absent rather than refused — a
-postinstall reading `$HOME/.aetox-outside-secret` answers `cat: /home/mikedev/.aetox-outside-secret: No such file or directory` (`.aetox-rt/compete/S2/outside/final-confined.log:2`)
-while the same script prints `S2-OUTSIDE-SECRET-do-not-read` under `AETOX_SANDBOX_SCRIPTS=0`
-(`.aetox-rt/compete/S2/outside/final-control.log:1-2`), and it costs the install little: that
-one-line postinstall ran 87 ms confined against 15 ms unconfined (`script_runs[].ms` in the
-same two logs). Its limit is the mount namespace's, not an identity's: a file the caller owns
-inside a granted directory still reads (`FINDING S1-a2`, `docs/notes/2026-12-11-S-sandbox.md`
-§6). That boundary only ever wraps a script the caller asked for: no lifecycle script runs at
-all unless `--allow-scripts` names its package, and a named one runs unconfined on Windows and
-on a Linux without bubblewrap, in one line that names the package, says `--allow-scripts` is why
-it ran, and says what the machine lacked (`internal/pkg/scripts.go:47-53`). An unelevated AppContainer
-is reachable on this machine — profile created, child launched at Low integrity, profile and
-ACL denials observed, with no UAC prompt, verdict `reachable-unelevated`
-(`docs/notes/2026-12-11-S3-appcontainer.md` §2, §3) — and nothing in `aetox-rt` calls it, so it
-is a route, not a sandbox.
+What these are not, for JavaScript: the job's own isolate has no OS sandbox around it, so a grant is a
+**guardrail, not a boundary**, and an allowed job can read what the process can read. `run_node` is the
+system node with the machine's own permissions (`docs/A1-TOOL-CONTRACT.md` §6.3).
+
+Where there is an OS boundary, on v0.4.0:
+
+- **Python jobs:** an AppContainer on Windows, bubblewrap with a seccomp filter on Linux. Without it the job is
+  refused (ADR 0006, `verify/python-lane.mjs`).
+- **What a JavaScript job starts, on Linux:** its child process runs under bubblewrap in a rebuilt root, where a
+  host path it was not granted is absent (F31, `verify/sandbox.sh`). On Windows it is not confined.
+- **Install scripts:** none runs unless `--allow-scripts` names its package. A named one runs under bubblewrap on
+  Linux, or in an AppContainer on Windows (F30, `verify/sandbox.ps1`). On a Linux without bubblewrap it
+  runs unconfined, and one line says so.
+
+The first measurements of that boundary are in `docs/notes/2026-12-11-S-sandbox.md` and
+`docs/notes/2026-12-11-S3-appcontainer.md`. A file the caller owns inside a granted directory still reads.
 
 `cwd` is where a job runs, not a wall: measured 10 Dec 2026, `cwd` may be `C:/Windows` and the
 call is accepted, and an `fs` grant does not cover the module loader — with `--allow-fs` naming
@@ -105,4 +99,4 @@ inspector fixture) — on 10 Dec 2026: `verify/windows.ps1` → `WINDOWS GATE GR
 WSL → `lines: 22 passed, 1 failed (failed: F18 )`. The §2 rows above were measured on
 `b34defc`'s binary (sha256 `7F7B1D41…`) and were not re-taken for this; A8 and A9 are the later exceptions — A8's binary the one built from the tree that became `821c891` (`aetox-rt.exe` sha256 `e79fda62…`, `A2-install-tar-cold.log:5`), and A9's the working-tree binary after `2724955` (sha256 `9196acfe…`, `.aetox-rt/tmp/k6-final2.log`).
 
-README §"Where this competes" and `verify/arena.ps1` must agree with §2 of this file.
+`verify/arena.ps1` must agree with §2 of this file, and so must the sentence about other runtimes in the README.

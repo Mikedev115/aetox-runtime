@@ -1,11 +1,13 @@
 # Where the `node:` surface stands
 
-date: 2026-12-08 · aetox-rt 0.1.0 · source of every count here:
-`node -e "require('module').builtinModules"` on node 22.23.2 (58 names with the
-sub-paths), `rust/src/loader.rs:8` for what this runtime answers, and
-`fixtures/nodecompat/packages.mjs` for the package smoke.
+Counted again on v0.4.0, 25 Dec 2026, by importing each name of
+`require('module').builtinModules` on node 22.23.2 without the `_` ones: **50 of 54 load**.
+`stream/consumers`, `sys`, `trace_events` and `wasi` do not. That a module loads does not mean
+that all of it works: what is missing fails with an error that names it.
 
-## Shipped — a module graph can import these today
+The edges below were written from 6 to 8 Dec 2026, on aetox-rt 0.1.0. Some are gone since.
+
+## What the main modules carry
 
 | module | what it carries in this runtime |
 |---|---|
@@ -88,7 +90,6 @@ no `SIGUSR1`; one session per process, and a new client replaces the old one;
 `console.log` from the program does not reach the DevTools console, because the
 native `console` writes the host's JSON directly instead of through the
 inspector's console delegate.
-| small JS-only modules | `punycode`, `zlib`, `timers/promises`, `util/types`, `stream/promises`, `stream/web` | absent; `assert`, `querystring`, `string_decoder`, `tty`, `readline`, `fs/promises` were added on 7 Dec |
 
 ## The smoke, measured
 
@@ -123,6 +124,6 @@ extension, and the missing `tty`/`readline`/`perf_hooks`/`fs.promises`.
 
 ## What this means
 
-A project that only imports from the first table runs. A project that imports
-`wasi`, `v8` or the `node:inspector` module does not, and the error names the
-module rather than failing silently (`rust/src/loader.rs:14`).
+Most projects that import only these modules run. One that imports `wasi` or
+`trace_events` does not, and the error names the module rather than failing
+silently. `child_process.fork` is refused by name.
