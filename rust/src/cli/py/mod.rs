@@ -10,7 +10,7 @@
 #[cfg(windows)]
 mod home;
 #[cfg(windows)]
-mod lane;
+pub mod lane;
 
 pub fn cmd_py(args: &[String]) -> i32 {
     #[cfg(windows)]

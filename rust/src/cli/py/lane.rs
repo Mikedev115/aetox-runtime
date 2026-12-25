@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -36,10 +36,13 @@ extern "system" {
 
 /// The interpreters that are ready or on their way. They are made on threads
 /// of their own: making one takes longer than a small job does.
-struct Lane {
+pub struct Lane {
     pool: VecDeque<JoinHandle<Result<Warm, String>>>,
     make: Arc<Make>,
+    /// How many wait when jobs come one by one, and how many now.
     size: usize,
+    now: usize,
+    last: Instant,
 }
 
 /// What every interpreter of a lane is made with. The grants end with it, after
@@ -47,11 +50,21 @@ struct Lane {
 struct Make {
     grants: Grants,
     home: Home,
+    with: Vec<PathBuf>,
     preload: Vec<String>,
+    /// What the jobs before imported: the next one mostly imports it again.
+    guess: Mutex<VecDeque<Want>>,
     env: Vec<String>,
     cwd: Option<PathBuf>,
     limits: Limits,
     made: AtomicU64,
+}
+
+/// What one job's code imports.
+#[derive(Clone, Default, PartialEq)]
+struct Want {
+    path: Vec<String>,
+    modules: Vec<String>,
 }
 
 impl Drop for Lane {
@@ -76,8 +89,10 @@ struct Warm {
 
 impl Drop for Warm {
     fn drop(&mut self) {
+        let t0 = Instant::now();
         self.p.kill();
         let _ = std::fs::remove_dir_all(&self.scratch);
+        timing("cleared", t0);
     }
 }
 
@@ -97,6 +112,7 @@ struct Job<'a> {
     name: &'a str,
     code: &'a str,
     argv: &'a [String],
+    path: &'a [String],
 }
 
 enum End {
@@ -127,11 +143,21 @@ impl Make {
         let mut argv = vec![self.home.exe.to_string_lossy().into_owned()];
         argv.extend(["-I", "-B", "-X", "utf8"].map(String::from));
         argv.push(self.home.boot.to_string_lossy().into_owned());
-        argv.extend(self.preload.iter().cloned());
+        let mut path: Vec<String> = self.with.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let mut guess: Vec<String> = Vec::new();
+        for w in self.guess.lock().unwrap().iter() {
+            path.extend(w.path.iter().filter(|p| !path.contains(p)).cloned().collect::<Vec<_>>());
+            guess.extend(w.modules.iter().filter(|m| !guess.contains(m)).cloned().collect::<Vec<_>>());
+        }
+        argv.extend([path.join("\n"), self.preload.join("\n"), guess.join("\n")]);
         let name = container_name(std::process::id(), n);
+        let t0 = Instant::now();
         let spawned = Container::new(&name).and_then(|c| {
+            timing("container", t0);
             c.allow_scratch(&scratch)?;
+            timing("scratch", t0);
             let p = c.spawn(&argv, self.cwd.as_deref().unwrap_or(&scratch), &env, &self.limits, &self.grants)?;
+            timing("process", t0);
             Ok((p, c))
         });
         let (mut p, container) = match spawned {
@@ -157,9 +183,37 @@ impl Make {
 
 }
 
+impl Make {
+    /// The packages `code` imports, copied where they are new. One that cannot
+    /// be is left for the job to miss: Python says best which import failed.
+    fn want(&self, code: &str) -> Want {
+        let (packages, modules) = self.home.wanted(code);
+        match self.home.packages(&packages) {
+            Ok(p) => Want { path: p.iter().map(|p| p.to_string_lossy().into_owned()).collect(), modules },
+            Err(e) => {
+                failf(format!("py: {}", e));
+                Want::default()
+            }
+        }
+    }
+
+    fn learn(&self, w: &Want) {
+        // These two do something when they are imported.
+        let modules: Vec<String> = w.modules.iter().filter(|m| !matches!(m.as_str(), "this" | "antigravity")).cloned().collect();
+        if modules.is_empty() {
+            return;
+        }
+        let w = Want { path: w.path.clone(), modules };
+        let mut g = self.guess.lock().unwrap();
+        g.retain(|x| *x != w);
+        g.push_front(w);
+        g.truncate(3);
+    }
+}
+
 impl Lane {
     fn fill(&mut self) {
-        while self.pool.len() < self.size {
+        while self.pool.len() < self.now {
             let make = self.make.clone();
             self.pool.push_back(std::thread::spawn(move || make.start(false)));
         }
@@ -167,11 +221,43 @@ impl Lane {
 
     /// The oldest one, with its imports done.
     fn take(&mut self) -> Result<Warm, String> {
+        // Jobs that come faster than one interpreter starts get more of them at
+        // once; a pause gives the memory back.
+        if self.last.elapsed() > Duration::from_secs(3) {
+            self.now = self.size;
+        }
         self.fill();
+        let t0 = Instant::now();
         let made = self.pool.pop_front().map(|h| h.join());
         let mut w = made.and_then(|r| r.ok()).unwrap_or_else(|| Err("the thread that starts interpreters failed".into()))?;
         w.ready()?;
+        if t0.elapsed() > Duration::from_millis(30) && self.last.elapsed() < Duration::from_secs(3) {
+            self.now = (self.now + 1).min(self.size.max(4));
+        }
+        self.last = Instant::now();
         Ok(w)
+    }
+
+    /// One job in a session: what its code imports, an interpreter for it, and
+    /// the next one on its way while it runs.
+    fn job(&mut self, code: &str, argv: &[String], timeout: Duration, first: Option<Warm>, stop: &AtomicBool) -> Result<(Done, Warm), String> {
+        let want = self.make.want(code);
+        let mut w = match first {
+            Some(w) => w,
+            None => self.take()?,
+        };
+        let t0 = w.send(&Job { name: "<job>", code, argv, path: &want.path });
+        self.make.learn(&want);
+        self.fill();
+        let d = w.finish(t0, timeout, stop);
+        Ok((d, w))
+    }
+}
+
+fn timing(what: &str, t0: Instant) {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("AETOX_TIMING").is_some());
+    if *ON {
+        eprintln!("timing py {:12} {:7.1} ms", what, t0.elapsed().as_secs_f64() * 1000.0);
     }
 }
 
@@ -195,16 +281,9 @@ fn sweep() {
 }
 
 fn first_answer(line: &str) -> Result<(), String> {
-    #[derive(Deserialize)]
-    struct Boot {
-        ready: bool,
-        #[serde(default)]
-        error: String,
-    }
-    match serde_json::from_str::<Boot>(line) {
-        Ok(b) if b.ready => Ok(()),
-        Ok(b) => Err(b.error),
-        Err(_) => Err(String::new()),
+    match line.trim_end() {
+        "ready" => Ok(()),
+        l => Err(l.strip_prefix("failed ").unwrap_or("").to_string()),
     }
 }
 
@@ -253,15 +332,14 @@ impl Warm {
     /// Hands the job over; `finish` waits for it. Apart, so that a session can
     /// start the next interpreter while this one already works.
     fn send(&mut self, job: &Job) -> Instant {
-        #[derive(Serialize)]
-        struct Line<'a> {
-            name: &'a str,
-            argv: &'a [String],
-            code: &'a str,
-        }
         let t0 = Instant::now();
-        let mut line = serde_json::to_vec(&Line { name: job.name, argv: job.argv, code: job.code }).unwrap_or_default();
+        let path = job.path.join("\n");
+        let fields: Vec<&str> = [job.name, job.code, &path].into_iter().chain(job.argv.iter().map(String::as_str)).collect();
+        let mut line = fields.iter().map(|f| f.len().to_string()).collect::<Vec<_>>().join(" ").into_bytes();
         line.push(b'\n');
+        for f in &fields {
+            line.extend_from_slice(f.as_bytes());
+        }
         // Written beside the wait: a job larger than the pipe must not hold
         // its own deadline up. The pipe is closed after it, so input() ends.
         if let Some(mut f) = self.p.stdin.take() {
@@ -272,13 +350,13 @@ impl Warm {
         t0
     }
 
-    fn finish(&mut self, t0: Instant, timeout: Duration) -> Done {
+    fn finish(&mut self, t0: Instant, timeout: Duration, stop: &AtomicBool) -> Done {
         let end = loop {
             let left = timeout.saturating_sub(t0.elapsed());
             if let Some(code) = self.p.wait(left.as_millis().min(50) as u32) {
                 break End::Exit(code);
             }
-            if STOP.load(Ordering::SeqCst) {
+            if STOP.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst) {
                 break End::Killed("canceled");
             }
             if left.is_zero() {
@@ -373,15 +451,20 @@ pub fn cmd(args: &[String]) -> i32 {
     match program {
         None => serve(&mut lane, timeout),
         Some((name, code, argv)) => {
+            let t0 = Instant::now();
             let started = lane.make.start(true).and_then(|mut w| w.ready().map(|()| w));
+            timing("ready", t0);
             match started {
                 Err(e) => {
                     failf(format!("py: {}", e));
                     2
                 }
                 Ok(mut w) => {
-                    let t0 = w.send(&Job { name: &name, code: &code, argv: &argv });
-                    match w.finish(t0, timeout).end {
+                    let want = lane.make.want(&code);
+                    let t0 = w.send(&Job { name: &name, code: &code, argv: &argv, path: &want.path });
+                    let end = w.finish(t0, timeout, &STOP).end;
+                    timing("ran", t0);
+                    match end {
                         End::Exit(code) => code,
                         End::Killed(why) => {
                             failf(format!("py: killed: {}", why));
@@ -394,47 +477,101 @@ pub fn cmd(args: &[String]) -> i32 {
     }
 }
 
+/// What a lane may do and holds.
+#[derive(Clone, Default, PartialEq)]
+pub struct Options {
+    pub python: String,
+    pub with: Vec<String>,
+    pub preload: Vec<String>,
+    /// Folders to read and write.
+    pub fs: Vec<String>,
+    pub env: Vec<String>,
+    pub cwd: String,
+    pub memory: u64,
+    pub processes: u32,
+    pub pool: usize,
+}
+
 fn open(fs: &FlagSet, memory: u64) -> Result<Lane, String> {
     unsafe { SetConsoleCtrlHandler(on_ctrl, 1) };
-    sweep();
     let split = |k: &str| -> Vec<String> {
         fs.get_list(k).iter().flat_map(|v| v.split(',')).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
     };
-    let grants = split("allow-fs").iter().map(|p| grantable(p)).collect::<Result<Vec<_>, _>>()?;
-    let cwd = match fs.get_str("cwd") {
-        d if d.is_empty() => None,
-        d => {
-            let real = std::fs::canonicalize(&d).map_err(|e| format!("--cwd={}: {}", d, e))?;
+    Lane::open(&Options {
+        python: fs.get_str("python"),
+        with: split("with"),
+        preload: split("preload"),
+        fs: split("allow-fs"),
+        env: split("allow-env"),
+        cwd: fs.get_str("cwd"),
+        memory,
+        processes: fs.get_int("max-procs") as u32,
+        pool: fs.get_int("pool") as usize,
+    })
+}
+
+impl Lane {
+    pub fn open(o: &Options) -> Result<Lane, String> {
+        sweep();
+        let grants = o.fs.iter().map(|p| grantable(p)).collect::<Result<Vec<_>, _>>()?;
+        let cwd = if o.cwd.is_empty() {
+            None
+        } else {
+            let real = std::fs::canonicalize(&o.cwd).map_err(|e| format!("--cwd={}: {}", o.cwd, e))?;
             if !grants.iter().any(|g| real.starts_with(g)) {
-                return Err(format!("denied: fs {} (--cwd needs an --allow-fs that covers it)", d));
+                return Err(format!("denied: fs {} (--cwd needs an --allow-fs that covers it)", o.cwd));
             }
             Some(real)
+        };
+        let home = home::open(&o.python)?;
+        let with = home.packages(&o.with)?;
+        let system = ["SystemRoot", "windir", "SystemDrive", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"];
+        let env = system
+            .iter()
+            .map(|k| k.to_string())
+            .chain(o.env.iter().cloned())
+            .filter_map(|k| std::env::var(&k).ok().map(|v| format!("{}={}", k, v)))
+            .collect();
+        static LANES: AtomicU64 = AtomicU64::new(0);
+        let id = LANES.fetch_add(1, Ordering::SeqCst);
+        let mut granted = Grants::new(&format!("aetoxRuntimePython{}x{}", std::process::id(), id))?;
+        for g in &grants {
+            granted.allow(&g.to_string_lossy())?;
         }
-    };
-    let home = home::open(&fs.get_str("python"), &split("with"))?;
-    let mut env: Vec<String> = ["SystemRoot", "windir", "SystemDrive", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok().map(|v| format!("{}={}", k, v)))
-        .collect();
-    for k in split("allow-env") {
-        if let Ok(v) = std::env::var(&k) {
-            env.push(format!("{}={}", k, v));
-        }
+        let make = Make {
+            grants: granted,
+            home,
+            with,
+            preload: o.preload.clone(),
+            guess: Default::default(),
+            env,
+            cwd,
+            limits: Limits { memory: o.memory, processes: o.processes },
+            // One process may have several lanes, and the names of their
+            // containers come from this.
+            made: AtomicU64::new(id * 1_000_000),
+        };
+        Ok(Lane { pool: VecDeque::new(), make: Arc::new(make), size: o.pool, now: o.pool, last: Instant::now() })
     }
-    let mut granted = Grants::new(&format!("aetoxRuntimePython{}", std::process::id()))?;
-    for g in &grants {
-        granted.allow(&g.to_string_lossy())?;
+
+    /// One job for a caller in this process.
+    pub fn run(&mut self, code: &str, argv: &[String], timeout: Duration, stop: &AtomicBool) -> Result<Outcome, String> {
+        let (d, _w) = self.job(code, argv, timeout, None, stop)?;
+        let (exit, killed) = match d.end {
+            End::Exit(c) => (c, ""),
+            End::Killed(why) => (1, why),
+        };
+        Ok(Outcome { exit, killed, ms: d.ms, stdout: d.out.text(), stderr: d.err.text() })
     }
-    let make = Make {
-        grants: granted,
-        home,
-        preload: split("preload"),
-        env,
-        cwd,
-        limits: Limits { memory, processes: fs.get_int("max-procs") as u32 },
-        made: AtomicU64::new(0),
-    };
-    Ok(Lane { pool: VecDeque::new(), make: Arc::new(make), size: fs.get_int("pool") as usize })
+}
+
+pub struct Outcome {
+    pub exit: i32,
+    /// Why it was stopped, or nothing.
+    pub killed: &'static str,
+    pub ms: u64,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 // ---------------------------------------------------------------- session
@@ -544,7 +681,7 @@ fn serve(lane: &mut Lane, timeout: Duration) -> i32 {
         v: PROTOCOL_V,
         ev: "ready",
         runtime: runtime_tag(),
-        python: &lane.make.home.version,
+        python: lane.make.home.version(),
         sandbox: "appcontainer",
         preload: &lane.make.preload,
     }));
@@ -585,18 +722,17 @@ fn serve(lane: &mut Lane, timeout: Duration) -> i32 {
                 continue;
             }
         };
-        let mut w = match first.take().map(Ok).unwrap_or_else(|| lane.take()) {
-            Ok(w) => w,
+        let limit = job.limits.timeout_ms.map(Duration::from_millis).unwrap_or(timeout);
+        let w = match lane.job(&job.code, &job.argv, limit, first.take(), &STOP) {
+            Ok((d, w)) => {
+                println_line(&answer(op.id, d));
+                w
+            }
             Err(e) => {
                 refuse(op.id, "start", &e);
                 continue;
             }
         };
-        let t0 = w.send(&Job { name: "<job>", code: &job.code, argv: &job.argv });
-        // The next one starts now and imports while this job runs.
-        lane.fill();
-        let d = w.finish(t0, job.limits.timeout_ms.map(Duration::from_millis).unwrap_or(timeout));
-        println_line(&answer(op.id, d));
         // Its folder and its container go after the answer, not before it.
         drop(w);
     }

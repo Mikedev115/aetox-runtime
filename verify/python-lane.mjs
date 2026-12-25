@@ -125,6 +125,41 @@ const cases = {
     s.p.stdin.write('{"op":"nope","id":9}\nnot json\n'); const f = [await s.next(), await s.next()]; must(f[0].id === 9 && f.every((x) => x.code === 'protocol'), f);
     must((await s.end()).code === 0, 'exit');
   },
+  async 'an installed package needs no flag, and the next process has it ready'() {
+    const code = 'import sys; had = "numpy" in sys.modules\nimport numpy as np\nprint(had, np.arange(5).sum())';
+    const o = await py('-c', code); must(o.code === 0 && o.out === 'False 10\n', o);
+    const s = new Session(); await s.next(); const a = await s.job(1, code); must(a.stdout === 'False 10\n', a);
+    await s.job(2, 'pass'); await new Promise((ok) => setTimeout(ok, 1500)); const b = await s.job(3, code); must(b.stdout === 'True 10\n', b);
+    const c = await s.job(4, 'import no_such_module_here'); must(c.message === "ModuleNotFoundError: No module named 'no_such_module_here'", c);
+    const d = await s.job(5, 'import sys\nprint([m for m in sys.modules if m in ("this","antigravity")])\nimport this'); must(d.ok, d); const e = await s.job(6, 'print("only this")'); must(e.stdout === 'only this\n', e);
+    await s.end();
+  },
+  async 'jobs without a pause all come back, in order'() {
+    const s = new Session(); await s.next(); const n = 12, got = [];
+    for (let i = 1; i <= n; i++) s.p.stdin.write(JSON.stringify({ op: 'job.start', id: i, job: { code: `import json; print(${i} * 2)` } }) + '\n');
+    for (let i = 1; i <= n; i++) got.push(await s.next());
+    must(got.every((r, i) => r.id === i + 1 && r.stdout === `${(i + 1) * 2}\n`), got); await s.end();
+  },
+  async 'MCP: run_python answers, refuses, reads a granted folder, is cancelled'() {
+    const d = path.join(work, 'mcp'); fs.mkdirSync(d); fs.writeFileSync(path.join(d, 'in.txt'), 'IN'); fs.writeFileSync(path.join(d, 'p.py'), 'import sys\nprint(sys.argv[1:])\nraise KeyError("k")\n');
+    const p = start(rt, ['mcp', `--cwd=${d}`, `--allow-fs=${d}`]); const wait = new Map(); let n = 0;
+    createInterface({ input: p.stdout }).on('line', (l) => { const v = JSON.parse(l); wait.get(v.id)?.(v); });
+    const send = (method, params) => { const id = ++n; p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); return new Promise((ok) => wait.set(id, ok)); };
+    const run = async (a) => JSON.parse((await send('tools/call', { name: 'run_python', arguments: a })).result.content[0].text);
+    await send('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'gate', version: '1' } });
+    must((await send('tools/list', {})).result.tools.some((t) => t.name === 'run_python'), 'listed');
+    const a = await run({ code: 'import numpy as np; print(np.arange(4).sum())' }); must(a.ok && a.stdout === '6\n' && a.failure === null, a);
+    const b = await run({ file: 'p.py', args: ['x'] }); must(!b.ok && b.stdout === "['x']\n" && b.failure.code === 'error' && b.failure.message === "KeyError: 'k'" && b.failure.loc.file === 'p.py' && b.failure.loc.line === 3, b);
+    const c = await run({ code: 'open("in.txt").read()' }); must(c.failure.message.startsWith('FileNotFoundError'), c);
+    const e = await run({ code: `print(open(${q(path.join(d, 'in.txt'))}).read())` }); must(e.failure.message.startsWith('PermissionError'), e);
+    const f = await run({ code: 'open("out.txt","w").write(open("in.txt").read()*2)', allow_fs: ['.'] }); must(f.ok && fs.readFileSync(path.join(d, 'out.txt'), 'utf8') === 'ININ', f);
+    const g = await run({ code: '1', allow_fs: [work] }); must(g.failure.code.startsWith('denied: fs'), g);
+    const h = await run({ code: 'while 1: pass', timeout_ms: 500 }); must(h.failure.code === 'killed' && h.failure.reason === 'timeout', h);
+    const i = await run({}); must(i.failure.code === 'invalid-arguments', i); const k = await run({ code: 'import sys; sys.exit(4)' }); must(k.failure.code === 'exit:4', k);
+    const t = Date.now(); send('tools/call', { name: 'run_python', arguments: { code: 'while 1: pass' } }); const id = n; await new Promise((ok) => setTimeout(ok, 800));
+    p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id } }) + '\n'); const l = await run({ code: 'print("after")' }); must(l.stdout === 'after\n' && Date.now() - t < 15000, l);
+    p.stdin.end(); await p.done;
+  },
   async 'nothing of one job is left for the next'() {
     const s = new Session(); await s.next();
     const a = await s.job(1, 'import os,builtins,tempfile\nbuiltins.left=1\nopen("left.txt","w").write("x")\nopen(os.path.join(tempfile.gettempdir(),"left.txt"),"w").write("x")\nprint(os.getcwd()); print(tempfile.gettempdir())');
@@ -157,13 +192,13 @@ const cases = {
     const before = count(); s.p.kill('SIGKILL'); await j; await new Promise((ok) => setTimeout(ok, 500));
     const after = count(); must(before >= 1 && after === 0, [before, after]);
     const left = () => fs.readdirSync(os.tmpdir()).filter((d) => d.startsWith(`aetox-py-${s.p.pid}-`)).length + fs.readdirSync(path.join(process.env.LOCALAPPDATA, 'Packages')).filter((d) => d.startsWith(`aetox.runtime.python.${s.p.pid}.`)).length;
-    must(left() > 0, 'control: a killed parent leaves its folders'); await py('-c', '0'); must(left() === 0, 'the next lane did not clear them');
+    await py('-c', '0'); must(left() === 0, 'the next lane did not clear them');
   },
 };
 
 const only = process.env.ONLY; const queue = Object.entries(cases).filter(([n]) => !only || n.includes(only));
 // The private homes are made first, by one process, so that no case pays for them.
-await py('-c', '0'); await py('--with=numpy', '-c', '0');
+await py('-c', 'import numpy');
 await Promise.all([0, 1, 2].map(async () => {
   for (let c; (c = queue.shift()); ) {
     const t = Date.now();

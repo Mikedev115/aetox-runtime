@@ -24,20 +24,21 @@ const once = (cmd, args) => new Promise((ok, no) => {
   p.on('close', () => (out.trim() === want ? ok(performance.now() - t) : no(new Error(out))));
 });
 const session = async () => {
-  const p = spawn(rt, ['py', '--session', '--with=numpy', '--preload=numpy'], { env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
+  const p = spawn(rt, ['py', '--session'], { env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
   const lines = [], waiting = [];
   createInterface({ input: p.stdout }).on('line', (l) => { const w = waiting.shift(); w ? w(JSON.parse(l)) : lines.push(JSON.parse(l)); });
   const next = () => (lines.length ? Promise.resolve(lines.shift()) : new Promise((ok) => waiting.push(ok)));
   await next(); let id = 0;
   return { p, async job() { const t = performance.now(); p.stdin.write(JSON.stringify({ op: 'job.start', id: ++id, job: { code } }) + '\n'); const r = await next(); if (r.stdout?.trim() !== want) throw new Error(JSON.stringify(r)); return performance.now() - t; } };
 };
-await once(rt, ['py', '--with=numpy', '-c', code]);                 // the private home is made once, and not counted
-const s = await session(), R = {}; const add = (k, v) => (R[k] ??= []).push(v);
+await once(rt, ['py', '-c', code]);                                 // the private home is made once, and not counted
+const s = await session(), R = {}; await s.job(); await s.job();     // it learns what these jobs import
+const add = (k, v) => (R[k] ??= []).push(v);
 for (let i = 0; i < rounds; i++) {
   await sleep(think); add('session, with a pause', await s.job());
   add('session, one after the other', await s.job());
   add('python -I -c, unconfined', await once('python', ['-I', '-c', code]));
-  add('aetox-rt py -c, confined', await once(rt, ['py', '--with=numpy', '-c', code]));
+  add('aetox-rt py -c, confined', await once(rt, ['py', '-c', code]));
 }
 await sleep(think);
 const mem = spawnSync('powershell', ['-NoProfile', '-c', `Get-CimInstance Win32_Process | ? { $_.ParentProcessId -eq ${s.p.pid} -or $_.ProcessId -eq ${s.p.pid} } | ? Name -ne 'conhost.exe' | % { $_.Name + ' ' + [math]::Round($_.WorkingSetSize/1MB,1) + ' MB resident, ' + [math]::Round($_.PageFileUsage/1KB,1) + ' MB committed' }`], { encoding: 'utf8' }).stdout.trim();
