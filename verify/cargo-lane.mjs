@@ -46,5 +46,15 @@ const m = kept(), i = run(true, p2, ['build'], { RUSTFLAGS: '-Copt-level=1' }); 
 const k1 = run(false, p1, ['check']), k2 = run(true, p2, ['check']); check('check', k1.code === 0 && k2.code === 0, k2.err);
 fs.writeFileSync(path.join(p1, 'src', 'main.rs'), 'fn main() { let x: i32 = "no"; }\n'); fs.copyFileSync(path.join(p1, 'src', 'main.rs'), path.join(p0, 'src', 'main.rs'));
 const errs = (s) => s.split('\n').filter((l) => !/Compiling|Finished|warning: build failed/.test(l)).join('\n'); const l1 = run(false, p0, ['build']), l2 = run(true, p1, ['build']); check('an error is said as cargo says it', l1.code === l2.code && l1.code !== 0 && errs(l1.err) === errs(l2.err), l1.err + '\n---\n' + l2.err);
+if (process.platform === 'win32') {
+  // LLD links what is not optimised; what it cannot link, their own linker does.
+  const main = path.join(p2, 'src', 'main.rs'), text = fs.readFileSync(main, 'utf8'), build = () => { fs.appendFileSync(main, '// again\n'); return run(true, p2, ['build', '-v']); };
+  const o = build(); check('the program that LLD linked runs', o.code === 0 && exe(p2) === want, JSON.stringify(o));
+  fs.writeFileSync(main, text.replace('fn main() {', 'unsafe extern "C" { fn nowhere_at_all(); }\nfn unused_one() {}\nfn main() { unsafe { nowhere_at_all() };'));
+  const x = run(true, p2, ['build']), y = run(false, p2, ['build']); fs.writeFileSync(main, text);
+  const count = (s, w) => s.split(w).length - 1;
+  check('a link error is their linker\'s, and all is said once', x.code !== 0 && x.code === y.code && !/lld/i.test(x.err) && x.err.includes('nowhere_at_all') && count(x.err, 'unused_one') === count(y.err, 'unused_one') && count(x.err, 'linking with') === 1, x.err + '\n---\n' + y.err);
+  const again = build(); check('and it builds again', again.code === 0 && exe(p2) === want, again.err);
+}
 fs.rmSync(work, { recursive: true, force: true }); for (const [k, v] of Object.entries(S)) console.log(`${k.padEnd(28)} ${v.toFixed(1)} s`);
 console.log(`cargo-lane: ${failed} failed`); process.exit(failed ? 1 : 0);

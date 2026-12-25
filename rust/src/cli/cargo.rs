@@ -9,6 +9,10 @@
 //! of the package, and the content of every crate it links and of the source its
 //! build script wrote. Each project keeps its own target folder, and its own
 //! crates and incremental state are not touched.
+//!
+//! On Windows a program or test of the person's own that is not optimised is
+//! linked by the LLD that comes with their Rust, about a fifth of the time from
+//! an edit to a program. Where LLD cannot, their linker does it.
 
 use super::failf;
 use std::collections::BTreeSet;
@@ -77,7 +81,10 @@ pub fn rustc(args: &[String]) -> i32 {
     let had = unit.as_ref().is_some_and(|u| u.place.is_dir());
     let code = match &unit {
         Some(u) => u.make(tool, rest),
-        None => plain(tool, rest),
+        None => match lld(rest) {
+            Some(with) => linked(tool, rest, &with),
+            None => plain(tool, rest),
+        },
     };
     if let (Some(f), Some(n)) = (std::env::var_os("AETOX_CARGO_LOG"), rest.iter().skip_while(|a| *a != "--crate-name").nth(1)) {
         let what = if unit.is_none() { "built" } else if had { "taken" } else { "kept" };
@@ -95,6 +102,79 @@ fn plain(tool: &str, rest: &[String]) -> i32 {
             2
         }
     }
+}
+
+/// What to add for LLD to link this. None where another linker does: an
+/// optimised build is what people ship, and who names a linker or gives it
+/// arguments chose it.
+fn lld(rest: &[String]) -> Option<Vec<String>> {
+    if !cfg!(windows) || !quick_program(rest) {
+        return None;
+    }
+    // cargo tells its own path, <toolchain>/bin/cargo.exe.
+    let libs = PathBuf::from(std::env::var_os("CARGO")?).parent()?.parent()?.join("lib").join("rustlib");
+    let host = std::fs::read_dir(&libs).ok()?.flatten().find(|e| e.path().join("bin").join("rust-lld.exe").is_file())?;
+    let bin = host.path().join("bin");
+    let name = host.file_name().to_string_lossy().into_owned();
+    if rest.iter().enumerate().any(|(i, a)| a.strip_prefix("--target=").is_some_and(|t| t != name) || (a == "--target" && rest.get(i + 1) != Some(&name))) {
+        return None;
+    }
+    if name.ends_with("-msvc") {
+        return Some(vec![format!("-Clinker={}", bin.join("rust-lld.exe").display())]);
+    }
+    let dir = bin.join("gcc-ld");
+    (name.ends_with("-gnu") && dir.join("ld.lld.exe").is_file())
+        .then(|| vec![format!("-Clink-arg=-B{}", dir.to_string_lossy().replace('\\', "/")), "-Clink-arg=-fuse-ld=lld".into()])
+}
+
+fn quick_program(rest: &[String]) -> bool {
+    let mut program = false;
+    let mut links = false;
+    for (i, a) in rest.iter().enumerate() {
+        let next = rest.get(i + 1).map_or("", String::as_str);
+        let code = if a == "-C" || a == "--codegen" { Some(next) } else { a.strip_prefix("-C").or_else(|| a.strip_prefix("--codegen=")) };
+        if code.is_some_and(|c| c.starts_with("link") || (c.starts_with("opt-level=") && c != "opt-level=0")) || a == "-O" {
+            return false;
+        }
+        program |= a == "--test" || (a == "--crate-type" && next == "bin") || a == "--crate-type=bin";
+        links |= a.strip_prefix("--emit=").is_some_and(|e| e.split(',').any(|e| e == "link"));
+    }
+    program && links
+}
+
+/// Links with LLD; again as the person has it where that failed. What rustc
+/// says of the code goes on as it comes and once.
+fn linked(tool: &str, rest: &[String], with: &[String]) -> i32 {
+    let Ok(mut child) = Command::new(tool).args(rest).args(with).stderr(Stdio::piped()).spawn() else {
+        return plain(tool, rest);
+    };
+    let (mut said, mut held) = (BTreeSet::new(), false);
+    let mut each = |from: std::process::ChildStderr, again: bool| {
+        let mut from = BufReader::new(from);
+        let mut line = Vec::new();
+        while from.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            let text = String::from_utf8_lossy(&line);
+            held |= !again && ["linking with `", "linker `"].iter().any(|m| text.contains(m)) && text.contains("error");
+            if if again { !said.contains(&line) } else { !held } {
+                let _ = std::io::stderr().write_all(&line);
+            }
+            if !again {
+                said.insert(line.clone());
+            }
+            line.clear();
+        }
+        held
+    };
+    let failed = child.stderr.take().is_some_and(|e| each(e, false));
+    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+    if code == 0 || !failed {
+        return code;
+    }
+    let Ok(mut child) = Command::new(tool).args(rest).stderr(Stdio::piped()).spawn() else { return code };
+    if let Some(e) = child.stderr.take() {
+        each(e, true);
+    }
+    child.wait().ok().and_then(|s| s.code()).unwrap_or(1)
 }
 
 /// One crate that may be kept.
@@ -354,6 +434,18 @@ fn digest_file(p: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_quick_program_gets_lld() {
+        let q = |s: &str| quick_program(&s.split(' ').map(String::from).collect::<Vec<_>>());
+        assert!(q("--crate-name x src/main.rs --crate-type bin --emit=dep-info,link -C debuginfo=2"));
+        assert!(q("--crate-name x src/lib.rs --emit=dep-info,link -Copt-level=0 --test"));
+        assert!(!q("src/main.rs --crate-type bin --emit=dep-info,link -C opt-level=3"));
+        assert!(!q("src/main.rs --crate-type bin --emit=dep-info,metadata"));
+        assert!(!q("src/main.rs --crate-type bin --emit=dep-info,link -C linker=mine.exe"));
+        assert!(!q("src/main.rs --crate-type bin --emit=dep-info,link -C link-arg=/STACK:1"));
+        assert!(!q("src/lib.rs --crate-type lib --emit=dep-info,metadata,link"));
+    }
 
     #[test]
     fn a_target_folder_is_taken_out_and_put_back() {
