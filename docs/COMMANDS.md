@@ -14,7 +14,9 @@ says why, and how each is made to wait less.
   sandbox cannot be made, the job is refused.
   - `--session` reads `job.start` lines and keeps the next process ready. `--preload=MODULE` imports
     a module into it before the job comes; what the last jobs imported is learned.
-  - `--with=PACKAGE` is for a package the code does not import by name, `--python=PATH` picks the
+  - What the code imports comes with all it needs, and on Windows with its small optional packages (its
+    extras up to 40 MB each, 100 MB together). `--with=PACKAGE` is for any other that the code does not
+    import by name; when a job missed one that is installed, the answer says which. `--python=PATH` picks the
     interpreter, `--max-memory=1024MB`, `--max-procs=1` and `--timeout=30s` are the limits.
   - Needs Windows, or Linux with `bwrap`, user namespaces and kernel 5.3. macOS answers `unimplemented`.
 - `aetox-rt go [--cores=N] <go command>` gives the compiler, linker and vet half the logical cores and a larger

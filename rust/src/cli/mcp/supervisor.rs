@@ -283,7 +283,7 @@ impl Supervisor {
                     json!({
                         "protocolVersion": version,
                         "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "aetox-supervisor", "version": "0.4.1"},
+                        "serverInfo": {"name": "aetox-supervisor", "version": "0.4.2"},
                     }),
                 );
             }
@@ -495,7 +495,7 @@ impl Agent {
         let params = json!({
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "aetox-rt-supervisor", "version": "0.4.1"},
+            "clientInfo": {"name": "aetox-rt-supervisor", "version": "0.4.2"},
         });
         let res = self.request(gen, "initialize", &params.to_string(), HANDSHAKE_TIMEOUT).map_err(|e| format!("{}: {}", e.code, e.message))?;
         if let Some(e) = res.error {

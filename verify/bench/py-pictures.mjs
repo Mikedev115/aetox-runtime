@@ -27,7 +27,7 @@ d.text((140, 160), 'Aetox Runtime', font=ImageFont.load_default(96), fill='white
 d.text((140, 300), 'JavaScript, Python, Go, Rust', font=ImageFont.load_default(44), fill=(180, 180, 183))
 b = io.BytesIO(); im.save(b, 'PNG'); out = b.getvalue()`],
   qr: ['a QR code, qrcode', 'qrcode', `import qrcode, io
-b = io.BytesIO(); qrcode.make('https://mikedev115.github.io/aetox-runtime/').save(b); out = b.getvalue()`, '--with=pillow'],                      // an extra of qrcode, which does not say that it needs it
+b = io.BytesIO(); qrcode.make('https://mikedev115.github.io/aetox-runtime/').save(b); out = b.getvalue()`],
   photo: ['resize, blur and JPEG of a 1920x1080 photo, OpenCV', 'cv2', `import cv2, numpy as np
 y, x = np.mgrid[0:1080, 0:1920]
 im = np.dstack([(x * 255 // 1919), (y * 255 // 1079), ((x + y) % 256)]).astype(np.uint8)
@@ -36,7 +36,7 @@ out = cv2.imencode('.jpg', im, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()`],
   effect: ['a swirl over a 640x640 picture, scikit-image', 'skimage', `import numpy as np
 from skimage import transform, util
 y, x = np.mgrid[0:640, 0:640]
-out = util.img_as_ubyte(transform.swirl(((x // 40 + y // 40) % 2).astype(float), strength=6, radius=300)).tobytes()`, '--max-memory=2048MB'],                      // numpy and scipy each commit memory for every core
+out = util.img_as_ubyte(transform.swirl(((x // 40 + y // 40) % 2).astype(float), strength=6, radius=300)).tobytes()`],
 };
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms)), med = (v) => [...v].sort((a, b) => a - b)[v.length >> 1];
 const once = (cmd, args) => new Promise((ok, no) => {
@@ -44,12 +44,12 @@ const once = (cmd, args) => new Promise((ok, no) => {
   p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', (d) => (err += d));
   p.on('close', (c) => (c === 0 ? ok([performance.now() - t, out.trim()]) : no(new Error(err))));
 });
-for (const [id, [name, pkg, body, ...flags]] of Object.entries(JOBS)) {
+for (const [id, [name, pkg, body]] of Object.entries(JOBS)) {
   if (only.length && !only.includes(id)) continue;
   if (spawnSync(PYTHON, ['-I', '-c', `import ${pkg}`]).status) { console.log(`${id}: no ${pkg} here`); continue; }
   const code = body + done, [, want] = await once(PYTHON, ['-I', '-c', code]);
-  await once(rt, ['py', `--python=${PYTHON}`, ...flags, '-c', code]);             // the package is prepared once, and not counted
-  const s = spawn(rt, ['py', `--python=${PYTHON}`, ...flags, '--session'], { env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  await once(rt, ['py', `--python=${PYTHON}`, '-c', code]);             // the package is prepared once, and not counted
+  const s = spawn(rt, ['py', `--python=${PYTHON}`, '--session'], { env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
   const lines = [], waiting = []; createInterface({ input: s.stdout }).on('line', (l) => { const w = waiting.shift(); w ? w(JSON.parse(l)) : lines.push(JSON.parse(l)); });
   const next = () => (lines.length ? Promise.resolve(lines.shift()) : new Promise((ok) => waiting.push(ok)));
   const same = (got, how) => { if (got !== want) throw new Error(`${id}, ${how}: another picture (${got})`); };
@@ -59,7 +59,7 @@ for (const [id, [name, pkg, body, ...flags]] of Object.entries(JOBS)) {
   for (let i = 0; i < rounds; i++) {
     await sleep(think); session.push(await job());
     const a = await once(PYTHON, ['-I', '-c', code]); same(a[1], 'python'); plain.push(a[0]);
-    const b = await once(rt, ['py', `--python=${PYTHON}`, ...flags, '-c', code]); same(b[1], 'one process'); single.push(b[0]);
+    const b = await once(rt, ['py', `--python=${PYTHON}`, '-c', code]); same(b[1], 'one process'); single.push(b[0]);
   }
   s.stdin.end();
   console.log(`${id.padEnd(7)} python ${med(plain).toFixed(1).padStart(7)} ms   session ${med(session).toFixed(1).padStart(6)}   one process ${med(single).toFixed(1).padStart(7)}   n=${rounds}   ${name}`);
