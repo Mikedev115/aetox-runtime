@@ -190,18 +190,14 @@
         }
       }
     } else if (doError) {
-      var monitor = events !== undefined ? events[EventEmitter.errorMonitor] : undefined;
-      if (monitor !== undefined) {
-        var m = typeof monitor === 'function' ? [monitor] : monitor.slice();
-        for (var k = 0; k < m.length; k++) invoke(this, m[k], args);
-      }
       var er = args[0];
       if (er instanceof Error) throw er;
       var err = new Error('Unhandled error.' + (er === undefined ? '' : ' (' + er + ')'));
       err.context = er;
       throw err;
     }
-    return true;
+    // Whether anybody heard it. Callers ask: `if (!e.emit(...)) fallback()`.
+    return handler !== undefined;
   };
 
   // A listener that returns a rejected promise is an 'error' event when the

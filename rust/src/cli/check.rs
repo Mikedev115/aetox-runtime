@@ -10,23 +10,51 @@ use super::{failf, json_line, println_line};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// What TypeScript has learned is kept beside the driver, so that the next check
+/// reads the files that changed and those that use them.
 const DRIVER: &str = r#"import ts from 'typescript'
+import fs from 'node:fs'
+import path from 'node:path'
 
-const cfgPath = process.argv[process.argv.length - 1]
-const read = (p) => ts.sys.readFile(p)
-const cfg = ts.readConfigFile(cfgPath, read)
-if (cfg.error) {
-  console.log(JSON.stringify({ errors: 1, first: [ts.flattenDiagnosticMessageText(cfg.error.messageText, ' ')] }))
-} else {
-  const parsed = ts.parseJsonConfigFileContent(cfg.config, ts.sys, process.cwd())
-  const program = ts.createProgram(parsed.fileNames, parsed.options)
-  const diags = ts.getPreEmitDiagnostics(program)
-  const first = diags.slice(0, 30).map((d) => {
-    const where = d.file ? d.file.fileName + ':' + (d.file.getLineAndCharacterOfPosition(d.start).line + 1) : ''
-    return (where ? where + ' ' : '') + ts.flattenDiagnosticMessageText(d.messageText, ' ')
-  })
-  console.log(JSON.stringify({ errors: diags.length, files: parsed.fileNames.length, first: first }))
+const [cfgPath, cache] = process.argv.slice(-2)
+const text = (m) => ts.flattenDiagnosticMessageText(m, ' ')
+const first = []
+let errors = 0, files = 0
+const say = (d) => {
+  errors++
+  if (first.length >= 30) return
+  const where = d.file ? d.file.fileName + ':' + (d.file.getLineAndCharacterOfPosition(d.start).line + 1) : ''
+  first.push((where ? where + ' ' : '') + text(d.messageText))
 }
+const seen = new Set()
+function check(cfgPath) {
+  if (seen.has(cfgPath)) return
+  seen.add(cfgPath)
+  const cfg = ts.readConfigFile(cfgPath, ts.sys.readFile)
+  if (cfg.error) return say(cfg.error)
+  const parsed = ts.parseJsonConfigFileContent(cfg.config, ts.sys, path.dirname(cfgPath), undefined, cfgPath)
+  // A config that only points at others, as vite's templates have it.
+  for (const r of parsed.projectReferences ?? []) check(ts.resolveProjectReferencePath(r))
+  if (!parsed.fileNames.length) return
+  const options = { ...parsed.options, noEmit: true, incremental: true, composite: false, tsBuildInfoFile: path.join(cache, seen.size + '.tsbuildinfo') }
+  const make = () => ts.createIncrementalProgram({ rootNames: parsed.fileNames, options, projectReferences: parsed.projectReferences, configFileParsingDiagnostics: ts.getConfigFileParsingDiagnostics(parsed) })
+  const all = (p) => [...p.getConfigFileParsingDiagnostics(), ...p.getOptionsDiagnostics(), ...p.getSyntacticDiagnostics(), ...p.getGlobalDiagnostics(), ...p.getSemanticDiagnostics()]
+  let p, found
+  try {
+    p = make()
+    found = all(p)
+  } catch (e) {
+    // What was kept does not fit any more; without it.
+    fs.rmSync(options.tsBuildInfoFile, { force: true })
+    p = make()
+    found = all(p)
+  }
+  p.emit()
+  files += parsed.fileNames.length
+  ts.sortAndDeduplicateDiagnostics(found).forEach((d) => d.category === ts.DiagnosticCategory.Error && say(d))
+}
+check(path.resolve(cfgPath))
+console.log(JSON.stringify({ errors, files, first }))
 "#;
 
 #[derive(serde::Deserialize, Default)]
@@ -56,15 +84,20 @@ pub fn run_check(rtd: std::path::PathBuf, root: &str, config: &str, timeout: Dur
     if std::fs::metadata(&cfg).is_err() {
         return Err(format!("no tsconfig at {}", cfg));
     }
+    let svelte = super::join(&[root, "node_modules", "svelte-check"]);
+    // The switch came with svelte-check 4.4. One without it is not a gain.
+    let svelte = std::fs::read_to_string(super::join(&[&svelte, "dist", "src", "index.js"])).is_ok_and(|s| s.contains("--incremental")).then_some(svelte);
     let out: Arc<Mutex<Vec<String>>> = Arc::default();
     let sink = out.clone();
+    let mut fs = vec![super::abs_string(root)];
+    fs.extend(super::bundle::linked_modules(root));
     let mut rn = Runner::new(Options {
         rtd_path: rtd,
         cwd: root.to_string(),
         timeout,
-        heap_mb: 1024,
-        allow_fs: vec![root.to_string()],
-        allow_env: vec!["PATH".into()],
+        heap_mb: 4096,
+        allow_fs: fs,
+        allow_env: vec!["*".into()],
         on_event: Some(Arc::new(move |line: &str| {
             if let Some(ev) = Event::parse(line) {
                 if ev.ev == "out" {
@@ -74,8 +107,41 @@ pub fn run_check(rtd: std::path::PathBuf, root: &str, config: &str, timeout: Dur
         })),
         ..Default::default()
     });
-    let term = rn.job(&drv, &[cfg]);
+    // svelte-check reads the project's vite config with all its plugins, native
+    // ones too, and TypeScript 7 is a program of its own. Both are node's to
+    // start where there is one; what is saved here is saved by asking them for
+    // an incremental check, not by the engine.
+    let root = super::abs_string(root);
+    let info = super::join(&[&super::abs_string(&tmp), "tsc.tsbuildinfo"]);
+    let ts = super::join(&[&root, "node_modules", "typescript"]);
+    let seven = svelte.is_none() && !std::path::Path::new(&super::join(&[&ts, "lib", "typescript.js"])).exists();
+    let line: Option<Vec<String>> = match &svelte {
+        Some(s) => {
+            let a = ["--workspace", &root, "--tsconfig", &cfg, "--output", "machine", "--incremental"];
+            Some(std::iter::once(super::join(&[s, "bin", "svelte-check"])).chain(a.map(String::from)).collect())
+        }
+        None if seven => {
+            let a = ["-p", &cfg, "--noEmit", "--pretty", "false", "--incremental", "--tsBuildInfoFile", &info];
+            Some(std::iter::once(super::join(&[&ts, "bin", "tsc"])).chain(a.map(String::from)).collect())
+        }
+        None => None,
+    };
+    let read = |lines: &[String]| if svelte.is_some() { svelte_result(lines) } else { Some(tsc_result(lines)) };
+    if let (Some(line), Some(node)) = (&line, super::replay::look_path("node")) {
+        rn.close();
+        let said = outside(&node, line, &root, timeout)?;
+        return read(&said).ok_or_else(|| format!("svelte-check: {}", said.last().map_or("it said nothing", String::as_str)));
+    }
+    let term = match &line {
+        None => rn.job(&drv, &[cfg, super::abs_string(&tmp)]),
+        Some(l) => rn.job(&l[0], &l[1..]),
+    };
     rn.close();
+    if line.is_some() && matches!(term.ev.as_str(), "job.result" | "job.error") {
+        if let Some(r) = read(&out.lock().unwrap()) {
+            return Ok(r);
+        }
+    }
     match term.ev.as_str() {
         "job.result" => {}
         "job.error" => return Err(format!("typescript: {}", term.message)),
@@ -94,6 +160,71 @@ pub fn run_check(rtd: std::path::PathBuf, root: &str, config: &str, timeout: Dur
     serde_json::from_str(last).map_err(|e| format!("typescript result: {}", e))
 }
 
+/// Runs a program to its end or its limit; the lines it said.
+fn outside(program: &std::path::Path, args: &[String], cwd: &str, limit: Duration) -> Result<Vec<String>, String> {
+    use std::io::Read;
+    let mut c = std::process::Command::new(program);
+    c.args(args).current_dir(cwd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
+    let mut child = c.spawn().map_err(|e| super::os_err(&e))?;
+    let mut o = child.stdout.take().ok_or("no output")?;
+    let reader = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = o.read_to_end(&mut b);
+        String::from_utf8_lossy(&b).lines().map(String::from).collect::<Vec<_>>()
+    });
+    let t0 = std::time::Instant::now();
+    while child.try_wait().map_err(|e| super::os_err(&e))?.is_none() {
+        if t0.elapsed() > limit {
+            super::rtd::kill_pid(child.id());
+            let _ = child.wait();
+            return Err("killed (timeout) — a project this size may need a longer --timeout".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    reader.join().map_err(|_| "its output could not be read".to_string())
+}
+
+/// `file.ts(12,3): error TS2322: message`, and errors that name no file.
+fn tsc_result(lines: &[String]) -> CheckResult {
+    let mut r = CheckResult { first: Some(Vec::new()), ..Default::default() };
+    for l in lines {
+        let Some(at) = l.find("error TS") else { continue };
+        if at > 0 && !l[..at].ends_with("): ") {
+            continue;
+        }
+        r.errors += 1;
+        if let Some(f) = r.first.as_mut().filter(|f| f.len() < 30) {
+            let place = l[..at].trim_end_matches(": ").split_once('(').map(|(f, p)| format!("{}:{} ", f, p.split([',', ')']).next().unwrap_or("")));
+            f.push(format!("{}{}", place.unwrap_or_default(), l[at..].split_once(": ").map_or(&l[at..], |x| x.1)));
+        }
+    }
+    r
+}
+
+/// `TIME ERROR "file" 12:3 "message"` and, at the end, `TIME COMPLETED 344 FILES 0
+/// ERRORS 44 WARNINGS`. None when it did not come to an end.
+fn svelte_result(lines: &[String]) -> Option<CheckResult> {
+    let mut r = CheckResult { first: Some(Vec::new()), ..Default::default() };
+    let mut done = false;
+    for l in lines.iter().flat_map(|l| l.lines()) {
+        let Some((_, l)) = l.split_once(' ') else { continue };
+        if let Some(e) = l.strip_prefix("ERROR ") {
+            let mut it = serde_json::Deserializer::from_str(e).into_iter::<String>();
+            let file = it.next()?.ok()?;
+            let rest = e[it.byte_offset()..].trim();
+            let (at, message) = rest.split_once(' ')?;
+            let message: String = serde_json::from_str(message).unwrap_or_else(|_| message.to_string());
+            if let Some(f) = r.first.as_mut().filter(|f| f.len() < 30) {
+                f.push(format!("{}:{} {}", file, at.split(':').next()?, message.replace('\n', " ")));
+            }
+        } else if let Some(c) = l.strip_prefix("COMPLETED ") {
+            let n: Vec<i64> = c.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+            (r.files, r.errors, done) = (*n.first()?, *n.get(1)?, true);
+        }
+    }
+    done.then_some(r)
+}
+
 pub fn cmd_check(args: &[String]) -> i32 {
     let mut fs = FlagSet::new();
     fs.string("project", "tsconfig.json");
@@ -102,8 +233,8 @@ pub fn cmd_check(args: &[String]) -> i32 {
         failf(format!("check: {}", e));
         return 2;
     }
-    if fs.args().len() != 1 {
-        failf("check: want exactly one <dir>");
+    if fs.args().len() > 1 {
+        failf("check: want one <dir>, or none for this one");
         return 2;
     }
     let d = match super::units::duration(&fs.get_str("timeout")) {
@@ -120,7 +251,7 @@ pub fn cmd_check(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let root = fs.args()[0].clone();
+    let root = fs.args().first().cloned().unwrap_or_else(|| ".".into());
     let res = match run_check(rtd, &root, &fs.get_str("project"), d) {
         Ok(r) => r,
         Err(e) => {
@@ -153,5 +284,24 @@ pub fn cmd_check(args: &[String]) -> i32 {
         1
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svelte_check_is_read() {
+        let lines = ["1 START \"C:\\\\p\"", "2 WARNING \"a.svelte\" 3:4 \"w\"", "2 ERROR \"src\\\\B.svelte\" 16:9 \"Type 'string'\\nis not\"", "3 COMPLETED 344 FILES 1 ERRORS 44 WARNINGS 16 FILES_WITH_PROBLEMS"];
+        let r = svelte_result(&lines.map(String::from)).unwrap();
+        assert_eq!((r.files, r.errors, r.first.unwrap()), (344, 1, vec!["src\\B.svelte:16 Type 'string' is not".to_string()]));
+        assert!(svelte_result(&["1 START \"x\"".into()]).is_none());
+    }
+
+    #[test]
+    fn tsc_is_read() {
+        let r = tsc_result(&["src/a.ts(41,7): error TS2322: Type 'string' is not assignable.", "  more about it", "error TS5023: Unknown option."].map(String::from));
+        assert_eq!((r.errors, r.first.unwrap()), (2, vec!["src/a.ts:41 Type 'string' is not assignable.".to_string(), "Unknown option.".to_string()]));
     }
 }

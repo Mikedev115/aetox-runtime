@@ -62,6 +62,13 @@ enum Cmd {
 /// T3b 66.30 MB, all unchanged), which is what says the cap costs no
 /// throughput a caller waits on.
 ///
+/// 25 Dec 2026: 16, V8's own, and no longer 1. The room is only taken by a job
+/// that fills it, so the small ones above are what they were (hello 7.0 MB,
+/// a session 8.1 MB, 26 test files 34 MB at 1, 4, 8 and 16). A big one paid for
+/// the 1 with its time: svelte-check over 344 files 33 s against 8.5, and more
+/// memory, because everything that lived through one of its thousands of
+/// scavenges was moved to the old generation and collected there.
+///
 /// `--maglev-disable-builtin-reducers`: Maglev's inlined `Array.prototype.sort`
 /// asks a comparator in another order than the builtin does, so a seeded shuffle
 /// (`sort(() => rnd() - 0.5)`) changes its answer when the code around it gets
@@ -73,7 +80,7 @@ enum Cmd {
 /// can be overridden for an experiment or a workload; later flags win in V8's
 /// parser, and the value is part of the code-cache key (codecache.rs).
 fn v8_configure() {
-    let mut flags = String::from("--max-semi-space-size=1 --maglev-disable-builtin-reducers");
+    let mut flags = String::from("--max-semi-space-size=16 --maglev-disable-builtin-reducers");
     if let Ok(extra) = std::env::var("AETOX_V8_FLAGS") {
         let extra = extra.trim();
         if !extra.is_empty() {
