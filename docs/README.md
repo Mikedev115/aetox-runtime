@@ -5,7 +5,8 @@
 - [The commands](COMMANDS.md): what each one does, its limits, and what holds a job back
 - [The tool contract](A1-TOOL-CONTRACT.md): the MCP tools, their parameters, answers and error codes
 - [The Node surface](COMPAT.md): which `node:` modules load, and their edges
-- [Release notes](releases/v0.4.0.md) of v0.4.0; [all of them](releases/)
+- Release notes: [v0.4.1](releases/v0.4.1.md), [v0.4.0](releases/v0.4.0.md), which brought Python, Go and Rust, and
+  [all of them](releases/)
 
 ## How fast it is
 
