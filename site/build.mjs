@@ -188,7 +188,11 @@ ${start(t)}` }));
 
 const count = [...ours, ...others].reduce((n, g) => n + g.rows.length, 0);
 // A heading that names its subject gets the logo from the name, the others say theirs.
-const heading = (t, g) => (g.about ? `${logos(...g.about)}${g.name[t.i]}` : named(g.name[t.i]));
+const heading = (t, g) => {
+  const s = g.about ? `${logos(...g.about)}${g.name[t.i]}` : named(g.name[t.i]);
+  if (s === g.name[t.i]) throw new Error(`numbers.mjs: the group ${g.id} has no logo, give it \`about\``);
+  return s;
+};
 const numbers = (t, other) => layout(t, other, t.numbers.path, () => ({ title: t.numbers.title, description: t.numbers.description,
   head: `<header class="page"><div class="glow" aria-hidden="true"></div><h1>${t.numbers.h1}</h1><p class="sub">${t.numbers.sub.replace('{n}', count)}</p>
 <ul class="jump" aria-label="${t.numbers.jump}">${[...ours, ...others].map((g) => `<li><a href="#${g.id}">${heading(t, g)}</a></li>`).join('')}</ul></header>`,

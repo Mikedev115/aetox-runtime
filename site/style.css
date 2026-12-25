@@ -17,14 +17,17 @@ a { color: inherit; text-underline-offset: .2em; }
 :focus-visible { outline: 3px solid currentColor; outline-offset: 3px; border-radius: 4px; }
 code, pre { font-family: ui-monospace, "Cascadia Code", Consolas, "Liberation Mono", monospace; font-size: 14px; }
 pre { overflow-x: auto; }
-/* A logo stands on its own white tile, so a black one shows on black and a white one on white. */
-.ic { display: inline-block; flex: none; width: 1.3em; height: 1.3em; padding: .15em; background: #fff; border-radius: .34em; vertical-align: -.3em; object-fit: contain; }
-.mine { padding: 0; background: none; box-shadow: 0 0 0 1px var(--line-2); }
+/* A logo stands by itself, with nothing behind it. The ones that are black are white on the
+   dark parts of the page, and black again on the white ones. */
+.ic { display: inline-block; flex: none; width: 1.35em; height: 1.35em; vertical-align: -.3em; object-fit: contain; }
+.ic:is([data-ic=aetox], [data-ic=anthropic], [data-ic=apple], [data-ic=cursor], [data-ic=deno], [data-ic=github], [data-ic=gnu], [data-ic=hermes], [data-ic=linux], [data-ic=mcp], [data-ic=next], [data-ic=openai], [data-ic=opencode], [data-ic=rust]) { filter: invert(1); }
+:is(.languages, .limits, .chips [aria-pressed=true]) .ic[data-ic] { filter: none; }
+.mine { border-radius: .3em; }
 /* Go signs with a word, which is wide. */
 html img.ic[data-ic=go] { width: auto; aspect-ratio: 1.95; }
 .nm { white-space: nowrap; } .nm .ic { margin-inline-end: .32em; }
-.ics { display: inline-flex; flex: none; gap: .28em; margin-inline-end: .45em; vertical-align: -.3em; } .ics .ic { vertical-align: 0; }
-:is(p, dd, td, .plain li, .jump a, .note) .ic { width: 1.2em; height: 1.2em; padding: .13em; vertical-align: -.24em; }
+.ics { display: inline-flex; flex: none; gap: .36em; margin-inline-end: .5em; vertical-align: -.3em; } .ics .ic { vertical-align: 0; }
+:is(p, dd, td, .plain li, .jump a, .note) .ic { width: 1.25em; height: 1.25em; vertical-align: -.26em; }
 .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .skip { position: absolute; left: 16px; top: -80px; z-index: 2; background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 10px; }
 .skip:focus { top: 12px; }
@@ -63,15 +66,14 @@ nav li a:hover, nav [aria-current] { color: #fff; }
 .race { border-top: 1px solid var(--line); }
 .stage { background: var(--card); border: 1px solid var(--line); border-radius: 20px; padding: clamp(16px, 2vw, 26px); display: grid; gap: 20px; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
-.chips button { display: inline-flex; align-items: center; } .chips .ic { width: 20px; height: 20px; padding: 2px; border-radius: 6px; }
+.chips button { display: inline-flex; align-items: center; } .chips .ic { width: 22px; height: 22px; }
 .chips button, .again, #motion { min-height: 40px; padding: 0 14px; border: 1px solid var(--line-2); border-radius: 10px; background: transparent; color: var(--text); font: 600 15px/1 var(--sans); cursor: pointer; transition: background .2s, color .2s; }
 .chips button:hover, .again:hover, #motion:hover { background: #262628; }
-.chips [aria-pressed=true] .ic { box-shadow: 0 0 0 1px var(--rule); }
 .chips [aria-pressed=true] { background: var(--text); color: #0d0d0d; }
 .lane { display: grid; gap: 8px; }
 .line, .time, .foot { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
 a .ics, .time .ics, .who .ics { margin-inline-end: .4em; }
-.line { justify-content: flex-start; } .line .state { margin-left: auto; } .line .ics { margin: 0; } .line .ic { width: 22px; height: 22px; padding: 3px; } .line .mine { padding: 0; }
+.line { justify-content: flex-start; } .line .state { margin-left: auto; } .line .ics { margin: 0; } .line .ic { width: 24px; height: 24px; }
 .time span { display: flex; align-items: center; } .time .ic { margin-inline-end: .4em; }
 .line code { color: var(--muted); font-size: 15px; } .now .line code { color: #fff; }
 .state { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 15px; white-space: nowrap; }
@@ -94,7 +96,7 @@ a .ics, .time .ics, .who .ics { margin-inline-end: .4em; }
 .stats li a { height: 100%; display: grid; gap: 6px; align-content: start; padding: 20px; text-decoration: none; background: var(--bg); transition: background .25s; }
 .stats li a:hover { background: var(--card); }
 .stats b { font-size: clamp(32px, 3vw, 42px); line-height: 1; letter-spacing: -.045em; font-variant-numeric: tabular-nums; }
-.stats .ics { font-size: 17px; gap: 6px; margin: 0 0 6px; }
+.stats .ics { font-size: 23px; gap: 10px; margin: 0 0 8px; }
 .stats li a > span:not(.ics) { font-size: 15px; line-height: 1.45; }
 .stats small { font-size: 14px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .more { margin-top: 32px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
@@ -125,7 +127,6 @@ a .ics, .time .ics, .who .ics { margin-inline-end: .4em; }
 .set .title h3 { font-size: 20px; }
 
 .languages, .limits { background: var(--paper); color: var(--ink); }
-:is(.languages, .limits) .ic { box-shadow: 0 0 0 1px var(--rule); }
 .languages .head p, .langs p, .limits .head p { color: var(--soft); }
 .langs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px clamp(32px, 5vw, 80px); }
 .langs article { display: grid; gap: 10px; align-content: start; }
