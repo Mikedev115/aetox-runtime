@@ -14,6 +14,12 @@ export const ours = [
     [['Back to back, a virtual environment', 'งานต่อกัน ใช้ virtual environment'], ['The same environment', 'environment เดียวกัน'], 231.5, 16.4, 'ms'],
     [['One at a time, a virtual environment', 'สั่งทีละครั้ง ใช้ virtual environment'], ['The same environment', 'environment เดียวกัน'], 231.5, 171.1, 'ms'],
   ] },
+  { id: 'pictures', tool: 'python', name: ['Pictures', 'งานสร้างภาพ'], text: ['Pictures made with Python, in a session, on Windows, v0.4.1, 26 Dec 2026. The picture is the same to the byte.', 'สร้างภาพด้วย Python ใน session บน Windows, v0.4.1, 26 ธ.ค. 2026 ได้ภาพเหมือนกันทุก byte'], rows: [
+    [['A card with text', 'ภาพโพสต์ที่มีข้อความ'], ['1280 × 640 PNG, Pillow', 'PNG ขนาด 1280 × 640, Pillow'], 254.4, 105.5, 'ms'],
+    [['A QR code', 'QR code'], ['The qrcode package', 'package qrcode'], 263.2, 40.0, 'ms'],
+    [['Resize and blur a photo', 'ย่อและเบลอรูป'], ['1920 × 1080 to a JPEG, OpenCV', 'จาก 1920 × 1080 เป็น JPEG, OpenCV'], 396.9, 91.4, 'ms'],
+    [['A swirl effect', 'ใส่ effect บิดภาพ'], ['640 × 640, scikit-image', '640 × 640, scikit-image'], 894.1, 638.1, 'ms'],
+  ] },
   { id: 'tests', tool: 'vitest', about: ['js', 'vitest'], name: ['JavaScript tests', 'Test ของ JavaScript'], text: ['Against the vitest of each project.', 'เทียบกับ vitest ของแต่ละ project'], rows: [
     [['165 test files', '165 ไฟล์'], ['Next.js', 'Next.js'], 30.9, 25.1, 's', 374, 84, 'vitest', ['next']],
     [['13 test files', '13 ไฟล์'], ['SvelteKit', 'SvelteKit'], 1.4, 0.4, 's', 5.5, 1.1, 'vitest', ['svelte']],
