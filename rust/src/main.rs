@@ -103,6 +103,13 @@ fn main() {
     // specifier and exits before V8 is set up: the browser test page serves the
     // same shim the host does, and there is one copy of it in this binary.
     let mut argv: Vec<String> = std::env::args().collect();
+    // cargo runs its wrapper as `aetox-rt RUSTC ARGS`, with no room for a verb.
+    if argv.len() > 1 && std::env::var_os(cli::cargo::WRAP_ENV).is_some() {
+        let stem = std::path::Path::new(&argv[1]).file_stem().map(|s| s.to_string_lossy().into_owned());
+        if stem.is_some_and(|s| s == "rustc" || s == "clippy-driver") {
+            std::process::exit(cli::cargo::rustc(&argv[1..]));
+        }
+    }
     // `--inspect[=host:port]` / `--inspect-brk[=host:port]` are taken out of
     // the line here, before `run` parses its own flags, so both orders work.
     inspector::remember(inspector::take_flags(&mut argv));
@@ -717,6 +724,7 @@ fn is_verb(s: &str) -> bool {
             | "mcp"
             | "py"
             | "go"
+            | "cargo"
             | "sandbox"
             | "x"
     ) || s.starts_with('-')

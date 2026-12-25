@@ -6,6 +6,7 @@ pub mod audit;
 pub mod browser;
 pub mod build;
 pub mod bundle;
+pub mod cargo;
 pub mod check;
 pub mod compile;
 pub mod dev;
@@ -70,6 +71,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         "mcp" => mcp::cmd_mcp(rest),
         "py" => py::cmd_py(rest),
         "go" => golang::cmd_go(rest),
+        "cargo" => cargo::cmd_cargo(rest),
         golang::TOOL_VERB => golang::cmd_go_tool(rest),
         // The hidden body of sandbox_win::wrap: the command line runs from a
         // self-exec shim so the parent keeps one argv to start and to kill.
@@ -572,6 +574,9 @@ pub const USAGE: &str = r#"aetox-rt — run JavaScript and TypeScript on the Aet
                 half the logical cores and a larger garbage limit, a test or a
                 program gets neither. go test -count=N of one package and
                 go run keep what they linked (docs/adr/0006)
+  aetox-rt cargo <cargo command and its arguments>
+                the cargo on PATH; a dependency that any project here has
+                compiled is copied instead of compiled again
   aetox-rt replay <audit-file>:<job>
                 run one job again from the record aetox-rt run --audit or
                 aetox-rt mcp --audit wrote: same entry, argv, grants, limits and
