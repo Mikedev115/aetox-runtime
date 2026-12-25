@@ -77,4 +77,5 @@ Where each platform keeps the icon and the display name:
 | Linux | `./install.sh` puts `share/applications/aetox-runtime.desktop` and the `hicolor` icons under `$PREFIX`, which is what the app menu and the dock draw; a bare ELF carries no icon |
 
 Both draw the same mark: `docs/assets/mark.svg`, rendered into the `.ico` and the
-hicolor tree by `scripts/make-icons.ps1`.
+hicolor tree by `scripts/make-icons.ps1`. Up to 32 px it is `docs/assets/mark-small.svg`, the
+same letter solid.

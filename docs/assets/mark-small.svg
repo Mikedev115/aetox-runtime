@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Aetox Runtime">
+  <!-- mark.svg for 32 px and less, where its hollow line would close up. -->
+  <title>Aetox Runtime</title>
+  <rect width="512" height="512" rx="114" fill="#0a0a0a"/>
+  <g fill="none" stroke="#f2f2f2" stroke-width="66" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M160 398 V176 Q160 122 214 122 H284 A82 82 0 0 1 284 286 H250"/>
+    <path d="M286 300 L352 398"/>
+  </g>
+</svg>

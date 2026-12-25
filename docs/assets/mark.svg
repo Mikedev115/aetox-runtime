@@ -1,19 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Aetox Runtime">
-  <!-- Aetox Runtime mark — palette: Arctic Blue (ink #0C1729 / #1B3050, accent #FFFFFF→#BFE6FF, trails #4CC4F7).
-       Style: geometric filled mark with a leading chevron and two trailing echoes. -->
+  <!-- The mark of Aetox Runtime: an R in the hollow line of the Aetox A, white on black.
+       The leg passes under the bowl. mark-small.svg is the same R, solid, for 32 px and less.
+       Every icon, the website and the pictures are made from these two files. -->
   <title>Aetox Runtime</title>
   <defs>
-    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#0C1729"/>
-      <stop offset="1" stop-color="#1B3050"/>
-    </linearGradient>
-    <linearGradient id="lead" x1="0" y1="0" x2="0.35" y2="1">
-      <stop offset="0" stop-color="#FFFFFF"/>
-      <stop offset="1" stop-color="#BFE6FF"/>
-    </linearGradient>
+    <mask id="r" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M282 284 L346 388" stroke="#fff" stroke-width="74"/>
+        <path d="M282 284 L346 388" stroke="#000" stroke-width="36"/>
+        <path d="M172 388 V176 Q172 130 218 130 H282 A77 77 0 0 1 282 284 H258" stroke="#000" stroke-width="106"/>
+        <path d="M172 388 V176 Q172 130 218 130 H282 A77 77 0 0 1 282 284 H258" stroke="#fff" stroke-width="74"/>
+        <path d="M172 388 V176 Q172 130 218 130 H282 A77 77 0 0 1 282 284 H258" stroke="#000" stroke-width="36"/>
+      </g>
+    </mask>
   </defs>
-  <rect x="16" y="16" width="480" height="480" rx="122" fill="url(#tile)"/>
-  <path d="M134 150 L198 256 L134 362" fill="none" stroke="url(#lead)" stroke-width="50" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M228 150 L292 256 L228 362" fill="none" stroke="#4CC4F7" stroke-width="42" stroke-linecap="round" stroke-linejoin="round" opacity="0.5"/>
-  <path d="M314 150 L378 256 L314 362" fill="none" stroke="#4CC4F7" stroke-width="34" stroke-linecap="round" stroke-linejoin="round" opacity="0.22"/>
+  <rect x="2" y="2" width="508" height="508" rx="114" fill="#0a0a0a" stroke="#2c2c2f" stroke-width="4"/>
+  <rect width="512" height="512" fill="#f2f2f2" mask="url(#r)"/>
 </svg>

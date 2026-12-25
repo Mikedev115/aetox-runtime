@@ -2,7 +2,8 @@
 # platforms read: rust/assets/aetox.ico for the Windows PE resource, aetox.icns
 # for the macOS bundle, and the per-size PNGs the Linux desktop entry points at.
 # All of them come from the one SVG, so no platform can show a different drawing
-# than the README does.
+# than the README does. Up to 32 px it is mark-small.svg, the same letter solid: the
+# hollow line of the mark closes up there.
 #
 #   pwsh scripts/make-icons.ps1
 #   pwsh scripts/make-icons.ps1 -Source docs/assets/mark.svg -Browser <msedge.exe>
@@ -22,6 +23,8 @@ Add-Type -AssemblyName System.Drawing
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $Source) { $Source = Join-Path $root 'docs/assets/mark.svg' }
 $Source = (Resolve-Path $Source).Path
+$SmallSource = Join-Path $root 'docs/assets/mark-small.svg'
+$SmallUpTo = 32
 
 function Find-Browser {
   $candidates = @(
@@ -64,7 +67,8 @@ New-Item -ItemType Directory -Force -Path $work | Out-Null
 try {
   # One page, the size in the query string: writing a file per size would let
   # the copies drift from the SVG the README shows.
-  $svg = Get-Content -LiteralPath $Source -Raw
+  function Write-Page([string]$from, [string]$name) {
+  $svg = Get-Content -LiteralPath $from -Raw
   $svg = $svg -replace '^\s*<\?xml[^>]*\?>\s*', ''
   $html = @"
 <!doctype html>
@@ -81,14 +85,18 @@ $svg
   mark.setAttribute('height', size);
 </script>
 "@
-  $page = Join-Path $work 'mark.html'
+  $page = Join-Path $work $name
   Set-Content -LiteralPath $page -Value $html -Encoding utf8
-  $pageUrl = 'file:///' + ($page -replace '\\', '/')
+  'file:///' + ($page -replace '\\', '/')
+  }
+  $largeUrl = Write-Page $Source 'mark.html'
+  $smallUrl = Write-Page $SmallSource 'mark-small.html'
 
   # Rasterise one size and return its PNG bytes, already cropped to the box the
   # icon occupies at the page's top-left corner.
   function Render-Mark([int]$size) {
     $window = [Math]::Max($size, 256)
+    $pageUrl = if ($size -le $SmallUpTo) { $smallUrl } else { $largeUrl }
     $shot = Join-Path $work "shot-$size.png"
     if (Test-Path -LiteralPath $shot) { Remove-Item -LiteralPath $shot }
     $profile = Join-Path $work "profile-$size"

@@ -13,14 +13,15 @@
 <p align="center">
   <a href="https://mikedev115.github.io/aetox-runtime/">Website</a> ·
   <a href="https://mikedev115.github.io/aetox-runtime/th/">ภาษาไทย</a> ·
+  <a href="https://mikedev115.github.io/aetox-runtime/numbers/">Every number</a> ·
   <a href="docs/README.md">Documentation</a> ·
   <a href="https://github.com/Mikedev115/aetox-runtime/releases">Releases</a>
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/aetox-runtime"><img alt="npm" src="https://img.shields.io/npm/v/aetox-runtime?style=flat-square&labelColor=0c1729&color=0a6ea3"></a>
-  <a href="LICENSE"><img alt="license MIT" src="https://img.shields.io/badge/license-MIT-0a6ea3?style=flat-square&labelColor=0c1729"></a>
-  <img alt="Windows x64 and Linux x64" src="https://img.shields.io/badge/platforms-Windows%20x64%20%C2%B7%20Linux%20x64-0a6ea3?style=flat-square&labelColor=0c1729">
+  <a href="https://www.npmjs.com/package/aetox-runtime"><img alt="npm" src="https://img.shields.io/npm/v/aetox-runtime?style=flat-square&labelColor=0a0a0a&color=4a4a4e"></a>
+  <a href="LICENSE"><img alt="license MIT" src="https://img.shields.io/badge/license-MIT-4a4a4e?style=flat-square&labelColor=0a0a0a"></a>
+  <img alt="Windows x64 and Linux x64" src="https://img.shields.io/badge/platforms-Windows%20x64%20%C2%B7%20Linux%20x64-4a4a4e?style=flat-square&labelColor=0a0a0a">
 </p>
 
 ## Install
@@ -75,7 +76,8 @@ what is on disk now. [The contract](docs/A1-TOOL-CONTRACT.md) has every paramete
 "Before" is `python`, `svelte-check`, `cargo`, vitest or `go` alone. The Python session keeps the next process
 ready; one job at a time from a terminal takes 248 ms. Windows 11, 16 logical cores, in use by other programs,
 25 Dec 2026; Linux is WSL 2 on the same computer.
-[Every row, and how to run them again](docs/reports/2026-12-25-lanes.md).
+[All 44 results](https://mikedev115.github.io/aetox-runtime/numbers/), and
+[how to run them again](docs/reports/2026-12-25-lanes.md).
 
 Against other runtimes, on v0.3.5 (24 Dec 2026): a one-line script starts in 22.4 ms, bun 1.4.5 in 25.3; a
 session that has not run anything holds 5.6 MB, a node MCP server 55.3. [The arena](docs/ARENA.md) has the rows
