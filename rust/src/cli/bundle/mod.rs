@@ -464,6 +464,106 @@ pub fn debug() -> bool {
     std::env::var("AETOX_BUNDLE_DEBUG").map(|v| !v.is_empty()).unwrap_or(false)
 }
 
+/// Finds the file behind an import without asking esbuild, whose `resolve`
+/// builds a resolver of its own for every question: 3.7 ms each, and one run of
+/// 165 test files asked 12,000 times.
+#[derive(Clone, Default)]
+pub struct Finder {
+    root: String,
+    alias: Arc<Vec<(Alias, Regex)>>,
+    /// Names the project sends elsewhere in other ways; only esbuild knows.
+    other: Arc<Vec<Regex>>,
+    exact: Arc<BTreeMap<String, String>>,
+}
+
+impl Finder {
+    pub fn new(root: &str, c: &TestConfig) -> Finder {
+        let alias = c.alias.iter().filter_map(|a| {
+            let find = if a.regex {
+                format!("{}{}", if a.flags.contains('i') { "(?i)" } else { "" }, a.find)
+            } else if a.find.ends_with('/') {
+                format!("^{}", regex::escape(&a.find))
+            } else {
+                // The name itself or what lies below it, never a longer name.
+                format!("^{}(?:/|$)", regex::escape(&a.find))
+            };
+            Regex::new(&find).ok().map(|re| (a.clone(), re))
+        });
+        Finder {
+            root: root.to_string(),
+            alias: Arc::new(alias.collect()),
+            other: Arc::new(c.resolve.iter().filter_map(|r| Regex::new(&r.pattern).ok()).collect()),
+            exact: Arc::new(c.exact.clone()),
+        }
+    }
+
+    /// `spec` after the project's aliases, or None when none of them is for it.
+    fn aliased(&self, spec: &str) -> Option<String> {
+        let (a, re) = self.alias.iter().find(|a| a.1.is_match(spec))?;
+        let to = if a.regex { re.replace(spec, a.to.as_str()).into_owned() } else { spec.replacen(&a.find, &a.to, 1) };
+        // vite's "/src" is the project's, not the disk's.
+        Some(if to.starts_with('/') && !Path::new(&to).exists() { join(&[&self.root, &to]) } else { to })
+    }
+
+    /// The file an import from a file in `dir` means. None where it is a
+    /// package, has a query, or is not found the plain way.
+    pub fn file(&self, spec: &str, dir: &str) -> Option<String> {
+        if self.exact.contains_key(spec) || self.other.iter().any(|r| r.is_match(spec)) {
+            return None;
+        }
+        let to = self.aliased(spec).unwrap_or_else(|| spec.to_string());
+        if to.contains('?') {
+            return None;
+        }
+        let at = if is_abs(&to) {
+            super::clean(&from_slash(&to))
+        } else if to.starts_with("./") || to.starts_with("../") || to == "." || to == ".." {
+            join(&[dir, &from_slash(&to)])
+        } else {
+            return None;
+        };
+        // esbuild's order, also for the .ts that is imported as .js.
+        const EXT: [&str; 6] = [".tsx", ".ts", ".jsx", ".js", ".css", ".json"];
+        if is_file(&at) {
+            return Some(at);
+        }
+        if let Some(p) = EXT.iter().map(|e| format!("{at}{e}")).find(|p| is_file(p)) {
+            return Some(p);
+        }
+        for (js, ts) in [(".js", &[".ts", ".tsx"][..]), (".jsx", &[".tsx"][..]), (".mjs", &[".mts"][..]), (".cjs", &[".cts"][..])] {
+            if let Some(stem) = at.strip_suffix(js) {
+                if let Some(p) = ts.iter().map(|e| format!("{stem}{e}")).find(|p| is_file(p)) {
+                    return Some(p);
+                }
+            }
+        }
+        if is_dir(&at) && !is_file(&join(&[&at, "package.json"])) {
+            return EXT.iter().map(|e| join(&[&at, &format!("index{e}")])).find(|p| is_file(p));
+        }
+        None
+    }
+
+    /// What esbuild says to a name that `file` leaves open. A package is the
+    /// same for the whole project, so it is asked for once in a process.
+    pub fn ask(&self, spec: &str, dir: &str, kind: &str, ctx: &sidecar::Ctx) -> sidecar::Resolved {
+        static SEEN: LazyLock<std::sync::Mutex<BTreeMap<(String, String, String), sidecar::Resolved>>> =
+            LazyLock::new(Default::default);
+        let bare = !is_abs(spec) && !spec.starts_with('.') && !spec.contains('?');
+        // A folder below the project with packages of its own answers for itself.
+        let own = |d: &str| Path::new(d).ancestors().take_while(|a| *a != Path::new(&self.root)).any(|a| a.join("node_modules").is_dir());
+        if !bare || dir.contains("node_modules") || own(dir) {
+            return ctx.resolve(spec, dir, kind);
+        }
+        let key = (self.root.clone(), kind.to_string(), spec.to_string());
+        if let Some(r) = SEEN.lock().unwrap().get(&key) {
+            return r.clone();
+        }
+        let r = ctx.resolve(spec, dir, kind);
+        SEEN.lock().unwrap().insert(key, r.clone());
+        r
+    }
+}
+
 /// Where a test's imports go that the project sends elsewhere.
 pub fn resolve_plugin(root: &str, c: &TestConfig) -> Plugin {
     let rules = &c.resolve;
@@ -481,35 +581,16 @@ pub fn resolve_plugin(root: &str, c: &TestConfig) -> Plugin {
             }))
         });
     }
-    let alias: Vec<(Alias, Regex)> = c
-        .alias
-        .iter()
-        .filter_map(|a| {
-            let find = if a.regex {
-                format!("{}{}", if a.flags.contains('i') { "(?i)" } else { "" }, a.find)
-            } else if a.find.ends_with('/') {
-                format!("^{}", regex::escape(&a.find))
-            } else {
-                // The name itself or what lies below it, never a longer name.
-                format!("^{}(?:/|$)", regex::escape(&a.find))
-            };
-            Regex::new(&find).ok().map(|re| (a.clone(), re))
-        })
-        .collect();
-    if let Some(filter) = any(alias.iter().map(|a| format!("(?:{})", a.1.as_str())).collect()) {
-        let root = root.to_string();
+    let find = Finder::new(root, c);
+    if let Some(filter) = any(find.alias.iter().map(|a| format!("(?:{})", a.1.as_str())).collect()) {
         p = p.resolve(&filter, "", move |args, ctx| {
-            let Some((a, re)) = alias.iter().find(|a| a.1.is_match(&args.path)) else { return Ok(ResolveResult::default()) };
-            let to = if a.regex {
-                re.replace(&args.path, a.to.as_str()).into_owned()
-            } else {
-                args.path.replacen(&a.find, &a.to, 1)
-            };
-            // vite's "/src" is the project's, not the disk's.
-            let to = if to.starts_with('/') && !Path::new(&to).exists() { join(&[&root, &to]) } else { to };
-            let at = if args.importer.is_empty() { root.clone() } else { dir(&args.importer) };
+            let Some(to) = find.aliased(&args.path) else { return Ok(ResolveResult::default()) };
+            let at = if args.importer.is_empty() { find.root.clone() } else { dir(&args.importer) };
+            if let Some(path) = find.file(&args.path, &at) {
+                return Ok(ResolveResult { path, ..Default::default() });
+            }
             // "?raw" and its like go to the plugin that knows them.
-            let r = ctx.resolve(&to, &at, &args.kind);
+            let r = find.ask(&to, &at, &args.kind, ctx);
             Ok(ResolveResult { path: r.path, namespace: r.namespace, ..Default::default() })
         });
     }

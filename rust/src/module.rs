@@ -2594,6 +2594,9 @@ fn pump(
                 .find(|t| !t.fake)
                 .map(|t| (t.deadline, t.id, t.repeat, t.interval))
         };
+        // Only timers that are unref'd: they are run while something else keeps
+        // the job, and with nothing else it is over, as in node.
+        let held = j.timers.borrow().iter().any(|t| !t.fake && !t.unref);
         // A live socket keeps the loop alive the way an open handle does in
         // Node: no timer left is not the end of the job while one is open.
         let net_busy = j.net_live() > 0;
@@ -2608,7 +2611,8 @@ fn pump(
         // An open worker is an open handle in Node's terms: no timer left is
         // not the end of the job while one is running.
         let worker_busy = crate::worker::live(j) > 0;
-        let (deadline, tid, _repeat, interval) = match next {
+        let busy = net_busy || io_busy || napi_busy || worker_busy;
+        let (deadline, tid, _repeat, interval) = match next.filter(|_| held || busy) {
             Some(t) => t,
             None => {
                 // A tick that threw in this turn's checkpoint (`await`

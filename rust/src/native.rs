@@ -4110,7 +4110,22 @@ fn cb_timer_add(
         repeat,
         interval: delay,
         fake,
+        unref: false,
     });
+}
+
+/// `timerRef(id, on)`: `timer.ref()` and `timer.unref()`.
+fn cb_timer_ref(
+    scope: &mut v8::PinScope,
+    a: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let j = job();
+    let id: u64 = js_str(scope, a.get(0)).parse().unwrap_or(0);
+    let on = js_str(scope, a.get(1)) == "true";
+    if let Some(t) = j.timers.borrow_mut().iter_mut().find(|t| t.id == id) {
+        t.unref = !on;
+    }
 }
 
 fn cb_timer_clear(
@@ -6954,6 +6969,7 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "v8DeserializeAt", cb_v8_deserialize_at);
     put!(scope, obj, "timerAdd", cb_timer_add);
     put!(scope, obj, "timerClear", cb_timer_clear);
+    put!(scope, obj, "timerRef", cb_timer_ref);
     // The fake clock a test installs: `vi.useFakeTimers` and the advance calls
     // are these, so one `advanceTimersByTime` is one native call however many
     // timers it has to fire.
@@ -7127,6 +7143,7 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_v8_deserialize_at.map_fn_to() },
         v8::ExternalReference { function: cb_timer_add.map_fn_to() },
         v8::ExternalReference { function: cb_timer_clear.map_fn_to() },
+        v8::ExternalReference { function: cb_timer_ref.map_fn_to() },
         // The fake clock a test installs (`vi.useFakeTimers`).
         v8::ExternalReference { function: cb_fake_start.map_fn_to() },
         v8::ExternalReference { function: cb_fake_stop.map_fn_to() },

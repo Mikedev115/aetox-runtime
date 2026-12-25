@@ -354,18 +354,16 @@ pub struct MockProbe {
 pub type MockProbes = BTreeMap<String, MockProbe>;
 
 pub fn probe_mocks(mocks: &[Mock], tmpl: &BuildOptions, svc: &Option<sidecar::Service>) -> MockProbes {
-    let mut out = MockProbes::new();
-    for m in mocks {
-        if m.dir.is_empty() || out.contains_key(&m.spec) {
-            continue;
-        }
-        if let Ok(p) = probe_exports(&m.dir, &m.spec, tmpl, svc) {
-            if !p.names.is_empty() {
-                out.insert(m.spec.clone(), p);
-            }
-        }
-    }
-    out
+    let mut seen = BTreeSet::new();
+    let todo: Vec<&Mock> = mocks.iter().filter(|m| !m.dir.is_empty() && seen.insert(m.spec.clone())).collect();
+    // Each is a build of its own, and none waits for another.
+    std::thread::scope(|s| {
+        let runs: Vec<_> = todo.iter().map(|m| (m, s.spawn(|| probe_exports(&m.dir, &m.spec, tmpl, svc)))).collect();
+        runs.into_iter()
+            .filter_map(|(m, h)| Some((m.spec.clone(), h.join().ok()?.ok()?)))
+            .filter(|(_, p)| !p.names.is_empty())
+            .collect()
+    })
 }
 
 fn probe_exports(d: &str, spec: &str, tmpl: &BuildOptions, svc: &Option<sidecar::Service>) -> Result<MockProbe, String> {
@@ -484,7 +482,7 @@ struct MockState {
     resolved: HashMap<String, String>,
 }
 
-pub fn mock_plugin(mocks: &[Mock], probes: &MockProbes) -> Plugin {
+pub fn mock_plugin(mocks: &[Mock], probes: &MockProbes, find: &super::Finder) -> Plugin {
     let mut by_spec: HashMap<String, Mock> = HashMap::new();
     for m in mocks {
         by_spec.insert(m.spec.clone(), m.clone());
@@ -510,6 +508,7 @@ pub fn mock_plugin(mocks: &[Mock], probes: &MockProbes) -> Plugin {
         return plugin;
     }
     let probes = probes.clone();
+    let find = find.clone();
     let st: Arc<Mutex<MockState>> = Arc::new(Mutex::new(MockState::default()));
     let st2 = st.clone();
     let mock_for_tail = move |p: &str| -> Option<Mock> { spec_tails(p).iter().find_map(|t| by_tail.get(t).cloned()) };
@@ -555,9 +554,9 @@ pub fn mock_plugin(mocks: &[Mock], probes: &MockProbes) -> Plugin {
             let abs = match cached {
                 Some(a) => a,
                 None => {
-                    let r = ctx.resolve(&args.path, &d, "entry-point");
-                    st.lock().unwrap().resolved.insert(key, r.path.clone());
-                    r.path
+                    let path = find.file(&args.path, &d).unwrap_or_else(|| find.ask(&args.path, &d, "entry-point", ctx).path);
+                    st.lock().unwrap().resolved.insert(key, path.clone());
+                    path
                 }
             };
             let Some(p) = by_resolved.get(&abs) else {
