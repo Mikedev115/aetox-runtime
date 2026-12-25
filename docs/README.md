@@ -1,0 +1,34 @@
+# Documentation
+
+## Using it
+
+- [The commands](COMMANDS.md): what each one does, its limits, and what holds a job back
+- [The tool contract](A1-TOOL-CONTRACT.md): the MCP tools, their parameters, answers and error codes
+- [The Node surface](COMPAT.md): which `node:` modules load, and their edges
+- [Release notes](releases/v0.4.0.md) of v0.4.0; [all of them](releases/)
+
+## How fast it is
+
+- [JavaScript, Python, Rust, Go and video, before and after](reports/2026-12-25-lanes.md), 25 Dec 2026
+- [The arena](ARENA.md): the rows it wins against node and bun, and the rows it does not
+- [All reports](reports/), each with its date and method
+
+## Working on it
+
+- [Building, checking and releasing](BUILD.md)
+- [The specification](SPEC.md): what is built, and what is not
+- [Porting](PORTING.md): what goes to Rust and what stays JavaScript
+
+Decisions:
+
+- [0001: the runtime owns the toolchain](adr/0001-runtime-owns-toolchain.md)
+- [0002: startup on a native disk](adr/0002-startup-on-a-native-disk.md)
+- [0003: DOM tests run in a page](adr/0003-dom-tests-run-in-a-page.md)
+- [0004: the RAM gate is the peak of the tree](adr/0004-ram-gate-is-tree-peak-vs-vitest.md)
+- [0005: Rust only](adr/0005-rust-only.md)
+- [0006: Python, Rust and Go are lanes around their own engines](adr/0006-other-languages-are-lanes.md)
+
+## The record
+
+These say what was true on their date and are not kept up: [RUN-01](RUN-01.md) and [RUN-02](RUN-02.md), the first
+two runs; [the first gates](HISTORY.md); [notes](notes/); [briefs](specs/); [posts](posts/).
