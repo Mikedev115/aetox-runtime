@@ -62,11 +62,25 @@ enum Cmd {
 /// T3b 66.30 MB, all unchanged), which is what says the cap costs no
 /// throughput a caller waits on.
 ///
+/// 25 Dec 2026: 16, V8's own, and no longer 1. The room is only taken by a job
+/// that fills it, so the small ones above are what they were (hello 7.0 MB,
+/// a session 8.1 MB, 26 test files 34 MB at 1, 4, 8 and 16). A big one paid for
+/// the 1 with its time: svelte-check over 344 files 33 s against 8.5, and more
+/// memory, because everything that lived through one of its thousands of
+/// scavenges was moved to the old generation and collected there.
+///
+/// `--maglev-disable-builtin-reducers`: Maglev's inlined `Array.prototype.sort`
+/// asks a comparator in another order than the builtin does, so a seeded shuffle
+/// (`sort(() => rnd() - 0.5)`) changes its answer when the code around it gets
+/// hot, and a run does not replay. `fixtures/engine/sort-comparator.test.mjs`
+/// fails without it. Six micro benchmarks (math, push, callbacks, strings, maps,
+/// sort) moved by less than their noise.
+///
 /// `AETOX_V8_FLAGS` (space-separated) is appended after the default so one flag
 /// can be overridden for an experiment or a workload; later flags win in V8's
 /// parser, and the value is part of the code-cache key (codecache.rs).
 fn v8_configure() {
-    let mut flags = String::from("--max-semi-space-size=1");
+    let mut flags = String::from("--max-semi-space-size=16 --maglev-disable-builtin-reducers");
     if let Ok(extra) = std::env::var("AETOX_V8_FLAGS") {
         let extra = extra.trim();
         if !extra.is_empty() {
@@ -96,6 +110,13 @@ fn main() {
     // specifier and exits before V8 is set up: the browser test page serves the
     // same shim the host does, and there is one copy of it in this binary.
     let mut argv: Vec<String> = std::env::args().collect();
+    // cargo runs its wrapper as `aetox-rt RUSTC ARGS`, with no room for a verb.
+    if argv.len() > 1 && std::env::var_os(cli::cargo::WRAP_ENV).is_some() {
+        let stem = std::path::Path::new(&argv[1]).file_stem().map(|s| s.to_string_lossy().into_owned());
+        if stem.is_some_and(|s| s == "rustc" || s == "clippy-driver") {
+            std::process::exit(cli::cargo::rustc(&argv[1..]));
+        }
+    }
     // `--inspect[=host:port]` / `--inspect-brk[=host:port]` are taken out of
     // the line here, before `run` parses its own flags, so both orders work.
     inspector::remember(inspector::take_flags(&mut argv));
@@ -236,7 +257,13 @@ fn main() {
         ) {
             Some(blob) => {
                 let bytes = crate::snapshot::bytes(&blob);
-                if let Err(e) = std::fs::write(&argv[2], &bytes) {
+                // Beside it, the system it was made on: the prelude has asked
+                // for process.platform by now, and the answer is in the blob.
+                // build.rs refuses one from another system.
+                let made_on = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+                if let Err(e) = std::fs::write(&argv[2], &bytes)
+                    .and_then(|()| std::fs::write(format!("{}.target", argv[2]), made_on))
+                {
                     eprintln!("aetox-rtd: write {}: {}", argv[2], e);
                     std::process::exit(2);
                 }
@@ -702,6 +729,9 @@ fn is_verb(s: &str) -> bool {
             | "help"
             | "serve"
             | "mcp"
+            | "py"
+            | "go"
+            | "cargo"
             | "sandbox"
             | "x"
     ) || s.starts_with('-')

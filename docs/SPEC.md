@@ -29,6 +29,8 @@ frameworks have to be able to use it without the Aetox harness.
 - No second engine in v1; QuickJS-ng stays an option behind the engine trait for
   small-RAM machines after v1.
 - Not "all of Node". Compatibility grows from real failures.
+- No engine of our own for another language. Python, Rust and Go are lanes around
+  CPython, cargo and go (ADR 0006, 25 Dec 2026).
 - No `node_modules` for the toolchain itself. App packages are fetched as
   tarballs into a content-addressed store.
 

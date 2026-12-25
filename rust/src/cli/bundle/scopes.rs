@@ -1,0 +1,117 @@
+//! Which names of a test file the factory of a `vi.mock` in it reaches for.
+//!
+//! A factory becomes a module of its own, and there the names of the file around
+//! it are gone: `vi.mock("./flags", () => ({ useFlags: () => flags }))` with a
+//! `const flags` above. So the test file puts getters for them where the module
+//! finds them, and each use in the factory asks there. It asks when the use runs;
+//! one that runs too early is the ReferenceError vitest gives. An import from the
+//! test file would say the same shorter, and is a circle that can wait for itself.
+
+use crate::cli::go_quote;
+use oxc_allocator::Allocator;
+use oxc_ast::AstKind;
+use oxc_parser::Parser;
+use oxc_semantic::SemanticBuilder;
+use oxc_span::{GetSpan, SourceType};
+use std::collections::BTreeSet;
+use std::path::Path;
+
+const TOP: &str = "__aetoxTop";
+
+fn kind_of(file: &str) -> SourceType {
+    SourceType::from_path(Path::new(file)).unwrap_or_else(|_| SourceType::tsx())
+}
+
+/// Values declared or imported at the top of `src`.
+pub fn top_names(file: &str, src: &str) -> BTreeSet<String> {
+    let a = Allocator::default();
+    let parsed = Parser::new(&a, src, kind_of(file)).parse();
+    if !parsed.diagnostics.is_empty() {
+        return BTreeSet::new();
+    }
+    let s = SemanticBuilder::new().build(&parsed.program).semantic.into_scoping();
+    let ids = s.iter_bindings_in(s.root_scope_id()).filter(|id| {
+        let f = s.symbol_flags(*id);
+        f.can_be_referenced_by_value() && !f.is_type_import() && !f.is_ambient()
+    });
+    ids.map(|id| s.symbol_name(id).to_string()).collect()
+}
+
+/// `factory` with every use of a name in `top` asked for, and those names.
+/// `own` are names the mock's module has itself.
+pub fn reach(file: &str, factory: &str, top: &BTreeSet<String>, own: &[&str]) -> (String, BTreeSet<String>) {
+    let same = || (factory.to_string(), BTreeSet::new());
+    if factory.is_empty() || top.is_empty() {
+        return same();
+    }
+    let a = Allocator::default();
+    let src = format!("({factory}\n)");
+    let parsed = Parser::new(&a, &src, kind_of(file)).parse();
+    if !parsed.diagnostics.is_empty() {
+        return same();
+    }
+    let sem = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+    let (nodes, scoping) = (sem.nodes(), sem.scoping());
+    let mut at: Vec<(usize, usize, String)> = Vec::new();
+    let mut used = BTreeSet::new();
+    for (name, ids) in scoping.root_unresolved_references() {
+        let name = name.to_string();
+        if own.contains(&name.as_str()) || !top.contains(&name) {
+            continue;
+        }
+        for id in ids.iter() {
+            let r = scoping.get_reference(*id);
+            if !r.is_value() {
+                continue;
+            }
+            let span = nodes.kind(r.node_id()).span();
+            let short = matches!(nodes.parent_kind(r.node_id()), AstKind::ObjectProperty(p) if p.shorthand);
+            let new = if short { format!("{name}: {TOP}.{name}") } else { format!("{TOP}.{name}") };
+            at.push((span.start as usize, span.end as usize, new));
+            used.insert(name.clone());
+        }
+    }
+    at.sort();
+    let mut out = String::with_capacity(src.len());
+    let mut last = 1; // the bracket
+    for (from, to, new) in at {
+        out.push_str(&src[last..from]);
+        out.push_str(&new);
+        last = to;
+    }
+    out.push_str(&src[last..src.len() - 2]);
+    (out, used)
+}
+
+/// What the mock's module says before its factory.
+pub fn asks(file: &str) -> String {
+    format!(
+        "const {TOP} = new Proxy({{}}, {{ get(_, k) {{ const t = globalThis.__aetoxTops?.[{}]; \
+         if (!t) throw new ReferenceError(\"Cannot access '\" + String(k) + \"' before initialization\"); return t[k] }} }})\n",
+        go_quote(file)
+    )
+}
+
+/// What the test file says first. On its first line, so that no line moves.
+pub fn gives(file: &str, names: &BTreeSet<String>) -> String {
+    let get: Vec<String> = names.iter().map(|n| format!("get {n}() {{ return {n} }}")).collect();
+    format!("(globalThis.__aetoxTops ??= {{}})[{}] = {{ {} }}; ", go_quote(file), get.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_factory_asks_for_what_it_takes_from_its_file() {
+        let src = "import React, { type FC } from 'react'\nimport type { T } from './t'\nconst flags = { a: 1 }\nlet { x, y: z } = flags as any\nfunction help() {}\ninterface I {}\n";
+        let top = top_names("a.test.tsx", src);
+        assert_eq!(top.iter().map(String::as_str).collect::<Vec<_>>(), ["React", "flags", "help", "x", "z"]);
+        let r = |f: &str| reach("a.test.tsx", f, &top, &["help"]).0;
+        assert_eq!(r("() => ({ a: () => flags.a, flags, c: React })"), "() => ({ a: () => __aetoxTop.flags.a, flags: __aetoxTop.flags, c: __aetoxTop.React })");
+        for f in ["(flags) => flags", "() => { const x = 1; return { x, help, I: 2, gone, y: a.flags } }", "(p: T) => <i>{p}</i>", ""] {
+            assert_eq!(r(f), f);
+        }
+        assert_eq!(r("() => <x.y a={z}>t</x.y>"), "() => <__aetoxTop.x.y a={__aetoxTop.z}>t</__aetoxTop.x.y>");
+    }
+}

@@ -6,11 +6,13 @@ pub mod audit;
 pub mod browser;
 pub mod build;
 pub mod bundle;
+pub mod cargo;
 pub mod check;
 pub mod compile;
 pub mod dev;
 pub mod eval;
 pub mod flag;
+pub mod golang;
 pub mod gotime;
 pub mod http;
 pub mod install;
@@ -18,6 +20,7 @@ pub mod mcp;
 pub mod npmfetch;
 pub mod pkg;
 pub mod protocol;
+pub mod py;
 pub mod replay;
 pub mod report;
 pub mod rtd;
@@ -37,7 +40,7 @@ pub mod watch;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-pub const CLI_VERSION: &str = "0.3.5";
+pub const CLI_VERSION: &str = "0.4.0";
 pub const PROTOCOL_V: i64 = 0;
 
 /// The runtime and its version, on every result line.
@@ -66,6 +69,10 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         "fetch" => install::cmd_fetch(rest),
         "install" => install::cmd_install(rest),
         "mcp" => mcp::cmd_mcp(rest),
+        "py" => py::cmd_py(rest),
+        "go" => golang::cmd_go(rest),
+        "cargo" => cargo::cmd_cargo(rest),
+        golang::TOOL_VERB => golang::cmd_go_tool(rest),
         // The hidden body of sandbox_win::wrap: the command line runs from a
         // self-exec shim so the parent keeps one argv to start and to kill.
         #[cfg(windows)]
@@ -533,7 +540,11 @@ pub const USAGE: &str = r#"aetox-rt — run JavaScript and TypeScript on the Aet
                 [--deterministic] [--coverage[=DIR]]
                 [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]...
                 [--allow-env=NAME]... [--allow-run=PROGRAM]... [--allow-native=PATH]...
-                [--verbose] [--include=GLOB] <dir>...
+                [--verbose] [--include=GLOB] [<file> | <dir>]...
+                without a name: every test the vitest or vite config takes.
+                Its alias, setupFiles, globals, environment and define are
+                read, and resolveId hooks written in it; aetox.config.json,
+                where there is one, is read instead
                 AETOX_TEST_GRANT=DIR[;DIR...] lets a test's host read DIR,
                 outside <dir>; unset (the default) grants nothing beyond it
   aetox-rt compile [-o FILE] [--minify] [--host=FILE] <entry>
@@ -548,8 +559,24 @@ pub const USAGE: &str = r#"aetox-rt — run JavaScript and TypeScript on the Aet
                 serve the project, rebuild on change, reload the page
   aetox-rt mcp [--cwd=DIR] [--audit=FILE] [--allow-fs=PATH]...
                 [--allow-net=HOST[:PORT]]... [--allow-env=NAME]...
-                serve run_js to an MCP client over stdio (JSON-RPC 2.0, one
+                serve run_js, run_python and more to an MCP client over stdio (JSON-RPC 2.0, one
                 JSON object per line); the result is docs/A1-TOOL-CONTRACT.md
+  aetox-rt py   [--with=PACKAGE,...] [--preload=MODULE,...] [--timeout=30s]
+                [--max-memory=1024MB] [--max-procs=1] [--allow-fs=DIR]...
+                [--allow-env=NAME]... [--cwd=DIR] [--python=python]
+                <file.py> | -c <code> | --session  [args...]
+                run Python in a sandbox (Windows: AppContainer; Linux: bwrap):
+                no network, no files but --allow-fs, a fresh process per job.
+                --session reads job.start lines and keeps the next process
+                ready with --preload already imported (docs/adr/0006)
+  aetox-rt go [--cores=N] <go command and its arguments>
+                the go on PATH with less CPU: its compiler, linker and vet get
+                half the logical cores and a larger garbage limit, a test or a
+                program gets neither. go test -count=N of one package and
+                go run keep what they linked (docs/adr/0006)
+  aetox-rt cargo <cargo command and its arguments>
+                the cargo on PATH; a dependency that any project here has
+                compiled is copied instead of compiled again
   aetox-rt replay <audit-file>:<job>
                 run one job again from the record aetox-rt run --audit or
                 aetox-rt mcp --audit wrote: same entry, argv, grants, limits and

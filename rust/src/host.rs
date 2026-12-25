@@ -72,7 +72,7 @@ pub(crate) fn snapshot_bytes() -> Option<&'static [u8]> {
     }
     #[cfg(feature = "embedded-snapshot")]
     {
-        return Some(EMBEDDED);
+        Some(EMBEDDED)
     }
     #[cfg(not(feature = "embedded-snapshot"))]
     {
@@ -162,6 +162,9 @@ pub struct Timer {
     /// fires it, in `(deadline, seq)` order — which is what makes
     /// `advanceTimersByTime` the whole of its progress.
     pub fake: bool,
+    /// `timer.unref()`: it fires if the job is still there, and does not keep it
+    /// there. `AbortSignal.timeout` is one of these.
+    pub unref: bool,
 }
 
 /// Which of a job's readers see the fake clock (`Job::fake_on`).

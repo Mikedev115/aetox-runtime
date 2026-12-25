@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "aetox-rtd"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "aes",
  "base64",
@@ -42,6 +42,7 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "mio",
  "oxc_allocator",
+ "oxc_ast",
  "oxc_codegen",
  "oxc_diagnostics",
  "oxc_parser",

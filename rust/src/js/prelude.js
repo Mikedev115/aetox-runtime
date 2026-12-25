@@ -1530,10 +1530,12 @@
       __aetoxTimer: id,
       ref: function () {
         refed = true;
+        N.timerRef(id, true);
         return h;
       },
       unref: function () {
         refed = false;
+        N.timerRef(id, false);
         return h;
       },
       hasRef: function () {
@@ -1552,6 +1554,7 @@
         t.delay = ms;
         N.timerClear(id);
         N.timerAdd(id, ms, !!t.repeat);
+        if (!refed) N.timerRef(id, false);
         return h;
       },
       [Symbol.toPrimitive]: function () {
@@ -2663,9 +2666,46 @@
   };
   AetoxAbortSignal.timeout = function (ms) {
     var s = new AetoxAbortSignal();
-    setTimeout(function () {
+    // Node's timer here keeps nothing alive: a program is over when its work
+    // is, not when the time it allowed for it would have been.
+    var h = setTimeout(function () {
       fireAbort(s, new AetoxDOMException('The operation was aborted due to timeout', 'TimeoutError'));
     }, ms);
+    if (h && typeof h.unref === 'function') h.unref();
+    return s;
+  };
+
+  // Aborted as soon as one of them is, with that one's reason.
+  AetoxAbortSignal.any = function (signals) {
+    var s = new AetoxAbortSignal();
+    var list = Array.from(signals);
+    for (var i = 0; i < list.length; i++) {
+      if (!(list[i] instanceof AetoxAbortSignal)) {
+        throw new TypeError('The "signals[' + i + ']" argument must be an instance of AbortSignal');
+      }
+    }
+    var first = list.find(function (x) {
+      return x.aborted;
+    });
+    if (first) {
+      fireAbort(s, first.reason);
+      return s;
+    }
+    var gone = function () {
+      list.forEach(function (x) {
+        x.removeEventListener('abort', hear);
+      });
+    };
+    function hear() {
+      var by = list.find(function (x) {
+        return x.aborted;
+      });
+      gone();
+      if (!s.aborted) fireAbort(s, by && by.reason);
+    }
+    list.forEach(function (x) {
+      x.addEventListener('abort', hear);
+    });
     return s;
   };
 

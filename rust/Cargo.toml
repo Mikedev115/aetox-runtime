@@ -1,6 +1,6 @@
 [package]
 name = "aetox-rtd"
-version = "0.3.5"
+version = "0.4.0"
 edition = "2021"
 publish = false
 license = "MIT"
@@ -110,6 +110,7 @@ oxc_resolver = "11.25.0"
 # the transformer is written against that parser's AST, and it hands
 # `build_with_scoping` a `Scoping` only that version's `SemanticBuilder` builds.
 oxc_parser = "0.162.0"
+oxc_ast = "0.162.0"
 oxc_transformer = "0.162.0"
 oxc_codegen = "0.162.0"
 oxc_allocator = "0.162.0"

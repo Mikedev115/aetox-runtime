@@ -78,6 +78,7 @@ pub fn transform(rtd: &str, work_dir: &str, store_root: &str, batch: &[SvelteSou
     if store_root != work_dir {
         grant.push(store_root.to_string());
     }
+    grant.extend(super::linked_modules(work_dir));
     if super::debug() {
         eprintln!(
             "transform: cwd={} store={} grant=[{}] files={}",
@@ -169,6 +170,7 @@ pub fn compiler_version(rtd: &str, work_dir: &str, store_root: &str) -> Result<S
     if store_root != work_dir {
         grant.push(store_root.to_string());
     }
+    grant.extend(super::linked_modules(work_dir));
     let said: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = said.clone();
     let mut rn = Runner::new(runner::Options {

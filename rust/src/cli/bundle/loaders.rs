@@ -4,7 +4,18 @@
 use super::sidecar::{self, BuildOptions, LoadResult, Plugin, ResolveResult};
 use super::{asset_loaders, dir, from_slash, is_abs, is_dir, is_file, join, metafile, read_string, rel_slash, store_node_modules};
 use crate::cli::go_quote;
-use std::sync::{Arc, Mutex};
+use regex::Regex;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+
+const INTEROP: &str = "aetox-interop";
+
+#[derive(Clone, Copy)]
+enum Host {
+    No,
+    Module,
+    CommonJs,
+}
 
 pub struct LoaderPlugin {
     root: String,
@@ -12,6 +23,8 @@ pub struct LoaderPlugin {
     store: String,
     minify: bool,
     pub dev: bool,
+    /// The bundle is for the test host, which has node's modules and can load a package.
+    host: bool,
     workers: Mutex<Vec<String>>,
     svc: Option<sidecar::Service>,
 }
@@ -24,6 +37,7 @@ impl LoaderPlugin {
             store: store.to_string(),
             minify,
             dev,
+            host: false,
             workers: Mutex::new(Vec::new()),
             svc: None,
         }
@@ -31,6 +45,11 @@ impl LoaderPlugin {
 
     pub fn with_service(mut self, svc: &Option<sidecar::Service>) -> LoaderPlugin {
         self.svc = svc.clone();
+        self
+    }
+
+    pub fn for_host(mut self) -> LoaderPlugin {
+        self.host = self.dev;
         self
     }
 
@@ -89,9 +108,25 @@ impl LoaderPlugin {
 
     pub fn bare_plugin(self: &Arc<Self>) -> Plugin {
         let p = self.clone();
-        Plugin::new("bare-specifiers").resolve("^[^./]", "", move |args, _| {
+        Self::interop(Plugin::new("bare-specifiers")).resolve("^[^./]", "", move |args, _| {
             if args.kind == "entry-point" || super::entry::is_runtime_module(&args.path) {
                 return Ok(ResolveResult::default());
+            }
+            // Node asks its own modules first, whoever imports them.
+            let name = args.path.strip_prefix("node:").unwrap_or(&args.path);
+            if p.host && !crate::module::builtin_source(name).is_empty() {
+                return Ok(ResolveResult { path: format!("node:{name}"), external: true, ..Default::default() });
+            }
+            if p.host && args.kind != "require-call" {
+                let external = ResolveResult { path: args.path.clone(), external: true, ..Default::default() };
+                match p.host_loads(&args.path) {
+                    _ if args.namespace == INTEROP => return Ok(external),
+                    Host::Module => return Ok(external),
+                    Host::CommonJs => {
+                        return Ok(ResolveResult { path: args.path.clone(), namespace: INTEROP.into(), ..Default::default() })
+                    }
+                    Host::No => {}
+                }
             }
             let (pkg, rest) = split_spec(&args.path);
             for d in p.node_paths(&args.resolve_dir) {
@@ -104,8 +139,108 @@ impl LoaderPlugin {
                     break;
                 }
             }
+            if p.host {
+                if let Some(cand) = p.beside_the_real(&args.resolve_dir, pkg) {
+                    let (f, ok) = package_entry(&cand, rest, p.dev);
+                    if ok {
+                        return Ok(ResolveResult { path: f, ..Default::default() });
+                    }
+                }
+            }
             Ok(ResolveResult::default())
         })
+    }
+
+    /// Whether a test leaves this import to the host, which reads the package
+    /// from node_modules as node does and has its compiled code from the last
+    /// run. vitest does the same: a package is part of the test's bundle only
+    /// when node could not load it. A project with Svelte keeps everything in
+    /// the bundle, because its packages have to agree on Svelte's browser build.
+    fn host_loads(&self, spec: &str) -> Host {
+        static SEEN: LazyLock<Mutex<HashMap<(String, String), Host>>> = LazyLock::new(Default::default);
+        static ESM: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#"(?m)^\s*(?:import\s*[\w{*"']|export\s*[\w{*])"#).unwrap());
+        let key = (self.root.clone(), spec.to_string());
+        if let Some(y) = SEEN.lock().unwrap().get(&key) {
+            return *y;
+        }
+        let ask = || {
+            if is_dir(&join(&[&self.root, "node_modules", "svelte"])) {
+                return Host::No;
+            }
+            // Asked from where the bundle will lie.
+            let root = std::path::PathBuf::from(&self.root);
+            let from = root.join(".aetox-rt").join("tmp").join("tests").join("entry.mjs");
+            let store = root.join(".aetox-rt").join("store");
+            let Ok(crate::loader::Resolved::File(f)) = crate::loader::resolve(spec, Some(&from), &root, &store) else {
+                return Host::No;
+            };
+            if !f.components().any(|c| c.as_os_str() == "node_modules") {
+                return Host::No;
+            }
+            match f.extension().and_then(|e| e.to_str()) {
+                Some("mjs") => Host::Module,
+                Some("cjs") => Host::CommonJs,
+                Some("js") => {
+                    let module = f
+                        .ancestors()
+                        .skip(1)
+                        .map(|d| d.join("package.json"))
+                        .find(|p| p.is_file())
+                        .and_then(|p| std::fs::read(p).ok())
+                        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                        .is_some_and(|v| v["type"] == "module");
+                    // An import in a file node takes for CommonJS: only a bundler reads it.
+                    if module {
+                        Host::Module
+                    } else if std::fs::read_to_string(&f).is_ok_and(|s| !ESM.is_match(&s)) {
+                        Host::CommonJs
+                    } else {
+                        Host::No
+                    }
+                }
+                _ => Host::No,
+            }
+        };
+        let y = ask();
+        SEEN.lock().unwrap().insert(key, y);
+        y
+    }
+
+    /// The default of a CommonJS package that was once an ES module: node gives
+    /// all of `module.exports`, a bundler and vitest (`deps.interopDefault`) what
+    /// the package called its default.
+    fn interop(p: Plugin) -> Plugin {
+        p.load(".*", INTEROP, |args, _| {
+            let q = go_quote(&args.path);
+            Ok(LoadResult::text(
+                format!(
+                    "import * as ns from {q}\nexport * from {q}\nconst d = ns.default\n\
+                     export default d && typeof d === \"object\" && d.__esModule && \"default\" in d ? d.default : d\n"
+                ),
+                "js",
+            ))
+        })
+    }
+
+    /// The package `pkg` as the real folder behind `from` finds it. pnpm links
+    /// `node_modules/a` into its store, and what `a` itself needs lies beside
+    /// it there. One the project links too is given under the project's path,
+    /// or it would be loaded twice.
+    fn beside_the_real(&self, from: &str, pkg: &str) -> Option<String> {
+        let real = std::fs::canonicalize(from).ok()?;
+        let found = real
+            .ancestors()
+            .map(|a| a.join("node_modules").join(from_slash(pkg)))
+            .chain(real.ancestors().filter(|a| a.file_name().is_some_and(|n| n == "node_modules")).map(|a| a.join(from_slash(pkg))))
+            .find(|c| c.is_dir())?;
+        let own = join(&[&self.root, "node_modules", &from_slash(pkg)]);
+        let same = |p: &str| std::fs::canonicalize(p).ok() == std::fs::canonicalize(&found).ok();
+        if is_dir(&own) && same(&own) {
+            return Some(own);
+        }
+        let s = crate::cli::path_string(&std::fs::canonicalize(&found).ok()?);
+        Some(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
     }
 
     pub fn plugin(self: &Arc<Self>) -> Plugin {

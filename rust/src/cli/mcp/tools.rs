@@ -54,6 +54,7 @@ pub const RUN_JS: &str = "run_js";
 pub const RUN_TESTS: &str = "run_tests";
 pub const RUN_BUILD: &str = "run_build";
 pub const RUN_NODE: &str = "run_node";
+pub const RUN_PYTHON: &str = "run_python";
 pub const LANE_ISOLATE: &str = "isolate";
 const LANE_NODE: &str = "node";
 /// Environment names a test run always has a value for: what a test reads to
@@ -100,6 +101,58 @@ const RUN_NODE_DESCRIPTION: &str = "Run a file on the system Node and return one
 entry is resolved against cwd (default: the session's project root) and started as \"node <entry> <args...>\"; lane is \"node\". It is the escape hatch for what the runtime does not implement, so it has no grants of its own — node runs with the machine's own permissions, not the session's.
 
 A run past timeout_ms (default 30000) is killed and answers code \"killed\" with reason \"timeout\"; one past max_rss_mb (default 256) is killed with reason \"rss\". digest holds the exit line, the program's own output and, on failure, the error with five source lines around it.";
+
+const RUN_PYTHON_DESCRIPTION: &str = "Run Python code in a sandbox and return its output.
+
+Give code, or file (relative to the project root). The result is one object:
+{ok, ms, runtime, stdout, stderr, failure}. failure has the exception as Python
+words it and the line it came from; a job past its limit is code \"killed\" with
+reason \"timeout\".
+
+Every call is a fresh CPython process: no variable, file or module of an earlier
+call is there. Packages installed in the machine's own Python can be imported
+without asking, and what one call imported is ready before the next.
+
+There is no network and no file access, except in the folders of allow_fs, which
+have to be within the session's --allow-fs. On Windows the first call with a
+large folder takes seconds, because access is written on every file below it;
+name the smallest folder that will do. Memory past max_memory_mb is a MemoryError.";
+
+fn run_python_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "code": {"type": "string", "description": "The program."},
+            "file": {"type": "string", "description": "Instead of code: a .py file, relative to the project root."},
+            "args": str_list("sys.argv[1:]."),
+            "packages": str_list("Installed packages the code needs but does not import by name, e.g. a plugin."),
+            "timeout_ms": {"type": "number", "default": 30000, "description": "Wall limit in milliseconds; past it the job is killed."},
+            "max_memory_mb": {"type": "number", "default": 1024, "description": "Memory the job may commit. numpy alone commits about 500."},
+            "allow_fs": str_list("Folders this call may read and write, within the session's --allow-fs. The first is the working directory."),
+        },
+        "additionalProperties": false,
+    })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct RunPythonArgs {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    file: String,
+    #[serde(default, deserialize_with = "bundle::null_default")]
+    args: Vec<String>,
+    #[serde(default, deserialize_with = "bundle::null_default")]
+    packages: Vec<String>,
+    #[serde(default)]
+    timeout_ms: i64,
+    #[serde(default)]
+    max_memory_mb: i64,
+    #[serde(default, deserialize_with = "bundle::null_default")]
+    allow_fs: Vec<String>,
+}
 
 fn str_list(desc: &str) -> Value {
     json!({"type": "array", "items": {"type": "string"}, "default": [], "description": desc})
@@ -175,6 +228,7 @@ pub fn tools_list() -> Vec<Value> {
         (RUN_TESTS, RUN_TESTS_DESCRIPTION, run_tests_schema()),
         (RUN_BUILD, RUN_BUILD_DESCRIPTION, run_build_schema()),
         (RUN_NODE, RUN_NODE_DESCRIPTION, run_node_schema()),
+        (RUN_PYTHON, RUN_PYTHON_DESCRIPTION, run_python_schema()),
     ]
     .into_iter()
     .map(|(n, d, s)| json!({"name": n, "description": d, "inputSchema": s}))
@@ -182,7 +236,7 @@ pub fn tools_list() -> Vec<Value> {
 }
 
 pub fn known_tool(name: &str) -> bool {
-    matches!(name, RUN_JS | RUN_TESTS | RUN_BUILD | RUN_NODE)
+    matches!(name, RUN_JS | RUN_TESTS | RUN_BUILD | RUN_NODE | RUN_PYTHON)
 }
 
 #[derive(Deserialize, Default)]
@@ -593,6 +647,83 @@ impl Server {
         res
     }
 
+    #[cfg(not(python_lane))]
+    pub fn run_python(&mut self, _: RunPythonArgs) -> JsResult {
+        let message = "the Python lane exists on Windows and Linux only; it refuses to run code without a boundary".to_string();
+        python_result(Err(Failure { code: "unimplemented: py".into(), message, ..Default::default() }))
+    }
+
+    #[cfg(python_lane)]
+    pub fn run_python(&mut self, a: RunPythonArgs) -> JsResult {
+        use crate::cli::py::lane::{Lane, Options};
+        let fail = |code: &str, message: String| python_result(Err(Failure { code: code.into(), message, ..Default::default() }));
+        let root = self.project_root();
+        let code = match (a.code.is_empty(), a.file.is_empty()) {
+            (false, true) => a.code.clone(),
+            (true, false) => {
+                let f = resolve_path(&root, &a.file);
+                match std::fs::read_to_string(&f) {
+                    Ok(s) => s,
+                    Err(e) => return fail("not-found", format!("{f}: {e}")),
+                }
+            }
+            _ => return fail("invalid-arguments", "give code or file, one of them".into()),
+        };
+        let mut fs = Vec::new();
+        for f in &a.allow_fs {
+            let real = grants::real(&root, f);
+            if !grants::covers_fs(&real, &self.opts.allow_fs) {
+                let f = grants::refusal("fs", f, &self.opts.allow_fs);
+                return python_result(Err(*f));
+            }
+            fs.push(real);
+        }
+        let o = Options {
+            python: crate::cli::py::PYTHON.into(),
+            with: a.packages.clone(),
+            cwd: fs.first().cloned().unwrap_or_default(),
+            fs,
+            env: self.opts.allow_env.iter().filter(|e| *e != "*").cloned().collect(),
+            memory: (if a.max_memory_mb > 0 { a.max_memory_mb as u64 } else { 1024 }) << 20,
+            processes: 1,
+            pool: 1,
+            ..Default::default()
+        };
+        // The lane stays as long as the calls want the same of it. The old one
+        // goes first: two would write on the same folders.
+        if self.python.as_ref().is_none_or(|(had, _)| *had != o) {
+            self.python = None;
+            match Lane::open(&o) {
+                Ok(l) => self.python = Some((o, l)),
+                Err(e) => {
+                    let code = if e.starts_with("denied:") { "denied" } else { "start" };
+                    return fail(code, e);
+                }
+            }
+        }
+        let timeout = Duration::from_millis(if a.timeout_ms > 0 { a.timeout_ms as u64 } else { 30_000 });
+        let Some((_, lane)) = self.python.as_mut() else { return fail("start", "no lane".into()) };
+        match lane.run(&code, &a.args, timeout, &self.control.flag()) {
+            Err(e) => {
+                self.python = None;
+                fail("start", e)
+            }
+            Ok(o) => {
+                let mut r = python_result(Ok(()));
+                r.ok = o.exit == 0 && o.killed.is_empty();
+                r.ms = o.ms as i64;
+                if !o.killed.is_empty() {
+                    r.failure = Some(Failure { code: "killed".into(), reason: o.killed.into(), ..Default::default() });
+                } else if o.exit != 0 {
+                    r.failure = Some(python_failure(&o.stderr, o.exit, &a.file));
+                }
+                r.stdout = super::clip::clip(o.stdout, 32768);
+                r.stderr = super::clip::clip(o.stderr, 32768);
+                r
+            }
+        }
+    }
+
     fn audit_node(&mut self, a: &RunNodeArgs, entry: &str, cwd: &str) {
         if self.sess.audit.is_empty() {
             return;
@@ -608,6 +739,33 @@ impl Server {
         if let Err(e) = audit::write_job_lane(&self.sess.audit, self.sess.next_id, &spec, audit::LANE_NODE, a.max_rss_mb) {
             self.sess.logf(format!("aetox-rt: audit record {}: {}", self.sess.audit, e));
         }
+    }
+}
+
+fn python_result(r: Result<(), Failure>) -> JsResult {
+    JsResult {
+        ok: r.is_ok(),
+        ms: 0,
+        runtime: crate::cli::runtime_tag(),
+        stdout: String::new(),
+        stderr: String::new(),
+        failure: r.err(),
+    }
+}
+
+/// The exception and the last line of the job in its traceback.
+#[cfg_attr(not(python_lane), allow(dead_code))]
+fn python_failure(stderr: &str, exit: i32, file: &str) -> Failure {
+    let line = stderr.lines().rev().find_map(|l| l.trim_start().strip_prefix("File \"<job>\", line ")?.split(',').next()?.trim().parse().ok());
+    let message = stderr.trim_end().lines().last().unwrap_or_default().to_string();
+    match line {
+        Some(line) if stderr.contains("Traceback") || message.contains("Error") => Failure {
+            code: "error".into(),
+            message,
+            loc: Some(Loc { file: if file.is_empty() { "<job>".into() } else { file.into() }, line, col: 0 }),
+            ..Default::default()
+        },
+        _ => Failure { code: format!("exit:{exit}"), message, ..Default::default() },
     }
 }
 

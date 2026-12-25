@@ -2353,6 +2353,28 @@ fn js_io_pending(scope: &mut v8::PinScope) -> String {
     s.to_rust_string_lossy(tc)
 }
 
+/// Nothing is left to do: `process.on("beforeExit")` and `process.on("exit")`.
+/// True when the program was asked for more and the loop has to look again.
+fn process_end(scope: &mut v8::PinScope, j: &Job, asked: bool) -> Result<bool, serde_json::Value> {
+    let global = scope.get_current_context().global(scope);
+    let f = get_prop(scope, global, "__aetoxProcessEnd").and_then(|f| v8::Local::<v8::Function>::try_from(f).ok());
+    let Some(f) = f else { return Ok(false) };
+    let arg = v8::Boolean::new(scope, asked);
+    let res = {
+        v8::tc_scope!(let tc, scope);
+        match f.call(tc, global.into(), &[arg.into()]) {
+            Some(v) => Ok(v.is_true()),
+            None => Err(caught(tc)),
+        }
+    };
+    match res {
+        Ok(more) => Ok(more),
+        // `process.exit()` in a listener: the loop ends on its code.
+        Err(_) if j.exit_code.get().is_some() => Ok(false),
+        Err(c) => Err(j.error_event(c)),
+    }
+}
+
 /// A throw inside a `process.nextTick` callback, handed back to the loop.
 ///
 /// The callback itself still runs as a microtask, which is where Node's tick
@@ -2407,6 +2429,8 @@ fn pump(
     // turning, and only the timeout at the end.
     let mut last_progress = j.real_now_ms();
     let mut waited_reported = false;
+    // The program was asked for more work at its end, and none has come since.
+    let mut asked = false;
     loop {
         // A tick that threw during the last turn's microtasks is the job's
         // failure, reported here the way a throwing timer callback is: Node's
@@ -2594,6 +2618,9 @@ fn pump(
                 .find(|t| !t.fake)
                 .map(|t| (t.deadline, t.id, t.repeat, t.interval))
         };
+        // Only timers that are unref'd: they are run while something else keeps
+        // the job, and with nothing else it is over, as in node.
+        let held = j.timers.borrow().iter().any(|t| !t.fake && !t.unref);
         // A live socket keeps the loop alive the way an open handle does in
         // Node: no timer left is not the end of the job while one is open.
         let net_busy = j.net_live() > 0;
@@ -2608,7 +2635,8 @@ fn pump(
         // An open worker is an open handle in Node's terms: no timer left is
         // not the end of the job while one is running.
         let worker_busy = crate::worker::live(j) > 0;
-        let (deadline, tid, _repeat, interval) = match next {
+        let busy = net_busy || io_busy || napi_busy || worker_busy;
+        let (deadline, tid, _repeat, interval) = match next.filter(|_| held || busy) {
             Some(t) => t,
             None => {
                 // A tick that threw in this turn's checkpoint (`await`
@@ -2616,6 +2644,9 @@ fn pump(
                 // the loop can call the job finished.
                 if let Err(ev) = tick_error(scope, j) {
                     return Some(ev);
+                }
+                if busy {
+                    asked = false;
                 }
                 if napi_busy {
                     crate::napi::async_work::wait(2);
@@ -2633,7 +2664,14 @@ fn pump(
                     crate::worker::wait(2);
                     continue;
                 }
-                return None;
+                match process_end(scope, j, asked) {
+                    Ok(true) => {
+                        asked = true;
+                        continue;
+                    }
+                    Ok(false) => return None,
+                    Err(ev) => return Some(ev),
+                }
             }
         };
         let now = j.real_now_ms();
@@ -2680,6 +2718,7 @@ fn pump(
                 }
             }
         }
+        asked = false;
         let mut repeating = false;
         {
             let mut timers = j.timers.borrow_mut();

@@ -5,7 +5,7 @@
 use super::loaders::esbuild_conditions;
 use super::mocks::{
     arm_resets, build_epochs, entry_mocks, entry_test_files, live_plugin, live_targets, mock_plugin, probe_mocks,
-    scan_mocks, test_entry_files, test_source_plugin,
+    mocks_in, scan_mocks, test_entry_files, test_source_plugin,
 };
 use super::sidecar::{self, BuildOptions, OutputFile, Plugin};
 use super::{
@@ -99,14 +99,11 @@ fn metafile_wanted() -> bool {
 pub fn build_entry(opt: &Options, entry: &str, out_file: &str) -> Result<String, String> {
     let s = setup(opt);
     let loaders = Arc::new(
-        LoaderPlugin::new(&s.root, &dir(out_file), &s.store, opt.minify, s.cache.dev()).with_service(&opt.service),
+        LoaderPlugin::new(&s.root, &dir(out_file), &s.store, opt.minify, s.cache.dev()).with_service(&opt.service).for_host(),
     );
     let cfg = read_config(&s.root)?;
     let entry_src = read_string(entry)?;
-    let mut mocks = scan_mocks(&entry_src);
-    for m in &mut mocks {
-        m.dir = dir(entry);
-    }
+    let mut mocks = mocks_in(entry, &entry_src);
     mocks.extend(entry_mocks(&entry_src));
     let mut bo = BuildOptions {
         abs_working_dir: s.root.clone(),
@@ -119,7 +116,7 @@ pub fn build_entry(opt: &Options, entry: &str, out_file: &str) -> Result<String,
         public_path: "/".into(),
         loader: asset_loaders(),
         plugins: vec![
-            resolve_plugin(&s.root, &cfg.test.resolve),
+            resolve_plugin(&s.root, &cfg.test),
             loaders.bare_plugin(),
             glob_plugin(true),
             loaders.plugin(),
@@ -128,7 +125,8 @@ pub fn build_entry(opt: &Options, entry: &str, out_file: &str) -> Result<String,
         ],
         node_paths: vec![store_node_modules(&s.store)],
         external: vec!["vitest".into(), "node:*".into()],
-        define: defines_for(&s.cache),
+        jsx: super::viteconf::jsx(&s.root).into(),
+        define: defines_for(&s.cache).into_iter().chain(cfg.test.define.clone()).collect(),
         write: false,
         preserve_symlinks: true,
         metafile: metafile_wanted(),
@@ -139,7 +137,7 @@ pub fn build_entry(opt: &Options, entry: &str, out_file: &str) -> Result<String,
     let live = live_targets(&files);
     s.cache.set_live(&live);
     let probes = probe_mocks(&mocks, &bo, &opt.service);
-    let mut ps = vec![live_plugin(&live), test_source_plugin(&files, &s.root, s.cache.dev()), mock_plugin(&mocks, &probes)];
+    let mut ps = vec![live_plugin(&live), test_source_plugin(&files, &s.root, s.cache.dev()), mock_plugin(&mocks, &probes, &super::Finder::new(&s.root, &cfg.test))];
     ps.append(&mut bo.plugins);
     bo.plugins = ps;
     bo.entry_points = vec![entry.to_string()];
@@ -197,7 +195,7 @@ pub fn build_entries(opt: &Options, entries: &[String], out_dir: &str) -> Result
     let s = setup(opt);
     std::fs::create_dir_all(out_dir).map_err(|e| crate::cli::io_err_op("mkdir", Path::new(out_dir), &e))?;
     let loaders = Arc::new(
-        LoaderPlugin::new(&s.root, out_dir, &s.store, opt.minify, s.cache.dev()).with_service(&opt.service),
+        LoaderPlugin::new(&s.root, out_dir, &s.store, opt.minify, s.cache.dev()).with_service(&opt.service).for_host(),
     );
     let cfg = read_config(&s.root)?;
     let wrap_dir = join(&[out_dir, ".aetox-entries"]);
@@ -239,7 +237,7 @@ pub fn build_entries(opt: &Options, entries: &[String], out_dir: &str) -> Result
         plugins: vec![
             live_plugin(&live),
             test_source_plugin(&test_files, &s.root, s.cache.dev()),
-            resolve_plugin(&s.root, &cfg.test.resolve),
+            resolve_plugin(&s.root, &cfg.test),
             loaders.bare_plugin(),
             glob_plugin(true),
             loaders.plugin(),
@@ -248,7 +246,8 @@ pub fn build_entries(opt: &Options, entries: &[String], out_dir: &str) -> Result
         ],
         node_paths: vec![store_node_modules(&s.store)],
         external: vec!["vitest".into(), "node:*".into()],
-        define: defines_for(&s.cache),
+        jsx: super::viteconf::jsx(&s.root).into(),
+        define: defines_for(&s.cache).into_iter().chain(cfg.test.define.clone()).collect(),
         write: false,
         preserve_symlinks: true,
         log_override: log_override(),
@@ -262,13 +261,10 @@ pub fn build_entries(opt: &Options, entries: &[String], out_dir: &str) -> Result
         return Err(sidecar::format_messages(&res.errors));
     }
     let epoch_plugins = |f: &str, src: &str| -> Vec<Plugin> {
-        let mut mocks = scan_mocks(src);
-        for m in &mut mocks {
-            m.dir = dir(f);
-        }
+        let mocks = mocks_in(f, src);
         let mut ps = batch.plugins.clone();
         if !mocks.is_empty() {
-            ps.insert(0, mock_plugin(&mocks, &probe_mocks(&mocks, &batch, &opt.service)));
+            ps.insert(0, mock_plugin(&mocks, &probe_mocks(&mocks, &batch, &opt.service), &super::Finder::new(&s.root, &cfg.test)));
         }
         ps
     };
@@ -313,10 +309,7 @@ pub fn build_program(opt: &Options, entry: &str, out_file: &str) -> Result<Strin
     );
     let cfg = read_config(&s.root)?;
     let entry_src = read_string(entry)?;
-    let mut mocks = scan_mocks(&entry_src);
-    for m in &mut mocks {
-        m.dir = dir(entry);
-    }
+    let mut mocks = mocks_in(entry, &entry_src);
     mocks.extend(entry_mocks(&entry_src));
     let mut bo = BuildOptions {
         abs_working_dir: s.root.clone(),
@@ -328,7 +321,7 @@ pub fn build_program(opt: &Options, entry: &str, out_file: &str) -> Result<Strin
         asset_names: "assets/[name]-[hash]".into(),
         loader: program_loaders(),
         plugins: vec![
-            resolve_plugin(&s.root, &cfg.test.resolve),
+            resolve_plugin(&s.root, &cfg.test),
             loaders.bare_plugin(),
             glob_plugin(false),
             katex_plugin(),
@@ -343,7 +336,7 @@ pub fn build_program(opt: &Options, entry: &str, out_file: &str) -> Result<Strin
         ..Default::default()
     };
     let probes = probe_mocks(&mocks, &bo, &opt.service);
-    bo.plugins.insert(0, mock_plugin(&mocks, &probes));
+    bo.plugins.insert(0, mock_plugin(&mocks, &probes, &super::Finder::new(&s.root, &cfg.test)));
     bo.entry_points = vec![entry.to_string()];
     bo.outfile = out_file.to_string();
     let res = sidecar::build_for(&opt.service, &bo);

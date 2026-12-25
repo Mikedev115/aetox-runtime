@@ -6,8 +6,10 @@
 pub mod entry;
 pub mod loaders;
 pub mod mocks;
+pub mod scopes;
 pub mod sidecar;
 pub mod svelte;
+pub mod viteconf;
 
 use super::{base, dir, ext, go_quote, join, rel, to_slash};
 use regex::Regex;
@@ -415,6 +417,29 @@ pub struct TestConfig {
     pub setup_files: Vec<String>,
     #[serde(default)]
     pub environment: String,
+    // The rest is what a vite or vitest config says (`viteconf`).
+    #[serde(skip)]
+    pub include: Vec<String>,
+    #[serde(skip)]
+    pub exclude: Vec<String>,
+    #[serde(skip)]
+    pub define: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub alias: Vec<Alias>,
+    /// Import name to file, as the config's own `resolveId` hooks answered.
+    #[serde(skip)]
+    pub exact: BTreeMap<String, String>,
+}
+
+/// `resolve.alias` of a vite config.
+#[derive(serde::Deserialize, serde::Serialize, Clone, Default, Debug)]
+pub struct Alias {
+    pub find: String,
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default)]
+    pub flags: String,
+    pub to: String,
 }
 
 #[derive(serde::Deserialize, Clone, Default, Debug)]
@@ -427,25 +452,151 @@ pub fn read_config(root: &str) -> Result<Config, String> {
     let p = join(&[root, "aetox.config.json"]);
     let b = match std::fs::read(&p) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config { test: viteconf::read(root) }),
         Err(e) => return Err(super::io_err_op("open", Path::new(&p), &e)),
     };
     serde_json::from_slice(&b).map_err(|e| format!("{p}: {e}"))
 }
 
-const RESOLVE_KEY: &str = "wailsjs|monaco";
 pub const MOCK_NAMESPACE: &str = "aetox-mock";
 
 pub fn debug() -> bool {
     std::env::var("AETOX_BUNDLE_DEBUG").map(|v| !v.is_empty()).unwrap_or(false)
 }
 
-pub fn resolve_plugin(root: &str, rules: &[ResolveRule]) -> Plugin {
+/// Finds the file behind an import without asking esbuild, whose `resolve`
+/// builds a resolver of its own for every question: 3.7 ms each, and one run of
+/// 165 test files asked 12,000 times.
+#[derive(Clone, Default)]
+pub struct Finder {
+    root: String,
+    alias: Arc<Vec<(Alias, Regex)>>,
+    /// Names the project sends elsewhere in other ways; only esbuild knows.
+    other: Arc<Vec<Regex>>,
+    exact: Arc<BTreeMap<String, String>>,
+}
+
+impl Finder {
+    pub fn new(root: &str, c: &TestConfig) -> Finder {
+        let alias = c.alias.iter().filter_map(|a| {
+            let find = if a.regex {
+                format!("{}{}", if a.flags.contains('i') { "(?i)" } else { "" }, a.find)
+            } else if a.find.ends_with('/') {
+                format!("^{}", regex::escape(&a.find))
+            } else {
+                // The name itself or what lies below it, never a longer name.
+                format!("^{}(?:/|$)", regex::escape(&a.find))
+            };
+            Regex::new(&find).ok().map(|re| (a.clone(), re))
+        });
+        Finder {
+            root: root.to_string(),
+            alias: Arc::new(alias.collect()),
+            other: Arc::new(c.resolve.iter().filter_map(|r| Regex::new(&r.pattern).ok()).collect()),
+            exact: Arc::new(c.exact.clone()),
+        }
+    }
+
+    /// `spec` after the project's aliases, or None when none of them is for it.
+    fn aliased(&self, spec: &str) -> Option<String> {
+        let (a, re) = self.alias.iter().find(|a| a.1.is_match(spec))?;
+        let to = if a.regex { re.replace(spec, a.to.as_str()).into_owned() } else { spec.replacen(&a.find, &a.to, 1) };
+        // vite's "/src" is the project's, not the disk's.
+        Some(if to.starts_with('/') && !Path::new(&to).exists() { join(&[&self.root, &to]) } else { to })
+    }
+
+    /// The file an import from a file in `dir` means. None where it is a
+    /// package, has a query, or is not found the plain way.
+    pub fn file(&self, spec: &str, dir: &str) -> Option<String> {
+        if self.exact.contains_key(spec) || self.other.iter().any(|r| r.is_match(spec)) {
+            return None;
+        }
+        let to = self.aliased(spec).unwrap_or_else(|| spec.to_string());
+        if to.contains('?') {
+            return None;
+        }
+        let at = if is_abs(&to) {
+            super::clean(&from_slash(&to))
+        } else if to.starts_with("./") || to.starts_with("../") || to == "." || to == ".." {
+            join(&[dir, &from_slash(&to)])
+        } else {
+            return None;
+        };
+        // esbuild's order, also for the .ts that is imported as .js.
+        const EXT: [&str; 6] = [".tsx", ".ts", ".jsx", ".js", ".css", ".json"];
+        if is_file(&at) {
+            return Some(at);
+        }
+        if let Some(p) = EXT.iter().map(|e| format!("{at}{e}")).find(|p| is_file(p)) {
+            return Some(p);
+        }
+        for (js, ts) in [(".js", &[".ts", ".tsx"][..]), (".jsx", &[".tsx"][..]), (".mjs", &[".mts"][..]), (".cjs", &[".cts"][..])] {
+            if let Some(stem) = at.strip_suffix(js) {
+                if let Some(p) = ts.iter().map(|e| format!("{stem}{e}")).find(|p| is_file(p)) {
+                    return Some(p);
+                }
+            }
+        }
+        if is_dir(&at) && !is_file(&join(&[&at, "package.json"])) {
+            return EXT.iter().map(|e| join(&[&at, &format!("index{e}")])).find(|p| is_file(p));
+        }
+        None
+    }
+
+    /// What esbuild says to a name that `file` leaves open. A package is the
+    /// same for the whole project, so it is asked for once in a process.
+    pub fn ask(&self, spec: &str, dir: &str, kind: &str, ctx: &sidecar::Ctx) -> sidecar::Resolved {
+        type Answers = std::sync::Mutex<BTreeMap<(String, String, String), sidecar::Resolved>>;
+        static SEEN: LazyLock<Answers> = LazyLock::new(Default::default);
+        let bare = !is_abs(spec) && !spec.starts_with('.') && !spec.contains('?');
+        // A folder below the project with packages of its own answers for itself.
+        let own = |d: &str| Path::new(d).ancestors().take_while(|a| *a != Path::new(&self.root)).any(|a| a.join("node_modules").is_dir());
+        if !bare || dir.contains("node_modules") || own(dir) {
+            return ctx.resolve(spec, dir, kind);
+        }
+        let key = (self.root.clone(), kind.to_string(), spec.to_string());
+        if let Some(r) = SEEN.lock().unwrap().get(&key) {
+            return r.clone();
+        }
+        let r = ctx.resolve(spec, dir, kind);
+        SEEN.lock().unwrap().insert(key, r.clone());
+        r
+    }
+}
+
+/// Where a test's imports go that the project sends elsewhere.
+pub fn resolve_plugin(root: &str, c: &TestConfig) -> Plugin {
+    let rules = &c.resolve;
     let all: Vec<(ResolveRule, Regex)> =
         rules.iter().filter_map(|r| Regex::new(&r.pattern).ok().map(|re| (r.clone(), re))).collect();
+    let any = |l: Vec<String>| if l.is_empty() { None } else { Some(l.join("|")) };
+    let mut p = Plugin::new("aetox-resolve");
+    if let Some(filter) = any(c.exact.keys().map(|k| format!("^{}$", regex::escape(k))).collect()) {
+        let exact = c.exact.clone();
+        p = p.resolve(&filter, "", move |args, _| {
+            Ok(exact.get(&args.path).map_or_else(ResolveResult::default, |to| ResolveResult {
+                path: to.clone(),
+                namespace: MOCK_NAMESPACE.into(),
+                ..Default::default()
+            }))
+        });
+    }
+    let find = Finder::new(root, c);
+    if let Some(filter) = any(find.alias.iter().map(|a| format!("(?:{})", a.1.as_str())).collect()) {
+        p = p.resolve(&filter, "", move |args, ctx| {
+            let Some(to) = find.aliased(&args.path) else { return Ok(ResolveResult::default()) };
+            let at = if args.importer.is_empty() { find.root.clone() } else { dir(&args.importer) };
+            if let Some(path) = find.file(&args.path, &at) {
+                return Ok(ResolveResult { path, ..Default::default() });
+            }
+            // "?raw" and its like go to the plugin that knows them.
+            let r = find.ask(&to, &at, &args.kind, ctx);
+            Ok(ResolveResult { path: r.path, namespace: r.namespace, ..Default::default() })
+        });
+    }
     let root = root.to_string();
-    Plugin::new("aetox-resolve")
-        .resolve(RESOLVE_KEY, "", move |args, _| {
+    let filter = any(rules.iter().map(|r| format!("(?:{})", r.pattern)).collect()).unwrap_or_else(|| "^$".into());
+    p.resolve(&filter, "", move |args, _| {
             for (rule, re) in &all {
                 if !re.is_match(&args.path) {
                     continue;
@@ -489,6 +640,39 @@ pub fn katex_plugin() -> Plugin {
         let code = KATEX_FONT_RE.replace_all(&raw, "").into_owned();
         Ok(LoadResult::text(code, "css").watch(&args.path))
     })
+}
+
+// ---------------------------------------------------------------- links
+
+/// Where the packages of `root` really are, when that is not below `root`: its
+/// `node_modules` is a link (a git worktree that borrows the one of the main
+/// checkout), or its packages are links into the store of a pnpm workspace.
+/// A module is loaded under its real path, so a job that may read `root` has
+/// to be able to read this too.
+pub fn linked_modules(root: &str) -> Option<String> {
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let home = real(Path::new(root))?;
+    let modules = Path::new(root).join("node_modules");
+    let mut at = real(&modules)?;
+    if at.starts_with(&home) {
+        let links = |d: &Path| -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect()
+        };
+        let outside = links(&modules)
+            .into_iter()
+            .flat_map(|p| {
+                let scope = p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('@'));
+                if scope { links(&p) } else { vec![p] }
+            })
+            // A junction is no symlink to std, but its real path tells.
+            .filter(|p| std::fs::read_link(p).is_ok())
+            .filter_map(|p| real(&p))
+            .find(|p| !p.starts_with(&home))?;
+        // The outermost node_modules: the store's own is inside it.
+        at = outside.ancestors().filter(|a| a.file_name().is_some_and(|n| n == "node_modules")).last()?.to_path_buf();
+    }
+    let s = super::path_string(&at);
+    Some(s.strip_prefix(r"\\?\").filter(|s| !s.starts_with("UNC")).unwrap_or(&s).to_string())
 }
 
 // ---------------------------------------------------------------- dirname

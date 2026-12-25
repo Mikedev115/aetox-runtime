@@ -13,11 +13,11 @@ mod tools;
 use super::flag::FlagSet;
 use super::{failf, path_string};
 
-pub const VERSION: &str = "0.3.5";
+pub const VERSION: &str = "0.4.0";
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 
 pub fn describe() -> String {
-    format!("mcp: run_js, run_tests, run_build, run_node over stdio ({PROTOCOL_VERSION})")
+    format!("mcp: run_js, run_tests, run_build, run_node, run_python over stdio ({PROTOCOL_VERSION})")
 }
 
 pub fn cmd_mcp(args: &[String]) -> i32 {

@@ -33,6 +33,9 @@ pub struct Server {
     pub sess: Session,
     pub control: Arc<Control>,
     out: Option<Out>,
+    /// The Python lane of the last run_python, and what it was asked to be.
+    #[cfg(python_lane)]
+    pub python: Option<(crate::cli::py::lane::Options, crate::cli::py::lane::Lane)>,
 }
 
 /// The client's end. The reading thread answers `ping` on it while a call runs,
@@ -143,7 +146,14 @@ impl Server {
             opts.stateful,
             control.clone(),
         );
-        Server { opts, sess, control, out: None }
+        Server {
+            opts,
+            sess,
+            control,
+            out: None,
+            #[cfg(python_lane)]
+            python: None,
+        }
     }
 
     pub fn serve(&mut self, input: impl BufRead + Send + 'static, out: impl Write + Send + 'static) -> Result<(), String> {
@@ -346,6 +356,13 @@ impl Server {
             },
             tools::RUN_BUILD => match decode(args) {
                 Ok(a) => self.run_build(a),
+                Err(e) => return self.reply_err(id, -32602, &format!("invalid arguments: {e}")),
+            },
+            tools::RUN_PYTHON => match decode(args) {
+                Ok(a) => {
+                    let r = self.run_python(a);
+                    return self.reply_text(id, json_line(&r), false);
+                }
                 Err(e) => return self.reply_err(id, -32602, &format!("invalid arguments: {e}")),
             },
             tools::RUN_NODE => match decode(args) {

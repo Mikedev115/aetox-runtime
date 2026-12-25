@@ -387,6 +387,7 @@ pub struct Ctx<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct Resolved {
     pub path: String,
+    pub namespace: String,
 }
 
 impl Ctx<'_> {
@@ -403,11 +404,11 @@ impl Ctx<'_> {
         match self.svc.request(req) {
             Ok(r) => {
                 if r.get("error").is_some() {
-                    return Resolved { path: String::new() };
+                    return Resolved::default();
                 }
-                Resolved { path: r.gs("path") }
+                Resolved { path: r.gs("path"), namespace: r.gs("namespace") }
             }
-            Err(_) => Resolved { path: String::new() },
+            Err(_) => Resolved::default(),
         }
     }
 }
@@ -535,6 +536,8 @@ pub struct BuildOptions {
     pub external: Vec<String>,
     pub define: BTreeMap<String, String>,
     pub conditions: Option<Vec<String>>,
+    /// esbuild's `--jsx`; empty leaves it to the project's tsconfig.
+    pub jsx: String,
     pub write: bool,
     pub metafile: bool,
     pub preserve_symlinks: bool,
@@ -560,6 +563,9 @@ impl BuildOptions {
         }
         if !self.platform.is_empty() {
             push(format!("--platform={}", self.platform));
+        }
+        if !self.jsx.is_empty() {
+            push(format!("--jsx={}", self.jsx));
         }
         if self.minify_whitespace {
             push("--minify-whitespace".into());

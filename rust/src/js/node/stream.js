@@ -888,7 +888,9 @@
     setDefaultHighWaterMark: function () {},
   };
   stream.Readable.prototype.constructor = Readable;
-  return stream;
+  // The module is the old Stream class, and packages still inherit from it:
+  // util.inherits(Parser, require('stream')).
+  return Object.assign(Stream, stream);
   }
   var streamBuilt = null;
   function streamModule() {

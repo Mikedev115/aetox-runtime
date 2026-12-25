@@ -34,6 +34,7 @@ pub const PRELUDE: &str = concat!(
     // and every module after it sees the whole surface.
     include_str!("js/node/process-extra.js"),
     include_str!("js/node/events.js"),
+    include_str!("js/node/process-events.js"),
     include_str!("js/node/util.js"),
     include_str!("js/node/stream.js"),
     include_str!("js/node/os.js"),

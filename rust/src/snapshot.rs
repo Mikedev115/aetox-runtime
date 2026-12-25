@@ -130,6 +130,7 @@ const BRIDGE_NAMES: &[&str] = &[
     "rename",
     "timerAdd",
     "timerClear",
+    "timerRef",
     "modulesReset",
     "fetch",
     "osInfo",

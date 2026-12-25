@@ -38,7 +38,22 @@
   deterministic mode that replays a failure exactly.
 </p>
 
-## v0.3.5 in numbers
+## New in v0.4.0: Python, Go and Rust
+
+| | before | aetox-rt | |
+|---|---|---|---|
+| **Python: a job with numpy, in a session** | 283 ms | **5.7 ms** | **50× faster**; on Linux 56.2 → 2.7 ms |
+| **Rust: a new checkout, dependencies built before** | 8.9 s | **2.8 s** | **3.1× faster** |
+| **Go: edit and one test, 210,000-line package** | 7.9 s | **6.5 s** | 18% less time, 46% less CPU |
+| **Type check after an edit, big Svelte app** | 50.5 s | **5.9 s** | **8.5× faster** |
+
+<sub>CPython, `go`, `cargo` and the project's own checker do the work; before is the same tool alone. What
+got slower is in the report too: [`docs/reports/2026-12-25-lanes.md`](docs/reports/2026-12-25-lanes.md) ·
+[release notes](docs/releases/v0.4.0.md).</sub>
+
+## JavaScript sessions in numbers
+
+Taken on v0.3.5.
 
 **Where it wins**
 
@@ -233,7 +248,11 @@ job at a time, and each is measured against the cost gates before it stays.
   text it was built to produce (F14).
 - `aetox-rt dev <dir>` — serves that build, rebuilds on change and reloads the
   page (F21). Full reload, not HMR.
-- `aetox-rt check <dir>` — the project's own TypeScript compiler, run as a job.
+- `aetox-rt check [dir]` — the project's own TypeScript compiler or svelte-check,
+  incrementally.
+- `aetox-rt go`, `aetox-rt cargo`, `aetox-rt py` — the person's own Go, Rust and
+  Python with less waiting (Python on Linux needs bubblewrap;
+  [numbers](docs/reports/2026-12-25-lanes.md), [why](docs/adr/0006-other-languages-are-lanes.md)).
 - `aetox-rt test --dom=auto` — a file that imports `@testing-library/svelte`
   runs inside a real headless browser page and its result comes back over CDP
   (F19); three of the harness's own tests run there unchanged (F20).
