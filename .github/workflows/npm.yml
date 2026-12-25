@@ -46,8 +46,17 @@ jobs:
         run: |
           set -euo pipefail
           npm install -g npm@12.2.3
-          # The platforms first: aetox-runtime names them.
+          # The platforms first, and aetox-runtime when npm shows both of them, which takes some
+          # minutes: installed before that, it would come without its program.
+          shown() { curl -fsS -o /dev/null "https://registry.npmjs.org/@mikedev115%2f$1/$VERSION" 2>/dev/null; }
           for name in aetox-runtime-win32-x64 aetox-runtime-linux-x64 aetox-runtime; do
+            if [ "$name" = aetox-runtime ]; then
+              for i in $(seq 90); do
+                shown aetox-runtime-win32-x64 && shown aetox-runtime-linux-x64 && break
+                [ "$i" = 90 ] && { echo "npm does not show the platform packages after 15 minutes: start this again later" >&2; exit 1; }
+                sleep 10
+              done
+            fi
             full=$name; [ "$name" = aetox-runtime ] || full="@mikedev115/$name"
             if [ -n "$(npm view "$full@$VERSION" version 2>/dev/null)" ]; then
               echo "$full@$VERSION is on npm already"
