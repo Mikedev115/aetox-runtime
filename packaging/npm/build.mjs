@@ -1,6 +1,8 @@
 // Makes the npm packages out of the archives of a release: the same binaries,
 // not another build.
 //
+// .github/workflows/npm.yml runs this for every release. By hand:
+//
 //   gh release download v0.4.0 --dir dist
 //   node packaging/npm/build.mjs 0.4.0 dist        writes dist/npm/*.tgz
 //   npm publish dist/npm/NAME-0.4.0.tgz --access public     platforms first, aetox-runtime last

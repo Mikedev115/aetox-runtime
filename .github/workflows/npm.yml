@@ -1,0 +1,82 @@
+name: npm
+
+# Publishes a release to npm: the binaries of its archives, not another build.
+# release.yml starts it when a release is out; by hand it is
+#
+#   gh workflow run npm.yml -f version=0.4.1
+#
+# There is no token. npm trusts this file of this repository (npm trust list
+# aetox-runtime), so a rename of it has to be told to npm first. A version that is
+# already on npm is left alone, so a run that broke half way can be started again.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: version of a GitHub release, without the v
+        required: true
+
+permissions:
+  contents: read
+
+concurrency: npm
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: make the packages out of the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version: $VERSION" >&2; exit 1; }
+          gh release download "v$VERSION" --dir dist
+          node packaging/npm/build.mjs "$VERSION" dist
+      - name: publish
+        run: |
+          set -euo pipefail
+          npm install -g npm@12.2.3
+          # The platforms first: aetox-runtime names them.
+          for name in aetox-runtime-win32-x64 aetox-runtime-linux-x64 aetox-runtime; do
+            full=$name; [ "$name" = aetox-runtime ] || full="@mikedev115/$name"
+            if [ -n "$(npm view "$full@$VERSION" version 2>/dev/null)" ]; then
+              echo "$full@$VERSION is on npm already"
+            else
+              npm publish "./dist/npm/$name-$VERSION.tgz" --access public
+            fi
+          done
+
+  install:
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      # npm takes some minutes to show a new version.
+      - name: install it as anybody would
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -uo pipefail
+          for i in $(seq 40); do
+            npm install -g "aetox-runtime@$VERSION" --prefer-online --no-audit --no-fund >install.log 2>&1 &&
+              aetox-rt version 2>/dev/null | grep -F "\"$VERSION\"" && break
+            [ "$i" = 40 ] && { cat install.log; exit 1; }
+            npm uninstall -g aetox-runtime >/dev/null 2>&1
+            sleep 15
+          done
+          echo 'const n: number = 42; console.log(n)' >a.ts
+          [ "$(aetox-rt run a.ts)" = 42 ]

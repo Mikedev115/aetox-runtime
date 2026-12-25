@@ -165,3 +165,15 @@ jobs:
           fail_on_unmatched_files: true
           # A release without notes does not ship: the file is named after the tag.
           body_path: docs/releases/${{ github.ref_name }}.md
+
+  # npm gets the same files. In a workflow of its own, so that it can be started
+  # again without building.
+  npm:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - run: gh workflow run npm.yml --repo "$GITHUB_REPOSITORY" --ref main -f version="${GITHUB_REF_NAME#v}"
+        env:
+          GH_TOKEN: ${{ github.token }}

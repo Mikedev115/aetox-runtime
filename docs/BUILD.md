@@ -48,9 +48,11 @@ What the last release showed is at the end of [its notes](releases/v0.4.1.md).
 
 1. Raise the version in `rust/Cargo.toml`, `Cargo.lock` and the places `git grep` finds, and write
    `docs/releases/vX.Y.Z.md`: a release without notes does not ship.
-2. Push the tag `vX.Y.Z`. `.github/workflows/release.yml` builds the archives and attaches them.
-3. `node packaging/npm/build.mjs X.Y.Z DIST` makes the npm packages out of those archives; its first
-   lines say how to publish them.
+2. Push the tag `vX.Y.Z`. `.github/workflows/release.yml` builds the archives, attaches them, and starts
+   `npm.yml`, which publishes the same binaries to npm and installs them on both systems to see that
+   they run.
+3. If npm failed, `gh workflow run npm.yml -f version=X.Y.Z` does that part again. There is no token to
+   keep: npm trusts that one file of this repository (`npm trust list aetox-runtime`).
 4. The page at <https://mikedev115.github.io/aetox-runtime/> is `site/`, with the version of
    `rust/Cargo.toml`. A push to `main` publishes it.
 
