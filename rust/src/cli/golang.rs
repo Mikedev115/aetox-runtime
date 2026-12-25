@@ -45,7 +45,7 @@ pub fn cmd_go(args: &[String]) -> i32 {
         failf("go: no go on PATH");
         return 2;
     };
-    let lane = Lane { go: PathBuf::from(go), cores };
+    let lane = Lane { go, cores };
     let rest = args.get(1..).unwrap_or_default();
     match args.first().map(String::as_str) {
         Some("test") => lane.test(rest).unwrap_or_else(|| lane.pass(args, Reach::Tools)),

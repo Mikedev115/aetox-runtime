@@ -546,8 +546,8 @@ impl Finder {
     /// What esbuild says to a name that `file` leaves open. A package is the
     /// same for the whole project, so it is asked for once in a process.
     pub fn ask(&self, spec: &str, dir: &str, kind: &str, ctx: &sidecar::Ctx) -> sidecar::Resolved {
-        static SEEN: LazyLock<std::sync::Mutex<BTreeMap<(String, String, String), sidecar::Resolved>>> =
-            LazyLock::new(Default::default);
+        type Answers = std::sync::Mutex<BTreeMap<(String, String, String), sidecar::Resolved>>;
+        static SEEN: LazyLock<Answers> = LazyLock::new(Default::default);
         let bare = !is_abs(spec) && !spec.starts_with('.') && !spec.contains('?');
         // A folder below the project with packages of its own answers for itself.
         let own = |d: &str| Path::new(d).ancestors().take_while(|a| *a != Path::new(&self.root)).any(|a| a.join("node_modules").is_dir());

@@ -136,6 +136,7 @@ fn run_python_schema() -> Value {
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct RunPythonArgs {
     #[serde(default)]
     code: String,
