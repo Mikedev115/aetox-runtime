@@ -9,7 +9,7 @@
 //
 // The tarballs are written here and not by `npm pack`, because a Windows disk
 // has no execute bit and the Linux binary has to have one.
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -66,7 +66,11 @@ for (const p of PLATFORMS) {
   try {
     // The tar of Windows reads a zip; GNU tar does not.
     if (process.platform === 'win32') execFileSync(path.join(process.env.SystemRoot, 'System32', 'tar.exe'), ['-xf', path.resolve(archive), '-C', tmp]);
-    else if (p.ext === '.zip') execFileSync('unzip', ['-q', path.resolve(archive), '-d', tmp]);
+    else if (p.ext === '.zip') {
+      // 1 is a warning: PowerShell writes the paths of a zip with backslashes, and unzip mends them.
+      const r = spawnSync('unzip', ['-q', path.resolve(archive), '-d', tmp], { stdio: ['ignore', 'inherit', 'inherit'] });
+      if (r.error || r.status > 1) throw r.error ?? new Error(`unzip ${archive}: exit ${r.status}`);
+    }
     else execFileSync('tar', ['-xzf', path.resolve(archive), '-C', tmp]);
     const at = (f) => path.join(tmp, p.archive, f);
     const files = Object.fromEntries(p.bins.map((b) => [b, [fs.readFileSync(at(b)), true]]));
