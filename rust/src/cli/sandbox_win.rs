@@ -35,6 +35,7 @@ const STD_OUTPUT: u32 = 0xFFFF_FFF5;
 const STD_ERROR: u32 = 0xFFFF_FFF4;
 const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
 const SE_FILE_OBJECT: u32 = 1;
+const ERROR_ACCESS_DENIED: u32 = 5;
 const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
 const GRANT_ACCESS: u32 = 1;
 const SUB_CONTAINERS_AND_OBJECTS_INHERIT: u32 = 3;
@@ -381,6 +382,12 @@ fn grant(path: &str, mask: u32, sid: Psid) -> Result<Restore, String> {
     unsafe { LocalFree(new_dacl) };
     if e != 0 {
         unsafe { LocalFree(sd) };
+        if e == ERROR_ACCESS_DENIED {
+            // Common after a new Windows: the disk's folders keep their old owner.
+            return Err(format!(
+                "{text} cannot be allowed: the sandbox lets a job into a folder by adding to its permissions, and only its owner may do that. Allow a folder below it that is yours, or make this one yours in a terminal opened as administrator: takeown /F \"{text}\""
+            ));
+        }
         return Err(format!(
             "SetNamedSecurityInfoW {}: {}",
             text,
