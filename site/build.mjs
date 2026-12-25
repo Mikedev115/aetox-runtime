@@ -126,7 +126,7 @@ const start = (t) => `<section class="start" id="install">
 </section>`;
 
 function raceSection(t) {
-  const jobs = race.map(([name, was, now, a, b, unit, slow, tool, about]) => ({ name: `${logos(...about)}${name[t.i]}`, tool: `${up}${at[`icons/${tool}.svg`]}`, was, now, a, b, unit, slow, say: (slow > 1 ? t.race.slow : t.race.fast).replace('{n}', Math.round(slow > 1 ? slow : 1 / slow)) }));
+  const jobs = race.map(([name, was, now, a, b, unit, slow, tool, about]) => ({ id: tool, name: `${logos(...about)}${name[t.i]}`, tool: `${up}${at[`icons/${tool}.svg`]}`, was, now, a, b, unit, slow, say: (slow > 1 ? t.race.slow : t.race.fast).replace('{n}', Math.round(slow > 1 ? slow : 1 / slow)) }));
   // The tool of the job on show; site.js changes it with the job.
   const uses = () => `<img class="ic" data-tool data-ic="${race[0][7]}" src="${jobs[0].tool}" width="24" height="24" alt="">`;
   const lane = (cls, who, cmd, v, most, unit) => `<div class="lane ${cls}"><div class="line">${cls === 'now' ? mine() : ''}${uses()}<code>$ <span class="what">${cmd}</span></code><span class="state">${t.race.done}</span></div><div class="track"><i style="scale:${v / most} 1"></i></div><div class="time"><span>${cls === 'now' ? mine() : uses()}${who}</span><b>${show(v, unit)}</b></div></div>`;
