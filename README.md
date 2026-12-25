@@ -76,7 +76,7 @@ what is on disk now. [The contract](docs/A1-TOOL-CONTRACT.md) has every paramete
 "Before" is `python`, `svelte-check`, `cargo`, vitest or `go` alone. The Python session keeps the next process
 ready; one job at a time from a terminal takes 248 ms. Windows 11, 16 logical cores, in use by other programs,
 25 Dec 2026; Linux is WSL 2 on the same computer.
-[All 44 results](https://mikedev115.github.io/aetox-runtime/numbers/), and
+[Every result](https://mikedev115.github.io/aetox-runtime/numbers/), and
 [how to run them again](docs/reports/2026-12-25-lanes.md).
 
 Against other runtimes, on v0.3.5 (24 Dec 2026): a one-line script starts in 22.4 ms, bun 1.4.5 in 25.3; a
