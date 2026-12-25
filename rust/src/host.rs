@@ -72,7 +72,7 @@ pub(crate) fn snapshot_bytes() -> Option<&'static [u8]> {
     }
     #[cfg(feature = "embedded-snapshot")]
     {
-        return Some(EMBEDDED);
+        Some(EMBEDDED)
     }
     #[cfg(not(feature = "embedded-snapshot"))]
     {
