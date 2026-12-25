@@ -34,8 +34,11 @@ const bars = (t, rows) => rows.map(([k, before, after, unit]) => {
 
 const command = (t, text, id) => `<div class="cmd"><code id="${id}">${esc(text)}</code><button type="button" data-copy="${id}" aria-label="${t.copy}: ${esc(text)}">${t.copy}</button></div>`;
 
-const chevrons = `<svg class="mark" viewBox="0 0 620 560" aria-hidden="true" focusable="false"><g fill="none" stroke-linecap="round" stroke-linejoin="round">
-<path class="c3" d="M400 60 L530 280 L400 500" stroke-width="70"/><path class="c2" d="M240 60 L370 280 L240 500" stroke-width="86"/><path class="c1" d="M70 60 L200 280 L70 500" stroke-width="102"/></g></svg>`;
+// The arrows of the first screen are the paths of the mark itself, without its tile.
+const mark = fs.readFileSync(path.join(root, 'docs/assets/mark.svg'), 'utf8');
+const arrows = [...mark.matchAll(/<path d="([^"]+)"[^>]*stroke-width="(\d+)"/g)].map(([, d, w], i) => `<path class="c${i + 1}" d="${d}" stroke-width="${w}"/>`);
+if (arrows.length !== 3) throw new Error('docs/assets/mark.svg no longer has three arrows');
+const chevrons = `<svg class="mark" viewBox="109 125 286 262" aria-hidden="true" focusable="false"><g fill="none" stroke-linecap="round" stroke-linejoin="round">${arrows.join('')}</g></svg>`;
 
 const page = (t, other) => `<!doctype html>
 <html lang="${t.lang}">

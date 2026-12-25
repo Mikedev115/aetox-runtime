@@ -1,3 +1,5 @@
+<img src="https://mikedev115.github.io/aetox-runtime/mark.svg" width="72" height="72" alt="">
+
 # Aetox Runtime
 
 Runs what an AI agent runs, with less waiting: JavaScript, TypeScript, Python, Go and Rust.
