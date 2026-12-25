@@ -72,6 +72,10 @@ pub fn cmd_go_tool(args: &[String]) -> i32 {
 }
 
 const SLICER: &str = include_str!("../go/slice.go");
+/// Debug data is for a debugger; traces do not need it, and linking is quicker
+/// without. Not on Windows: Defender takes a second to look at a new program
+/// that has none, and 0.2 s at the same one with it.
+const LEAN: &[&str] = if cfg!(windows) { &[] } else { &["-ldflags=-w"] };
 /// Source below this is compiled as fast as it is cut.
 const BIG: u64 = 1 << 20;
 
@@ -177,6 +181,20 @@ fn take_apart(args: &[String], test: bool) -> Option<Line> {
     Some(l)
 }
 
+/// Bytes of Go in a folder, and of each test file.
+fn source_size(dir: &Path) -> (u64, std::collections::HashMap<String, u64>) {
+    let (mut all, mut tests) = (0, std::collections::HashMap::new());
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(n) = name.ends_with(".go").then(|| e.metadata().map_or(0, |m| m.len())) else { continue };
+        all += n;
+        if name.ends_with("_test.go") {
+            tests.insert(name, n);
+        }
+    }
+    (all, tests)
+}
+
 /// The import path of a package folder: the module of the nearest go.mod and
 /// the way down from it. None inside a workspace's or a module's odd corners.
 fn import_path(dir: &Path) -> Option<String> {
@@ -238,10 +256,8 @@ impl Lane {
     fn build(&self, verb: &[&str], flags: &[String], out: &Path, target: &[String]) -> std::io::Result<std::process::Output> {
         let mut c = Command::new(&self.go);
         c.args(verb).args(flags);
-        // Debug data is for a debugger; traces do not need it. `go test` and
-        // `go run` leave it out too when the binary is not kept.
         if !flags.iter().any(|f| f.starts_with("-ldflags=")) {
-            c.arg("-ldflags=-w");
+            c.args(LEAN);
         }
         c.arg("-o").arg(out).args(target).stdin(Stdio::null()).stderr(Stdio::piped()).stdout(Stdio::piped());
         tune(&mut c, &self.cores.to_string());
@@ -273,19 +289,8 @@ impl Lane {
         if l.build.iter().any(|b| ["-overlay=", "-vet=", "-mod=", "-modfile="].iter().any(|n| b.starts_with(n))) {
             return None;
         }
-        let (mut all, mut tests) = (0, 0);
-        let mut size = std::collections::HashMap::new();
-        for e in std::fs::read_dir(dir).ok()?.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".go") {
-                let n = e.metadata().ok()?.len();
-                all += n;
-                if name.ends_with("_test.go") {
-                    tests += n;
-                    size.insert(name, n);
-                }
-            }
-        }
+        let (all, size) = source_size(dir);
+        let tests: u64 = size.values().sum();
         if all < BIG || tests * 4 < all {
             return None;
         }
@@ -340,7 +345,7 @@ impl Lane {
         vet.arg("vet").args(checks).args(&l.build).arg(pkg);
         let mut make = Command::new(&self.go);
         match out {
-            Some(exe) => make.args(["test", "-c", "-vet=off", "-ldflags=-w", "-o"]).arg(exe),
+            Some(exe) => make.args(["test", "-c", "-vet=off"]).args(LEAN).arg("-o").arg(exe),
             None => make.args(["list", "-test", "-export", "-f", ""]),
         };
         make.args(&l.build).arg(format!("-overlay={}", cut.display())).arg(pkg);
@@ -373,6 +378,12 @@ impl Lane {
         let cut = self.cut(&dir, &l);
         // Without -count the result may be in go's cache, which only go reads.
         if !l.counted {
+            // -toolexec starts this program for every tool, 0.1 s in all: more
+            // than there is to save in one small package.
+            if cut.is_none() && source_size(&dir).0 < BIG {
+                let whole: Vec<String> = std::iter::once("test".to_string()).chain(args.iter().cloned()).collect();
+                return Some(self.pass(&whole, Reach::None));
+            }
             let cut = cut.filter(|c| self.cut_is_sound(&l, pkg, c, None))?;
             let mut a = vec!["test".to_string(), format!("-overlay={}", cut.display()), "-vet=off".into()];
             a.extend_from_slice(args);
