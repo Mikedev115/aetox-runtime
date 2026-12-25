@@ -87,8 +87,8 @@ and how many runs may be in flight at once.
 
 ## 5. The MCP surface
 
-`aetox-rt mcp` puts four tools behind MCP over stdio: `run_js`, which is §1's and
-unchanged, and the three §6 adds — `run_tests`, `run_build`, `run_node`. JSON-RPC
+`aetox-rt mcp` puts five tools behind MCP over stdio: `run_js`, which is §1's and
+unchanged, and the four §6 adds — `run_tests`, `run_build`, `run_node`, `run_python`. JSON-RPC
 2.0, one JSON object per line, the same framing as RUN-01 §4 and the same process
 the CLI runs. A session serves one client until stdin closes. Its flags are the
 session's defaults:
@@ -240,11 +240,11 @@ reproducible only while the world is.
 
 ## 6. The session's other tools
 
-Three tools join `run_js` so a session can do the rest of a project's work in one
+Four tools join `run_js` so a session can do the rest of a project's work in one
 call each, and each answers **one object a model can act on** rather than a wall
 of stdout: `run_tests` (a whole test directory, lane `isolate`), `run_build` (a
-web project, lane `isolate`) and `run_node` (a job on the system Node, lane
-`node`). `run_js` is §1's and did not change.
+web project, lane `isolate`), `run_node` (a job on the system Node, lane
+`node`) and `run_python` (Python in an OS sandbox, §6.5). `run_js` is §1's and did not change.
 
 Grants: the session's `--allow-*` are a **ceiling**. A call may narrow one for its
 own job; nothing in a call adds one. `run_tests` and `run_build` take `fs` from
@@ -352,7 +352,7 @@ line, and `aetox-rt replay` re-runs it from that record (§5.4).
 
 ### 6.4 The result, and the digest
 
-The three tools answer with **one** object, the same shape for all of them:
+`run_tests`, `run_build` and `run_node` answer with **one** object, the same shape for all three:
 
 ```json
 {"ok":true,"lane":"isolate","ms":193,"rss_peak":20,"digest":"10 passed, 0 failed (1 host, 193 ms)","failure":null}
@@ -392,3 +392,20 @@ A refusal has no counts of its own: `0 passed, 0 failed`, then the failure line 
 `denied: fs <dir> (allowed: …)`, `no-tests`, `not-found`, `no-node`. The codes
 stay in the same family §3 lists, so a screen that branches on the prefix
 `denied: fs ` needs no new case.
+
+### 6.5 `run_python`
+
+| parameter | type | default | what it is |
+|---|---|---|---|
+| `code` | string | — | the program |
+| `file` | string | — | instead of `code`: a `.py` file, relative to the project root |
+| `args` | string[] | `[]` | `sys.argv[1:]` |
+| `packages` | string[] | `[]` | installed packages the code needs but does not import by name |
+| `timeout_ms` | number | 30000 | wall limit; past it the job is killed |
+| `max_memory_mb` | number | 1024 | memory the job may commit |
+| `allow_fs` | string[] | `[]` | folders this call may use, within the session's `--allow-fs`; the first is the working directory |
+
+The answer has the shape of `run_js`'s (§1). Each call is a fresh CPython process in an
+AppContainer on Windows or bubblewrap on Linux: no network, and no files but `allow_fs`,
+which starts empty in every call. Where the sandbox cannot be made the call is refused
+(`docs/adr/0006-other-languages-are-lanes.md`).

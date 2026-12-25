@@ -38,7 +38,22 @@
   deterministic mode that replays a failure exactly.
 </p>
 
-## v0.3.5 in numbers
+## New in v0.4.0: Python, Go and Rust
+
+| | before | aetox-rt | |
+|---|---|---|---|
+| **Python: a job with numpy, in a session** | 283 ms | **5.7 ms** | **50× faster**; on Linux 56.2 → 2.7 ms |
+| **Rust: a new checkout, dependencies built before** | 8.9 s | **2.8 s** | **3.1× faster** |
+| **Go: edit and one test, 210,000-line package** | 7.9 s | **6.5 s** | 18% less time, 46% less CPU |
+| **Type check after an edit, big Svelte app** | 50.5 s | **5.9 s** | **8.5× faster** |
+
+<sub>CPython, `go`, `cargo` and the project's own checker do the work; before is the same tool alone. What
+got slower is in the report too: [`docs/reports/2026-12-25-lanes.md`](docs/reports/2026-12-25-lanes.md) ·
+[release notes](docs/releases/v0.4.0.md).</sub>
+
+## JavaScript sessions in numbers
+
+Taken on v0.3.5.
 
 **Where it wins**
 
