@@ -233,7 +233,11 @@ job at a time, and each is measured against the cost gates before it stays.
   text it was built to produce (F14).
 - `aetox-rt dev <dir>` — serves that build, rebuilds on change and reloads the
   page (F21). Full reload, not HMR.
-- `aetox-rt check <dir>` — the project's own TypeScript compiler, run as a job.
+- `aetox-rt check [dir]` — the project's own TypeScript compiler or svelte-check,
+  incrementally.
+- `aetox-rt go`, `aetox-rt cargo`, `aetox-rt py` — the person's own Go, Rust and
+  Python with less waiting (Python on Windows only;
+  [numbers](docs/reports/2026-12-25-lanes.md), [why](docs/adr/0006-other-languages-are-lanes.md)).
 - `aetox-rt test --dom=auto` — a file that imports `@testing-library/svelte`
   runs inside a real headless browser page and its result comes back over CDP
   (F19); three of the harness's own tests run there unchanged (F20).

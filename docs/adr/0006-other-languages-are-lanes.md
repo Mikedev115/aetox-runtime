@@ -88,6 +88,8 @@ of ours makes a Go program itself use less CPU.
   checkout are kept under a key of everything rustc reads; the person's own crates
   are not. A crate that asks for `OUT_DIR` other than to include source from it
   is compiled as ever.
+- On Windows a program that is not optimised is linked by the LLD of the person's own
+  Rust, and by their linker where LLD fails or they chose one.
 
 ## What it measured
 
