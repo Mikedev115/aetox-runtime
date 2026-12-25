@@ -20,6 +20,8 @@ pre { overflow-x: auto; }
 /* A logo stands on its own white tile, so a black one shows on black and a white one on white. */
 .ic { display: inline-block; flex: none; width: 1.3em; height: 1.3em; padding: .15em; background: #fff; border-radius: .34em; vertical-align: -.3em; object-fit: contain; }
 .mine { padding: 0; background: none; box-shadow: 0 0 0 1px var(--line-2); }
+/* Go signs with a word, which is wide. */
+html img.ic[data-ic=go] { width: auto; aspect-ratio: 1.95; }
 .nm { white-space: nowrap; } .nm .ic { margin-inline-end: .32em; }
 .ics { display: inline-flex; flex: none; gap: .28em; margin-inline-end: .45em; vertical-align: -.3em; } .ics .ic { vertical-align: 0; }
 :is(p, dd, td, .plain li, .jump a, .note) .ic { width: 1.2em; height: 1.2em; padding: .13em; vertical-align: -.24em; }

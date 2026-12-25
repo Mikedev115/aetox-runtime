@@ -69,7 +69,7 @@
     };
     const run = (i) => {
       stop(); at = i; const j = jobs[i];
-      chips.forEach((c, n) => c.setAttribute('aria-pressed', n === i)); speed.textContent = j.say; lanes.forEach((l) => { l.what.textContent = j[l.k]; l.tools.forEach((i) => { i.src = j.tool; }); });
+      chips.forEach((c, n) => c.setAttribute('aria-pressed', n === i)); speed.textContent = j.say; lanes.forEach((l) => { l.what.textContent = j[l.k]; l.tools.forEach((i) => { i.src = j.tool; i.dataset.ic = j.id; }); });
       if (still()) { lanes.forEach((l) => put(l, j, Infinity)); return; }
       const per = (j.unit === 'ms' ? 1 : 1000) * j.slow, t0 = performance.now();
       const tick = (now) => {
