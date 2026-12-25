@@ -18,12 +18,25 @@ const BOOT: &str = include_str!("../../py/boot.py");
 const SKIP: [&str; 6] = ["site-packages", "test", "idlelib", "tkinter", "turtledemo", "ensurepip"];
 /// Raised when the layout changes.
 const LAYOUT: u32 = 2;
+/// What one extra may bring along unasked, and all extras of a job together.
+/// torch is an extra of transformers, and 3 GB to copy.
+#[cfg(windows)]
+const EXTRA: u64 = 40 << 20;
+#[cfg(windows)]
+const EXTRAS: u64 = 100 << 20;
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[cfg_attr(not(windows), allow(dead_code))]
 struct Dist {
     version: String,
     needs: Vec<String>,
+    /// Installed packages that it uses when they are there, which it says as
+    /// extras: qrcode draws with Pillow.
+    #[serde(default)]
+    extras: Vec<String>,
+    /// Bytes, as its list of files says.
+    #[serde(default)]
+    size: u64,
     listed: bool,
 }
 
@@ -219,11 +232,10 @@ impl Home {
         missing.iter().try_for_each(|n| std::fs::write(done(n), &state).map_err(|e| say(&done(n), e)))
     }
 
-    /// The folders of `names` and of all they need, made where they are not
-    /// there yet. A name that is not installed is an error; a requirement that
-    /// is not, is for another system.
+    /// `names` and all they need. A name that is not installed is an error; a
+    /// requirement that is not, is for another system.
     #[cfg(windows)]
-    pub fn packages(&self, names: &[String]) -> Result<Vec<PathBuf>, String> {
+    fn needed(&self, names: &[String]) -> Result<BTreeSet<String>, String> {
         let mut need = BTreeSet::new();
         let mut todo: Vec<(String, bool)> = names.iter().map(|n| (n.replace(['_', '.'], "-").to_lowercase(), true)).collect();
         while let Some((n, asked)) = todo.pop() {
@@ -238,6 +250,44 @@ impl Home {
                 None => {}
             }
         }
+        Ok(need)
+    }
+
+    /// The small extras of `names`, smallest first, as far as they are installed.
+    #[cfg(windows)]
+    fn extras(&self, names: &[String], need: &mut BTreeSet<String>) {
+        let dists = &self.index.dists;
+        let cost = |more: &BTreeSet<String>| more.iter().map(|n| dists[n].size).sum::<u64>();
+        let asked = names.iter().filter_map(|n| dists.get(&n.replace(['_', '.'], "-").to_lowercase()));
+        let names: BTreeSet<&String> = asked.flat_map(|d| &d.extras).filter(|n| !need.contains(*n)).collect();
+        let mut all: Vec<(u64, BTreeSet<String>)> =
+            names.into_iter().filter_map(|n| self.needed(std::slice::from_ref(n)).ok()).map(|s| (cost(&(&s - &*need)), s)).collect();
+        all.sort();
+        let mut left = EXTRAS;
+        for (_, s) in all {
+            let more = &s - &*need;
+            let c = cost(&more);
+            if c <= EXTRA.min(left) {
+                left -= c;
+                need.extend(more);
+            }
+        }
+    }
+
+    /// What to say when a job missed a module that is installed here.
+    pub fn missed(&self, stderr: &str) -> Option<String> {
+        let name = stderr.lines().rev().find_map(|l| l.strip_prefix("ModuleNotFoundError: No module named '"))?.split('\'').next()?;
+        let package = self.index.imports.get(name)?.first()?;
+        Some(format!("aetox-rt py: {} is installed here, but nothing the job names needs it. Give it with --with={} (packages, in run_python).", name, package))
+    }
+
+    /// The folders of `names`, of all they need and of their small extras, made
+    /// where they are not there yet.
+    #[cfg(windows)]
+    pub fn packages(&self, names: &[String]) -> Result<Vec<PathBuf>, String> {
+        let first = self.needed(names)?;
+        let mut need = first.clone();
+        self.extras(names, &mut need);
         let place = |n: &str| {
             let v = &self.index.dists[n].version;
             let id = short(&format!("{}|{}|{:?}", LAYOUT, self.index.version, self.index.sites.iter().map(|s| &s.0).collect::<Vec<_>>()));
@@ -256,7 +306,8 @@ impl Home {
                 make(&self.root, &place(n), &|tmp| package(files, tmp))?;
             }
         }
-        Ok(need.iter().map(|n| place(n)).collect())
+        // The extras last: an import looks through the folders in this order.
+        Ok(first.iter().chain(need.difference(&first)).map(|n| place(n)).collect())
     }
 }
 

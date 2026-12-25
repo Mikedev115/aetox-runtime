@@ -38,11 +38,21 @@ def interpreter():
     return dict(exe=exe, see=[p for p in dict.fromkeys(see) if os.path.exists(p) and not p.startswith('/usr/')])
 
 
+# Extras that are for the people who work on a package, not for those who use it.
+WORK = re.compile(r'(.*[-_])?(dev(elop(ment)?)?|tests?|testing|docs?|doc|lint|linting|typing|types|mypy|build|release|style|quality|cov|coverage|bench(mark)?s?|ci)([-_].*)?', re.I)
+
+
 def index():
-    dists, imports = {}, {}
-    for n, d in ours().items():
-        needs = sorted({flat(re.match(r'[A-Za-z0-9._-]+', r)[0]) for r in d.requires or [] if 'extra ==' not in r})
-        dists[n] = dict(version=d.version, needs=needs, listed=d.files is not None)
+    dists, imports, all_ = {}, {}, ours()
+    for n, d in all_.items():
+        needs, extras, work, every = set(), set(), set(), set()
+        for r in d.requires or []:
+            name, extra = flat(re.match(r'[A-Za-z0-9._-]+', r)[0]), re.search(r'''extra == ['"]([^'"]+)''', r)
+            if not extra:
+                needs.add(name)
+            elif name in all_ and name != n:                # an extra "all" may hold those for the work too
+                (work if WORK.fullmatch(extra[1]) else every if re.fullmatch('all|full|complete', extra[1], re.I) else extras).add(name)
+        dists[n] = dict(version=d.version, needs=sorted(needs), extras=sorted((extras | every - work) - needs), size=sum(f.size or 0 for f in d.files or []), listed=d.files is not None)
         tops = set((d.read_text('top_level.txt') or '').split()) or {re.split(r'[./]', str(f).replace('\\', '/'))[0] for f in d.files or [] if re.search(r'\.(py|pyd)$', str(f)) and not str(f).startswith('..')}
         for t in tops:
             if t.isidentifier():

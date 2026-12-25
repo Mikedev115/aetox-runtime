@@ -400,7 +400,7 @@ stay in the same family §3 lists, so a screen that branches on the prefix
 | `code` | string | — | the program |
 | `file` | string | — | instead of `code`: a `.py` file, relative to the project root |
 | `args` | string[] | `[]` | `sys.argv[1:]` |
-| `packages` | string[] | `[]` | installed packages the code needs but does not import by name |
+| `packages` | string[] | `[]` | installed packages the code needs but does not import by name; when it missed one, `stderr` begins with its name |
 | `timeout_ms` | number | 30000 | wall limit; past it the job is killed |
 | `max_memory_mb` | number | 1024 | memory the job may commit |
 | `allow_fs` | string[] | `[]` | folders this call may use, within the session's `--allow-fs`; the first is the working directory |

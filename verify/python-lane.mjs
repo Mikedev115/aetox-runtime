@@ -113,6 +113,33 @@ const cases = {
     const r = await py('-c', code), c = await py('--allow-env=LANE_SECRET', '-c', code);
     must(r.out === 'None False\n', r); must(c.out === `${env.LANE_SECRET} False\n`, c);
   },
+  async 'BLAS is held to four threads, unless the person says otherwise'() {
+    const code = 'import os; print(os.environ["OPENBLAS_NUM_THREADS"])', r = await py('-c', code);
+    must(Number(r.out) >= 1 && Number(r.out) <= 4, r);
+    env.OPENBLAS_NUM_THREADS = '7'; try { const c = await py('--allow-env=OPENBLAS_NUM_THREADS', '-c', code); must(c.out === '7\n', c); } finally { delete env.OPENBLAS_NUM_THREADS; }
+  },
+  async 'a small extra comes with its package, a large one and one for developers are named'() {
+    // An environment with packages of our own: aa imports the others only when it is asked to.
+    const d = path.join(work, 'extras'), exe = win ? path.join(d, 'Scripts', 'python.exe') : path.join(d, 'bin', 'python3');
+    const v = await start(PYTHON, ['-m', 'venv', '--without-pip', d]).done; if (v.code) return SKIP;
+    const site = win ? path.join(d, 'Lib', 'site-packages') : path.join(d, 'lib', fs.readdirSync(path.join(d, 'lib'))[0], 'site-packages');
+    const put = (name, body, size, requires = []) => {
+      const info = path.join(site, `${name}-1.0.dist-info`); fs.mkdirSync(info, { recursive: true });
+      fs.writeFileSync(path.join(site, `${name}.py`), body);
+      fs.writeFileSync(path.join(info, 'METADATA'), `Metadata-Version: 2.1\nName: ${name}\nVersion: 1.0\n${requires.map((r) => `Requires-Dist: ${r}\n`).join('')}`);
+      fs.writeFileSync(path.join(info, 'RECORD'), `${name}.py,,${size}\n${name}-1.0.dist-info/METADATA,,\n${name}-1.0.dist-info/RECORD,,\n`);
+    };
+    put('aa', 'def use(n): return __import__(n).x\n', 40, ['small ; extra == "draw"', 'large>=1 ; extra == "all"', "linter ; extra == 'dev'", 'absent ; extra == "draw"']);
+    put('small', 'import below\nx = below.x\n', 40, ['below']); put('below', 'x = 42\n', 10); put('large', 'x = 43\n', 60 << 20); put('linter', 'x = 44\n', 10);
+    const run = (...a) => start(rt, ['py', `--python=${exe}`, ...a]).done;
+    const r = await run('-c', 'import aa; print(aa.use("small"))'); must(r.out === '42\n', r);
+    for (const [n, x] of [['large', 43], ['linter', 44]]) {
+      const code = `import aa; print(aa.use("${n}"))`, m = await run('-c', code), w = await run(`--with=${n}`, '-c', code);
+      must(w.out === `${x}\n`, w);
+      if (win) must(m.code === 1 && m.err.includes(`--with=${n}`) && m.err.includes('ModuleNotFoundError'), m); else must(m.out === `${x}\n`, m);
+    }
+    const none = await run('-c', 'import nowhere'); must(none.code === 1 && !none.err.includes('--with'), none);
+  },
   async 'memory above the cap is a MemoryError, below it works'() {
     const code = 'b=bytearray(300<<20); print(len(b)>>20)';
     const r = await py('--max-memory=200MB', '-c', code), c = await py('--max-memory=600MB', '-c', code);

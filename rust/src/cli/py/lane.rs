@@ -114,6 +114,12 @@ struct Done {
     err: Kept,
 }
 
+impl Done {
+    fn missed(&self, home: &Home) -> Option<String> {
+        matches!(self.end, End::Exit(1)).then(|| home.missed(&self.err.text())).flatten()
+    }
+}
+
 impl Make {
     fn start(&self, through: bool) -> Result<Warm, String> {
         let n = self.made.fetch_add(1, Ordering::SeqCst) + 1;
@@ -219,7 +225,11 @@ impl Lane {
         let t0 = w.send(&Job { name: "<job>", code, argv, path: &want.path });
         self.make.learn(&want);
         self.fill();
-        let d = w.finish(t0, timeout, stop);
+        let mut d = w.finish(t0, timeout, stop);
+        // Before the traceback: its last line is what callers read.
+        if let Some(why) = d.missed(&self.make.home) {
+            d.err.bytes.splice(0..0, format!("{}\n", why).into_bytes());
+        }
         Ok((d, w))
     }
 }
@@ -247,6 +257,11 @@ fn keep(mut r: impl Read, mut through: Option<Box<dyn Write>>) -> Kept {
         }
         if let Some(w) = &mut through {
             let _ = w.write_all(&buf[..n]).and_then(|()| w.flush());
+            // The person has it already; its end says why a job failed.
+            k.bytes.extend_from_slice(&buf[..n]);
+            if k.bytes.len() > 2 * buf.len() {
+                k.bytes.drain(..k.bytes.len() - 4096);
+            }
             continue;
         }
         let take = n.min(KEEP - k.bytes.len());
@@ -410,9 +425,12 @@ pub fn cmd(args: &[String]) -> i32 {
                 Ok(mut w) => {
                     let want = lane.make.want(&code);
                     let t0 = w.send(&Job { name: &name, code: &code, argv: &argv, path: &want.path });
-                    let end = w.finish(t0, timeout, &STOP).end;
+                    let done = w.finish(t0, timeout, &STOP);
                     timing("ran", t0);
-                    match end {
+                    if let Some(why) = done.missed(&lane.make.home) {
+                        eprintln!("{}", why);
+                    }
+                    match done.end {
                         End::Exit(code) => code,
                         End::Killed(why) => {
                             failf(format!("py: killed: {}", why));
@@ -473,12 +491,19 @@ impl Lane {
         };
         let home = home::open(&o.python)?;
         let with = home.packages(&o.with)?;
-        let env = os::ENV
+        let mut env: Vec<String> = os::ENV
             .iter()
             .map(|k| k.to_string())
             .chain(o.env.iter().cloned())
             .filter_map(|k| std::env::var(&k).ok().map(|v| format!("{}={}", k, v)))
             .collect();
+        // numpy and scipy each commit memory for every thread of their OpenBLAS:
+        // with 16 of them more than a job may have, before it does anything. Four
+        // take a third of it and multiply about as fast.
+        const BLAS: &str = "OPENBLAS_NUM_THREADS=";
+        if !env.iter().any(|e| e.starts_with(BLAS)) {
+            env.push(format!("{}{}", BLAS, std::thread::available_parallelism().map_or(4, |n| n.get().min(4))));
+        }
         static LANES: AtomicU64 = AtomicU64::new(0);
         let id = LANES.fetch_add(1, Ordering::SeqCst);
         let granted = Grants::new(id, &grants)?;

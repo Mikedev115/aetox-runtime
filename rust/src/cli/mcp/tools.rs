@@ -127,7 +127,7 @@ fn run_python_schema() -> Value {
             "args": str_list("sys.argv[1:]."),
             "packages": str_list("Installed packages the code needs but does not import by name, e.g. a plugin."),
             "timeout_ms": {"type": "number", "default": 30000, "description": "Wall limit in milliseconds; past it the job is killed."},
-            "max_memory_mb": {"type": "number", "default": 1024, "description": "Memory the job may commit. numpy alone commits about 500."},
+            "max_memory_mb": {"type": "number", "default": 1024, "description": "Memory the job may commit. numpy alone commits about 150."},
             "allow_fs": str_list("Folders this call may read and write, within the session's --allow-fs. The first is the working directory."),
         },
         "additionalProperties": false,

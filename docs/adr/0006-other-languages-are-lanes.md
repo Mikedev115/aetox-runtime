@@ -44,7 +44,8 @@ of ours makes a Go program itself use less CPU.
   serve one job, so nothing is left over for the next one, its TEMP included.
 - **A home of our own, on Windows.** The interpreter's standard library, and each package a
   job imports, are copied once into the user cache. The imports are read from the
-  code; `--with` is for a package the code does not name. The container gets
+  code; a package brings what it needs and, since v0.4.2, its small extras; `--with` is for
+  any other the code does not name. The container gets
   read access to that copy. The person's own Python is never touched: giving
   access there would rewrite the ACL of every file below it (58,503 files in
   `site-packages` on the owner's machine).
@@ -69,6 +70,10 @@ of ours makes a Go program itself use less CPU.
   a job together, are looked at every 50 ms and past the cap the job is killed (`memory`). So is one with more
   processes than it was given (`processes`), except that with one, the default, a
   second cannot start. Files in `/tmp` and `/dev/shm` have the same cap, each.
+- **OpenBLAS gets four threads,** since v0.4.2, unless `--allow-env=OPENBLAS_NUM_THREADS` brings the
+  person's own number. numpy and scipy each commit memory for every thread: with 16 it was 1,190 MB
+  before the job did anything, over the default cap, and with four 381. A product of two 1500×1500 matrices
+  took 166 ms in place of 126.
 - A small file of Python (`rust/src/py/boot.py`) is ours, as the prelude is ours
   in JavaScript. ADR 0005 is about the machinery, which stays Rust.
 
