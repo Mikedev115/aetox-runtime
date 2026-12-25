@@ -28,6 +28,13 @@ use std::path::{Path, PathBuf};
 mod nodecompat;
 
 fn main() {
+    // `aetox-rt py`: where there is a sandbox for it (src/cli/py).
+    println!("cargo:rustc-check-cfg=cfg(python_lane)");
+    let target = |k: &str| std::env::var(format!("CARGO_CFG_TARGET_{k}")).unwrap_or_default();
+    if target("OS") == "windows" || (target("OS") == "linux" && ["x86_64", "aarch64"].contains(&target("ARCH").as_str())) {
+        println!("cargo:rustc-cfg=python_lane");
+    }
+
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let manifest = root.join("napi").join("symbols.json");
     println!("cargo:rerun-if-changed={}", manifest.display());

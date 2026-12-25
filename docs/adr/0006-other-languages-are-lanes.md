@@ -1,6 +1,6 @@
 # ADR 0006 — Python, Rust and Go are lanes around their own engines
 
-- Status: accepted. The three lanes exist; Python on Windows only
+- Status: accepted. The three lanes exist, on Windows and Linux
 - Date: 2026-12-25
 - Deciders: mike (that the runtime takes these languages, and what each must gain);
   main assistant (the shape)
@@ -42,19 +42,33 @@ of ours makes a Go program itself use less CPU.
 - **A fresh process per job, started before the job.** It imports what
   `--preload` names, says it is ready and waits. One process and one container
   serve one job, so nothing is left over for the next one, its TEMP included.
-- **A home of our own.** The interpreter's standard library, and each package a
+- **A home of our own, on Windows.** The interpreter's standard library, and each package a
   job imports, are copied once into the user cache. The imports are read from the
   code; `--with` is for a package the code does not name. The container gets
   read access to that copy. The person's own Python is never touched: giving
   access there would rewrite the ACL of every file below it (58,503 files in
   `site-packages` on the owner's machine).
-- **Windows first:** AppContainer without a capability of Windows (no network, no
+- **On Windows:** AppContainer without a capability of Windows (no network, no
   files but the grants; those hang on a capability of our own, so one ACL change
   serves every job of a session) and a job object (memory, number of processes, and everything dies
   with the parent).
+- **On Linux:** bubblewrap. The root is empty but for `/usr`, a few files of `/etc`, the
+  interpreter and its packages, all read-only, and the grants; the packages stay
+  read-only inside a granted project too. The job's own files are in memory and end
+  with it. User, process, network, IPC and host-name namespaces are its own; the job is
+  process 1, so all it started ends with it. A seccomp filter covers what namespaces do
+  not: AF_VSOCK (a socket of it was made in an empty network namespace here, and leads
+  to the host of a virtual machine), keyrings, new namespaces, io_uring, ptrace.
+  Nothing is copied, but bytecode is made for the standard library and the packages
+  that are used, outside the sandbox, because a job cannot write it: numpy without
+  it takes 211 ms to import, with it 45.
 - **The memory cap is a refusal, not a kill.** The job object refuses the
   allocation and Python raises `MemoryError`; the watchdog of the JavaScript
   host kills instead. The cap counts committed memory, not resident memory.
+  On Linux it is RLIMIT_DATA, for each process; shared memory, and the processes of
+  a job together, are looked at every 50 ms and past the cap the job is killed (`memory`). So is one with more
+  processes than it was given (`processes`), except that with one, the default, a
+  second cannot start. Files in `/tmp` and `/dev/shm` have the same cap, each.
 - A small file of Python (`rust/src/py/boot.py`) is ours, as the prelude is ours
   in JavaScript. ADR 0005 is about the machinery, which stays Rust.
 
@@ -65,8 +79,9 @@ of ours makes a Go program itself use less CPU.
 - A parent that is killed leaves a scratch folder and a container profile, which
   the next lane clears, and an ACE on each `--allow-fs` folder, which stays. The
   ACE names a capability only that parent handed out, so it opens nothing.
-- Linux needs the same lane over bubblewrap before this can ship; until then
-  the verb answers `unimplemented` there.
+- Linux needs bubblewrap, user namespaces and Linux 5.3, on x86-64 or ARM64. Where one
+  is missing the lane refuses with the reason. macOS answers `unimplemented`. The ARM64
+  numbers of the filter come from the kernel's table; nobody has run it there.
 - `docs/SPEC.md` no longer describes a JavaScript-only runtime. If the Python
   lane does not earn its place, this ADR is withdrawn and the scope goes back.
 

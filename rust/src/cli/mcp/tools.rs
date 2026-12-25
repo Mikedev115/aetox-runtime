@@ -102,7 +102,7 @@ entry is resolved against cwd (default: the session's project root) and started 
 
 A run past timeout_ms (default 30000) is killed and answers code \"killed\" with reason \"timeout\"; one past max_rss_mb (default 256) is killed with reason \"rss\". digest holds the exit line, the program's own output and, on failure, the error with five source lines around it.";
 
-const RUN_PYTHON_DESCRIPTION: &str = "Run Python code in an AppContainer and return its output.
+const RUN_PYTHON_DESCRIPTION: &str = "Run Python code in a sandbox and return its output.
 
 Give code, or file (relative to the project root). The result is one object:
 {ok, ms, runtime, stdout, stderr, failure}. failure has the exception as Python
@@ -114,9 +114,9 @@ call is there. Packages installed in the machine's own Python can be imported
 without asking, and what one call imported is ready before the next.
 
 There is no network and no file access, except in the folders of allow_fs, which
-have to be within the session's --allow-fs. The first call with a large folder
-takes seconds, because access is written on every file below it; name the
-smallest folder that will do. Memory past max_memory_mb is a MemoryError.";
+have to be within the session's --allow-fs. On Windows the first call with a
+large folder takes seconds, because access is written on every file below it;
+name the smallest folder that will do. Memory past max_memory_mb is a MemoryError.";
 
 fn run_python_schema() -> Value {
     json!({
@@ -647,13 +647,13 @@ impl Server {
         res
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(python_lane))]
     pub fn run_python(&mut self, _: RunPythonArgs) -> JsResult {
-        let message = "the Python lane exists on Windows only; it refuses to run code without a boundary".to_string();
+        let message = "the Python lane exists on Windows and Linux only; it refuses to run code without a boundary".to_string();
         python_result(Err(Failure { code: "unimplemented: py".into(), message, ..Default::default() }))
     }
 
-    #[cfg(windows)]
+    #[cfg(python_lane)]
     pub fn run_python(&mut self, a: RunPythonArgs) -> JsResult {
         use crate::cli::py::lane::{Lane, Options};
         let fail = |code: &str, message: String| python_result(Err(Failure { code: code.into(), message, ..Default::default() }));
@@ -679,7 +679,7 @@ impl Server {
             fs.push(real);
         }
         let o = Options {
-            python: "python".into(),
+            python: crate::cli::py::PYTHON.into(),
             with: a.packages.clone(),
             cwd: fs.first().cloned().unwrap_or_default(),
             fs,
@@ -754,7 +754,7 @@ fn python_result(r: Result<(), Failure>) -> JsResult {
 }
 
 /// The exception and the last line of the job in its traceback.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(python_lane), allow(dead_code))]
 fn python_failure(stderr: &str, exit: i32, file: &str) -> Failure {
     let line = stderr.lines().rev().find_map(|l| l.trim_start().strip_prefix("File \"<job>\", line ")?.split(',').next()?.trim().parse().ok());
     let message = stderr.trim_end().lines().last().unwrap_or_default().to_string();

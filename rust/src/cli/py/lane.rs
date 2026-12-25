@@ -1,7 +1,7 @@
 use super::super::flag::FlagSet;
-use super::super::sandbox_win::spawn::{self, Contained, Container, Grants, Limits};
 use super::super::{failf, json_line, println_line, runtime_tag, units, PROTOCOL_V};
 use super::home::{self, Home};
+use super::os::{self, Contained, Grants, Limits, Scratch};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,22 +17,9 @@ const KEEP: usize = 1 << 20;
 /// How long an interpreter may take to start and to import.
 const BOOT: Duration = Duration::from_secs(120);
 
-/// How a scratch folder in TEMP is named, before "PID-NUMBER".
-const SCRATCH: &str = "aetox-py-";
-
 /// Set by Ctrl-C. The grants on the person's folders have to be taken back, so
 /// the process ends by its own way out and not where it stands.
-static STOP: AtomicBool = AtomicBool::new(false);
-
-extern "system" fn on_ctrl(_: u32) -> i32 {
-    STOP.store(true, Ordering::SeqCst);
-    1
-}
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn SetConsoleCtrlHandler(f: extern "system" fn(u32) -> i32, add: i32) -> i32;
-}
+pub static STOP: AtomicBool = AtomicBool::new(false);
 
 /// The interpreters that are ready or on their way. They are made on threads
 /// of their own: making one takes longer than a small job does.
@@ -75,12 +62,11 @@ impl Drop for Lane {
     }
 }
 
-/// An interpreter that waits for its job, in a container of its own: a later
-/// job finds neither its files nor its container's TEMP.
+/// An interpreter that waits for its job, in a sandbox of its own: a later job
+/// finds none of its files, those in TEMP included.
 struct Warm {
     p: Contained,
-    scratch: PathBuf,
-    _container: Container,
+    _scratch: Scratch,
     /// None once it has said that it is ready.
     ready: Option<Receiver<Result<(), String>>>,
     out: Option<JoinHandle<Kept>>,
@@ -91,8 +77,7 @@ impl Drop for Warm {
     fn drop(&mut self) {
         let t0 = Instant::now();
         self.p.kill();
-        let _ = std::fs::remove_dir_all(&self.scratch);
-        timing("cleared", t0);
+        timing("killed", t0);
     }
 }
 
@@ -132,41 +117,26 @@ struct Done {
 impl Make {
     fn start(&self, through: bool) -> Result<Warm, String> {
         let n = self.made.fetch_add(1, Ordering::SeqCst) + 1;
-        let scratch = std::env::temp_dir().join(format!("{}{}-{}", SCRATCH, std::process::id(), n));
-        std::fs::create_dir_all(&scratch).map_err(|e| format!("{}: {}", scratch.display(), e))?;
-        let s = scratch.to_string_lossy();
-        let mut env = self.env.clone();
-        // LOCALAPPDATA has to be there: Windows points it and TEMP into the
-        // container's own folder, and refuses to start without it.
-        env.extend(["USERPROFILE", "LOCALAPPDATA"].iter().map(|k| format!("{}={}", k, s)));
-        // -I: no PYTHON* variables, no user packages, not the current folder.
-        let mut argv = vec![self.home.exe.to_string_lossy().into_owned()];
-        argv.extend(["-I", "-B", "-X", "utf8"].map(String::from));
-        argv.push(self.home.boot.to_string_lossy().into_owned());
         let mut path: Vec<String> = self.with.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         let mut guess: Vec<String> = Vec::new();
         for w in self.guess.lock().unwrap().iter() {
             path.extend(w.path.iter().filter(|p| !path.contains(p)).cloned().collect::<Vec<_>>());
             guess.extend(w.modules.iter().filter(|m| !guess.contains(m)).cloned().collect::<Vec<_>>());
         }
-        argv.extend([path.join("\n"), self.preload.join("\n"), guess.join("\n")]);
-        let name = container_name(std::process::id(), n);
+        let args = vec![path.join("\n"), self.preload.join("\n"), guess.join("\n")];
         let t0 = Instant::now();
-        let spawned = Container::new(&name).and_then(|c| {
-            timing("container", t0);
-            c.allow_scratch(&scratch)?;
-            timing("scratch", t0);
-            let p = c.spawn(&argv, self.cwd.as_deref().unwrap_or(&scratch), &env, &self.limits, &self.grants)?;
-            timing("process", t0);
-            Ok((p, c))
-        });
-        let (mut p, container) = match spawned {
-            Ok(x) => x,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&scratch);
-                return Err(e);
-            }
-        };
+        let (mut p, scratch) = os::start(n, &os::Start {
+            exe: &self.home.exe,
+            boot: &self.home.boot,
+            args,
+            #[cfg(target_os = "linux")]
+            see: &self.home.see,
+            cwd: self.cwd.as_deref(),
+            env: &self.env,
+            limits: &self.limits,
+            grants: &self.grants,
+        })?;
+        timing("started", t0);
         let (tx, ready) = channel();
         let stdout = p.stdout.take().expect("a new process has its pipes");
         let stderr = p.stderr.take().expect("a new process has its pipes");
@@ -178,7 +148,7 @@ impl Make {
             keep(r, through.then(|| Box::new(std::io::stdout()) as Box<dyn Write>))
         });
         let err = std::thread::spawn(move || keep(stderr, through.then(|| Box::new(std::io::stderr()) as Box<dyn Write>)));
-        Ok(Warm { p, scratch, _container: container, ready: Some(ready), out: Some(out), err: Some(err) })
+        Ok(Warm { p, _scratch: scratch, ready: Some(ready), out: Some(out), err: Some(err) })
     }
 
 }
@@ -254,29 +224,10 @@ impl Lane {
     }
 }
 
-fn timing(what: &str, t0: Instant) {
+pub fn timing(what: &str, t0: Instant) {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("AETOX_TIMING").is_some());
     if *ON {
         eprintln!("timing py {:12} {:7.1} ms", what, t0.elapsed().as_secs_f64() * 1000.0);
-    }
-}
-
-fn container_name(pid: u32, n: u64) -> String {
-    format!("Aetox.Runtime.Python.{}.{}", pid, n)
-}
-
-/// Clears what a killed lane could not: its scratch folders and the profiles of
-/// their containers. The names carry the process, and only a dead one's go.
-fn sweep() {
-    let Ok(dir) = std::fs::read_dir(std::env::temp_dir()) else { return };
-    for e in dir.flatten() {
-        let name = e.file_name();
-        let ids = name.to_str().and_then(|n| n.strip_prefix(SCRATCH)).and_then(|n| n.split_once('-'));
-        let Some((Ok(pid), Ok(n))) = ids.map(|(p, n)| (p.parse(), n.parse())) else { continue };
-        if !spawn::alive(pid) {
-            spawn::forget(&container_name(pid, n));
-            let _ = std::fs::remove_dir_all(e.path());
-        }
     }
 }
 
@@ -362,6 +313,10 @@ impl Warm {
             if left.is_zero() {
                 break End::Killed("timeout");
             }
+            #[cfg(target_os = "linux")]
+            if let Some(why) = self.p.over() {
+                break End::Killed(why);
+            }
         };
         let ms = t0.elapsed().as_millis() as u64;
         // Also after an exit: what it started may still hold the pipes.
@@ -373,17 +328,10 @@ impl Warm {
     }
 }
 
-/// A folder that may be opened to the job. Granting one rewrites the ACL of
-/// everything below it, so the roots of this computer are refused.
+/// A folder that may be opened to the job. The roots of this computer are not.
 fn grantable(path: &str) -> Result<PathBuf, String> {
     let real = std::fs::canonicalize(path).map_err(|e| format!("--allow-fs={}: {}", path, e))?;
-    let system = ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "USERPROFILE"];
-    let too_wide = system
-        .iter()
-        .filter_map(std::env::var_os)
-        .filter_map(|v| std::fs::canonicalize(v).ok())
-        .any(|s| s.starts_with(&real));
-    if real.parent().is_none() || too_wide {
+    if os::too_wide(&real) {
         return Err(format!("--allow-fs={}: too wide, name a project folder", path));
     }
     Ok(real)
@@ -393,7 +341,7 @@ pub fn cmd(args: &[String]) -> i32 {
     let mut fs = FlagSet::new();
     fs.bool("session", false);
     fs.string("c", "");
-    fs.string("python", "python");
+    fs.string("python", os::PYTHON);
     fs.list("with");
     fs.list("preload");
     fs.list("allow-fs");
@@ -493,7 +441,7 @@ pub struct Options {
 }
 
 fn open(fs: &FlagSet, memory: u64) -> Result<Lane, String> {
-    unsafe { SetConsoleCtrlHandler(on_ctrl, 1) };
+    os::on_stop();
     let split = |k: &str| -> Vec<String> {
         fs.get_list(k).iter().flat_map(|v| v.split(',')).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
     };
@@ -512,7 +460,7 @@ fn open(fs: &FlagSet, memory: u64) -> Result<Lane, String> {
 
 impl Lane {
     pub fn open(o: &Options) -> Result<Lane, String> {
-        sweep();
+        os::sweep();
         let grants = o.fs.iter().map(|p| grantable(p)).collect::<Result<Vec<_>, _>>()?;
         let cwd = if o.cwd.is_empty() {
             None
@@ -525,8 +473,7 @@ impl Lane {
         };
         let home = home::open(&o.python)?;
         let with = home.packages(&o.with)?;
-        let system = ["SystemRoot", "windir", "SystemDrive", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"];
-        let env = system
+        let env = os::ENV
             .iter()
             .map(|k| k.to_string())
             .chain(o.env.iter().cloned())
@@ -534,10 +481,7 @@ impl Lane {
             .collect();
         static LANES: AtomicU64 = AtomicU64::new(0);
         let id = LANES.fetch_add(1, Ordering::SeqCst);
-        let mut granted = Grants::new(&format!("aetoxRuntimePython{}x{}", std::process::id(), id))?;
-        for g in &grants {
-            granted.allow(&g.to_string_lossy())?;
-        }
+        let granted = Grants::new(id, &grants)?;
         let make = Make {
             grants: granted,
             home,
@@ -682,7 +626,7 @@ fn serve(lane: &mut Lane, timeout: Duration) -> i32 {
         ev: "ready",
         runtime: runtime_tag(),
         python: lane.make.home.version(),
-        sandbox: "appcontainer",
+        sandbox: os::SANDBOX,
         preload: &lane.make.preload,
     }));
     let (tx, lines) = channel::<String>();
@@ -733,7 +677,7 @@ fn serve(lane: &mut Lane, timeout: Duration) -> i32 {
                 continue;
             }
         };
-        // Its folder and its container go after the answer, not before it.
+        // What is its own goes after the answer, not before it.
         drop(w);
     }
 }
@@ -741,18 +685,6 @@ fn serve(lane: &mut Lane, timeout: Duration) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
-
-    #[test]
-    fn the_roots_of_the_computer_are_not_granted() {
-        for k in ["SystemRoot", "USERPROFILE", "ProgramFiles"] {
-            let dir = std::env::var(k).unwrap();
-            assert!(grantable(&dir).is_err(), "{dir}");
-            let above = Path::new(&dir).ancestors().last().unwrap().to_string_lossy().into_owned();
-            assert!(grantable(&above).is_err(), "{above}");
-        }
-        assert!(grantable(&std::env::temp_dir().to_string_lossy()).is_ok());
-    }
 
     #[test]
     fn a_stream_is_kept_to_its_limit_and_read_to_its_end() {

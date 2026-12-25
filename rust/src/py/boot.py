@@ -19,6 +19,11 @@ def boot():
         out.write(('ready' if ok else 'failed ' + ' '.join(why.split())) + '\n'); out.flush()
 
     out, src = sys.stdout, sys.stdin.buffer
+    if sys.flags.no_site:                               # Linux: what else site gives a program, and the stack of the main thread
+        import resource, site
+        site.setquit(); site.setcopyright(); site.sethelper()
+        hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
+        resource.setrlimit(resource.RLIMIT_STACK, (8 << 20 if hard == resource.RLIM_INFINITY else min(hard, 8 << 20), hard))
     path, preload, guess = (a.split('\n') if a else [] for a in sys.argv[1:4])
     try:
         sys.path[:] = [p for p in sys.path if not p.endswith('site-packages')]

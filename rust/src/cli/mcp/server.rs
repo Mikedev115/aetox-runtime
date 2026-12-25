@@ -34,7 +34,7 @@ pub struct Server {
     pub control: Arc<Control>,
     out: Option<Out>,
     /// The Python lane of the last run_python, and what it was asked to be.
-    #[cfg(windows)]
+    #[cfg(python_lane)]
     pub python: Option<(crate::cli::py::lane::Options, crate::cli::py::lane::Lane)>,
 }
 
@@ -151,7 +151,7 @@ impl Server {
             sess,
             control,
             out: None,
-            #[cfg(windows)]
+            #[cfg(python_lane)]
             python: None,
         }
     }

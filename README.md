@@ -236,7 +236,7 @@ job at a time, and each is measured against the cost gates before it stays.
 - `aetox-rt check [dir]` — the project's own TypeScript compiler or svelte-check,
   incrementally.
 - `aetox-rt go`, `aetox-rt cargo`, `aetox-rt py` — the person's own Go, Rust and
-  Python with less waiting (Python on Windows only;
+  Python with less waiting (Python on Linux needs bubblewrap;
   [numbers](docs/reports/2026-12-25-lanes.md), [why](docs/adr/0006-other-languages-are-lanes.md)).
 - `aetox-rt test --dom=auto` — a file that imports `@testing-library/svelte`
   runs inside a real headless browser page and its result comes back over CDP

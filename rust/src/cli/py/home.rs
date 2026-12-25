@@ -1,7 +1,11 @@
-//! The private Python: a copy of the standard library of the person's
-//! interpreter, and beside it one folder for each package a job imports. Both
-//! are made once in the user cache, where a container may read them. Their own
-//! installation is only read (ADR 0006).
+//! The Python of the jobs. The person's own installation is only read (ADR 0006).
+//!
+//! On Windows it is a private one: a copy of the standard library of the
+//! person's interpreter, and beside it one folder for each package a job
+//! imports. Both are made once in the user cache, where a container may read
+//! them. On Linux the sandbox shows the person's own files read-only, so only
+//! bytecode is kept: a job cannot write any, and without it numpy takes four
+//! times as long to import.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -10,11 +14,13 @@ use std::process::{Command, Stdio};
 const PROBE: &str = include_str!("../../py/probe.py");
 const BOOT: &str = include_str!("../../py/boot.py");
 /// Left out: tests, the GUI toolkit and the installer.
+#[cfg(windows)]
 const SKIP: [&str; 6] = ["site-packages", "test", "idlelib", "tkinter", "turtledemo", "ensurepip"];
 /// Raised when the layout changes.
 const LAYOUT: u32 = 2;
 
 #[derive(serde::Deserialize, serde::Serialize)]
+#[cfg_attr(not(windows), allow(dead_code))]
 struct Dist {
     version: String,
     needs: Vec<String>,
@@ -35,14 +41,25 @@ struct Index {
     stdlib: BTreeSet<String>,
     dists: BTreeMap<String, Dist>,
     imports: BTreeMap<String, Vec<String>>,
+    /// Linux: the interpreter, and what it reads outside /usr.
+    #[serde(default)]
+    exe: String,
+    #[serde(default)]
+    see: Vec<String>,
 }
 
 pub struct Home {
     python: PathBuf,
     index: Index,
+    #[cfg(windows)]
     root: PathBuf,
     pub exe: PathBuf,
     pub boot: PathBuf,
+    /// What the sandbox shows of it, as (here, in the sandbox).
+    #[cfg(target_os = "linux")]
+    pub see: Vec<(PathBuf, PathBuf)>,
+    #[cfg(target_os = "linux")]
+    pyc: PathBuf,
 }
 
 /// Where all of it is kept: `$AETOX_PY_HOMES`, or the user cache.
@@ -104,6 +121,30 @@ pub fn open(python: &str) -> Result<Home, String> {
     if index.implementation != "cpython" {
         return Err(format!("{} is not supported, only CPython", index.implementation));
     }
+    finish(python, index, root)
+}
+
+/// One bytecode folder for each interpreter and place of packages.
+#[cfg(target_os = "linux")]
+fn finish(python: PathBuf, index: Index, root: PathBuf) -> Result<Home, String> {
+    let boot = root.join(format!("boot-{}.py", short(BOOT)));
+    if !boot.is_file() {
+        let new = root.join(format!("boot.{}", std::process::id()));
+        std::fs::write(&new, BOOT).and_then(|()| std::fs::rename(&new, &boot)).map_err(|e| say(&boot, e))?;
+    }
+    let places: Vec<&String> = index.sites.iter().map(|s| &s.0).collect();
+    let pyc = root.join(format!("pyc-{}-{}", index.version, short(&format!("{}|{}|{:?}|{}", LAYOUT, index.exe, places, PROBE))));
+    std::fs::create_dir_all(&pyc).map_err(|e| say(&pyc, e))?;
+    let mut see: Vec<(PathBuf, PathBuf)> = index.see.iter().map(|p| (p.into(), p.into())).collect();
+    see.push((boot, super::os::BOOT.into()));
+    see.push((pyc.clone(), super::os::PYC.into()));
+    let home = Home { exe: PathBuf::from(&index.exe), boot: super::os::BOOT.into(), see, pyc, python, index };
+    home.compile(&[])?;
+    Ok(home)
+}
+
+#[cfg(windows)]
+fn finish(python: PathBuf, index: Index, root: PathBuf) -> Result<Home, String> {
     let base = PathBuf::from(&index.base);
     if !base.join("Lib").join("os.py").is_file() || !base.join("python.exe").is_file() {
         return Err(format!("no standard library and python.exe in {}", index.base));
@@ -122,24 +163,66 @@ impl Home {
         &self.index.version
     }
 
-    /// The packages that `code` imports by name, as far as they are installed,
-    /// and those of these modules that can be imported before a job comes.
+    /// The packages that `code` imports, as far as they are installed, and those of these modules that can be imported before a job comes.
     pub fn wanted(&self, code: &str) -> (Vec<String>, Vec<String>) {
         let (mut packages, mut modules) = (BTreeSet::new(), BTreeSet::new());
         for m in imports(code) {
             if self.index.stdlib.contains(&m) {
                 modules.insert(m);
             } else if let Some(d) = self.index.imports.get(&m) {
-                packages.extend(d.iter().cloned());
+                // A system's own packages do not say what they belong to, so
+                // on Linux it is the name that is imported.
+                if cfg!(windows) {
+                    packages.extend(d.iter().cloned());
+                } else {
+                    packages.insert(m.clone());
+                }
                 modules.insert(m);
             }
         }
         (packages.into_iter().collect(), modules.into_iter().collect())
     }
 
+    /// The folders that hold the packages: all of them, whatever is asked for.
+    /// Bytecode is made for `names` and all they need.
+    #[cfg(target_os = "linux")]
+    pub fn packages(&self, names: &[String]) -> Result<Vec<PathBuf>, String> {
+        let known = |n: &String| self.index.imports.contains_key(n) || self.index.dists.contains_key(&n.replace(['_', '.'], "-").to_lowercase());
+        if let Some(n) = names.iter().find(|n| !known(n)) {
+            return Err(format!("package {} is not installed in {}", n, self.python.display()));
+        }
+        if !names.is_empty() {
+            self.compile(names)?;
+        }
+        Ok(self.index.sites.iter().map(|s| PathBuf::from(&s.0)).collect())
+    }
+
+    /// Bytecode for `names`, or for the standard library. Its mark says for
+    /// which state of the packages; Python itself compares each file with its
+    /// source, so what is old is slow and never wrong.
+    #[cfg(target_os = "linux")]
+    fn compile(&self, names: &[String]) -> Result<(), String> {
+        let done = |n: &str| self.pyc.join(format!(".done-{}", n));
+        let all = if names.is_empty() { vec!["stdlib"] } else { names.iter().map(String::as_str).collect() };
+        let state = if names.is_empty() { String::new() } else { format!("{:?}", self.index.sites) };
+        let missing: Vec<&str> = all.into_iter().filter(|n| std::fs::read_to_string(done(n)).ok().as_ref() != Some(&state)).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        eprintln!("aetox-rt py: compiling {} (once) into {}", missing.join(", "), self.pyc.display());
+        let into = self.pyc.to_string_lossy();
+        let mut args = vec!["compile", &into];
+        if !names.is_empty() {
+            args.extend(&missing);
+        }
+        ask(&self.python, &args)?;
+        missing.iter().try_for_each(|n| std::fs::write(done(n), &state).map_err(|e| say(&done(n), e)))
+    }
+
     /// The folders of `names` and of all they need, made where they are not
     /// there yet. A name that is not installed is an error; a requirement that
     /// is not, is for another system.
+    #[cfg(windows)]
     pub fn packages(&self, names: &[String]) -> Result<Vec<PathBuf>, String> {
         let mut need = BTreeSet::new();
         let mut todo: Vec<(String, bool)> = names.iter().map(|n| (n.replace(['_', '.'], "-").to_lowercase(), true)).collect();
@@ -198,6 +281,7 @@ fn imports(code: &str) -> BTreeSet<String> {
 
 /// Made under another name and renamed when whole, so what exists is complete,
 /// also when two sessions make it at once.
+#[cfg(windows)]
 fn make(root: &Path, dir: &Path, fill: &dyn Fn(&Path) -> Result<(), String>) -> Result<(), String> {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let tmp = root.join(format!(".new-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
@@ -220,6 +304,7 @@ fn make(root: &Path, dir: &Path, fill: &dyn Fn(&Path) -> Result<(), String>) -> 
     Ok(())
 }
 
+#[cfg(windows)]
 fn stdlib(base: &Path, tmp: &Path) -> Result<(), String> {
     for e in std::fs::read_dir(base).map_err(|e| say(base, e))?.flatten() {
         let (from, name) = (e.path(), e.file_name());
@@ -233,6 +318,7 @@ fn stdlib(base: &Path, tmp: &Path) -> Result<(), String> {
     std::fs::write(tmp.join("aetox_boot.py"), BOOT).map_err(|e| say(tmp, e))
 }
 
+#[cfg(windows)]
 fn package(files: &[(String, String)], tmp: &Path) -> Result<(), String> {
     let mut made = BTreeSet::new();
     for (from, rel) in files {
@@ -252,6 +338,7 @@ fn package(files: &[(String, String)], tmp: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::create_dir_all(to).map_err(|e| say(to, e))?;
     for e in std::fs::read_dir(from).map_err(|e| say(from, e))? {

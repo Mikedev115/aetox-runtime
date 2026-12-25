@@ -1,10 +1,11 @@
-// The gate of `aetox-rt py` (docs/adr/0006). Windows only.
+// The gate of `aetox-rt py` (docs/adr/0006), on Windows and Linux.
 //
-//   node verify/python-lane.mjs [path of aetox-rt.exe]
+//   node verify/python-lane.mjs [path of aetox-rt]
+//   PYTHON=/path/of/python3 node verify/python-lane.mjs ...
 //
 // Every refusal has a control: the same act done with the person's own Python,
 // or with the grant, works. So a green line cannot come from a file that is
-// missing or a job that never ran. Needs `python` on PATH, with numpy for one case.
+// missing or a job that never ran. Needs a Python with numpy; on Linux bwrap too.
 //
 // exit 0 every case passed; 1 a case failed; 2 nothing to test here.
 import { spawn, spawnSync } from 'node:child_process';
@@ -15,11 +16,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-if (process.platform !== 'win32') { console.log('python-lane: Windows only'); process.exit(2); }
+const win = process.platform === 'win32';
+if (!win && process.platform !== 'linux') { console.log('python-lane: Windows and Linux only'); process.exit(2); }
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const rt = path.resolve(process.argv[2] ?? path.join(root, 'bin', 'aetox-rt.exe'));
+const rt = path.resolve(process.argv[2] ?? path.join(root, 'bin', win ? 'aetox-rt.exe' : 'aetox-rt'));
+const PYTHON = process.env.PYTHON ?? (win ? 'python' : 'python3');
+const SKIP = Symbol('skip');
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'aetox-pylane-'));
-const env = { ...process.env, AETOX_PY_HOMES: process.env.AETOX_PY_HOMES ?? path.join(root, '.aetox-rt', 'python'), LANE_SECRET: 'env-secret' };
+const env = { ...process.env, AETOX_PY_HOMES: process.env.AETOX_PY_HOMES ?? path.join(root, '.aetox-rt', 'python'), LANE_SECRET: `env-secret-${process.pid}` };
 const secret = path.join(work, 'secret.txt');
 fs.writeFileSync(secret, 'BOUNDARY-SECRET');
 let failed = 0, passed = 0;
@@ -32,15 +36,20 @@ const start = (cmd, args) => {
   p.done = new Promise((ok) => p.on('close', (code) => ok({ code, out: p.text.out.replaceAll('\r\n', '\n'), err: p.text.err })));
   return p;
 };
-const py = (...args) => start(rt, ['py', ...args]).done;
-const own = (code) => start('python', ['-I', '-c', code]).done;
+const py = (...args) => start(rt, ['py', `--python=${PYTHON}`, ...args]).done;
+const own = (code) => start(PYTHON, ['-I', '-c', code]).done;
 const q = (s) => JSON.stringify(s);
-const acl = (d) => spawnSync('icacls', [d], { encoding: 'utf8' }).stdout;
+const acl = (d) => (win ? spawnSync('icacls', [d], { encoding: 'utf8' }).stdout : JSON.stringify([fs.statSync(d).mode, fs.statSync(d).uid]));
+// What is not granted is refused on Windows and not there on Linux.
+const NOFILE = win ? /PermissionError/ : /FileNotFoundError/;
+const echo = win ? '["cmd","/c","echo","CHILD"]' : '["/bin/echo","CHILD"]';
+const cat = (f) => (win ? `["cmd","/c","type",${q(f)}]` : `["/bin/cat",${q(f)}]`);
+const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 const must = (ok, why) => { if (!ok) throw new Error(typeof why === 'string' ? why : JSON.stringify(why)); };
 
 class Session {
   constructor(...args) {
-    this.p = start(rt, ['py', '--session', ...args]);
+    this.p = start(rt, ['py', `--python=${PYTHON}`, '--session', ...args]);
     this.lines = []; this.waiting = [];
     createInterface({ input: this.p.stdout }).on('line', (l) => { const v = JSON.parse(l); const w = this.waiting.shift(); w ? w(v) : this.lines.push(v); });
     this.p.on('close', () => (this.closed = { ev: 'closed', err: this.p.text.err }) && this.waiting.splice(0).forEach((w) => w(this.closed)));
@@ -68,11 +77,11 @@ const cases = {
   async 'a file outside the grants cannot be read'() {
     const code = `print(open(${q(secret)}).read())`;
     const [c, r] = [await own(code), await py('-c', code)];
-    must(c.out.includes('BOUNDARY-SECRET'), 'control'); must(r.code === 1 && r.err.includes('PermissionError') && !r.out.includes('BOUNDARY'), r);
+    must(c.out.includes('BOUNDARY-SECRET'), 'control'); must(r.code === 1 && NOFILE.test(r.err) && !r.out.includes('BOUNDARY'), r);
   },
   async 'a file outside the grants cannot be written'() {
     const f = path.join(work, 'outside.txt'), r = await py('-c', `open(${q(f)},"w").write("x")`);
-    must(r.code === 1 && r.err.includes('PermissionError') && !fs.existsSync(f), r);
+    must(r.code === 1 && (win ? NOFILE : /FileNotFoundError|Read-only/).test(r.err) && !fs.existsSync(f), r);
   },
   async 'a granted folder is read and written, and its ACL comes back'() {
     const d = path.join(work, 'granted'); fs.mkdirSync(d); fs.writeFileSync(path.join(d, 'in.txt'), 'IN');
@@ -82,7 +91,7 @@ const cases = {
     must(before === acl(d), 'the ACL of the folder changed');
   },
   async 'the home of the user and a drive are not grantable'() {
-    for (const d of [os.homedir(), path.parse(work).root, process.env.SystemRoot]) { const r = await py(`--allow-fs=${d}`, '-c', 'print(1)'); must(r.code === 2 && r.err.includes('too wide'), r); }
+    for (const d of [os.homedir(), path.parse(work).root, ...(win ? [process.env.SystemRoot] : ['/usr', '/tmp', '/proc/self', `/run/user/${os.userInfo().uid}`, '/dev/shm'].filter((d) => fs.existsSync(d)))]) { const r = await py(`--allow-fs=${d}`, '-c', 'print(1)'); must(r.code === 2 && r.err.includes('too wide'), r); }
   },
   async 'no network, not even to this computer'() {
     const s = createServer((c) => c.end('hi')); await new Promise((ok) => s.listen(0, '127.0.0.1', ok));
@@ -91,18 +100,18 @@ const cases = {
     must(c.out.includes("b'hi'"), 'control'); must(r.code === 1 && !r.out.includes('hi'), r);
   },
   async 'no other program, unless a number of processes is given'() {
-    const code = 'import subprocess; print(subprocess.run(["cmd","/c","echo","CHILD"],capture_output=True,text=True).stdout)';
+    const code = `import subprocess; print(subprocess.run(${echo},capture_output=True,text=True).stdout)`;
     const r = await py('-c', code), c = await py('--max-procs=3', '-c', code);
     must(r.code === 1 && !r.out.includes('CHILD'), r); must(c.out.includes('CHILD'), c);
   },
   async 'another program is in the same container'() {
-    const r = await py('--max-procs=3', '-c', `import subprocess; r=subprocess.run(["cmd","/c","type",${q(secret)}],capture_output=True,text=True); print(r.returncode,r.stdout)`);
+    const r = await py('--max-procs=3', '-c', `import subprocess; r=subprocess.run(${cat(secret)},capture_output=True,text=True); print(r.returncode,r.stdout)`);
     must(r.code === 0 && !r.out.includes('BOUNDARY') && !r.out.startsWith('0'), r);
   },
   async 'the environment is empty but for its grants'() {
     const code = 'import os; print(os.environ.get("LANE_SECRET"), "PATH" in os.environ)';
     const r = await py('-c', code), c = await py('--allow-env=LANE_SECRET', '-c', code);
-    must(r.out === 'None False\n', r); must(c.out === 'env-secret False\n', c);
+    must(r.out === 'None False\n', r); must(c.out === `${env.LANE_SECRET} False\n`, c);
   },
   async 'memory above the cap is a MemoryError, below it works'() {
     const code = 'b=bytearray(300<<20); print(len(b)>>20)';
@@ -115,7 +124,7 @@ const cases = {
   },
   async 'a session: preload, answers, errors, limits'() {
     const s = new Session('--with=numpy', '--preload=numpy'); const r = await s.next();
-    must(r.ev === 'ready' && r.sandbox === 'appcontainer', r);
+    must(r.ev === 'ready' && r.sandbox === (win ? 'appcontainer' : 'bubblewrap'), r);
     const a = await s.job(1, 'import sys; print("numpy" in sys.modules); import numpy as np; print(np.arange(5).sum())');
     must(a.ev === 'job.result' && a.id === 1 && a.ok && a.stdout === 'True\n10\n' && a.peak_mb > 0, a);
     const b = await s.job(2, 'raise ValueError("no")'); must(b.ev === 'job.error' && b.code === 'exit:1' && b.message === 'ValueError: no', b);
@@ -151,7 +160,7 @@ const cases = {
     const a = await run({ code: 'import numpy as np; print(np.arange(4).sum())' }); must(a.ok && a.stdout === '6\n' && a.failure === null, a);
     const b = await run({ file: 'p.py', args: ['x'] }); must(!b.ok && b.stdout === "['x']\n" && b.failure.code === 'error' && b.failure.message === "KeyError: 'k'" && b.failure.loc.file === 'p.py' && b.failure.loc.line === 3, b);
     const c = await run({ code: 'open("in.txt").read()' }); must(c.failure.message.startsWith('FileNotFoundError'), c);
-    const e = await run({ code: `print(open(${q(path.join(d, 'in.txt'))}).read())` }); must(e.failure.message.startsWith('PermissionError'), e);
+    const e = await run({ code: `print(open(${q(path.join(d, 'in.txt'))}).read())` }); must(NOFILE.test(e.failure.message), e);
     const f = await run({ code: 'open("out.txt","w").write(open("in.txt").read()*2)', allow_fs: ['.'] }); must(f.ok && fs.readFileSync(path.join(d, 'out.txt'), 'utf8') === 'ININ', f);
     const g = await run({ code: '1', allow_fs: [work] }); must(g.failure.code.startsWith('denied: fs'), g);
     const h = await run({ code: 'while 1: pass', timeout_ms: 500 }); must(h.failure.code === 'killed' && h.failure.reason === 'timeout', h);
@@ -167,11 +176,12 @@ const cases = {
     // The one after next too: the next was already waiting when this job ran.
     for (const id of [2, 3]) {
       const b = await s.job(id, `import os,builtins,tempfile\nprint(hasattr(builtins,"left"), os.listdir("."), os.path.exists(os.path.join(tempfile.gettempdir(),"left.txt")))\nfor d in (${q(cwd)},${q(tmp)}):\n  try: print(os.listdir(d))\n  except OSError as e: print("gone")`);
-      must(b.stdout === 'False [] False\ngone\ngone\n', b);
+      must(b.stdout === (win ? 'False [] False\ngone\ngone\n' : "False [] False\n[]\n['job']\n"), b);
     }
-    await s.end(); must(!fs.existsSync(cwd) && !fs.existsSync(tmp), 'folders are left');
+    await s.end(); must(win ? !fs.existsSync(cwd) && !fs.existsSync(tmp) : !fs.existsSync(cwd) && !fs.existsSync(path.join(tmp, 'left.txt')), 'files are left');
   },
   async 'a waiting process cannot look into the job that runs'() {
+    if (!win) return SKIP; // its files are in a file system of its own: see 'nothing of this computer'
     const s = new Session('--pool=2'); await s.next();
     const slow = s.job(1, 'import os,time\nopen("mine.txt","w").write("x")\nprint(os.getcwd(),flush=True)\ntime.sleep(1)'); const cwd = (await slow).stdout.trim();
     const other = new Session(); await other.next();
@@ -186,15 +196,84 @@ const cases = {
     const w = await py('--with=no-such-package-here', '-c', 'print(1)'); must(w.code === 2 && w.err.includes('is not installed'), w);
   },
   async 'its processes die with a parent that is killed'() {
-    const s = new Session(); await s.next(); const j = s.job(1, 'import time; time.sleep(60)');
+    const mark = `LANE_SECRET=${env.LANE_SECRET}`;
+    const s = new Session('--allow-env=LANE_SECRET'); await s.next(); const j = s.job(1, 'import time; time.sleep(60)');
     await new Promise((ok) => setTimeout(ok, 700));
-    const count = () => Number(spawnSync('powershell', ['-NoProfile', '-c', `@(Get-CimInstance Win32_Process -Filter "Name='python.exe'" | ? CommandLine -match 'aetox_boot' | ? ParentProcessId -eq ${s.p.pid}).Count`], { encoding: 'utf8' }).stdout);
+    // The pipes of the session close with it, so its children are counted by what they are.
+    const inside = () => fs.readdirSync('/proc').filter((p) => /^\d+$/.test(p)).filter((p) => { try { return fs.readFileSync(`/proc/${p}/cmdline`, 'utf8').includes('/aetox/boot.py') && fs.readFileSync(`/proc/${p}/environ`, 'utf8').includes(mark); } catch { return false; } }).length;
+    const count = () => !win ? inside() : Number(spawnSync('powershell', ['-NoProfile', '-c', `@(Get-CimInstance Win32_Process -Filter "Name='python.exe'" | ? CommandLine -match 'aetox_boot' | ? ParentProcessId -eq ${s.p.pid}).Count`], { encoding: 'utf8' }).stdout);
     const before = count(); s.p.kill('SIGKILL'); await j; await new Promise((ok) => setTimeout(ok, 500));
-    const after = count(); must(before >= 1 && after === 0, [before, after]);
+    const after = count(); must(before >= 1 && after === 0, [before, after]); if (!win) return;
     const left = () => fs.readdirSync(os.tmpdir()).filter((d) => d.startsWith(`aetox-py-${s.p.pid}-`)).length + fs.readdirSync(path.join(process.env.LOCALAPPDATA, 'Packages')).filter((d) => d.startsWith(`aetox.runtime.python.${s.p.pid}.`)).length;
     await py('-c', '0'); must(left() === 0, 'the next lane did not clear them');
   },
 };
+
+// What only Linux has to hold back. Each control is the same code outside.
+const linux = {
+  async 'nothing of this computer is seen: files, processes, sockets, its name for us'() {
+    // An environment in the home shows the folders on its way, and nothing beside them.
+    const mine = fs.readdirSync(os.homedir(), { withFileTypes: true }).find((e) => e.isFile()); must(mine, 'control: a file in the home');
+    const code = `import os\nprint(sorted(p for p in os.listdir("/proc") if p.isdigit()), [os.path.exists(p) for p in ("/run","/sys","/var","/root","/mnt","/etc/passwd",${q(path.join(os.homedir(), mine.name))})], os.listdir("/tmp"))`;
+    const r = await py('-c', code); must(r.out === `['1'] [${Array(7).fill('False').join(', ')}] ['job']\n`, r);
+  },
+  async 'no vsock: it leads out of an empty network'() {
+    const code = 'import socket\ntry: socket.socket(40, socket.SOCK_STREAM); print("made")\nexcept OSError as e: print(e.errno)';
+    const [c, r] = [await own(code), await py('-c', code)]; must(r.out === '97\n', r); if (c.out !== 'made\n') return SKIP;
+  },
+  async 'no keyring, namespace, ptrace, io_uring, memfd'() {
+    const n = process.arch === 'x64' ? { keyctl: 250, unshare: 272, ptrace: 101, memfd: 319, mount: 165 } : { keyctl: 219, unshare: 97, ptrace: 117, memfd: 279, mount: 40 };
+    const calls = `(${n.keyctl},0,-3,0),(${n.unshare},0x10000000),(${n.ptrace},0),(${n.mount},0,0,0,0),(425,1,0),(${n.memfd},b"x",0),(435,0,0)`;
+    const code = `import ctypes\nl=ctypes.CDLL(None,use_errno=True)\nfor n,*a in (${calls}):\n  r=l.syscall(n,*a); print(ctypes.get_errno() if r<0 else "ok",end=" ")`;
+    const r = await py('--max-procs=4', '-c', code); must(r.out === '1 1 1 1 1 38 38 ', r);
+    const c = await own(code.replace('),(425', '),(425').replace(`(${n.ptrace},0),`, '')); must(c.out.includes('ok'), c);
+  },
+  async 'shared memory counts, and ends the job'() {
+    const code = 'import mmap,time\nm=mmap.mmap(-1,600<<20)\nfor i in range(0,600<<20,4096): m[i]=1\ntime.sleep(1); print("held")';
+    const r = await py('--max-memory=200MB', '-c', code), c = await py('--max-memory=1000MB', '-c', code);
+    must(r.code === 1 && r.err.includes('killed: memory') && !r.out.includes('held'), r); must(c.out === 'held\n', c);
+  },
+  async 'files in memory stop at the limit'() {
+    const code = 'try:\n  with open("/tmp/x","wb") as f:\n    for _ in range(400): f.write(b"x"*(1<<20))\n  print("written")\nexcept OSError as e: print(e.errno)';
+    const r = await py('--max-memory=200MB', '-c', code), c = await py('--max-memory=600MB', '-c', code); must(r.out === '28\n', r); must(c.out === 'written\n', c);
+  },
+  async 'more processes than given end the job'() {
+    const code = 'import os,time\nfor _ in range(5):\n  if os.fork()==0: time.sleep(5); os._exit(0)\ntime.sleep(1); print("all")';
+    const r = await py('--max-procs=3', '-c', code), c = await py('--max-procs=8', '-c', code); must(r.err.includes('killed: processes') && !r.out.includes('all'), r); must(c.out === 'all\n', c);
+  },
+  async 'a process that left its session ends with the job'() {
+    const mark = `gone-${process.pid}`, d = path.join(work, 'left'); fs.mkdirSync(d);
+    const r = await py('--max-procs=4', `--allow-fs=${d}`, `--cwd=${d}`, '-c', `import os,time\nif os.fork()==0:\n  os.setsid()\n  if os.fork()==0:\n    time.sleep(1.5); open("${mark}","w").write("x")\n  os._exit(0)\ntime.sleep(.3)`);
+    await sleep(2200); must(r.code === 0 && !fs.existsSync(path.join(d, mark)), r);
+  },
+  async 'packages and the system are read-only, also inside a granted project'() {
+    const d = path.join(work, 'venvproject'); fs.mkdirSync(d);
+    must(spawnSync(PYTHON, ['-m', 'venv', '--without-pip', path.join(d, '.venv')]).status === 0, 'venv');
+    const site = path.join(d, '.venv', 'lib', fs.readdirSync(path.join(d, '.venv', 'lib'))[0], 'site-packages'); fs.writeFileSync(path.join(site, 'mine.py'), 'x = 41\n');
+    const code = `import mine,os\nprint(mine.x+1)\nopen(${q(path.join(d, 'ok.txt'))},"w").write("x")\nfor f in (${q(path.join(site, 'mine.py'))},"/usr/x","/x","/aetox/boot.py","/aetox/pyc/x"):\n  try: open(f,"a").write("y"); print("WROTE",f)\n  except OSError as e: print(e.errno,end=" ")`;
+    const r = await start(rt, ['py', `--python=${path.join(d, '.venv', 'bin', 'python3')}`, `--allow-fs=${d}`, '-c', code]).done;
+    must(r.code === 0 && r.out === '42\n30 30 30 30 30 ' && fs.existsSync(path.join(d, 'ok.txt')) && fs.readFileSync(path.join(site, 'mine.py'), 'utf8') === 'x = 41\n', r);
+  },
+  async 'without bubblewrap it refuses, and with a wrong one'() {
+    const run = (PATH) => new Promise((ok) => { const p = spawn(rt, ['py', `--python=${spawnSync('which', [PYTHON], { encoding: 'utf8' }).stdout.trim()}`, '-c', 'print("RAN")'], { env: { ...env, PATH } }); let t = ''; p.stdout.on('data', (d) => (t += d)); p.stderr.on('data', (d) => (t += d)); p.on('close', (code) => ok({ code, t })); });
+    const d = path.join(work, 'bin'); fs.mkdirSync(d); fs.writeFileSync(path.join(d, 'bwrap'), '#!/bin/sh\necho "bwrap: no permission to make a namespace" >&2; exit 1\n', { mode: 0o755 });
+    const a = await run('/nonexistent'), b = await run(d);
+    must(a.code === 2 && a.t.includes('needs bubblewrap') && !a.t.includes('RAN'), a); must(b.code === 2 && b.t.includes('no permission to make') && !b.t.includes('RAN'), b);
+  },
+  async 'an open file of the caller does not come in'() {
+    const code = 'import os\nprint(sorted(int(f) for f in os.listdir("/proc/self/fd"))[:9])';
+    const p = spawn('/bin/sh', ['-c', 'exec 7<"$1"; shift; exec "$@"', 'sh', secret, rt, 'py', `--python=${PYTHON}`, '-c', code], { env }); let out = ''; p.stdout.on('data', (d) => (out += d)); await new Promise((ok) => p.on('close', ok));
+    must(/^\[0, 1, 2, 3\]/.test(out), out); // 3 is the folder that is being listed
+  },
+  async 'a program that crashes says its signal'() {
+    const r = await py('-c', 'import ctypes; ctypes.string_at(0)'); must(r.code === 139, r);
+  },
+  async 'Ctrl-C ends the job and says so'() {
+    const p = start(rt, ['py', `--python=${PYTHON}`, '-c', 'print("on",flush=True)\nwhile 1: pass']); while (!p.text.out.includes('on')) await sleep(20);
+    p.kill('SIGINT'); const r = await p.done; must(r.code === 1 && r.err.includes('killed: canceled'), r);
+  },
+};
+if (!win) Object.assign(cases, linux);
 
 const only = process.env.ONLY; const queue = Object.entries(cases).filter(([n]) => !only || n.includes(only));
 // The private homes are made first, by one process, so that no case pays for them.
@@ -202,7 +281,7 @@ await py('-c', 'import numpy');
 await Promise.all([0, 1, 2].map(async () => {
   for (let c; (c = queue.shift()); ) {
     const t = Date.now();
-    try { await c[1](); passed++; console.log(`PASS ${c[0]} (${Date.now() - t} ms)`); } catch (e) { failed++; console.log(`FAIL ${c[0]}: ${String(e.message).slice(0, 900)}`); }
+    try { const r = await c[1](); if (r === SKIP) { console.log(`SKIP ${c[0]}`); continue; } passed++; console.log(`PASS ${c[0]} (${Date.now() - t} ms)`); } catch (e) { failed++; console.log(`FAIL ${c[0]}: ${String(e.message).slice(0, 900)}`); }
   }
 }));
 fs.rmSync(work, { recursive: true, force: true });
