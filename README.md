@@ -257,6 +257,13 @@ job at a time, and each is measured against the cost gates before it stays.
   runs inside a real headless browser page and its result comes back over CDP
   (F19); three of the harness's own tests run there unchanged (F20).
 
+## Install
+
+    npm install -g aetox-runtime
+
+That brings the binary of your platform behind a small Node script
+(`packaging/npm`). Without npm, take an archive as below.
+
 ## Download and run
 
 Every release carries one archive per platform — Windows and Linux for now; macOS is
@@ -275,8 +282,8 @@ Unpack it and run from that directory — no Node, no Rust toolchain, no install
 One binary is both the front door and the host — `aetox-rt` — with the
 `esbuild` sidecar beside it, which is the archive's layout. A `target/release`
 build tree works too, and `AETOX_RTD=/path/to/aetox-rt` overrides the host.
-Each archive has a `.sha256` beside it on the release page. The
-npm name `aetox-runtime` is reserved and carries no binaries yet.
+Each archive has a `.sha256` beside it on the release page. The npm packages are
+made from these archives, so the binaries are the same.
 
 Where each platform keeps the icon and the display name:
 
