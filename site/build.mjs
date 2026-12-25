@@ -48,7 +48,23 @@ const titled = (text, about) => { const s = named(text); return s === text ? `${
 const change = (t, a, b) => { const p = Math.round((b / a - 1) * 100); return p ? `<em>${p > 0 ? '+' : '−'}${Math.abs(p)}%</em>` : ''; };
 const oursRows = (t, rows, tools) => rows.map(([work, detail, a, b, unit, ca, cb, tool = tools, about]) => `<li${width(unit, a, b)}><h3>${titled(work[t.i], [].concat(about ?? tool))} ${change(t, a, b)}</h3><p>${named(detail[t.i])}${ca ? ` · ${t.numbers.cpu} ${ca} → ${cb} s` : ''}</p>${bar('was', `${logos(tool)}${t.before}`, a, Math.max(a, b), unit)}${bar('now', `${mine()}${t.now}`, b, Math.max(a, b), unit)}</li>`).join('\n');
 const othersRows = (t, rows, group) => rows.map(([work, unit, when, them, us, up, about = group]) => { const most = Math.max(us, ...them.map((x) => x[1])); return `<li${width(unit, us, ...them.map((x) => x[1])).slice(0, -1)};--w:${wide(...them.map((x) => x[0]))}px"><h3>${titled(work[t.i], about)}</h3><p>${when[t.i]}${up ? ` · ${t.numbers.more}` : ''}</p>${bar('now', `${mine()}${t.now}`, us, most, unit)}${them.map(([n, v]) => bar('was', named(n), v, most, unit)).join('')}</li>`; }).join('\n');
-const command = (t, text, id, tool) => `<div class="cmd">${logos(...tool)}<code id="${id}">${esc(text)}</code><button type="button" data-copy="${id}" aria-label="${t.copy}: ${esc(text)}">${t.copy}</button></div>`;
+// Each agent's own way to add a local MCP server, and the same on Windows after npm, where the
+// command npm installs is a .cmd file and needs cmd to start it. Checked on 25 Dec 2026: the first
+// four by running them (Claude Code, codex, agy and opencode), Hermes Agent by its documentation.
+const RT = 'aetox-rt mcp --allow-fs=.', HARNESS = 'https://github.com/Mikedev115/Aetox-Harness/releases/latest';
+const after = (head) => [`${head} -- ${RT}`, `${head} -- cmd /c ${RT}`];
+const agents = [
+  ['Claude Code', ...after('claude mcp add --scope user aetox-rt')],
+  ['Codex', ...after('codex mcp add aetox-rt')],
+  ['Antigravity', ...after('agy mcp add aetox-rt')],
+  ['OpenCode', ...after('opencode mcp add --global aetox-rt')],
+  ['Hermes Agent', `hermes mcp add aetox-rt --command aetox-rt --args mcp --allow-fs=.`, `hermes mcp add aetox-rt --command cmd --args /c ${RT}`],
+];
+const config = (command, args) => JSON.stringify({ mcpServers: { 'aetox-rt': { command, args } } }).replace(/([:,])(?=["{[])/g, '$1 ');
+const JSON_BASE = config('aetox-rt', ['mcp', '--allow-fs=.']), JSON_WIN = config('cmd', ['/c', 'aetox-rt', 'mcp', '--allow-fs=.']);
+// A command breaks between its words only: a line that ends in `--` reads as another command.
+const words = (text) => text.split(' ').map((w) => `<span class="w">${esc(w)}</span>`).join(' ');
+const command = (t, text, id, tool, win) => `<div class="cmd">${tool.length ? logos(...tool) : ''}<code id="${id}"${win ? ` data-win="${esc(win)}"` : ''}>${words(text)}</code><button type="button" data-copy="${id}" aria-label="${t.copy}: ${esc(text)}">${t.copy}</button></div>`;
 
 const rootOf = (t, page) => '../'.repeat((t.path + page).split('/').length - 1);
 function layout(t, other, page, content) {
@@ -99,10 +115,14 @@ ${main}
 `;
 }
 
+const file = (name) => `${REPO}/releases/download/v${version}/aetox-rt-${version}-${name}`;
 const start = (t) => `<section class="start" id="install">
-<div class="rise"><h2>${t.start.title}</h2><p>${named(t.start.text)}</p>
-${command(t, 'npm install -g aetox-runtime', 'i4', ['npm'])}
-<ul class="links"><li><a href="${RELEASE}">${named(t.start.archives)}</a></li><li><a href="${blob(`docs/releases/v${version}.md`)}">${logos('github')}${t.start.notes}</a></li><li><a href="${blob('docs/README.md')}">${logos('github')}${t.start.docs}</a></li><li><a href="https://www.npmjs.com/package/aetox-runtime">${named('npm')}</a></li></ul></div>
+<div class="head rise"><h2>${t.start.title}</h2></div>
+<div class="ways">
+<article class="rise"><h3>${named(t.start.npm)}</h3><p>${t.start.npmText}</p>${command(t, 'npm install -g aetox-runtime', 'i4', ['npm'])}</article>
+<article class="rise"><h3>${logos('windows', 'linux')}${t.start.own}</h3><p>${named(t.start.ownText)}</p><p class="btns"><a class="btn" href="${file('windows-x64.zip')}">${named('Windows')}</a><a class="btn" href="${file('linux-x64.tar.gz')}">${named('Linux')}</a></p></article>
+</div>
+<ul class="links rise"><li><a href="${blob(`docs/releases/v${version}.md`)}">${logos('github')}${t.start.notes}</a></li><li><a href="${blob('docs/README.md')}">${logos('github')}${t.start.docs}</a></li><li><a href="https://www.npmjs.com/package/aetox-runtime">${named('npm')}</a></li></ul>
 </section>`;
 
 function raceSection(t) {
@@ -139,17 +159,23 @@ ${letter}
 <div class="langs">${t.languages.items.map(([name, text, cmd]) => `<article class="rise"><h3>${named(name)}</h3><p>${named(text)}</p><pre tabindex="0"><code>${esc(cmd)}</code></pre></article>`).join('\n')}</div>
 </section>
 <section class="agents" id="agents">
-<div class="rise"><h2>${named(t.agents.title)}</h2><p>${named(t.agents.text)}</p>
-<h3>${named('Claude Code')}</h3>${command(t, 'claude mcp add --scope user aetox-rt -- aetox-rt mcp --allow-fs=.', 'i2', ['claude'])}
-<p>${named(t.agents.windows)}</p>${command(t, 'claude mcp add --scope user aetox-rt -- cmd /c aetox-rt mcp --allow-fs=.', 'i3', ['claude'])}</div>
-<div class="call rise"><h3>${logos('mcp', 'python')}${t.agents.example}</h3><pre tabindex="0"><code>run_python
+<div class="head rise"><h2>${named(t.agents.title)}</h2><p>${named(t.agents.text)}</p></div>
+<label class="os rise"><input type="checkbox" id="winnpm"><span>${named(t.agents.windows)}</span></label>
+<div class="connect">
+<article class="rise own"><h3>${named('Aetox Harness')}</h3><p>${t.agents.own}</p><a class="btn" href="${HARNESS}">${logos('github')}${t.agents.get}</a></article>
+${agents.map(([name, base, win], i) => `<article class="rise"><h3>${named(name)}</h3>${command(t, base, `a${i}`, [], win)}</article>`).join('\n')}
+<article class="rise any"><h3>${named(t.agents.any)}</h3>${command(t, JSON_BASE, 'any', [], JSON_WIN)}</article>
+</div>
+<p class="hint">${t.agents.folder}</p>
+<div class="after"><div class="rise"><h3>${logos('mcp')}${t.agents.gets}</h3>
+<dl>${t.agents.tools.map(([n, d, about]) => `<div><dt>${logos(...about)}<code>${n}</code></dt><dd>${named(d)}</dd></div>`).join('')}</dl></div>
+<div class="call rise"><h3>${logos('python')}${t.agents.example}</h3><pre tabindex="0"><code>run_python
 { "code": "print(6*7)" }
 
 { "ok": true, "ms": 8,
   "runtime": "aetox-rt ${version}",
   "stdout": "42\\n", "stderr": "",
-  "failure": null }</code></pre>
-<dl>${t.agents.tools.map(([n, d, about]) => `<div><dt>${logos(...about)}<code>${n}</code></dt><dd>${named(d)}</dd></div>`).join('')}</dl></div>
+  "failure": null }</code></pre></div></div>
 </section>
 <section class="limits" id="limits">
 <div class="head rise"><h2>${named(t.limits.title)}</h2><p>${named(t.limits.text)}</p></div>

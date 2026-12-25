@@ -17,6 +17,14 @@
     });
   }
 
+  // The commands for Windows after npm. Right for the archive too, so it starts on where the system is Windows.
+  const win = document.getElementById('winnpm');
+  if (win) {
+    const codes = [...document.querySelectorAll('[data-win]')].map((el) => [el, el.textContent, el.dataset.win]);
+    const set = () => { for (const [el, base, w] of codes) el.replaceChildren(...(win.checked ? w : base).split(/( )/).map((x) => { if (x === ' ') return x; const s = document.createElement('span'); s.className = 'w'; s.textContent = x; return s; })); };
+    win.checked = /Windows/.test(navigator.userAgent); win.addEventListener('change', set); set();
+  }
+
   const motion = document.getElementById('motion'), changed = [];
   const label = () => { motion.textContent = still() ? motion.dataset.play : motion.dataset.pause; motion.hidden = less.matches; };
   motion.addEventListener('click', () => {

@@ -36,10 +36,13 @@ export default {
     ],
   },
   agents: {
-    title: 'Give it to your agent over MCP',
-    text: 'aetox-rt mcp keeps a session open, so packages stay loaded between calls. Every call still runs what is on disk now, and every refusal says what was refused.',
-    windows: 'On Windows, when you installed with npm:',
-    example: 'A call and its answer',
+    title: 'Connect the agent you already use',
+    text: 'Copy one command. Your agent can then run code, tests and builds over MCP, and you keep the agent you have.',
+    windows: 'I use Windows and installed with npm',
+    own: 'Inside the app from the version after 1.11.106: Settings › About › Install, with no command.', get: 'Download',
+    any: 'Cursor, and any agent that reads mcpServers',
+    folder: '--allow-fs=. is the folder the agent was opened in. To choose one yourself, put its full path in place of the dot.',
+    gets: 'Your agent gets 5 tools', example: 'A call and its answer',
     tools: [['run_js', 'a JavaScript or TypeScript file', ['js', 'ts']], ['run_tests', 'a folder of tests', ['vitest']], ['run_build', 'a web project', ['vite']], ['run_python', 'Python, in a sandbox', ['python']], ['run_node', 'a file on your own Node', ['node']]],
   },
   limits: {
@@ -59,8 +62,9 @@ export default {
     ],
   },
   start: {
-    title: 'Install it', text: 'npm fetches the program for your system, about 30 MB. The archives start faster, because they do not go through Node.',
-    archives: 'Archives for Windows and Linux', notes: 'Release notes', docs: 'Documentation',
+    title: 'Install it', npm: 'With npm', npmText: 'It picks the program for your system, about 30 MB.',
+    own: 'Download it yourself', ownText: 'Unpack it and run it. It starts faster, with no Node in between.',
+    notes: 'Release notes', docs: 'Documentation',
   },
   issues: 'Report a problem',
 };
