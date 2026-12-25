@@ -14,7 +14,7 @@ export const ours = [
     [['Back to back, a virtual environment', 'งานต่อกัน ใช้ virtual environment'], ['The same environment', 'environment เดียวกัน'], 231.5, 16.4, 'ms'],
     [['One at a time, a virtual environment', 'สั่งทีละครั้ง ใช้ virtual environment'], ['The same environment', 'environment เดียวกัน'], 231.5, 171.1, 'ms'],
   ] },
-  { id: 'pictures', tool: 'python', name: ['Pictures', 'งานสร้างภาพ'], text: ['Pictures made with Python, in a session, on Windows, v0.4.1, 26 Dec 2026. The picture is the same to the byte.', 'สร้างภาพด้วย Python ใน session บน Windows, v0.4.1, 26 ธ.ค. 2026 ได้ภาพเหมือนกันทุก byte'], rows: [
+  { id: 'pictures', tool: 'python', about: ['python', 'opencv'], name: ['Pictures', 'งานสร้างภาพ'], text: ['Pictures made with Python, in a session, on Windows, v0.4.1, 26 Dec 2026. The picture is the same to the byte.', 'สร้างภาพด้วย Python ใน session บน Windows, v0.4.1, 26 ธ.ค. 2026 ได้ภาพเหมือนกันทุก byte'], rows: [
     [['A card with text', 'ภาพโพสต์ที่มีข้อความ'], ['1280 × 640 PNG, Pillow', 'PNG ขนาด 1280 × 640, Pillow'], 254.4, 105.5, 'ms'],
     [['A QR code', 'QR code'], ['The qrcode package', 'package qrcode'], 263.2, 40.0, 'ms'],
     [['Resize and blur a photo', 'ย่อและเบลอรูป'], ['1920 × 1080 to a JPEG, OpenCV', 'จาก 1920 × 1080 เป็น JPEG, OpenCV'], 396.9, 91.4, 'ms'],
