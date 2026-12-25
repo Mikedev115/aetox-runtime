@@ -40,20 +40,29 @@ fn main() {
     println!("cargo:rerun-if-changed={}", manifest.display());
     println!("cargo:rerun-if-changed={}", root.join("src").join("napi").display());
 
+    // V8 compiles a function of the prelude when it is first called, from its place
+    // in the text. A blob of another text, if only its line ends differ, starts and
+    // then finds syntax errors everywhere.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for b in nodecompat::ascii_js(nodecompat::PRELUDE).bytes() {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    println!("cargo:rustc-env=AETOX_PRELUDE_HASH={hash:016x}");
+
     // The blob of the other system compiles, starts, and tells every program on
     // Windows that it runs on Linux. One checkout is built from both.
     if std::env::var_os("CARGO_FEATURE_EMBEDDED_SNAPSHOT").is_some() {
         let mark = root.join("assets").join("prelude.snapshot.target");
         println!("cargo:rerun-if-changed={}", mark.display());
         let want = format!(
-            "{}-{}",
+            "{}-{} {hash:016x}",
             std::env::var("CARGO_CFG_TARGET_OS").expect("target os"),
             std::env::var("CARGO_CFG_TARGET_ARCH").expect("target arch")
         );
         let have = std::fs::read_to_string(&mark).unwrap_or_else(|_| "an unknown system".into());
         assert!(
             have.trim() == want,
-            "assets/prelude.snapshot was made on {have}, this build is for {want}: build without \
+            "assets/prelude.snapshot was made for {have}, this build is {want} (system, text of the prelude): build without \
              the feature first and run aetox-rt --make-snapshot (verify/build-windows.ps1, verify/check.sh)"
         );
     }

@@ -259,8 +259,8 @@ fn main() {
                 let bytes = crate::snapshot::bytes(&blob);
                 // Beside it, the system it was made on: the prelude has asked
                 // for process.platform by now, and the answer is in the blob.
-                // build.rs refuses one from another system.
-                let made_on = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+                // And the text it was made from. build.rs refuses another of either.
+                let made_on = format!("{}-{} {}", std::env::consts::OS, std::env::consts::ARCH, env!("AETOX_PRELUDE_HASH"));
                 if let Err(e) = std::fs::write(&argv[2], &bytes)
                     .and_then(|()| std::fs::write(format!("{}.target", argv[2]), made_on))
                 {
