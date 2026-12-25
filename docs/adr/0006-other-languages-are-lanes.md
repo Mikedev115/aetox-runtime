@@ -71,9 +71,9 @@ of ours makes a Go program itself use less CPU.
   processes than it was given (`processes`), except that with one, the default, a
   second cannot start. Files in `/tmp` and `/dev/shm` have the same cap, each.
 - **OpenBLAS gets four threads,** since v0.4.2, unless `--allow-env=OPENBLAS_NUM_THREADS` brings the
-  person's own number. numpy and scipy each commit memory for every thread: with 16 it was 1,190 MB
-  before the job did anything, over the default cap, and with four 381. A product of two 1500×1500 matrices
-  took 166 ms in place of 126.
+  person's own number. numpy and scipy each commit memory for every thread: a small
+  test with both took 1,190 MB with 16, over the default cap, and 381 with four. A product of two 3000×3000
+  matrices takes 297 ms in place of 247.
 - A small file of Python (`rust/src/py/boot.py`) is ours, as the prelude is ours
   in JavaScript. ADR 0005 is about the machinery, which stays Rust.
 

@@ -1,7 +1,7 @@
 # The first gates, 6 to 10 December 2026
 
 What the F lines showed when they were first measured, moved here from the README. For the state of
-today, see the notes of [the last release](releases/v0.4.1.md).
+today, see the notes of [the last release](releases/v0.4.2.md).
 
 These are the F lines as they were measured, kept for the record: **6–7 Dec 2026**, on the
 binaries of that day. Later work does not re-date them; a line that moves gets a new row
