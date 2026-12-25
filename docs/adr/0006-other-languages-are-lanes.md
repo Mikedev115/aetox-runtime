@@ -1,6 +1,6 @@
 # ADR 0006 — Python, Rust and Go are lanes around their own engines
 
-- Status: accepted for a prototype of the Python lane; Rust and Go wait for it
+- Status: accepted. The three lanes exist; Python on Windows only
 - Date: 2026-12-25
 - Deciders: mike (that the runtime takes these languages, and what each must gain);
   main assistant (the shape)
@@ -34,15 +34,17 @@ of ours makes a Go program itself use less CPU.
 3. **The boundary is the OS**, not the language. Nothing inside CPython can hold
    code back that a model wrote. Where there is no boundary the lane refuses by
    name; it never runs the job unconfined.
-4. **Order:** Python, then Rust, then Go.
+4. **Order:** by the time agents lose. 65,289 shell calls on this computer, 3 Sep to
+   25 Dec 2026: Go 29%, JavaScript tests and checks 16%, Python 14%, Rust 1%.
 
 ## The Python lane
 
 - **A fresh process per job, started before the job.** It imports what
   `--preload` names, says it is ready and waits. One process and one container
   serve one job, so nothing is left over for the next one, its TEMP included.
-- **A home of our own.** The interpreter's standard library and the packages
-  that `--with` names are copied once into the user cache. The container gets
+- **A home of our own.** The interpreter's standard library, and each package a
+  job imports, are copied once into the user cache. The imports are read from the
+  code; `--with` is for a package the code does not name. The container gets
   read access to that copy. The person's own Python is never touched: giving
   access there would rewrite the ACL of every file below it (58,503 files in
   `site-packages` on the owner's machine).
@@ -68,28 +70,26 @@ of ours makes a Go program itself use less CPU.
 - `docs/SPEC.md` no longer describes a JavaScript-only runtime. If the Python
   lane does not earn its place, this ADR is withdrawn and the scope goes back.
 
-## What the prototype measured
+## The Go lane
 
-`node verify/bench/py-lane.mjs --rounds=11`, 25 Dec 2026, Windows 11, Python
-3.13.15, on a busy machine (free memory was 1 to 2 GB). One job: import numpy,
-sum ten numbers. Medians, the fastest round in brackets:
+- The compiler, linker and vet run on half the logical cores and with a larger
+  garbage limit, through `-toolexec`, so that a test or a program never sees it.
+- `go test -run X` of a big package gets an `-overlay` that leaves out the test
+  files X does not reach, found by parsing them. `go vet` checks the types of the
+  whole package beside it. When either finds something, an ordinary `go test`
+  runs and says it. Files with an `init`, a `TestMain`, a variable that calls
+  something, or a method on a type of the package always stay.
+- What `go` would link again is kept, and `go build -o` decides whether it is
+  still right.
 
-| | |
-|---|---|
-| session, 1.2 s between two jobs | **8.1 ms** (6.6) |
-| session, jobs one after the other | 708 ms (323) |
-| the person's own `python -I -c`, no boundary | 422 ms (297) |
-| `aetox-rt py -c`, one program | 1,654 ms (874) |
-| memory of the waiting interpreter with numpy | 26 MB resident, 499 MB committed |
+## The Rust lane
 
-The 0.2 ms of the first table left out the end of the process, which a job in a
-fresh process has to wait for.
+- cargo calls this binary in place of rustc. Crates of the registry or of a git
+  checkout are kept under a key of everything rustc reads; the person's own crates
+  are not. A crate that asks for `OUT_DIR` other than to include source from it
+  is compiled as ever.
 
-- The gain is there when the agent pauses between two calls. Without a pause a
-  job waits for its own imports, and `--pool` only moves that point.
-- One program is slower than plain Python: it starts an interpreter twice, once
-  to ask which packages there are. Remembering that answer is open.
-- numpy commits about 500 MB for its threads, so `--max-memory` much below 1 GB
-  can stop it from being imported.
+## What it measured
 
-`verify/python-lane.mjs` holds the boundary: 18 cases, each refusal with a control.
+`docs/reports/2026-12-25-lanes.md`. The 0.2 ms of the first table left out the end
+of the process, which a job in a fresh process has to wait for; it is 9.

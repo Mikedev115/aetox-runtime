@@ -565,7 +565,7 @@ pub const USAGE: &str = r#"aetox-rt — run JavaScript and TypeScript on the Aet
                 [--max-memory=1024MB] [--max-procs=1] [--allow-fs=DIR]...
                 [--allow-env=NAME]... [--cwd=DIR] [--python=python]
                 <file.py> | -c <code> | --session  [args...]
-                run Python in an AppContainer (Windows only, a prototype):
+                run Python in an AppContainer (Windows only):
                 no network, no files but --allow-fs, a fresh process per job.
                 --session reads job.start lines and keeps the next process
                 ready with --preload already imported (docs/adr/0006)
