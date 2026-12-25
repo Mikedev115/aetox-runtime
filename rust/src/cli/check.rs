@@ -7,7 +7,10 @@ use super::flag::FlagSet;
 use super::protocol::Event;
 use super::runner::{Options, Runner};
 use super::{failf, json_line, println_line};
-use std::sync::{Arc, Mutex};
+use regex::Regex;
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 /// What TypeScript has learned is kept beside the driver, so that the next check
@@ -56,6 +59,71 @@ function check(cfgPath) {
 check(path.resolve(cfgPath))
 console.log(JSON.stringify({ errors, files, first }))
 "#;
+
+static IMPORT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?:\bfrom\s*|\bimport\s*\(?\s*)["'](\.{1,2}/[^"'\n?]+)["']"#).unwrap());
+static PATHS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""paths"\s*:\s*\{([^}]*)\}"#).unwrap());
+static RELATIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""(\.{1,2}/[^"]*)""#).unwrap());
+static EXTENDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""extends"\s*:\s*"(\.{1,2}/[^"]+)""#).unwrap());
+
+/// A component the project uses from outside its own folder, if there is one.
+///
+/// An incremental svelte-check translates the components below the folder it is
+/// given and no others. One from outside is `any` to it: the parameters of its
+/// callbacks are errors that are none, and a wrong property is none that is one.
+fn foreign_component(root: &str, config: &str) -> Option<String> {
+    let home = Path::new(root);
+    let inside = |p: &str| Path::new(p).starts_with(home);
+    let from = |file: &str, spec: &str| super::clean(&super::join(&[&super::dir(file), &super::bundle::from_slash(spec)]));
+    // An alias that leads out: what lies there is not followed, only assumed.
+    let mut next = Some(config.to_string());
+    for _ in 0..5 {
+        let Some(file) = next.take() else { break };
+        let Ok(text) = std::fs::read_to_string(&file) else { break };
+        for block in PATHS.captures_iter(&text) {
+            for to in RELATIVE.captures_iter(&block[1]) {
+                let p = from(&file, to[1].trim_end_matches('*'));
+                if !inside(&p) && !p.contains("node_modules") {
+                    return Some(p);
+                }
+            }
+        }
+        next = EXTENDS.captures(&text).map(|c| from(&file, &c[1])).map(|p| if p.ends_with(".json") { p } else { p + ".json" });
+    }
+    fn sources(d: &Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                if !name.starts_with('.') && !["node_modules", "dist", "build", "coverage"].contains(&name.as_str()) {
+                    sources(&e.path(), out);
+                }
+            } else if [".svelte", ".ts", ".js", ".mts", ".mjs"].iter().any(|x| name.ends_with(x)) {
+                out.push(super::path_string(&e.path()));
+            }
+        }
+    }
+    let mut todo = Vec::new();
+    sources(home, &mut todo);
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    while let Some(file) = todo.pop() {
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        for c in IMPORT.captures_iter(&text) {
+            let p = from(&file, &c[1]);
+            if inside(&p) {
+                continue;
+            }
+            if p.ends_with(".svelte") && super::bundle::is_file(&p) {
+                return Some(p);
+            }
+            // A script out there may use one in its turn.
+            let found = ["", ".ts", ".js", "/index.ts", "/index.js"].iter().map(|e| format!("{p}{}", super::bundle::from_slash(e))).find(|p| super::bundle::is_file(p));
+            if let Some(f) = found.filter(|f| seen.insert(f.clone())) {
+                todo.push(f);
+            }
+        }
+    }
+    None
+}
 
 #[derive(serde::Deserialize, Default)]
 pub struct CheckResult {
@@ -117,8 +185,13 @@ pub fn run_check(rtd: std::path::PathBuf, root: &str, config: &str, timeout: Dur
     let seven = svelte.is_none() && !std::path::Path::new(&super::join(&[&ts, "lib", "typescript.js"])).exists();
     let line: Option<Vec<String>> = match &svelte {
         Some(s) => {
-            let a = ["--workspace", &root, "--tsconfig", &cfg, "--output", "machine", "--incremental"];
-            Some(std::iter::once(super::join(&[s, "bin", "svelte-check"])).chain(a.map(String::from)).collect())
+            let a = ["--workspace", &root, "--tsconfig", &cfg, "--output", "machine"];
+            let mut l: Vec<String> = std::iter::once(super::join(&[s, "bin", "svelte-check"])).chain(a.map(String::from)).collect();
+            match foreign_component(&root, &super::abs_string(&cfg)) {
+                None => l.push("--incremental".into()),
+                Some(f) => eprintln!("check: {f} is from outside this folder, which an incremental svelte-check cannot read; checking in full"),
+            }
+            Some(l)
         }
         None if seven => {
             let a = ["-p", &cfg, "--noEmit", "--pretty", "false", "--incremental", "--tsBuildInfoFile", &info];
@@ -297,6 +370,35 @@ mod tests {
         let r = svelte_result(&lines.map(String::from)).unwrap();
         assert_eq!((r.files, r.errors, r.first.unwrap()), (344, 1, vec!["src\\B.svelte:16 Type 'string' is not".to_string()]));
         assert!(svelte_result(&["1 START \"x\"".into()]).is_none());
+    }
+
+    #[test]
+    fn a_component_from_outside_is_found() {
+        let t = super::super::mkdir_temp(None, "foreign-*").unwrap();
+        let s = |p: &Path| super::super::path_string(p);
+        let put = |p: &str, text: &str| {
+            let p = t.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, text).unwrap();
+        };
+        let (app, cfg) = (s(&t.join("app")), s(&t.join("app").join("tsconfig.json")));
+        let found = || foreign_component(&app, &cfg).map(|p| super::super::base(&p));
+        put("app/tsconfig.json", r#"{ "compilerOptions": { "paths": { "$lib/*": ["./src/*"], "svelte": ["../node_modules/svelte"] } } }"#);
+        put("app/src/A.svelte", "<script>import B from './B.svelte'; import { x } from '../../shared/state.svelte'</script>");
+        put("app/src/B.svelte", "");
+        put("shared/state.svelte.ts", "export const x = 1");
+        assert_eq!(found(), None, "a script from outside is no component");
+        put("shared/Box.svelte", "");
+        put("shared/state.svelte.ts", "export { default as x } from './Box.svelte'");
+        assert_eq!(found().as_deref(), Some("Box.svelte"), "through a script");
+        put("shared/state.svelte.ts", "export const x = 1");
+        put("app/src/B.svelte", "<script lang=\"ts\">const C = import('../../shared/Box.svelte')</script>");
+        assert_eq!(found().as_deref(), Some("Box.svelte"), "straight");
+        put("app/src/B.svelte", "");
+        put("app/base.json", r#"{ "compilerOptions": { "paths": { "@shared/*": ["../shared/*"] } } }"#);
+        put("app/tsconfig.json", r#"{ "extends": "./base" }"#);
+        assert_eq!(found().as_deref(), Some("shared"), "by an alias of the config it extends");
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]
