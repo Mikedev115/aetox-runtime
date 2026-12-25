@@ -18,6 +18,8 @@ says why, and how each is made to wait less.
     extras up to 40 MB each, 100 MB together). `--with=PACKAGE` is for any other that the code does not
     import by name; when a job missed one that is installed, the answer says which. `--python=PATH` picks the
     interpreter, `--max-memory=1024MB`, `--max-procs=1` and `--timeout=30s` are the limits.
+  - On Windows a job that starts another program, such as `git`, needs `--allow-env=PATH` to find it and
+    `--max-procs=8` to run it. The program gets the job's sandbox.
   - Needs Windows, or Linux with `bwrap`, user namespaces and kernel 5.3. macOS answers `unimplemented`.
 - `aetox-rt go [--cores=N] <go command>` gives the compiler, linker and vet half the logical cores and a larger
   garbage limit; a test or a program gets neither. `go test -run X` of a big package leaves out the
@@ -43,6 +45,9 @@ says why, and how each is made to wait less.
   nine pass; `--workers=N` drives N host processes at once, and the report says
   `"hosts":N`, `"execution":"parallel"` — the peak it prints is the sum over
   those hosts, so it scales with N.
+  The tests read the project's folder and nothing else on the disk, where vitest reads all of it.
+  `--allow-fs=DIR` adds a folder, and a file that fails after such a refusal says which path it was.
+  `--allow-net`, `--allow-run` and `--allow-native` (a package with a native addon, such as `sharp`) work as they do for `run`.
 - `aetox-rt mcp` — the agent's door, MCP over stdio: `run_js`, `run_tests`, `run_build`,
   `run_python` and `run_node`, and a session that keeps its packages loaded across calls (`--stateful`, on by default). Every call
   runs the entry and the project files behind it from what is on disk now, so an edit is
@@ -104,7 +109,8 @@ says why, and how each is made to wait less.
 - `aetox-rt dev <dir>` — serves that build, rebuilds on change and reloads the
   page (F21). Full reload, not HMR.
 - `aetox-rt check [dir]` — the project's own TypeScript compiler or svelte-check,
-  incrementally.
+  incrementally. A project that uses a Svelte component from outside its folder is checked in full every
+  time: an incremental svelte-check takes such a component for `any`.
 - `aetox-rt test --dom=auto` — a file that imports `@testing-library/svelte`
   runs inside a real headless browser page and its result comes back over CDP
   (F19); three of the harness's own tests run there unchanged (F20).

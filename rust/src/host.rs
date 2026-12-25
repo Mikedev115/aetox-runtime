@@ -663,6 +663,8 @@ pub struct Job {
     /// such a job pays for the two fields below.
     pub keeps_realm: Cell<bool>,
     pub stamps: RefCell<HashMap<PathBuf, FileStamp>>,
+    /// Paths that exist and were refused to this job, in the order asked.
+    pub refused: RefCell<Vec<String>>,
     pub tainted: Cell<bool>,
     /// What the session's rehearsal linked, until a call imports of it.
     pub linked: RefCell<Vec<Linked>>,
@@ -915,6 +917,7 @@ impl Job {
             cjs_by_sid: RefCell::new(HashMap::new()),
             keeps_realm: Cell::new(false),
             stamps: RefCell::new(HashMap::new()),
+            refused: RefCell::new(Vec::new()),
             tainted: Cell::new(false),
             linked: RefCell::new(Vec::new()),
             compiled: RefCell::new(Vec::new()),
@@ -1067,10 +1070,22 @@ impl Job {
         self.audit_fs(rp, hit);
         hit.is_some()
     }
+    /// Remembers a refused path that is really there, so that a failing test can
+    /// say what it was not allowed to read (`__aetox.refused`).
+    pub fn note_refused(&self, p: &Path) {
+        let s = p.display().to_string();
+        let mut all = self.refused.borrow_mut();
+        if all.len() < 20 && !all.contains(&s) && p.exists() {
+            all.push(s);
+        }
+    }
     /// The refusal a job gets when it reaches outside its grants. The path alone
     /// does not say which grant is missing, so the roots it was given are
     /// appended: that is the line the caller has to change.
     pub fn denied(&self, kind: &str, what: &str) -> String {
+        if kind == "fs" {
+            self.note_refused(Path::new(what));
+        }
         let allowed: Vec<String> = match kind {
             "fs" => {
                 if self.allow_fs_any {

@@ -15,3 +15,8 @@ describe('import.meta.url', () => {
     expect(text).toContain('points at this file')
   })
 })
+
+it('import.meta.dirname and filename are the test file\'s own', () => {
+  expect(import.meta.filename.replaceAll('\\', '/')).toMatch(/\/fixtures\/vitest-api\/meta-url\.test\.ts$/)
+  expect(import.meta.dirname.replaceAll('\\', '/')).toMatch(/\/fixtures\/vitest-api$/)
+})

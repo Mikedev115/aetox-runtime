@@ -29,6 +29,7 @@ const out = {
   define: {},
   alias: [],
   exact: {},
+  dedupe: list(c.resolve?.dedupe),
   hooks: false,
 }
 for (const [k, v] of Object.entries(plain(c.define) ?? {})) out.define[k] = typeof v === "string" ? v : JSON.stringify(v)

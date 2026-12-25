@@ -488,34 +488,85 @@ function show(v) {
   }
 }
 
-function deepEqual(a, b) {
+// deepEqual is vitest's own rule (@vitest/expect, `equals` with iterableEquality,
+// index.js:211-394, 482-577), because every kind of value it does not know is a
+// test that passes on two different ones: a Set, a Map, a Date and an Error have
+// no keys of their own to tell them apart. `strict` is toStrictEqual's: a key
+// that is undefined counts, and so do the constructor and a hole in an array.
+const tagOf = (v) => Object.prototype.toString.call(v)
+const isErr = (v) => v instanceof Error || tagOf(v) === '[object Error]' || tagOf(v) === '[object DOMException]'
+const isNode = (v) => typeof v.nodeType === 'number' && typeof v.nodeName === 'string' && typeof v.isEqualNode === 'function'
+const iterates = (v) => !Array.isArray(v) && typeof v[Symbol.iterator] === 'function'
+
+function deepEqual(a, b, strict = false, seen = []) {
   if (hasAsym(b)) return matchesAsym(a, b)
   if (hasAsym(a)) return matchesAsym(b, a)
   if (Object.is(a, b)) return true
-  if (typeof a !== typeof b) return false
-  if (a === null || b === null || typeof a !== 'object') return false
-  if (Array.isArray(a) !== Array.isArray(b)) return false
-  if (Array.isArray(a)) {
-    // An array compares by position, and an element may be an asymmetric
-    // matcher: `toEqual([expect.objectContaining({…})])` is one item per slot,
-    // not one key per index (deskIsolation, projectSwitchDesk).
-    if (a.length !== b.length) return false
-    for (let i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false
-    return true
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false
+  const tag = tagOf(a)
+  if (tag !== tagOf(b)) return false
+  if (strict && a.constructor !== b.constructor) return false
+  if (typeof URL === 'function' && a instanceof URL && b instanceof URL) return a.href === b.href
+  switch (tag) {
+    case '[object Boolean]':
+    case '[object String]':
+    case '[object Number]':
+      return Object.is(a.valueOf(), b.valueOf())
+    case '[object Date]':
+      return Object.is(+a, +b)
+    case '[object RegExp]':
+      return a.source === b.source && a.flags === b.flags
   }
-  // toEqual ignores a property whose value is undefined on either side:
-  // `{name: 'decks', url: undefined}` equals `{name: 'decks'}` (vitest's
-  // toEqual, not toStrictEqual). A row the app builds with optional fields
-  // absent is compared against a fixture that spells them out as undefined
-  // (projectSwitchDesk).
-  const ka = Object.keys(a).filter((k) => a[k] !== undefined)
-  const kb = Object.keys(b).filter((k) => b[k] !== undefined)
-  if (ka.length !== kb.length) return false
-  for (const k of ka) {
-    if (!Object.prototype.hasOwnProperty.call(b, k)) return false
-    if (!deepEqual(a[k], b[k])) return false
+  if (isNode(a) && isNode(b)) return a.isEqualNode(b)
+  // A value inside itself equals one that is inside itself at the same depth.
+  for (const [x, y] of seen) {
+    if (x === a) return y === b
+    if (y === b) return false
   }
-  return true
+  const below = seen.concat([[a, b]])
+  const same = (x, y) => deepEqual(x, y, strict, below)
+  if (strict && tag === '[object ArrayBuffer]') {
+    if (a.byteLength !== b.byteLength) return false
+    const other = new Uint8Array(b)
+    return new Uint8Array(a).every((x, n) => x === other[n])
+  }
+  if (Array.isArray(a) && a.length !== b.length) return false
+  if (isErr(a) && isErr(b)) {
+    if (a.name !== b.name || a.message !== b.message) return false
+    if (b.cause !== undefined && !same(a.cause, b.cause)) return false
+    if (Array.isArray(a.errors) && Array.isArray(b.errors) && !same(a.errors, b.errors)) return false
+    return sameKeys(a, b, strict, same)
+  }
+  if (iterates(a) && iterates(b)) {
+    if (a.constructor !== b.constructor) return false
+    if (tag === '[object Set]') {
+      if (a.size !== b.size) return false
+      for (const x of a) if (!b.has(x) && !Array.from(b).some((y) => same(x, y))) return false
+      return true
+    }
+    if (tag === '[object Map]') {
+      if (a.size !== b.size) return false
+      for (const [k, x] of a) {
+        if (b.has(k) && same(x, b.get(k))) continue
+        if (!Array.from(b).some(([l, y]) => same(k, l) && same(x, y))) return false
+      }
+      return true
+    }
+    const xs = Array.from(a)
+    const ys = Array.from(b)
+    return xs.length === ys.length && xs.every((x, n) => same(x, ys[n])) && sameKeys(a, b, strict, same)
+  }
+  return sameKeys(a, b, strict, same)
+}
+
+function sameKeys(a, b, strict, same) {
+  const keys = (o) =>
+    Object.keys(o)
+      .concat(Object.getOwnPropertySymbols(o).filter((k) => Object.getOwnPropertyDescriptor(o, k).enumerable))
+      .filter((k) => strict || o[k] !== undefined)
+  const ka = keys(a)
+  if (ka.length !== keys(b).length) return false
+  return ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && same(a[k], b[k]))
 }
 
 // ------------------------------------------------------- asymmetric matchers
@@ -598,13 +649,22 @@ function matchesAsym(actual, want) {
 // not name are the actual value's own business.
 function subset(actual, want) {
   if (hasAsym(want)) return matchesAsym(actual, want)
-  if (want === null || typeof want !== 'object') return Object.is(actual, want) || deepEqual(actual, want)
+  if (want === null || typeof want !== 'object') return Object.is(actual, want)
+  // Only what has keys can name some of them; a Date or an Error is equal or not.
+  if (!Array.isArray(want) && (isErr(want) || /^\[object (Date|Set|Map|RegExp)\]$/.test(tagOf(want)))) return deepEqual(actual, want)
   if (typeof actual !== 'object' || actual === null) return false
   if (Array.isArray(want)) {
     if (!Array.isArray(actual) || actual.length !== want.length) return false
     return want.every((v, i) => subset(actual[i], v))
   }
-  return Object.keys(want).every((k) => subset(actual[k], want[k]))
+  return Object.keys(want).every((k) => k in actual && subset(actual[k], want[k]))
+}
+
+// toContain asks for the item itself, or for a node or a class name of the page.
+function holds(actual, x) {
+  if (typeof Node === 'function' && actual instanceof Node) return actual.contains(x)
+  if (typeof DOMTokenList === 'function' && actual instanceof DOMTokenList) return actual.contains(x)
+  return Array.from(actual).indexOf(x) >= 0
 }
 
 function callsOf(actual) {
@@ -713,12 +773,13 @@ function matchers(actual, negated) {
       throw new Error((negated ? 'expected not: ' : '') + message)
     }
   }
+  // What `fn` threw, in a box: null and undefined can be thrown too.
   const capture = (fn) => {
     try {
       fn()
       return null
     } catch (e) {
-      return e
+      return { e }
     }
   }
   const api = {
@@ -736,7 +797,7 @@ function matchers(actual, negated) {
     toBeLessThanOrEqual: (n) => verdict(actual <= n, 'expected ' + show(actual) + ' <= ' + show(n)),
     toContain: (x) =>
       verdict(
-        actual != null && (typeof actual === 'string' ? actual.includes(x) : Array.from(actual).some((v) => deepEqual(v, x))),
+        actual != null && (typeof actual === 'string' ? actual.includes(x) : holds(actual, x)),
         'expected ' + show(actual) + ' to contain ' + show(x),
       ),
     toHaveLength: (n) =>
@@ -744,17 +805,26 @@ function matchers(actual, negated) {
     toMatch: (re) => verdict(typeof actual === 'string' && new RegExp(re).test(actual), 'expected ' + show(actual) + ' to match ' + String(re)),
     toBeInstanceOf: (c) => verdict(actual instanceof c, 'expected ' + show(actual) + ' to be an instance of ' + (c && c.name)),
     toThrow: (want) => {
-      const err = capture(actual)
+      const threw = capture(actual)
       if (want === undefined) {
-        verdict(err !== null, 'expected the function to throw')
+        verdict(threw !== null, 'expected the function to throw')
         return
       }
-      const message = err ? String(err.message || err) : ''
-      const ok = err !== null && (typeof want === 'string' ? message.includes(want) : want instanceof RegExp ? want.test(message) : err === want)
-      verdict(ok, 'expected the function to throw ' + show(want) + ', got ' + (err ? show(message) : 'no error'))
+      const err = threw ? threw.e : undefined
+      const message = threw ? String((err && err.message) || err) : ''
+      let ok = false
+      if (threw) {
+        if (typeof want === 'string') ok = want === '' ? message === '' : message.includes(want)
+        else if (want instanceof RegExp) ok = want.test(message)
+        else if (typeof want === 'function') ok = err instanceof want
+        else ok = deepEqual(err, want)
+      }
+      const wanted = isErr(want) ? String(want) : show(want)
+      verdict(ok, 'expected the function to throw ' + wanted + ', got ' + (threw ? show(message) : 'no error'))
     },
     toThrowError: (want) => matchers(actual, negated).toThrow(want),
-    toStrictEqual: (want) => matchers(actual, negated).toEqual(want),
+    toStrictEqual: (want) =>
+      verdict(deepEqual(actual, want, true), 'expected ' + show(actual) + ' to strictly equal ' + show(want)),
     toMatchObject: (want) => verdict(subset(actual, want), 'expected ' + show(actual) + ' to match ' + show(want)),
     toContainEqual: (x) =>
       verdict(
@@ -1597,30 +1667,81 @@ function unstub() {
   stubs.clear()
 }
 
-// poll is waitFor and waitUntil: the callback is retried until the wait's own
-// timeout runs out. Under fake timers the clock is moved by hand, because
-// waiting on a timer that only the test can advance would hang that test.
-async function poll(fn, opts, untilTruthy) {
-  const timeout = (opts && opts.timeout) || 1000
-  const interval = (opts && opts.interval) || 50
-  const deadline = Date.now() + timeout
-  let last = null
-  for (;;) {
-    try {
-      const v = await fn()
-      if (!untilTruthy || v) return v
-      last = new Error('waitUntil: the callback kept returning a falsy value')
-    } catch (e) {
+// import.meta.env of a test bundle (`bundle::test_defines`). It is process.env
+// seen through three names that read as booleans, as vitest has it
+// (chunks/init.k9zZ9sLh.js:174-194), so stubEnv reaches a module whichever of
+// the two it reads.
+const ENV_BOOLEANS = ['DEV', 'PROD', 'SSR']
+const processEnv = (globalThis.process && globalThis.process.env) || {}
+for (const [k, v] of Object.entries({ NODE_ENV: 'test', MODE: 'test', DEV: '1', PROD: '', SSR: '', BASE_URL: '/' })) {
+  if (processEnv[k] === undefined) processEnv[k] = v
+}
+const metaEnv = new Proxy(processEnv, {
+  get: (env, key) => (typeof key !== 'string' ? undefined : ENV_BOOLEANS.includes(key) ? !!env[key] : env[key]),
+  set: (env, key, value) => {
+    if (typeof key === 'string') env[key] = ENV_BOOLEANS.includes(key) ? (value ? '1' : '') : value
+    return true
+  },
+})
+globalThis.__aetoxMetaEnv = metaEnv
+
+// stubEnv and unstubAllEnvs as vitest has them (chunks/test.DNmyFkvJ.js:3629-3651).
+const envStubs = new Map()
+function setEnv(name, value) {
+  if (ENV_BOOLEANS.includes(name)) metaEnv[name] = value
+  else if (value === undefined) delete processEnv[name]
+  else processEnv[name] = String(value)
+}
+
+// poll is waitFor and waitUntil, step for step as vitest has them
+// (chunks/test.DNmyFkvJ.js:3359-3450). A callback that is content the first time
+// is answered in the same turn: a test may look at what has not settled yet, and
+// one more microtask here would let it. An error is another try for waitFor and
+// the end for waitUntil. Under fake timers each try moves the clock by hand,
+// because a timer only the test can advance would hang it.
+function poll(fn, options, until) {
+  const { interval = 50, timeout = 1000 } = typeof options === 'number' ? { timeout: options } : options || {}
+  return new Promise((resolve, reject) => {
+    let last
+    let pending = false
+    let limit
+    let every
+    const end = (settle, v) => {
+      realClearTimeout(limit)
+      realClearInterval(every)
+      settle(v)
+      return true
+    }
+    const failed = (e) => {
+      if (until) return end(reject, e)
       last = e
     }
-    if (Date.now() >= deadline) throw last
-    if (clock) {
-      advanceTimers(interval)
-      await Promise.resolve()
-    } else {
-      await new Promise((r) => setTimeout(r, interval))
+    const answered = (v) => (until && !v ? undefined : end(resolve, v))
+    const attempt = () => {
+      if (clock && clock.kind === 'time') advanceTimers(interval)
+      if (pending) return
+      try {
+        const v = fn()
+        if (v === null || typeof v !== 'object' || typeof v.then !== 'function') return answered(v)
+        pending = true
+        v.then(
+          (x) => {
+            pending = false
+            answered(x)
+          },
+          (e) => {
+            pending = false
+            failed(e)
+          },
+        )
+      } catch (e) {
+        return failed(e)
+      }
     }
-  }
+    if (attempt() === true) return
+    limit = realSetTimeout(() => end(reject, last || new Error('Timed out in ' + (until ? 'waitUntil!' : 'waitFor!'))), timeout)
+    every = realSetInterval(attempt, interval)
+  })
 }
 
 const vi = {
@@ -1677,6 +1798,16 @@ const vi = {
   },
   unstubAllGlobals: () => {
     unstub()
+    return vi
+  },
+  stubEnv: (name, value) => {
+    if (!envStubs.has(name)) envStubs.set(name, metaEnv[name])
+    setEnv(name, value)
+    return vi
+  },
+  unstubAllEnvs: () => {
+    for (const [name, value] of envStubs) setEnv(name, value)
+    envStubs.clear()
     return vi
   },
   hoisted: (fn) => fn(),
@@ -1744,6 +1875,9 @@ function fullName(suite, testName) {
 // meant to end it, and the run hangs with no name on it — captured here, at
 // load, so the swap cannot reach it.
 const realSetTimeout = globalThis.setTimeout
+const realSetInterval = globalThis.setInterval
+const realClearTimeout = globalThis.clearTimeout
+const realClearInterval = globalThis.clearInterval
 
 function withTimeout(fn, ms) {
   // timeout 0 and Infinity mean "no timeout" (chunk-artifact.js:2263-2265)

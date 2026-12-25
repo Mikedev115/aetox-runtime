@@ -41,6 +41,9 @@ pub struct Report {
     pub failures: Vec<Failure>,
     #[serde(rename = "loadError", default, deserialize_with = "bundle::null_default")]
     pub load_error: String,
+    /// Paths outside the grant that the file asked for and that exist.
+    #[serde(default)]
+    pub refused: Vec<String>,
 }
 
 impl Report {
@@ -127,6 +130,10 @@ pub struct SuiteOptions {
     pub heap_mb: i64,
     pub cache: Option<Arc<SvelteCache>>,
     pub allow_net: Vec<String>,
+    /// Folders the tests may read beside the project's own.
+    pub allow_fs: Vec<String>,
+    pub allow_run: Vec<String>,
+    pub allow_native: Vec<String>,
     /// `None` hands the tests this process's whole environment, as vitest does.
     pub env_names: Option<Vec<String>>,
     pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -147,7 +154,8 @@ pub struct Suite {
 
 impl Suite {
     pub fn new(o: SuiteOptions) -> Result<Suite, String> {
-        let extra = parse_test_grant(&std::env::var(TEST_GRANT_ENV).unwrap_or_default())?;
+        let mut extra = parse_test_grant(&std::env::var(TEST_GRANT_ENV).unwrap_or_default())?;
+        extra.extend(o.allow_fs);
         let timeout = if o.timeout.is_zero() { DEFAULT_TIMEOUT } else { o.timeout };
         let cfg = bundle::read_config(&o.root).unwrap_or_default();
         let heap = if o.heap_mb <= 0 { 1024 } else { o.heap_mb };
@@ -160,6 +168,8 @@ impl Suite {
             heap_mb: heap,
             allow_fs: suite_grant(&o.root, &o.dom_root, &extra),
             allow_net: o.allow_net,
+            allow_run: o.allow_run,
+            allow_native: o.allow_native,
             allow_env: vec!["*".into()],
             env_names: o.env_names,
             cancel: o.cancel,

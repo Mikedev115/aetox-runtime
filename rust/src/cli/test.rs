@@ -68,13 +68,14 @@ pub fn report_result(file: &str, rep: &Result<Report, String>) -> TestResult {
         }
         Ok(r) => {
             res.skipped = r.skipped;
+            let note = refused_note(&r.refused);
             if !r.load_error.is_empty() {
                 res.code = "load".into();
-                res.internal = r.load_error.clone();
+                res.internal = r.load_error.clone() + &note;
             } else if r.failed > 0 {
                 res.code = "tests".into();
                 if let Some(f) = r.failures.first() {
-                    res.internal = format!("{}: {}", f.name, f.message);
+                    res.internal = format!("{}: {}{}", f.name, f.message, note);
                 }
             } else {
                 res.ok = true;
@@ -82,6 +83,21 @@ pub fn report_result(file: &str, rep: &Result<Report, String>) -> TestResult {
         }
     }
     res
+}
+
+/// Under vitest a test reads the whole disk; here it is the project and what
+/// `--allow-fs` adds. A failure after a refusal says so, with the way out.
+fn refused_note(paths: &[String]) -> String {
+    let probe = |p: &&String| !matches!(base(p).as_str(), "package.json" | "tsconfig.json" | "jsconfig.json");
+    let real: Vec<&str> = paths.iter().filter(probe).map(String::as_str).collect();
+    if real.is_empty() {
+        return String::new();
+    }
+    let more = if real.len() > 3 { format!(" and {} more", real.len() - 3) } else { String::new() };
+    format!(
+        "\n\nNot allowed to read outside the project: {}{more}. `aetox-rt test --allow-fs=<folder>` allows a folder.",
+        real[..real.len().min(3)].join(", ")
+    )
 }
 
 fn dom_tag(l: &DomLookup) -> String {
@@ -255,6 +271,18 @@ pub fn cmd_test(args: &[String]) -> i32 {
     }
     let cwd = super::getwd();
     sweep_stale_tmp(&cwd);
+    if c.allow_all {
+        for l in [&mut c.allow_fs, &mut c.allow_net, &mut c.allow_env, &mut c.allow_run, &mut c.allow_native] {
+            *l = vec!["*".into()];
+        }
+    }
+    let grants = SuiteOptions {
+        allow_fs: c.allow_fs.iter().map(|p| if p == "*" { p.clone() } else { super::abs_string(p) }).collect(),
+        allow_net: c.allow_net.clone(),
+        allow_run: c.allow_run.clone(),
+        allow_native: c.allow_native.clone(),
+        ..Default::default()
+    };
     let project_env = tests::project_environment(&cwd);
     let mode = fs.get_str("dom");
     let in_host_mode = mode == "host" || mode == "hybrid";
@@ -528,6 +556,7 @@ pub fn cmd_test(args: &[String]) -> i32 {
         let emit = emit.clone();
         let cache = cache.clone();
         let timeout = c.timeout;
+        let grants = grants.clone();
         handles.push(std::thread::spawn(move || {
             let mut suites: BTreeMap<String, Suite> = BTreeMap::new();
             let mut page: Option<browser::Runner> = None;
@@ -541,7 +570,7 @@ pub fn cmd_test(args: &[String]) -> i32 {
                         dom_root: lib.root.clone(),
                         heap_mb: suite_heap,
                         cache: Some(cache.clone()),
-                        ..Default::default()
+                        ..grants.clone()
                     })?;
                     suites.insert(lib.spec.clone(), s);
                 }

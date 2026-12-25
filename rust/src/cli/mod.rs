@@ -545,8 +545,8 @@ pub const USAGE: &str = r#"aetox-rt — run JavaScript and TypeScript on the Aet
                 Its alias, setupFiles, globals, environment and define are
                 read, and resolveId hooks written in it; aetox.config.json,
                 where there is one, is read instead
-                AETOX_TEST_GRANT=DIR[;DIR...] lets a test's host read DIR,
-                outside <dir>; unset (the default) grants nothing beyond it
+                a test reads the current directory and the PATHs of --allow-fs
+                (AETOX_TEST_GRANT=DIR[;DIR...] says the same); nothing else
   aetox-rt compile [-o FILE] [--minify] [--host=FILE] <entry>
                 bundle the entry into the host binary and write FILE (default:
                 <entry name>.exe): the result runs the program with no source

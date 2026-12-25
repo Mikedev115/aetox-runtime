@@ -97,6 +97,32 @@ const PAGE = new Set([
   "scrollTo", "scrollTop", "scrollX", "scrollY", "self", "stop", "top", "Window", "window",
 ])
 
+// jsdom's addEventListener takes only a signal of its own realm, and the page
+// has the host's AbortController, whose signals `fetch` takes. So a host signal
+// is given to jsdom as one of jsdom's that aborts with it; vitest does the same.
+function takeHostSignals(win) {
+  const proto = win.EventTarget.prototype
+  const listen = proto.addEventListener
+  const twins = new WeakMap()
+  const twin = (signal) => {
+    let c = twins.get(signal)
+    if (!c) {
+      c = new win.AbortController()
+      twins.set(signal, c)
+      if (signal.aborted) c.abort(signal.reason)
+      else signal.addEventListener("abort", () => c.abort(signal.reason), { once: true })
+    }
+    return c.signal
+  }
+  proto.addEventListener = function addEventListener(type, callback, options) {
+    const signal = options !== null && typeof options === "object" ? options.signal : undefined
+    if (signal instanceof AbortSignal && !(signal instanceof win.AbortSignal)) {
+      return listen.call(this, type, callback, { ...options, signal: twin(signal) })
+    }
+    return listen.call(this, type, callback, options)
+  }
+}
+
 // The options are the ones vitest's jsdom environment builds its window with
 // (vitest/dist/chunks, `name: "jsdom"`), so a test that ran there sees the same
 // document: the same URL, a visual window (requestAnimationFrame), and a
@@ -109,6 +135,7 @@ export class Window {
       runScripts: "dangerously",
     })
     const win = dom.window
+    takeHostSignals(win)
     const page = {}
     for (const name of Object.getOwnPropertyNames(win)) {
       if (HOST.has(name)) continue

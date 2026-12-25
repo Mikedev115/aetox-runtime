@@ -299,6 +299,22 @@ type RegisterFn = unsafe extern "C" fn(napi_env, napi_value) -> napi_value;
 /// What a loaded addon offers: the modern entry point, or a legacy module.
 type EntryPoints = (Option<RegisterFn>, Option<*mut c_void>);
 
+/// As node loads one: the DLLs an addon needs are looked for beside the addon
+/// too, not only beside this program. sharp keeps its libvips there.
+#[cfg(windows)]
+unsafe fn load(path: &Path) -> Result<libloading::Library, libloading::Error> {
+    use libloading::os::windows::{Library, LOAD_WITH_ALTERED_SEARCH_PATH};
+    // The search takes no `\\?\` path.
+    let s = path.to_string_lossy();
+    let plain = s.strip_prefix(r"\\?\").filter(|p| !p.starts_with("UNC")).unwrap_or(&s);
+    unsafe { Library::load_with_flags(plain, LOAD_WITH_ALTERED_SEARCH_PATH) }.map(Into::into)
+}
+
+#[cfg(not(windows))]
+unsafe fn load(path: &Path) -> Result<libloading::Library, libloading::Error> {
+    unsafe { libloading::Library::new(path) }
+}
+
 fn entry_points(path: &Path) -> Result<EntryPoints, String> {
     {
         let libs = LOADED
@@ -310,7 +326,7 @@ fn entry_points(path: &Path) -> Result<EntryPoints, String> {
     }
     LEGACY.with(|c| c.set(std::ptr::null_mut()));
     let lib: &'static libloading::Library = Box::leak(Box::new(unsafe {
-        libloading::Library::new(path).map_err(|e| format!("{}: {}", path.display(), e))?
+        load(path).map_err(|e| format!("{}: {}", path.display(), e))?
     }));
     let legacy = LEGACY.with(|c| c.get());
     let register = unsafe {
