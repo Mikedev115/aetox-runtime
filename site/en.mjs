@@ -40,16 +40,16 @@ export default {
     text: 'aetox-rt mcp keeps a session open, so packages stay loaded between calls. Every call still runs what is on disk now, and every refusal says what was refused.',
     windows: 'On Windows, when you installed with npm:',
     example: 'A call and its answer',
-    tools: [['run_js', 'a JavaScript or TypeScript file'], ['run_tests', 'a folder of tests'], ['run_build', 'a web project'], ['run_python', 'Python, in a sandbox'], ['run_node', 'a file on your own Node']],
+    tools: [['run_js', 'a JavaScript or TypeScript file', ['js', 'ts']], ['run_tests', 'a folder of tests', ['vitest']], ['run_build', 'a web project', ['vite']], ['run_python', 'Python, in a sandbox', ['python']], ['run_node', 'a file on your own Node', ['node']]],
   },
   limits: {
     title: 'What holds code back, and what does not',
     text: 'Only Python runs inside a sandbox of the operating system. Do not run code you do not trust with the others.',
     head: ['Command', 'Files and network', 'Who enforces it'],
     rows: [
-      ['py, run_python', 'No network. Only the folders you allow.', 'Windows AppContainer, or bubblewrap on Linux. Without it, the job is refused.'],
-      ['run, run_js', 'Only what you allow by name.', 'The runtime. It is a guardrail, not a wall.'],
-      ['run_node, go, cargo', 'Everything your account can reach.', 'Nothing.'],
+      ['py, run_python', 'No network. Only the folders you allow.', 'Windows AppContainer, or bubblewrap on Linux. Without it, the job is refused.', ['python']],
+      ['run, run_js', 'Only what you allow by name.', 'The runtime. It is a guardrail, not a wall.', ['js', 'ts']],
+      ['run_node, go, cargo', 'Everything your account can reach.', 'Nothing.', ['node', 'go', 'rust']],
     ],
     list: [
       'There is no macOS build, and Linux on ARM64 has not been tested.',

@@ -40,16 +40,16 @@ export default {
     text: 'aetox-rt mcp เปิด session ค้างไว้ package จึงโหลดพร้อมใช้ระหว่างแต่ละคำสั่ง ทุกครั้งยังรันไฟล์ล่าสุดบนดิสก์ และถ้าถูกปฏิเสธจะบอกว่าปฏิเสธอะไร',
     windows: 'บน Windows ถ้าติดตั้งผ่าน npm:',
     example: 'ตัวอย่างคำสั่งและคำตอบ',
-    tools: [['run_js', 'ไฟล์ JavaScript หรือ TypeScript'], ['run_tests', 'โฟลเดอร์ของ test'], ['run_build', 'project เว็บ'], ['run_python', 'Python ใน sandbox'], ['run_node', 'ไฟล์บน Node ในเครื่องคุณ']],
+    tools: [['run_js', 'ไฟล์ JavaScript หรือ TypeScript', ['js', 'ts']], ['run_tests', 'โฟลเดอร์ของ test', ['vitest']], ['run_build', 'project เว็บ', ['vite']], ['run_python', 'Python ใน sandbox', ['python']], ['run_node', 'ไฟล์บน Node ในเครื่องคุณ', ['node']]],
   },
   limits: {
     title: 'อะไรกันโค้ดไว้ได้ และอะไรกันไม่ได้',
     text: 'มีแค่ Python ที่รันใน sandbox ของระบบปฏิบัติการ อย่าใช้คำสั่งอื่นรันโค้ดที่คุณไม่ไว้ใจ',
     head: ['คำสั่ง', 'ไฟล์และ network', 'ใครเป็นตัวบังคับ'],
     rows: [
-      ['py, run_python', 'ไม่มี network เห็นเฉพาะโฟลเดอร์ที่อนุญาต', 'AppContainer ของ Windows หรือ bubblewrap บน Linux ถ้าไม่มี จะไม่ยอมรัน'],
-      ['run, run_js', 'เฉพาะที่คุณอนุญาตตามชื่อ', 'ตัว runtime เอง เป็นราวกั้น ไม่ใช่กำแพง'],
-      ['run_node, go, cargo', 'ทุกอย่างที่บัญชีของคุณเข้าถึงได้', 'ไม่มี'],
+      ['py, run_python', 'ไม่มี network เห็นเฉพาะโฟลเดอร์ที่อนุญาต', 'AppContainer ของ Windows หรือ bubblewrap บน Linux ถ้าไม่มี จะไม่ยอมรัน', ['python']],
+      ['run, run_js', 'เฉพาะที่คุณอนุญาตตามชื่อ', 'ตัว runtime เอง เป็นราวกั้น ไม่ใช่กำแพง', ['js', 'ts']],
+      ['run_node, go, cargo', 'ทุกอย่างที่บัญชีของคุณเข้าถึงได้', 'ไม่มี', ['node', 'go', 'rust']],
     ],
     list: [
       'ยังไม่มีรุ่นสำหรับ macOS และ Linux บน ARM64 ยังไม่เคยทดสอบ',

@@ -50,7 +50,7 @@
   const race = document.getElementById('race');
   if (race) {
     const jobs = JSON.parse(race.dataset.jobs), chips = [...race.querySelectorAll('.chips button')], speed = race.querySelector('.speed');
-    const lanes = ['was', 'now'].map((k) => { const el = race.querySelector(`.lane.${k}`); return { k, el, what: el.querySelector('.what'), state: el.querySelector('.state'), fill: el.querySelector('i'), time: el.querySelector('b') }; });
+    const lanes = ['was', 'now'].map((k) => { const el = race.querySelector(`.lane.${k}`); return { k, el, what: el.querySelector('.what'), tools: el.querySelectorAll('[data-tool]'), state: el.querySelector('.state'), fill: el.querySelector('i'), time: el.querySelector('b') }; });
     let at = 0, frame = 0, next = 0, visible = false, picked = false;
     const stop = () => { cancelAnimationFrame(frame); clearTimeout(next); };
     const put = (l, j, spent) => {
@@ -61,7 +61,7 @@
     };
     const run = (i) => {
       stop(); at = i; const j = jobs[i];
-      chips.forEach((c, n) => c.setAttribute('aria-pressed', n === i)); speed.textContent = j.say; lanes.forEach((l) => { l.what.textContent = j[l.k]; });
+      chips.forEach((c, n) => c.setAttribute('aria-pressed', n === i)); speed.textContent = j.say; lanes.forEach((l) => { l.what.textContent = j[l.k]; l.tools.forEach((i) => { i.src = j.tool; }); });
       if (still()) { lanes.forEach((l) => put(l, j, Infinity)); return; }
       const per = (j.unit === 'ms' ? 1 : 1000) * j.slow, t0 = performance.now();
       const tick = (now) => {
