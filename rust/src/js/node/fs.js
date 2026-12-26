@@ -266,7 +266,7 @@
 
   // ---- the sync half ------------------------------------------------------
   fs.openSync = function (p, flags, mode) {
-    return N.fsOpenSync(toPath(p), String(flags === undefined ? 'r' : flags), mode | 0);
+    return N.fsOpenSync(toPath(p), G.__aetoxOpenFlag(flags), mode | 0);
   };
   fs.readSync = function (fd, buffer, offset, length, position) {
     var off = offset || 0;
@@ -310,7 +310,7 @@
     }
     mustCb(cb, 'cb');
     var openPath = toPath(p);
-    ioStart(N.fsOpenAsync, [openPath, String(flags === undefined ? 'r' : flags), mode | 0], function (err, kind, data) {
+    ioStart(N.fsOpenAsync, [openPath, G.__aetoxOpenFlag(flags), mode | 0], function (err, kind, data) {
       if (err) return cb(err);
       cb(null, parseInt(data, 10));
     }, 'fs.open ' + openPath);
@@ -593,6 +593,18 @@
     },
   });
 
+  // The open of a stream. `fs.open` throws for a flag that is no flag; a stream
+  // says so as it says every other failed open, through its 'error' event.
+  function openForStream(stream, cb) {
+    try {
+      fs.open(stream.path, stream.flags, stream.mode, cb);
+    } catch (e) {
+      queueMicrotask(function () {
+        cb(e);
+      });
+    }
+  }
+
   // ---- createReadStream / createWriteStream -------------------------------
   // Node's two streams, built on the classes `stream.js` already has: a
   // ReadStream is a Readable whose `_read` asks the fd for the next chunk, and
@@ -646,7 +658,7 @@
       var self = this;
       if (this.fd !== null || this._closed) return;
       this._opening = true;
-      fs.open(this.path, this.flags, this.mode, function (err, fd) {
+      openForStream(this, function (err, fd) {
         self._opening = false;
         if (self._closed) {
           // Destroyed while the open was in flight: the fd it produced has
@@ -766,13 +778,14 @@
       });
       this.path = p === undefined || p === null ? undefined : toPath(p);
       this.fd = opts.fd === undefined || opts.fd === null ? null : opts.fd;
-      this.flags = opts.flags || 'w';
+      this.flags = opts.flags === undefined ? 'w' : opts.flags;
       this.mode = opts.mode === undefined ? 0o666 : opts.mode;
       this.start = opts.start === undefined ? undefined : opts.start;
       this.pos = this.start;
       this.bytesWritten = 0;
       this.autoClose = opts.autoClose !== false;
       this._queued = [];
+      this._ended = null;
       this._closed = false;
       if (this.fd === null) this.__openStream();
     }
@@ -782,7 +795,7 @@
     WriteStream.prototype.__openStream = function () {
       var self = this;
       if (this.fd !== null || this._closed) return;
-      fs.open(this.path, this.flags, this.mode, function (err, fd) {
+      openForStream(this, function (err, fd) {
         if (self._closed) {
           if (!err) fs.close(fd, function () {});
           return;
@@ -797,6 +810,7 @@
         var q = self._queued;
         self._queued = [];
         for (var i = 0; i < q.length; i++) self.__writeChunk(q[i].chunk, q[i].cb);
+        if (self._ended) self.__finishWrite(self._ended);
       });
     };
 
@@ -825,7 +839,13 @@
       });
     };
 
+    // A stream ended with nothing written still has to open its file: that is
+    // what creates or empties it, and where `wx` finds out it is taken.
     WriteStream.prototype.__finishWrite = function (cb) {
+      if (this.fd === null && !this._closed) {
+        this._ended = cb;
+        return;
+      }
       this.__shutStream(null);
       cb();
     };
