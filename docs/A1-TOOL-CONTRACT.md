@@ -257,7 +257,7 @@ what makes it the escape hatch §3's button uses.
 
 | parameter | type | default | what it is |
 |---|---|---|---|
-| `dir` | string, required | — | the test directory, resolved against the session's project root |
+| `dir` | string, required | — | the test directory, resolved against the session's project root. Runs what the project's vitest config takes, else the `*.test.*` and `*.spec.*` files; only a plain folder with neither is run whole |
 | `include` | string | — | only files whose basename matches this glob, e.g. `*.test.ts` |
 | `timeout_ms` | number | 120000 | wall limit for **one test file**: past it the host stops that file and the run goes on |
 | `allow_fs` | string[] | `[]` | narrows the session's `--allow-fs` for this call |
@@ -268,9 +268,11 @@ A test sees the values of the environment names the session grants, plus
 `NODE_ENV`, `CI`, `TZ`, `LANG` and the temporary directory's; any other name reads
 as `undefined`, as an unset one does under vitest.
 
-Every `.ts/.mts/.js/.mjs` file under `dir` is discovered the way `aetox-rt test`
-discovers them (dot-directories and `node_modules` skipped, sorted by path) and
-run through **one** suite — one host for the whole call, each file in its own
+The files are chosen the way `aetox-rt test <dir>` chooses them, sorted by path: what
+the project's vitest config takes, elsewhere what is named `*.test.*` or `*.spec.*`.
+A plain folder of scripts with none of those, which has no `package.json` and is not the
+session's root, gives every `.ts/.mts/.js/.mjs` file in it. Any other answers `no-tests`.
+They run through **one** suite — one host for the whole call, each file in its own
 isolate. A file that imports `vitest` reports its tests; a plain module that runs
 and does not throw counts as one pass, so `fixtures/esm`'s ten modules answer
 `10 passed, 0 failed (1 host, 193 ms)`.

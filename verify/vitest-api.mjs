@@ -167,6 +167,45 @@ it('a package that is a link', () => expect([url.endsWith('/place/core/src/index
 
   // No vitest in sight: a script that does not throw passes.
   answers('plain', { 'zero-bytes.test.mjs': ['', ''], 'script.test.mjs': [cases['script.test.ts'][0], ''], 'imports.test.mjs': [cases['imports.test.ts'][0], NONE] })
+
+  // A folder is what vitest takes of it, whoever names it: a project's other
+  // scripts write files, and each of these would leave one behind.
+  const left = path.join(tmp, 'ran.txt')
+  const script = `import fs from 'node:fs'\nfs.appendFileSync(${JSON.stringify(left)}, import.meta.url + '\\n')\n`
+  const folder = (name, cwd, args, want) => {
+    const got = run(path.join(tmp, cwd), `--allow-fs=${tmp}`, ...args)
+    const files = got.files.map((f) => f.file.replaceAll('\\', '/')).sort()
+    const ran = fs.existsSync(left)
+    fs.rmSync(left, { force: true })
+    const right = Array.isArray(want) ? files.join() === want.join() && got.files.every((f) => f.ok) : !files.length && got.err.includes(want)
+    say(right && (!ran || name.startsWith('whole')), name, `${files} ran=${ran} ${got.err}`)
+  }
+  const IT = from('expect, it') + PASS
+  put('proj/package.json', '{"type":"module","devDependencies":{"vitest":"4.1.12"}}')
+  put('proj/vitest.config.ts', "export default { test: { exclude: ['**/slow/**'] } }\n")
+  for (const f of ['scripts/icons.mjs', 'src/index.ts', 'tools/x.js', 'src/slow/big.test.ts']) put(`proj/${f}`, script)
+  for (const f of ['src/a.test.ts', 'src/ui/b.spec.tsx']) put(`proj/${f}`, IT)
+  const both = ['src/a.test.ts', 'src/ui/b.spec.tsx']
+  folder('test', 'proj', [], both)
+  folder('test .', 'proj', ['.'], both)
+  folder('test ./', 'proj', ['./'], both)
+  folder('test src', 'proj', ['src'], both)
+  folder('test . src names a file once', 'proj', ['.', 'src', 'src/a.test.ts'], both)
+  folder('test src/ui', 'proj', ['src/ui'], [both[1]])
+  folder('test . --include', 'proj', ['--include=*.spec.*', '.'], [both[1]])
+  folder('test .. from inside', 'proj/src', ['..'], ['../src/a.test.ts', '../src/ui/b.spec.tsx'])
+  folder('test proj from outside', '.', ['proj/src'], ['proj/src/a.test.ts', 'proj/src/ui/b.spec.tsx'])
+  folder('test scripts of a vitest project', 'proj', ['scripts'], "is a test by the project's vitest config")
+  put('other/package.json', '{"type":"module"}')
+  put('other/scripts/icons.mjs', script)
+  folder('test . with no test', 'other', ['.'], 'no *.test.* or *.spec.* file in .')
+  folder('test other from outside, no test', '.', ['other'], 'no *.test.* or *.spec.* file in other')
+  put('other/lib/a.test.mjs', "import assert from 'node:assert'\nassert.equal(1, 1)\n")
+  put('other/lib/index.mjs', script)
+  folder('test . of no vitest project', 'other', ['.'], ['lib/a.test.mjs'])
+  folder('test lib', 'other', ['lib'], ['lib/a.test.mjs'])
+  folder('whole: a plain folder of scripts', 'other', ['scripts'], ['scripts/icons.mjs'])
+  folder('whole: scripts an include names', 'other', ['--include=icon*', '.'], ['scripts/icons.mjs'])
 } finally {
   try {
     fs.rmSync(tmp, { recursive: true, force: true })
