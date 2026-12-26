@@ -487,7 +487,7 @@ impl Lane {
         let show = l.verbose;
         let reader = std::thread::spawn(move || {
             let (mut all, mut buf) = (Vec::new(), [0u8; 32 * 1024]);
-            let mut o = std::io::stdout();
+            let mut o = crate::out::stdout();
             while let Ok(n @ 1..) = r.read(&mut buf) {
                 if show {
                     let _ = o.write_all(&buf[..n]).and_then(|()| o.flush());
@@ -516,7 +516,7 @@ impl Lane {
         let out = reader.join().unwrap_or_default();
         let took = format!("{:.3}s", t0.elapsed().as_secs_f64());
         let ok = st.is_some_and(|s| s.success());
-        let mut o = std::io::stdout().lock();
+        let mut o = std::io::BufWriter::new(crate::out::stdout());
         if ok {
             let none = if String::from_utf8_lossy(&out).contains("testing: warning: no tests to run") { " [no tests to run]" } else { "" };
             let _ = writeln!(o, "ok  \t{}\t{}{}", path, took, none);

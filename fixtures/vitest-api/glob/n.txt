@@ -1,0 +1,1 @@
+import.meta.url is only text here

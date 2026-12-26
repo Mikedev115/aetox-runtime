@@ -41,7 +41,7 @@ pub mod watch;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-pub const CLI_VERSION: &str = "0.4.3";
+pub const CLI_VERSION: &str = "0.4.4";
 pub const PROTOCOL_V: i64 = 0;
 
 /// The runtime and its version, on every result line.
@@ -258,7 +258,7 @@ pub fn go_indent(src: &str) -> String {
 /// Go's fmt.Fprintln did.
 pub fn println_line(s: &str) {
     use std::io::Write;
-    let mut o = std::io::stdout().lock();
+    let mut o = crate::out::stdout();
     let mut b = Vec::with_capacity(s.len() + 1);
     b.extend_from_slice(s.as_bytes());
     b.push(b'\n');

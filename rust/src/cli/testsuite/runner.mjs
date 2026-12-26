@@ -125,10 +125,13 @@ function place(f, ran) {
 }
 
 // frameAt reads `... at fn (path:line:col)` and `... at path:line:col`, which
-// is the one shape the runtime's stacks use.
+// is the one shape the runtime's stacks use. A message stands in the stack too and
+// can be very long, so it is not searched: a frame says `at`, and its place comes last.
 function frameAt(raw) {
-  const frameRe = /\(?((?:[A-Za-z]:)?[^()\s]+?):(\d+):(\d+)\)?$/
-  const m = frameRe.exec(String(raw).trim())
+  const s = String(raw).trim()
+  if (!s.startsWith('at ')) return null
+  const from = Math.max(s.lastIndexOf('('), s.lastIndexOf(' ')) + 1
+  const m = /^((?:[A-Za-z]:)?[^()\s]+?):(\d+):(\d+)\)?$/.exec(s.slice(from))
   if (!m) return null
   const line = Number(m[2])
   if (!(line > 0)) return null

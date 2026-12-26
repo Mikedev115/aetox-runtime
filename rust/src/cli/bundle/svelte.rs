@@ -542,7 +542,8 @@ fn component(c: &SvelteCache, path: &str) -> Result<SvelteOut, String> {
     }
 }
 
-pub fn svelte_plugin(c: Arc<SvelteCache>) -> Plugin {
+/// `placed`: `import.meta.url` is the component's own, as a test has it.
+pub fn svelte_plugin(c: Arc<SvelteCache>, placed: bool) -> Plugin {
     let (c1, c2) = (c.clone(), c);
     Plugin::new("svelte")
         .resolve(r"\.svelte(\.(ts|js))?$", "", |args, _| {
@@ -570,6 +571,9 @@ pub fn svelte_plugin(c: Arc<SvelteCache>) -> Plugin {
                         js = w;
                     }
                 }
+            }
+            if placed {
+                js = super::mocks::rewrite_meta_url(&js, &args.path).unwrap_or(js);
             }
             if !comp.css.trim().is_empty() {
                 let r = format!("{}?svelte-css", to_slash(&args.path));

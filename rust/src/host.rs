@@ -527,15 +527,11 @@ pub fn raw_write(fd: i32, bytes: &[u8]) {
     use std::io::Write;
     let _g = RAW_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if fd == 1 {
-        let out = std::io::stdout();
-        let mut lock = out.lock();
-        let _ = lock.write_all(bytes);
-        let _ = lock.flush();
+        let mut out = crate::out::stdout();
+        let _ = out.write_all(bytes);
+        let _ = out.flush();
     } else {
-        let err = std::io::stderr();
-        let mut lock = err.lock();
-        let _ = lock.write_all(bytes);
-        let _ = lock.flush();
+        let _ = crate::out::stderr().write_all(bytes);
     }
 }
 

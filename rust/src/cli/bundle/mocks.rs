@@ -899,7 +899,7 @@ pub fn test_source_plugin(files: &BTreeSet<String>, root: &str, dev: bool) -> Pl
             out = js;
             changed = true;
         }
-        let (globbed, any) = super::rewrite_globs(&out, &args.path)?;
+        let (globbed, any) = super::rewrite_globs(&out, &args.path, &root)?;
         if any {
             out = globbed;
             changed = true;
@@ -968,17 +968,29 @@ fn escape_path(p: &str) -> String {
     out
 }
 
+/// `src` with what `import.meta` says of the place of `file`, which a bundle has lost. A
+/// package is where it really is, as in Node: one of a workspace is a link in node_modules.
 pub fn rewrite_meta_url(src: &str, file: &str) -> Option<String> {
-    if !["url", "dirname", "filename"].iter().any(|k| src.contains(&format!("import.meta.{k}"))) {
+    if !src.contains("import.meta") {
         return None;
     }
-    let esc = escape_path(&to_slash(file));
-    let lit = go_quote(&format!("file:///{}", esc.strip_prefix('/').unwrap_or(&esc)));
-    Some(
-        src.replace("import.meta.url", &lit)
-            .replace("import.meta.dirname", &go_quote(&dir(file)))
-            .replace("import.meta.filename", &go_quote(file)),
-    )
+    let mut places = super::scopes::meta_places(file, src);
+    if places.is_empty() {
+        return None;
+    }
+    let file = if to_slash(file).contains("/node_modules/") { from_slash(&real_file(file)) } else { file.to_string() };
+    let esc = escape_path(&to_slash(&file));
+    let mut out = src.to_string();
+    places.sort_unstable();
+    for (from, to, name) in places.into_iter().rev() {
+        let said = match name {
+            "url" => format!("file:///{}", esc.strip_prefix('/').unwrap_or(&esc)),
+            "dirname" => dir(&file),
+            _ => file.clone(),
+        };
+        out.replace_range(from..to, &go_quote(&said));
+    }
+    Some(out)
 }
 
 // ---------------------------------------------------------------- live
@@ -1190,6 +1202,7 @@ pub fn live_plugin(targets: &BTreeMap<String, Vec<String>>) -> Plugin {
             return Ok(LoadResult::default());
         };
         let src = read_string(&args.path)?;
+        let src = rewrite_meta_url(&src, &args.path).unwrap_or(src);
         let Some(out) = wrap_live_exports(&src, names) else { return Ok(LoadResult::default()) };
         let loader = match crate::cli::ext(&args.path).to_lowercase().as_str() {
             ".js" | ".mjs" | ".cjs" => "js",

@@ -151,9 +151,9 @@ impl Make {
             let mut line = String::new();
             let _ = r.read_line(&mut line);
             let _ = tx.send(first_answer(&line));
-            keep(r, through.then(|| Box::new(std::io::stdout()) as Box<dyn Write>))
+            keep(r, through.then(|| Box::new(crate::out::stdout()) as Box<dyn Write>))
         });
-        let err = std::thread::spawn(move || keep(stderr, through.then(|| Box::new(std::io::stderr()) as Box<dyn Write>)));
+        let err = std::thread::spawn(move || keep(stderr, through.then(|| Box::new(crate::out::stderr()) as Box<dyn Write>)));
         Ok(Warm { p, _scratch: scratch, ready: Some(ready), out: Some(out), err: Some(err) })
     }
 

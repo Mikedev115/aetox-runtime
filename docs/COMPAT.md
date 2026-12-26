@@ -1,6 +1,6 @@
 # Where the `node:` surface stands
 
-Counted again after v0.4.3, 26 Dec 2026, by importing each name of
+Counted again on v0.4.4, 26 Dec 2026, by importing each name of
 `require('module').builtinModules` on node 22.23.2 without the `_` ones: **51 of 54 load**.
 `sys`, `trace_events` and `wasi` do not. That a module loads does not mean
 that all of it works: what is missing fails with an error that names it.
@@ -16,7 +16,7 @@ over a thin floor (`rust/src/js/node/node-lib.js`). They were written by hand be
 Node's own tests say how that stood. Files of `test/parallel` that pass, both builds on the
 same machine and the same files. node 22.23.2 passes every one, but 6 of the `fs` row:
 
-| node's tests | files | 0.4.3 | now |
+| node's tests | files | v0.4.3 | v0.4.4 |
 |---|---|---|---|
 | `test-stream*.js` | 199 | 26 | 184 |
 | `test-event*.js` | 44 | 19 | 31 |

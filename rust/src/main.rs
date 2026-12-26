@@ -16,6 +16,7 @@ mod native;
 mod netpoll;
 mod nodecompat;
 mod osinfo;
+mod out;
 mod proto;
 mod resolve;
 mod sea;
@@ -1012,8 +1013,7 @@ fn run_one(spec: proto::JobSpec) -> ! {
                         code = c;
                     }
                 } else {
-                    println!("{}", l);
-                    let _ = std::io::stdout().flush();
+                    cli::println_line(&l);
                     if let Some(c) = terminal_code(&l) {
                         code = c;
                     }

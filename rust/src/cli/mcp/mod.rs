@@ -13,7 +13,7 @@ mod tools;
 use super::flag::FlagSet;
 use super::{failf, path_string};
 
-pub const VERSION: &str = "0.4.3";
+pub const VERSION: &str = "0.4.4";
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 
 pub fn describe() -> String {
@@ -117,7 +117,7 @@ pub fn cmd_mcp(args: &[String]) -> i32 {
         allow_env: fs.get_list("allow-env"),
         stateful: Some(keep_realm),
     });
-    if let Err(e) = srv.serve(std::io::BufReader::new(std::io::stdin()), std::io::stdout()) {
+    if let Err(e) = srv.serve(std::io::BufReader::new(std::io::stdin()), crate::out::stdout()) {
         failf(format!("mcp: {e}"));
         return 2;
     }

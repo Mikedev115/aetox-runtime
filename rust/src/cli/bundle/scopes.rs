@@ -9,7 +9,7 @@
 
 use crate::cli::go_quote;
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{ImportDeclarationSpecifier, Statement};
+use oxc_ast::ast::{Expression, ImportDeclarationSpecifier, ObjectPropertyKind, Statement};
 use oxc_ast::AstKind;
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
@@ -36,6 +36,102 @@ pub fn top_names(file: &str, src: &str) -> BTreeSet<String> {
         f.can_be_referenced_by_value() && !f.is_type_import() && !f.is_ambient()
     });
     ids.map(|id| s.symbol_name(id).to_string()).collect()
+}
+
+/// Where `src` says `import.meta.url`, `.dirname` or `.filename`, and which of them.
+/// In a string or a comment they are only text.
+pub fn meta_places(file: &str, src: &str) -> Vec<(usize, usize, &'static str)> {
+    let a = Allocator::default();
+    let parsed = Parser::new(&a, src, kind_of(file)).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Vec::new();
+    }
+    let sem = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+    let places = sem.nodes().iter().filter_map(|n| {
+        let AstKind::StaticMemberExpression(m) = n.kind() else { return None };
+        if !matches!(m.object, Expression::ImportMeta(_)) {
+            return None;
+        }
+        let name = ["url", "dirname", "filename"].into_iter().find(|k| m.property.name == *k)?;
+        Some((m.span.start as usize, m.span.end as usize, name))
+    });
+    places.collect()
+}
+
+/// One `import.meta.glob(...)` of a file.
+#[derive(Default, Debug)]
+pub struct Glob {
+    pub start: usize,
+    pub end: usize,
+    pub patterns: Vec<String>,
+    pub eager: bool,
+    pub exhaustive: bool,
+    /// With its `?`.
+    pub query: String,
+    pub import: String,
+}
+
+/// Every `import.meta.glob(...)` of `src`, in order. What is not written out in the call
+/// cannot be known here, and is an error as it is in Vite.
+pub fn globs(file: &str, src: &str) -> Result<Vec<Glob>, String> {
+    let a = Allocator::default();
+    let parsed = Parser::new(&a, src, kind_of(file)).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text = |e: Option<&Expression>| match e {
+        Some(Expression::StringLiteral(s)) => s.value.as_str().map(String::from),
+        Some(Expression::TemplateLiteral(t)) if t.expressions.is_empty() => t.quasis.first().map(|q| q.value.raw.to_string()),
+        _ => None,
+    };
+    let sem = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+    let mut out = Vec::new();
+    for n in sem.nodes().iter() {
+        let AstKind::CallExpression(call) = n.kind() else { continue };
+        let Expression::StaticMemberExpression(m) = &call.callee else { continue };
+        if !matches!(m.object, Expression::ImportMeta(_)) || m.property.name != "glob" {
+            continue;
+        }
+        let mut g = Glob { start: call.span.start as usize, end: call.span.end as usize, ..Default::default() };
+        let first = call.arguments.first().and_then(|x| x.as_expression());
+        g.patterns = match first {
+            Some(Expression::ArrayExpression(l)) => l.elements.iter().map(|e| text(e.as_expression())).collect::<Option<Vec<_>>>(),
+            e => text(e).map(|t| vec![t]),
+        }
+        .ok_or("its patterns must be written out")?;
+        match call.arguments.get(1).and_then(|x| x.as_expression()) {
+            None if call.arguments.len() < 2 => {}
+            Some(Expression::ObjectExpression(o)) => {
+                for p in &o.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = p else { return Err("its options must be written out".into()) };
+                    let name = p.key.static_name();
+                    let name = name.as_ref().and_then(|n| n.as_str()).unwrap_or_default();
+                    let on = matches!(&p.value, Expression::BooleanLiteral(b) if b.value);
+                    let said = text(Some(&p.value));
+                    match (name, said) {
+                        ("eager", None) => g.eager = on,
+                        ("exhaustive", None) => g.exhaustive = on,
+                        ("import", Some(s)) => g.import = s,
+                        ("query", Some(s)) => g.query = s,
+                        ("as", Some(s)) => {
+                            if g.import.is_empty() && (s == "raw" || s == "url") {
+                                g.import = "default".into();
+                            }
+                            g.query = s;
+                        }
+                        (n, _) => return Err(format!("its option {n} is not known here")),
+                    }
+                }
+                if !g.query.is_empty() && !g.query.starts_with('?') {
+                    g.query.insert(0, '?');
+                }
+            }
+            _ => return Err("its options must be written out".into()),
+        }
+        out.push(g);
+    }
+    out.sort_by_key(|g| g.start);
+    Ok(out)
 }
 
 /// `factory` with every use of a name in `top` asked for, and those names.
@@ -166,6 +262,14 @@ pub fn gives(file: &str, src: &str, names: &BTreeSet<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_meta_is_found_where_it_is_code() {
+        let src = "// import.meta.url\nconst a = 'import.meta.url', b = import.meta\n  .url, c = <T,>(x: T) => import.meta.dirname\nimport.meta.env.url\n";
+        let got: Vec<_> = meta_places("a.ts", src).into_iter().map(|(from, to, name)| (&src[from..to], name)).collect();
+        assert_eq!(got, [("import.meta\n  .url", "url"), ("import.meta.dirname", "dirname")]);
+        assert_eq!(meta_places("A.svelte", "export const u = import.meta.url").len(), 1);
+    }
 
     #[test]
     fn a_factory_asks_for_what_it_takes_from_its_file() {

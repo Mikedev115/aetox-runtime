@@ -80,6 +80,38 @@ it('leaves a rejection', () => { Promise.reject(new Error('left behind')) })
   r = one('left.test.js')
   say(!r.ok && r.message.includes('left behind'), 'a rejection nobody handles fails the file', JSON.stringify(r))
 
+  // One pipe for stdout and stderr and a line longer than it holds: `2>&1 | tail` in a
+  // shell. On Windows esbuild, had it the pipe too, would leave the writer waiting for good.
+  const sh = process.platform === 'win32' ? path.join(process.env.ProgramFiles ?? '', 'Git', 'bin', 'sh.exe') : '/bin/sh'
+  if (fs.existsSync(sh)) {
+    const N = 300_000
+    put('pipe/package.json', '{"type":"module"}')
+    put('pipe/long.test.js', `import { it } from 'vitest'\nit('long', () => { throw new Error('x'.repeat(${N})) })\n`)
+    const p = spawnSync(sh, ['-c', '"$1" test long.test.js 2>&1 | wc -c', 'sh', exe.replaceAll('\\', '/')], { cwd: path.join(tmp, 'pipe'), encoding: 'utf8', timeout: 60_000 })
+    say(Number(p.stdout) >= N, 'a long line into a pipe', p.error ? 'it did not end' : `${p.stdout} ${p.stderr}`)
+  } else console.log('SKIP a long line: no sh')
+
+  // Every module has its own import.meta, and a package of a workspace, which is a
+  // link in node_modules, has the one of its real place.
+  put('place/app/package.json', '{"type":"module"}')
+  put('place/app/src/deep/own.js', "export const own = [import.meta.url, import.meta.dirname, import.meta.filename, 'import.meta.url']\n")
+  put('place/core/package.json', '{"name":"core","type":"module","exports":"./src/index.ts"}')
+  put('place/core/src/index.ts', "import { existsSync } from 'node:fs'\nexport const url: string = import.meta.url\nexport const beside = () => existsSync(new URL('./data.txt', import.meta.url))\n")
+  put('place/core/src/data.txt', 'x')
+  fs.mkdirSync(path.join(tmp, 'place/app/node_modules'))
+  fs.symlinkSync(path.join(tmp, 'place/core'), path.join(tmp, 'place/app/node_modules/core'), 'junction')
+  put('place/app/src/place.test.js', `import { expect, it } from 'vitest'
+import { fileURLToPath } from 'node:url'
+import path from 'node:path'
+import { own } from './deep/own.js'
+import { beside, url } from 'core'
+const deep = path.join(import.meta.dirname, 'deep')
+it('a neighbour', () => expect([fileURLToPath(own[0]), ...own.slice(1)]).toEqual([path.join(deep, 'own.js'), deep, path.join(deep, 'own.js'), 'import.meta.url']))
+it('a package that is a link', () => expect([url.endsWith('/place/core/src/index.ts'), beside()]).toEqual([true, true]))
+`)
+  r = run(path.join(tmp, 'place/app'), '-A', 'src/place.test.js').files[0] ?? { message: 'no answer' }
+  say(r.ok, 'import.meta of every module', r.message)
+
   // No test in a file, or in a describe, and what vitest 4.1.12 answered for each:
   // '' where it passes, else a piece of what it says.
   const NONE = 'No test suite found in file'
@@ -136,7 +168,11 @@ it('leaves a rejection', () => { Promise.reject(new Error('left behind')) })
   // No vitest in sight: a script that does not throw passes.
   answers('plain', { 'zero-bytes.test.mjs': ['', ''], 'script.test.mjs': [cases['script.test.ts'][0], ''], 'imports.test.mjs': [cases['imports.test.ts'][0], NONE] })
 } finally {
-  fs.rmSync(tmp, { recursive: true, force: true })
+  try {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  } catch (e) {
+    console.log(`left behind: ${tmp} (${e.code})`) // a run that hangs is still in there
+  }
 }
 console.log(bad ? `${bad} failed` : 'all passed')
 process.exit(bad ? 1 : 0)

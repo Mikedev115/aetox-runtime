@@ -733,7 +733,8 @@ impl Service {
             .arg("--ping")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            // Never ours: see `crate::out` for what a program in Go does to a pipe.
+            .stderr(Stdio::piped());
         let mb = MEMLIMIT_MB.load(Ordering::SeqCst);
         if mb > 0 && std::env::var_os("GOMEMLIMIT").is_none() {
             cmd.env("GOMEMLIMIT", format!("{mb}MiB"));
@@ -741,6 +742,10 @@ impl Service {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("esbuild sidecar {}: {e}", bin.display()))?;
+        if let Some(mut said) = child.stderr.take() {
+            let heard = std::thread::Builder::new().name("esbuild-stderr".into());
+            let _ = heard.spawn(move || std::io::copy(&mut said, &mut crate::out::stderr()));
+        }
         let stdin = child.stdin.take().ok_or("esbuild sidecar: no stdin")?;
         let mut stdout = child.stdout.take().ok_or("esbuild sidecar: no stdout")?;
         let mut len = [0u8; 4];
