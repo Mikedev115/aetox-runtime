@@ -67,6 +67,9 @@ says why, and how each is made to wait less.
   `--allow-net`, `--allow-run` and `--allow-native` (a package with a native addon, such as `sharp`) work as they do for `run`.
   In a vitest project a test file need not import `vitest`: with `globals` nothing does. One with no test in it fails, and so
   does an empty `describe`, unless the config has `passWithNoTests`. Elsewhere a script that does not throw passes.
+  Of a folder, `.` included, it runs what `vitest run` would: the files the project's config takes, or without one those named
+  `*.test.*` or `*.spec.*`. The project's other scripts are left alone; name such a file, or an `--include`, to run it. Only a
+  folder with no test in it that is no project (no `package.json`, not the folder you stand in) is run whole.
 - `aetox-rt mcp` — the agent's door, MCP over stdio: `run_js`, `run_tests`, `run_build`,
   `run_python` and `run_node`, and a session that keeps its packages loaded across calls (`--stateful`, on by default). Every call
   runs the entry and the project files behind it from what is on disk now, so an edit is

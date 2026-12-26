@@ -7,7 +7,7 @@ use super::bundle::{self, SvelteCache};
 use super::flag::FlagSet;
 use super::protocol::Loc;
 use super::run::Common;
-use super::runner::{self, Runner, TestResult};
+use super::runner::{Runner, TestResult};
 use super::testsuite::{self as tests, DomLookup, Report, Suite, SuiteOptions};
 use super::{base, failf, join, json_line, println_line, runtime_tag, PROTOCOL_V};
 use std::collections::{BTreeMap, HashMap};
@@ -233,6 +233,8 @@ pub fn cmd_test(args: &[String]) -> i32 {
     let verbose = fs.get_bool("verbose");
     let cov = fs.get_cov("coverage");
     let rest = fs.args().to_vec();
+    let include = fs.get_str("include");
+    let named = |f: &String| include.is_empty() || super::pkg::workspace::go_match(&include, &base(f)).unwrap_or(false);
     let mut files: Vec<String> = Vec::new();
     if rest.is_empty() {
         files = bundle::viteconf::tests_of(&super::getwd());
@@ -240,6 +242,7 @@ pub fn cmd_test(args: &[String]) -> i32 {
             failf("test: no *.test.* or *.spec.* file below this folder; name a <dir> or files");
             return 2;
         }
+        files.retain(named);
     }
     for a in &rest {
         let st = match std::fs::metadata(a) {
@@ -250,10 +253,10 @@ pub fn cmd_test(args: &[String]) -> i32 {
             }
         };
         if !st.is_dir() {
-            files.push(a.clone());
+            files.extend(Some(a.clone()).filter(named));
             continue;
         }
-        match runner::discover(a) {
+        match tests::Vitest::near(a).files_in(a, &super::getwd(), &include) {
             Ok(f) => files.extend(f),
             Err(e) => {
                 failf(format!("test: {e}"));
@@ -261,12 +264,11 @@ pub fn cmd_test(args: &[String]) -> i32 {
             }
         }
     }
-    let include = fs.get_str("include");
-    if !include.is_empty() {
-        files.retain(|f| super::pkg::workspace::go_match(&include, &base(f)).unwrap_or(false));
-    }
+    // `test . src` names a file twice, and it has one result.
+    let mut seen = std::collections::HashSet::new();
+    files.retain(|f| seen.insert(super::abs_string(f)));
     if files.is_empty() {
-        failf(format!("test: no .ts/.mts/.js/.mjs files in {}", rest.join(" ")));
+        failf(format!("test: no file matches --include={include}"));
         return 2;
     }
     let cwd = super::getwd();

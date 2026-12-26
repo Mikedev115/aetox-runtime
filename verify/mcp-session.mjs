@@ -471,13 +471,22 @@ test('three', () => expect(1).toBe(2))
   s.write('n/helper.ts', "import { vi } from 'vitest'\nexport const fake = vi.fn()\n");
   s.write('n/script.mjs', 'export const x = 1\n');
   const n = await s.tool('run_tests', { dir: 'n' });
-  check('T3 a test file with no test fails, a helper and a script do not', !n.ok && /^2 passed, 2 failed /.test(n.digest) && n.digest.includes('No test suite found in file') && n.digest.includes('No test found in suite empty'), n.digest);
+  check('T3 a test file with no test fails, and a helper and a script beside it are not run', !n.ok && /^0 passed, 2 failed /.test(n.digest) && n.digest.includes('No test suite found in file') && n.digest.includes('No test found in suite empty'), n.digest);
 
   s.write('g/vitest.config.ts', 'export default { test: { globals: true } }\n');
   s.write('g/src/unit/a.test.ts', "it('has globals', () => { expect(1).toBe(1) })\n");
   s.write('g/src/unit/b.test.ts', '');
   const g = await s.tool('run_tests', { dir: 'g/src/unit' });
   check('T4 a folder inside a vitest project has its globals', /^1 passed, 1 failed /.test(g.digest) && g.digest.includes('b.test.ts'), g.digest);
+
+  s.write('g/scripts/publish.mjs', "throw new Error('ran')\n");
+  const p = await s.tool('run_tests', { dir: 'g' });
+  check('T5 the scripts of a project are not its tests', /^1 passed, 1 failed /.test(p.digest) && !p.digest.includes('publish'), p.digest);
+  const o = await s.tool('run_tests', { dir: 'g/scripts' });
+  check('T6 a folder with no test in a vitest project is refused', o.failure?.code === 'no-tests' && /g.scripts/.test(o.failure.message), JSON.stringify(o.failure));
+  s.write('plain/one.mjs', 'export const x = 1\n');
+  const w = await s.tool('run_tests', { dir: 'plain' });
+  check('T7 a plain folder of scripts is run whole', /^1 passed, 0 failed /.test(w.digest), w.digest);
   await s.close();
 }
 

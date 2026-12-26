@@ -182,7 +182,7 @@ fn run_tests_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "dir": {"type": "string", "description": "The test directory, resolved against the session's project root."},
+            "dir": {"type": "string", "description": "The test directory, resolved against the session's project root. Runs what the project's vitest config takes, or *.test.* and *.spec.* files; a folder with neither, which is no project, is run whole."},
             "include": {"type": "string", "description": "Only run files whose basename matches this glob, e.g. '*.test.ts'."},
             "timeout_ms": {"type": "number", "default": 120000, "description": "Wall limit for one test file in milliseconds."},
             "allow_fs": str_list("Directories this call may read, narrowing the session's --allow-fs."),
@@ -363,18 +363,20 @@ impl Server {
         // written against that. So every name may be asked for, and only these
         // have a value.
         env_names.extend(TEST_ENV.iter().map(|s| s.to_string()));
-        let mut files = match crate::cli::runner::discover(&dir) {
-            Ok(f) => f,
-            Err(e) => return self.refused(res, start, &dir, Failure { code: "invalid-arguments".into(), message: e, ..Default::default() }),
-        };
-        if !a.include.is_empty() {
-            files.retain(|f| crate::cli::pkg::workspace::go_match(&a.include, &crate::cli::base(f)).unwrap_or(false));
-        }
-        if files.is_empty() {
-            let msg = format!("no .ts/.mts/.js/.mjs files in {}", rel_to(&root, &dir));
-            return self.refused(res, start, &dir, Failure { code: "no-tests".into(), message: msg, ..Default::default() });
-        }
         let vitest = tests::Vitest::around(&dir, &root, |d| self.grants_fail(d, &a.allow_fs).is_none());
+        let files = if !bundle::is_dir(&dir) {
+            let hit = |f: &String| a.include.is_empty() || crate::cli::pkg::workspace::go_match(&a.include, &crate::cli::base(f)).unwrap_or(false);
+            match crate::cli::runner::discover(&dir) {
+                Ok(f) if !f.iter().all(hit) => Err(("no-tests", format!("{} does not match {}", rel_to(&root, &dir), a.include))),
+                r => r.map_err(|e| ("invalid-arguments", e)),
+            }
+        } else {
+            vitest.files_in(&dir, &root, &a.include).map_err(|e| ("no-tests", e.replace(&dir, &rel_to(&root, &dir))))
+        };
+        let files = match files {
+            Ok(f) => f,
+            Err((code, message)) => return self.refused(res, start, &dir, Failure { code: code.into(), message, ..Default::default() }),
+        };
         let rtd = self.rtd_path();
         let old = std::env::var_os("AETOX_STATEFUL");
         std::env::set_var("AETOX_STATEFUL", "0");

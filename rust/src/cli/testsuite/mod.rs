@@ -657,8 +657,7 @@ impl Vitest {
     pub fn around(at: &str, top: &str, may: impl Fn(&str) -> bool) -> Vitest {
         let mut d = super::abs_string(at);
         loop {
-            let says = is_file(&join(&[&d, "aetox.config.json"])) || bundle::viteconf::find(&d).is_some() || depends_on_vitest(&d);
-            if says && may(&d) {
+            if says_vitest(&d) && may(&d) {
                 return Vitest::of(&d);
             }
             if below(top, &d).is_none() {
@@ -668,8 +667,56 @@ impl Vitest {
         }
     }
 
+    /// The project `at` is in, looked for up to the top of its repository.
+    pub fn near(at: &str) -> Vitest {
+        let mut d = super::abs_string(at);
+        loop {
+            if says_vitest(&d) {
+                return Vitest::of(&d);
+            }
+            let up = dir(&d);
+            if up.len() >= d.len() || Path::new(&d).join(".git").exists() {
+                return Vitest::of(at);
+            }
+            d = up;
+        }
+    }
+
     pub fn globals(&self) -> bool {
         self.cfg.globals
+    }
+
+    /// The files to run of `folder`, a folder somebody named; `here` is where
+    /// they stand. In a vitest project they are what its config takes, elsewhere
+    /// what is named *.test.* or *.spec.*. Only a plain folder with none of those
+    /// is run whole: the other scripts of a project build, publish and write files.
+    pub fn files_in(&self, folder: &str, here: &str, include: &str) -> Result<Vec<String>, String> {
+        let hit = |f: &String| include.is_empty() || super::pkg::workspace::go_match(include, &base(f)).unwrap_or(false);
+        let abs = super::abs_string(folder);
+        let found = bundle::viteconf::tests_in(&self.cfg, &self.root, &abs);
+        let found: Vec<String> = found
+            .iter()
+            .filter_map(|p| Path::new(p).strip_prefix(&abs).ok())
+            .map(|rel| join(&[folder, &super::path_string(rel)]))
+            .filter(hit)
+            .collect();
+        if !found.is_empty() {
+            return Ok(found);
+        }
+        let matching = if include.is_empty() { String::new() } else { format!(" that matches {include}") };
+        if self.project {
+            return Err(format!("no file in {folder}{matching} is a test by the project's vitest config; name the files to run"));
+        }
+        let has = |f: &str| Path::new(&abs).join(f).exists();
+        let project = same(&abs, here) || below(&abs, here).is_some() || has("package.json") || has(".git") || says_vitest(&abs);
+        if project && include.is_empty() {
+            return Err(format!("no *.test.* or *.spec.* file in {folder}; name the files to run"));
+        }
+        let all: Vec<String> = runner::discover(folder)?.into_iter().filter(hit).collect();
+        if all.is_empty() {
+            return Err(format!("no .ts/.mts/.js/.mjs files in {folder}{matching}"));
+        }
+        Ok(all)
     }
 
     /// Whether `file` is vitest's to run. One of a vitest project need not name
@@ -700,6 +747,16 @@ impl Vitest {
     fn takes(&self, file: &str) -> bool {
         below(&self.root, file).is_some_and(|rel| bundle::viteconf::takes(&self.cfg, &rel))
     }
+}
+
+/// Whether the folder itself says how its tests are run.
+fn says_vitest(d: &str) -> bool {
+    is_file(&join(&[d, "aetox.config.json"])) || bundle::viteconf::find(d).is_some() || depends_on_vitest(d)
+}
+
+fn same(a: &str, b: &str) -> bool {
+    let [a, b] = [a, b].map(|p| super::to_slash(&super::abs_string(p)).trim_end_matches('/').to_string());
+    if cfg!(windows) { a.eq_ignore_ascii_case(&b) } else { a == b }
 }
 
 /// `p` as seen from `root`, with slashes; `None` where it is not in there.
