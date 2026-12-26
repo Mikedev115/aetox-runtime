@@ -1,123 +1,92 @@
   // ---------------------------------------------------------- async_hooks
-  // AsyncLocalStorage keeps its store across timers, `process.nextTick` and
-  // `queueMicrotask`, which is how a request carries an id through a callback.
-  // A bare `await` resumes on a microtask V8 owns, so a continuation that
-  // crosses one and never touches a timer sees no store — the limit is written
-  // here rather than discovered later.
-  var currentStore;
-  var patched = false;
-  function patchAsyncScheduling() {
-    if (patched) return;
-    patched = true;
-    ['setTimeout', 'setInterval', 'setImmediate'].forEach(function (name) {
-      var orig = G[name];
-      if (typeof orig !== 'function') return;
-      G[name] = function (fn) {
-        if (typeof fn === 'function' && currentStore !== undefined) {
-          var rest = Array.prototype.slice.call(arguments, 1);
-          return orig.apply(null, [wrapStore(fn)].concat(rest));
-        }
-        return orig.apply(null, arguments);
-      };
-    });
-    var origTick = G.process.nextTick;
-    G.process.nextTick = function (fn) {
-      if (typeof fn === 'function' && currentStore !== undefined) {
-        return origTick.apply(null, [wrapStore(fn)].concat(Array.prototype.slice.call(arguments, 1)));
-      }
-      return origTick.apply(null, arguments);
-    };
-    var origMicro = G.queueMicrotask;
-    G.queueMicrotask = function (fn) {
-      if (typeof fn === 'function' && currentStore !== undefined) return origMicro(wrapStore(fn));
-      return origMicro(fn);
-    };
+  // A store lives in the async context (prelude.js), which V8 carries across every
+  // `await` and the timers, ticks and callbacks carry with them. The context is a
+  // map that is never changed, only replaced, so two that run side by side, and two
+  // storages in one of them, do not see each other's.
+  var context = G.__aetoxContext;
+  function withStore(owner, store) {
+    var next = new Map(context.now() || []);
+    next.set(owner, store);
+    return next;
   }
-  function wrapStore(fn) {
-    var store = currentStore;
-    return function () {
-      var prev = currentStore;
-      currentStore = store;
-      try {
-        return fn.apply(this, arguments);
-      } finally {
-        currentStore = prev;
-      }
-    };
-  }
-  function AsyncLocalStorage() {
-    this._enabled = true;
-  }
-  AsyncLocalStorage.prototype.run = function (store, fn) {
+  function needsFn(fn) {
     if (typeof fn !== 'function') {
       throw new TypeError('The "callback" argument must be of type function. Received ' + typeof fn);
     }
-    patchAsyncScheduling();
-    var prev = currentStore;
-    currentStore = store;
-    try {
-      return fn.apply(undefined, Array.prototype.slice.call(arguments, 2));
-    } finally {
-      currentStore = prev;
-    }
+  }
+  function AsyncLocalStorage(opts) {
+    if (!(this instanceof AsyncLocalStorage)) throw new TypeError("Class constructor AsyncLocalStorage cannot be invoked without 'new'");
+    Object.defineProperty(this, '_default', { value: opts && opts.defaultValue });
+    if (opts && opts.name !== undefined) this.name = String(opts.name);
+  }
+  AsyncLocalStorage.prototype.run = function (store, fn) {
+    needsFn(fn);
+    context.on();
+    return context.call(withStore(this, store), fn, undefined, Array.prototype.slice.call(arguments, 2));
   };
   AsyncLocalStorage.prototype.getStore = function () {
-    return currentStore;
+    var now = context.now();
+    return now && now.has(this) ? now.get(this) : this._default;
   };
   AsyncLocalStorage.prototype.exit = function (fn) {
-    var prev = currentStore;
-    currentStore = undefined;
-    try {
-      return fn();
-    } finally {
-      currentStore = prev;
-    }
+    needsFn(fn);
+    context.on();
+    return context.call(withStore(this, undefined), fn, undefined, Array.prototype.slice.call(arguments, 1));
   };
   AsyncLocalStorage.prototype.enterWith = function (store) {
-    patchAsyncScheduling();
-    currentStore = store;
+    context.on();
+    N.contextSet(withStore(this, store));
   };
   AsyncLocalStorage.prototype.disable = function () {
-    currentStore = undefined;
+    var now = context.now();
+    if (!now || !now.has(this)) return;
+    var next = new Map(now);
+    next.delete(this);
+    N.contextSet(next);
   };
   AsyncLocalStorage.snapshot = function () {
-    var store = currentStore;
+    var ctx = context.now();
     return function (fn) {
-      var prev = currentStore;
-      currentStore = store;
-      try {
-        return fn.apply(undefined, Array.prototype.slice.call(arguments, 1));
-      } finally {
-        currentStore = prev;
-      }
+      return context.call(ctx, fn, undefined, Array.prototype.slice.call(arguments, 1));
     };
   };
+  function bound(fn, thisArg) {
+    needsFn(fn);
+    var ctx = context.now();
+    return function () {
+      return context.call(ctx, fn, thisArg === undefined ? this : thisArg, arguments);
+    };
+  }
   AsyncLocalStorage.bind = function (fn) {
-    return wrapStore(fn);
+    return bound(fn);
   };
 
   var asyncId = 1;
-  function AsyncResource(type, opts) {
+  function AsyncResource(type) {
     this.type = type;
-    this._store = (opts && opts.requireManualDestroy) ? undefined : currentStore;
+    Object.defineProperty(this, '_context', { value: context.now(), writable: true });
+    Object.defineProperty(this, '_id', { value: ++asyncId });
   }
   AsyncResource.prototype.runInAsyncScope = function (fn, thisArg) {
-    var prev = currentStore;
-    currentStore = this._store;
-    try {
-      return fn.apply(thisArg, Array.prototype.slice.call(arguments, 2));
-    } finally {
-      currentStore = prev;
-    }
+    return context.call(this._context, fn, thisArg, Array.prototype.slice.call(arguments, 2));
+  };
+  AsyncResource.prototype.bind = function (fn, thisArg) {
+    var self = this;
+    return function () {
+      return context.call(self._context, fn, thisArg === undefined ? this : thisArg, arguments);
+    };
   };
   AsyncResource.prototype.emitDestroy = function () {
-    this._store = undefined;
+    return this;
   };
   AsyncResource.prototype.asyncId = function () {
-    return asyncId++;
+    return this._id;
   };
-  AsyncResource.bind = function (fn) {
-    return wrapStore(fn);
+  AsyncResource.prototype.triggerAsyncId = function () {
+    return 0;
+  };
+  AsyncResource.bind = function (fn, type, thisArg) {
+    return bound(fn, thisArg);
   };
 
   var async_hooks = {

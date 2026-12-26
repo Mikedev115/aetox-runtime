@@ -345,32 +345,6 @@
       defer(cb, function () {}, []);
     };
 
-    // ---- querystring ------------------------------------------------------
-    // Node's encode/decode are its stringify/parse under the older names, and
-    // `unescapeBuffer` is the byte answer parse works from.
-    querystring.encode = querystring.stringify;
-    querystring.decode = querystring.parse;
-    querystring.unescapeBuffer = function (s) {
-      var str = String(s);
-      var out = new Uint8Array(str.length);
-      var n = 0;
-      for (var i = 0; i < str.length; i++) {
-        var c = str.charCodeAt(i);
-        if (c === 0x25 && i + 2 < str.length) {
-          var hex = str.slice(i + 1, i + 3);
-          var v = parseInt(hex, 16);
-          if (!isNaN(v) && /^[0-9a-fA-F]{2}$/.test(hex)) {
-            out[n++] = v;
-            i += 2;
-            continue;
-          }
-        }
-        out[n++] = c & 0xff;
-      }
-      // Node's answer is a Buffer, not the bare view it built.
-      return G.Buffer.from(out.subarray(0, n));
-    };
-
     // ---- url --------------------------------------------------------------
     urlMod.fileURLToPathBuffer = function (u) {
       return G.Buffer.from(urlMod.fileURLToPath(u));
@@ -471,38 +445,6 @@
       clusterMod.schedulingPolicy = 1;
     });
 
-    // ---- buffer -----------------------------------------------------------
-    var bufferMod = B.buffer;
-    bufferMod.INSPECT_MAX_BYTES = 50;
-    if (G.Blob) bufferMod.Blob = G.Blob;
-    // Node's SlowBuffer(n) is one unpooled allocation of n bytes.
-    bufferMod.SlowBuffer = function (n) {
-      return G.Buffer.allocUnsafe(n | 0);
-    };
-
-    // ---- events -----------------------------------------------------------
-    // An EventEmitter whose lifetime is an async resource: `emit` and the
-    // listeners run inside that resource's context.
-    function EventEmitterAsyncResource(opts) {
-      if (!(this instanceof EventEmitterAsyncResource)) return new EventEmitterAsyncResource(opts);
-      var o = typeof opts === 'string' ? { name: opts } : opts || {};
-      EE.call(this);
-      this.asyncResource = new AsyncResource(o.name || 'EventEmitterAsyncResource', o);
-      this.asyncId = this.asyncResource.asyncId();
-      this.asyncResource.emitDestroy = this.asyncResource.emitDestroy.bind(this.asyncResource);
-      var self = this;
-      var emit = this.emit;
-      this.emit = function () {
-        var args = arguments;
-        return self.asyncResource.runInAsyncScope(function () {
-          return emit.apply(self, args);
-        });
-      };
-    }
-    Object.setPrototypeOf(EventEmitterAsyncResource.prototype, EE.prototype);
-    EventEmitterAsyncResource.prototype.constructor = EventEmitterAsyncResource;
-    events.EventEmitterAsyncResource = EventEmitterAsyncResource;
-
     // ---- http -------------------------------------------------------------
     // Node publishes the same WebSocket class it puts on the global — the one
     // the global held at load, not whatever a job later assigned there.
@@ -512,57 +454,6 @@
         httpMod.WebSocket = webSocket;
       });
     }
-
-    // ---- stream -----------------------------------------------------------
-    onBuild('stream', function (streamMod) {
-      streamMod._isArrayBufferView = function (v) {
-        return ArrayBuffer.isView(v);
-      };
-      streamMod._isUint8Array = function (v) {
-        return v instanceof Uint8Array;
-      };
-      streamMod._uint8ArrayToBuffer = function (v) {
-        return G.Buffer.from(v.buffer, v.byteOffset, v.byteLength);
-      };
-      streamMod.isDestroyed = function (s) {
-        return !!(s && s.destroyed);
-      };
-      streamMod.isDisturbed = function (s) {
-        return !!(s && (s.readableDidRead || s._disturbed));
-      };
-      streamMod.isErrored = function (s) {
-        return !!(s && (s.errored || (s._readableState && s._readableState.errored)));
-      };
-      streamMod.destroy = function (s, err, cb) {
-        if (err && typeof err === 'function') {
-          cb = err;
-          err = null;
-        }
-        if (!s || typeof s.destroy !== 'function') {
-          if (typeof cb === 'function') queueMicrotask(cb);
-          return;
-        }
-        s.destroy(err);
-        if (typeof cb === 'function') queueMicrotask(cb);
-      };
-      // Two duplexes that write into each other: `a.write()` is what `b` reads.
-      // Node's duplexPair is the shape a test seam uses to stand in for a socket.
-      streamMod.duplexPair = function (opts) {
-        var a = new streamMod.Duplex(Object.assign({}, opts, { objectMode: true }));
-        var b = new streamMod.Duplex(Object.assign({}, opts, { objectMode: true }));
-        a._write = function (chunk, enc, cb) {
-          if (!b.push(chunk)) b.once('drain', cb);
-          else cb();
-        };
-        b._write = function (chunk, enc, cb) {
-          if (!a.push(chunk)) a.once('drain', cb);
-          else cb();
-        };
-        a._read = function () {};
-        b._read = function () {};
-        return [a, b];
-      };
-    });
 
     // ---- tls --------------------------------------------------------------
     onBuild('tls', function (tlsMod) {
@@ -641,139 +532,6 @@
         autoSelectTimeout = n;
       };
     });
-
-    // ---- assert -----------------------------------------------------------
-    // `Assert` in Node is the assertion function's own class, which the function
-    // is an instance of; the same relation is built here.
-    function Assert() {}
-    assertMod.Assert = Assert;
-    Object.setPrototypeOf(assertMod, Assert.prototype);
-
-    assertMod.notDeepEqual = function (actual, expected, message) {
-      var same = true;
-      try {
-        assertMod.deepEqual(actual, expected);
-      } catch (e) {
-        same = false;
-      }
-      if (same) {
-        assertMod.fail(
-          message === undefined ? 'Expected "actual" to be loosely unequal to "expected":' : message,
-          actual,
-          expected,
-          'notDeepEqual',
-          {}
-        );
-      }
-    };
-    assertMod.doesNotMatch = function (string, regexp, message) {
-      if (!(regexp instanceof RegExp)) {
-        throw new TypeError('The "regexp" argument must be an instance of RegExp. Received ' + typeof regexp);
-      }
-      if (regexp.test(String(string))) {
-        assertMod.fail(
-          message === undefined ? 'The input did not match the regular expression ' + regexp + '. Input:' : message,
-          string,
-          regexp,
-          'doesNotMatch',
-          {}
-        );
-      }
-    };
-    assertMod.doesNotReject = function (fn, error, message) {
-      var p;
-      try {
-        p = typeof fn === 'function' ? fn() : fn;
-      } catch (e) {
-        return Promise.reject(e);
-      }
-      return Promise.resolve(p).then(
-        function () {},
-        function (e) {
-          var err = new assertMod.AssertionError({
-            message: message || 'Got unwanted rejection.\nActual message: "' + (e && e.message) + '"',
-            operator: 'doesNotReject',
-          });
-          err.cause = e;
-          throw err;
-        }
-      );
-    };
-    // Every key of `expected` has to be in `actual` and match; extra keys in
-    // `actual` are what "partial" allows.
-    function partialMatch(actual, expected) {
-      if (expected === null || typeof expected !== 'object') {
-        try {
-          assertMod.deepStrictEqual(actual, expected);
-          return true;
-        } catch (e) {
-          return false;
-        }
-      }
-      if (actual === null || typeof actual !== 'object') return false;
-      var keys = Object.keys(expected);
-      for (var i = 0; i < keys.length; i++) {
-        var k = keys[i];
-        if (!(k in actual)) return false;
-        if (!partialMatch(actual[k], expected[k])) return false;
-      }
-      return true;
-    }
-    assertMod.partialDeepStrictEqual = function (actual, expected, message) {
-      if (!partialMatch(actual, expected)) {
-        assertMod.fail(
-          message === undefined ? 'Expected "actual" to partially deep equal "expected":' : message,
-          actual,
-          expected,
-          'partialDeepStrictEqual',
-          {}
-        );
-      }
-    };
-    // Tracks how many times the wrapped functions were called and answers
-    // `verify()` with the ones that missed their count — Node's test seam for
-    // "this callback ran exactly once".
-    function CallTracker() {
-      this._calls = [];
-      this._tracked = [];
-    }
-    CallTracker.prototype.calls = function (fn, exact) {
-      var want = exact === undefined ? 1 : typeof exact === 'number' ? exact : exact.exact;
-      var rec = { fn: fn, want: want, count: 0 };
-      this._tracked.push(rec);
-      var self = this;
-      return function () {
-        rec.count++;
-        self._calls.push(fn);
-        return fn.apply(this, arguments);
-      };
-    };
-    CallTracker.prototype.report = function () {
-      var out = [];
-      for (var i = 0; i < this._tracked.length; i++) {
-        var r = this._tracked[i];
-        if (r.count !== r.want) {
-          out.push({ message: 'Expected the function to be called ' + r.want + ' time(s) but was called ' + r.count + ' time(s).', actual: r.count, expected: r.want, operator: 'calls' });
-        }
-      }
-      return out;
-    };
-    CallTracker.prototype.verify = function () {
-      var bad = this.report();
-      if (bad.length) {
-        throw new assertMod.AssertionError({
-          message: 'Functions were not called the expected number of times',
-          actual: bad.map(function (b) {
-            return b.actual;
-          }),
-          expected: bad.map(function (b) {
-            return b.expected;
-          }),
-          operator: 'calls',
-        });
-      }
-    };
-    assertMod.CallTracker = CallTracker;
 
     // ---- perf_hooks -------------------------------------------------------
     // The class of the object `performance` already is, so

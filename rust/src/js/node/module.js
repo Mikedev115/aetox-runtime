@@ -8,7 +8,7 @@
     'dns', 'dns/promises', 'domain', 'events', 'fs', 'fs/promises', 'http',
     'http2', 'https', 'module', 'net', 'os', 'path', 'path/posix',
     'path/win32', 'perf_hooks', 'process', 'punycode', 'querystring',
-    'readline', 'readline/promises', 'repl', 'stream', 'stream/promises',
+    'readline', 'readline/promises', 'repl', 'stream', 'stream/consumers', 'stream/promises',
     'string_decoder', 'test', 'test/reporters', 'timers', 'timers/promises',
     'tls', 'tty', 'url', 'util', 'util/types', 'v8', 'vm', 'worker_threads',
     'zlib',
@@ -249,7 +249,19 @@
     };
   }
 
-  var moduleMod = {
+  // Runs text as a CommonJS file would run (`require-from-string` and its like).
+  Module.prototype._compile = function (content, filename) {
+    var file = String(filename || '');
+    var cut = Math.max(file.lastIndexOf('/'), file.lastIndexOf('\\'));
+    var dir = cut < 0 ? '.' : file.slice(0, cut);
+    var text = String(content).replace(/^#!.*/, '');
+    var run = G.__aetoxBuiltins.vm.compileFunction(text, ['exports', 'require', 'module', '__filename', '__dirname'], { filename: file });
+    var require = createRequire(cut < 0 ? G.process.cwd() + MODULE_SEP + 'x.js' : file);
+    return run.call(this.exports, this.exports, require, this, file, dir);
+  };
+
+  // The module is the class itself, as in Node: `new (require('module'))(id)`.
+  var moduleMod = Object.assign(Module, {
     Module: Module,
     builtinModules: builtinList.slice(),
     isBuiltin: Module.isBuiltin,
@@ -261,7 +273,17 @@
     SourceMap: function SourceMap() {},
     // The loader internals, as above.
     _cache: Module._cache,
-    _extensions: {},
+    _extensions: {
+      '.js': function (m, filename) {
+        m._compile(G.__aetoxBuiltins.fs.readFileSync(filename, 'utf8'), filename);
+      },
+      '.json': function (m, filename) {
+        m.exports = JSON.parse(G.__aetoxBuiltins.fs.readFileSync(filename, 'utf8').replace(/^\ufeff/, ''));
+      },
+      '.node': function (m, filename) {
+        m.exports = createRequire(filename)(filename);
+      },
+    },
     _pathCache: Object.create(null),
     _debug: function () {},
     _initPaths: function () {},
@@ -294,4 +316,4 @@
     registerHooks: moduleUnsupported('registerHooks'),
     runMain: moduleUnsupported('runMain'),
     stripTypeScriptTypes: moduleUnsupported('stripTypeScriptTypes'),
-  };
+  });

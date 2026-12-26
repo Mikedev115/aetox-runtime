@@ -19,7 +19,7 @@ pub fn is_node_builtin(name: &str) -> bool {
     BUILTINS.contains(&name) && !matches!(name, "vitest" | "test" | "test/reporters")
 }
 
-pub const BUILTINS: [&str; 53] = [
+pub const BUILTINS: [&str; 54] = [
     "fs",
     "fs/promises",
     "path",
@@ -61,6 +61,7 @@ pub const BUILTINS: [&str; 53] = [
     "worker_threads",
     "cluster",
     "stream/promises",
+    "stream/consumers",
     "v8",
     "console",
     "timers",
@@ -435,6 +436,43 @@ fn known_esm(p: &Path) -> bool {
     set.lock().map(|g| g.contains(p)).unwrap_or(false)
 }
 
+/// What `type` leaves open is decided by the text: CommonJS, unless it holds an
+/// `import` or an `export` that CommonJS has no reading for. Node finds out by
+/// parsing twice; here a look for the words comes first, and a file that has them
+/// at the start of a line is parsed once.
+fn by_syntax(abs: &Path) -> Format {
+    use oxc_allocator::Allocator;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+    type Seen = Mutex<HashMap<PathBuf, (std::time::SystemTime, bool)>>;
+    static SEEN: OnceLock<Seen> = OnceLock::new();
+    static WORDS: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    if !abs.extension().is_some_and(|e| e == "js" || e == "jsx") {
+        return Format::Cjs;
+    }
+    let as_format = |esm: bool| if esm { Format::Esm } else { Format::Cjs };
+    let Ok(at) = std::fs::metadata(abs).and_then(|m| m.modified()) else { return Format::Cjs };
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some((t, esm)) = seen.lock().unwrap_or_else(|e| e.into_inner()).get(abs) {
+        if *t == at {
+            return as_format(*esm);
+        }
+    }
+    let words = WORDS.get_or_init(|| {
+        regex::bytes::Regex::new(r#"(?m)(?:^|[;}])\s*(?:import\s+[\w$]|import\s*[{*"']|export\s+\w|export\s*[{*]|import\.meta)"#).expect("a constant")
+    });
+    let esm = std::fs::read(abs).is_ok_and(|b| {
+        words.is_match(&b) && {
+            let text = String::from_utf8_lossy(&b);
+            let a = Allocator::default();
+            let p = Parser::new(&a, &text, SourceType::mjs()).parse();
+            p.diagnostics.is_empty() && p.module_record.has_module_syntax
+        }
+    });
+    seen.lock().unwrap_or_else(|e| e.into_inner()).insert(abs.to_path_buf(), (at, esm));
+    as_format(esm)
+}
+
 /// Node's `ESM_FILE_FORMAT` rule — <https://nodejs.org/api/esm.html#esm_file_format>
 /// for the algorithm, <https://nodejs.org/api/packages.html#type> for its
 /// wording: `.mjs` is an ES module, `.cjs` is CommonJS whatever the package
@@ -479,17 +517,16 @@ pub fn format_of(abs: &Path) -> Format {
         if let Some(v) = pkg_json(dir).as_ref() {
             return match v.get("type").and_then(|t| t.as_str()) {
                 Some("module") => Format::Esm,
-                _ => Format::Cjs,
+                Some(_) => Format::Cjs,
+                None => by_syntax(abs),
             };
         }
         d = dir.parent();
     }
     // No package.json between this file and the `node_modules` boundary (or
     // the root): Node's `packageType` is null, and its next step is
-    // `DETECT_MODULE_SYNTAX` — the retry of a failed CommonJS parse as ESM that
-    // this runtime does not make yet. Without that retry the answer is Node's
-    // default one, CommonJS.
-    Format::Cjs
+    // `DETECT_MODULE_SYNTAX`.
+    by_syntax(abs)
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]

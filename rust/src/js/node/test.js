@@ -19,7 +19,7 @@
 
     // The bridge prints lines: one call, one line of the report.
     function say(text) {
-      N.print(String(text) + '\n');
+      N.print(String(text));
     }
     function indent(depth) {
       var s = '';
@@ -466,12 +466,12 @@
           return impl.apply(self, arguments);
         };
       }
-      var assertApi = counted(assertMod, null);
-      var assertNames = Object.keys(assertMod);
+      var assertApi = counted(assertModule(), null);
+      var assertNames = Object.keys(assertModule());
       for (var ai = 0; ai < assertNames.length; ai++) {
         var key = assertNames[ai];
-        var value = assertMod[key];
-        assertApi[key] = typeof value === 'function' ? counted(value, assertMod) : value;
+        var value = assertModule()[key];
+        assertApi[key] = typeof value === 'function' ? counted(value, assertModule()) : value;
       }
       assertApi.strict = assertApi;
 
@@ -930,7 +930,7 @@
         scheduled = false;
         if (running || finished || manual) return;
         execute(defaultReporter, true).catch(function (e) {
-          N.eprint('node:test: the run failed: ' + errText(e) + '\n');
+          N.eprint('node:test: the run failed: ' + errText(e));
           G.setTimeout(function () {
             G.process.exit(1);
           }, 0);

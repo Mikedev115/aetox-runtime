@@ -68,8 +68,6 @@
     // pair is what `undici` and a `Blob`-carrying package use to hand a large
     // body to a worker without copying it.
     var urlMod = B.url;
-    var bufferMod = B.buffer;
-    bufferMod.File = G.File;
     var objectURLs = new Map();
     var objectURLSeq = 0;
     function createObjectURL(obj) {
@@ -91,7 +89,7 @@
     }
     if (G.URL && !G.URL.createObjectURL) G.URL.createObjectURL = createObjectURL;
     if (G.URL && !G.URL.revokeObjectURL) G.URL.revokeObjectURL = revokeObjectURL;
-    bufferMod.resolveObjectURL = resolveObjectURL;
+    G.__aetoxObjectUrl = resolveObjectURL;
 
     // ---- http -------------------------------------------------------------
     // The two events `http.Server` and a `WebSocket` upgrade emit. Node builds
@@ -233,59 +231,6 @@
         replacedCAs = requireCAs(certs);
       };
       tlsMod.createSecurePair = refuse('tls.createSecurePair');
-    });
-
-    // ---- stream -----------------------------------------------------------
-    // `compose(a, b)` is one duplex: what is written into it is written into
-    // `a`, and what comes out of `b` is what it reads. Node's version also takes
-    // iterables and plain functions; the stream pair is the shape the ecosystem
-    // uses, and anything else is refused by name rather than mangled.
-    onBuild('stream', function (streamMod) {
-      streamMod.compose = function compose() {
-        var parts = Array.prototype.slice.call(arguments);
-        if (parts.length === 0) {
-          throw new TypeError('The "streams" argument must not be empty');
-        }
-        for (var i = 0; i < parts.length; i++) {
-          if (!parts[i] || typeof parts[i].write !== 'function' || typeof parts[i].on !== 'function') {
-            throw typeError('streams[' + i + ']', 'a Duplex or Transform stream', parts[i]);
-          }
-        }
-        var first = parts[0];
-        var last = parts[parts.length - 1];
-        var out = new streamMod.Duplex({
-          objectMode: !!(first._writableState && first._writableState.objectMode),
-          read: function () {},
-          write: function (chunk, enc, cb) {
-            if (first.write(chunk, enc)) cb();
-            else first.once('drain', cb);
-          },
-          final: function (cb) {
-            if (typeof first.end === 'function') first.end();
-            cb();
-          },
-        });
-        last.on('data', function (chunk) {
-          if (!out.push(chunk)) last.pause();
-        });
-        last.on('end', function () {
-          out.push(null);
-        });
-        out._read = function () {
-          if (typeof last.resume === 'function') last.resume();
-        };
-        function fail(err) {
-          out.destroy(err);
-        }
-        // The chain itself: what `a` emits is what `b` is written. Without this
-        // there is no `compose`, only a write head and a read tail.
-        for (var p = 0; p + 1 < parts.length; p++) {
-          if (typeof parts[p].pipe === 'function') parts[p].pipe(parts[p + 1]);
-        }
-        for (var k = 0; k < parts.length; k++) parts[k].on('error', fail);
-        if (typeof last.resume === 'function') last.resume();
-        return out;
-      };
     });
 
     // ---- perf_hooks -------------------------------------------------------

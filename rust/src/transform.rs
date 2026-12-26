@@ -105,6 +105,12 @@ pub fn remap(file: &str, line: u32, col: u32) -> Option<(u32, u32)> {
 /// source map. `display` is the name `module.rs` gives the script in V8, and is
 /// the key [`remap`] looks up.
 pub fn transform(src: &str, path: &Path, display: &str) -> Result<String, TransformError> {
+    transform_with(src, path, display, false)
+}
+
+/// `metadata` writes the types of what a decorator stands on beside it, as tsc's
+/// `emitDecoratorMetadata` does: Nest finds by them what a constructor is to get.
+pub fn transform_with(src: &str, path: &Path, display: &str, metadata: bool) -> Result<String, TransformError> {
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
     let allocator = Allocator::default();
 
@@ -135,7 +141,7 @@ pub fn transform(src: &str, path: &Path, display: &str) -> Result<String, Transf
         // parses no decorator syntax at all.
         decorator: DecoratorOptions {
             legacy: true,
-            emit_decorator_metadata: false,
+            emit_decorator_metadata: metadata,
             strict_null_checks: true,
         },
         // `babelHelpers.<name>` in the output, defined by us below, instead of
@@ -316,6 +322,13 @@ fn helper_body(name: &str) -> Option<&'static str> {
         "decorateParam" => concat!(
             "\tdecorateParam: function (paramIndex, decorator) {\n",
             "\t\treturn function (target, key) { decorator(target, key, paramIndex); };\n",
+            "\t},\n",
+        ),
+        // `__metadata`: nothing where the program has not loaded reflect-metadata.
+        "decorateMetadata" => concat!(
+            "\tdecorateMetadata: function (k, v) {\n",
+            "\t\tif (typeof Reflect === \"object\" && typeof Reflect.metadata === \"function\") return Reflect.metadata(k, v);\n",
+            "\t\treturn function () {};\n",
             "\t},\n",
         ),
         // `__toPropertyKey`, which is what a computed key on an `accessor`

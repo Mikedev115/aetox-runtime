@@ -101,7 +101,7 @@
       var u8 = toBytesOf(buf);
       var c = (value === undefined ? 0 : value) ^ -1;
       for (var i = 0; i < u8.length; i++) c = CRC[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
-      return c ^ -1;
+      return (c ^ -1) >>> 0;
     }
 
     function bytes(v) {
@@ -245,40 +245,47 @@
       this._opts = opts || {};
       this._closed = false;
       this._id = N.zlibStreamNew(kind, optsJson(opts));
-      this._transform = function (chunk, enc, done) {
-        var out;
-        try {
-          out = N.zlibStreamWrite(self._id, bytes(chunk), 'none');
-        } catch (e) {
-          done(e);
-          return;
-        }
-        if (out && out.byteLength) self.push(outBuf(out));
-        done();
-      };
-      // Arity one on purpose: `stream.js`'s Transform calls a one-argument
-      // `_flush` with nothing and pushes the end itself, so the last bytes are
-      // pushed here, before that end.
-      this._flush = function () {
-        if (self._closed) return;
-        self._closed = true;
-        var out = N.zlibStreamFinish(self._id);
-        if (out && out.byteLength) self.push(outBuf(out));
-      };
-      this._destroy = function (err, cb) {
-        if (!self._closed) {
-          self._closed = true;
-          try {
-            N.zlibStreamFree(self._id);
-          } catch (e) {
-            /* nothing left to free */
-          }
-        }
-        cb(err || null);
-      };
     }
     Object.setPrototypeOf(Zlib.prototype, Transform.prototype);
+    Object.setPrototypeOf(Zlib, Transform);
     Zlib.prototype.constructor = Zlib;
+    // On the prototype, where a class made from this one finds and replaces them
+    // (`class DeflateCRC32Stream extends zlib.DeflateRaw`).
+    Zlib.prototype._transform = function (chunk, enc, done) {
+      var out;
+      try {
+        out = N.zlibStreamWrite(this._id, bytes(chunk), 'none');
+      } catch (e) {
+        done(e);
+        return;
+      }
+      if (out && out.byteLength) this.push(outBuf(out));
+      done();
+    };
+    Zlib.prototype._flush = function (done) {
+      if (this._closed) return done();
+      this._closed = true;
+      var out;
+      try {
+        out = N.zlibStreamFinish(this._id);
+      } catch (e) {
+        done(e);
+        return;
+      }
+      if (out && out.byteLength) this.push(outBuf(out));
+      done();
+    };
+    Zlib.prototype._destroy = function (err, cb) {
+      if (!this._closed) {
+        this._closed = true;
+        try {
+          N.zlibStreamFree(this._id);
+        } catch (e) {
+          /* nothing left to free */
+        }
+      }
+      cb(err || null);
+    };
     // Node's `flush(kind, cb)`: everything encoded so far, without ending the
     // stream. A gzip member stays one member; the flush only forces the codec
     // to emit what it was holding.
@@ -305,11 +312,8 @@
       this._closed = false;
     };
     Zlib.prototype.close = function (cb) {
-      if (!this._closed) {
-        this._closed = true;
-        N.zlibStreamFree(this._id);
-      }
-      if (typeof cb === 'function') cb();
+      if (typeof cb === 'function') streamModule().finished(this, cb);
+      this.destroy();
     };
 
     function codecClass(name, kind) {
@@ -318,6 +322,7 @@
         Zlib.call(this, opts, kind);
       }
       Object.setPrototypeOf(C.prototype, Zlib.prototype);
+      Object.setPrototypeOf(C, Zlib);
       C.prototype.constructor = C;
       C.prototype._codecName = name;
       return C;

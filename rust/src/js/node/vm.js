@@ -79,8 +79,10 @@
       isContext: function (v) {
         return v !== null && typeof v === 'object' && ids.has(v);
       },
-      compileFunction: function (code) {
-        return new Function(String(code));
+      compileFunction: function (code, params, opts) {
+        // On one line with the head, so that a line number stays the text's own.
+        var head = '(function (' + (params || []).join(', ') + ') {';
+        return N.vmRunHere(head + String(code) + '\n})', fileOf(opts));
       },
       Script: Script,
       Module: no,

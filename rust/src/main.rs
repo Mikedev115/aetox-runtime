@@ -4,6 +4,7 @@ mod ahead;
 mod cli;
 mod codecache;
 mod coverage;
+mod fsops;
 mod host;
 mod http2;
 mod inspector;
@@ -24,6 +25,7 @@ mod transform;
 mod vm;
 mod watchdog;
 mod websocket;
+mod weburl;
 mod worker;
 mod zlib;
 

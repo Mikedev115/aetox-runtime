@@ -1,104 +1,89 @@
   // ---------------------------------------------------------------- console
-  // `require('node:console')` is the global console: Node hands out the same
-  // function objects the global object carries, so a package that takes one and
-  // a page that uses the other write to the same stream in the same shape.
-  //
-  // The global console here was missing eight of Node's twenty-five names.
-  // Every one of them is terminal control or inspector work — `clear` writes an
-  // ANSI erase, `profile`/`profileEnd` drive the inspector, `timeStamp` records
-  // a performance mark — and a job has neither a terminal to control nor an
-  // inspector to drive, so each exists and does nothing. That is what Node's
-  // own does when its stream is not a TTY, which is the case here.
-  var consoleBuilt = null;
-
-  var consoleFills = {
-    // No TTY, so nothing to erase — Node's clear() is the same no-op then.
-    clear: function () {},
-    // `count` keeps no state in this runtime, so there is no counter to reset.
-    countReset: function () {},
-    // The collapsed group prints its label like `group`; the fold is the
-    // terminal's business and there is no terminal.
-    groupCollapsed: function () {
-      return G.console.group.apply(G.console, arguments);
-    },
-    // `dirxml` is `log` for XML trees in Node's documentation; the formatter is
-    // the same one.
-    dirxml: function () {
-      return G.console.log.apply(G.console, arguments);
-    },
-    profile: function () {},
-    profileEnd: function () {},
-    // `timeLog` prints an elapsed line where `time`/`timeEnd` bracket; with no
-    // clock kept there is nothing elapsed to print.
-    timeLog: function () {},
-    timeStamp: function () {},
-  };
-  for (var consoleFillName in consoleFills) {
-    if (typeof G.console[consoleFillName] !== 'function') {
-      G.console[consoleFillName] = consoleFills[consoleFillName];
-    }
-  }
-
-  // Every name Node's `node:console` exports, in its order. `Console` and
-  // `createTask` are classes, `context` is the console object itself, and the
-  // rest are the global console's methods.
-  var CONSOLE_METHODS = [
-    'assert', 'clear', 'count', 'countReset', 'debug', 'dir', 'dirxml', 'error',
-    'group', 'groupCollapsed', 'groupEnd', 'info', 'log', 'profile', 'profileEnd',
-    'table', 'time', 'timeEnd', 'timeLog', 'timeStamp', 'trace', 'warn',
-  ];
-
-  function consoleModule() {
-    if (consoleBuilt !== null) return consoleBuilt;
-    consoleBuilt = makeConsole();
-    return consoleBuilt;
-  }
-
-  function makeConsole() {
-    // A Console writes to its own streams in Node. This one delegates to the
-    // global console, which is what the module's methods are too: the two
-    // cannot disagree about ordering or formatting, and a job's only streams
-    // are the global ones anyway.
-    function Console(stdout, stderr) {
-      this._stdout = stdout;
-      this._stderr = stderr;
-      this._name = undefined;
-    }
-    for (var i = 0; i < CONSOLE_METHODS.length; i++) {
-      (function (name) {
-        Console.prototype[name] = function () {
-          return G.console[name].apply(G.console, arguments);
-        };
-      })(CONSOLE_METHODS[i]);
-    }
-
-    var mod = {
-      Console: Console,
-      // Node's `context` is a bound function that builds a Console on the same
-      // streams the global one writes to; the shape (a function of one argument
-      // returning a Console) is what a caller uses it for.
-      context: function context(name) {
-        var c = new Console(G.process.stdout, G.process.stderr);
-        c._name = name;
-        return c;
+  // `log` and its kin go straight to the host's lines (prelude.js). What keeps a
+  // state or draws (`group`, `time`, `count`, `table` ...) is Node's own Console
+  // (`js/node-lib/`), made when first asked for, over the same lines.
+  var consoleWhole = null;
+  function lineStream(print) {
+    return {
+      write: function (text) {
+        G.__aetoxLine(print, text.charAt(text.length - 1) === '\n' ? text.slice(0, -1) : text);
+        return true;
       },
-      // A task is a console bound to a name, for grouping async work. Nothing
-      // is captured about the task here, so `run` calls through.
-      createTask: function (name) {
-        return {
-          run: function (fn) {
-            return fn();
-          },
-        };
+      on: function () {
+        return this;
       },
-      // Kept from the first version of this module: `require('node:console')
-      // .console` is the global object, which some shims read by that name.
-      console: G.console,
+      once: function () {
+        return this;
+      },
+      removeListener: function () {
+        return this;
+      },
+      listenerCount: function () {
+        return 0;
+      },
     };
-    for (var j = 0; j < CONSOLE_METHODS.length; j++) {
-      mod[CONSOLE_METHODS[j]] = G.console[CONSOLE_METHODS[j]];
+  }
+  function wholeConsole() {
+    if (!consoleWhole) {
+      var Console = nodeRequire('internal/console/constructor').Console;
+      consoleWhole = new Console({ stdout: lineStream(N.print), stderr: lineStream(N.eprint) });
     }
-    return mod;
+    return consoleWhole;
+  }
+  (function () {
+    var plain = {};
+    ['log', 'info', 'debug', 'warn', 'error'].forEach(function (name) {
+      plain[name] = G.console[name];
+    });
+    [
+      'assert', 'clear', 'count', 'countReset', 'dir', 'dirxml', 'group', 'groupCollapsed', 'groupEnd', 'table', 'time', 'timeEnd',
+      'timeLog', 'trace',
+    ].forEach(function (name) {
+      G.console[name] = {
+        [name]: function () {
+          var whole = wholeConsole();
+          var out = whole[name].apply(whole, arguments);
+          // Inside a group every line is moved in.
+          if (name === 'group' || name === 'groupCollapsed') Object.assign(G.console, inGroup);
+          return out;
+        },
+      }[name];
+    });
+    var inGroup = {};
+    Object.keys(plain).forEach(function (name) {
+      inGroup[name] = {
+        [name]: function () {
+          var whole = wholeConsole();
+          return whole[name].apply(whole, arguments);
+        },
+      }[name];
+    });
+    // For the inspector, and there is none.
+    ['profile', 'profileEnd', 'timeStamp'].forEach(function (name) {
+      G.console[name] = function () {};
+    });
+    G.console.createTask = function () {
+      return {
+        run: function (fn) {
+          return fn();
+        },
+      };
+    };
+    G.console.context = function () {
+      return new (nodeRequire('internal/console/constructor').Console)(G.process.stdout, G.process.stderr);
+    };
+    Object.defineProperty(G.console, 'Console', {
+      configurable: true,
+      enumerable: true,
+      get: function () {
+        return nodeRequire('internal/console/constructor').Console;
+      },
+    });
+    Object.defineProperty(G.console, 'console', { configurable: true, get: function () { return G.console; } });
+  })();
+  // `require('node:console')` is the global console, as in Node.
+  function consoleModule() {
+    return G.console;
   }
 
   Object.defineProperty(G.__aetoxBuiltins, 'v8', {

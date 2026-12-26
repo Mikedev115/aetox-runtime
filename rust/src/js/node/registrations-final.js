@@ -11,7 +11,11 @@
   G.__aetoxBuiltins.repl = repl;
   G.__aetoxBuiltins.perf_hooks = perf_hooks;
   G.__aetoxBuiltins['fs/promises'] = fsPromises;
-  G.__aetoxBuiltins.assert = assertMod;
+  Object.defineProperty(G.__aetoxBuiltins, 'assert', {
+    configurable: true,
+    enumerable: true,
+    get: assertModule,
+  });
   G.__aetoxBuiltins.querystring = querystring;
   G.__aetoxBuiltins.string_decoder = {StringDecoder: StringDecoder};
   G.__aetoxBuiltins.async_hooks = async_hooks;
@@ -31,7 +35,7 @@
     perf_hooks: perf_hooks,
     async_hooks: async_hooks,
     module: moduleMod,
-    assert: assertMod,
+    assert: assertModule,
     querystring: querystring,
     string_decoder: {StringDecoder: StringDecoder},
     fsPromises: fsPromises,

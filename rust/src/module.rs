@@ -574,15 +574,114 @@ fn strip_hashbang(src: String) -> String {
     }
 }
 
+/// `require.cache`, made when first asked for from what is loaded already.
+fn cjs_seen<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Object> {
+    let j = job();
+    if let Some(g) = j.cjs_seen.borrow().as_ref() {
+        return v8::Local::new(scope, g);
+    }
+    let null = v8::null(scope).into();
+    let seen = v8::Object::with_prototype_and_properties(scope, null, &[], &[]);
+    for (p, m) in j.cjs.borrow().iter() {
+        let m = v8::Local::new(scope, m);
+        if let Some(k) = v8::String::new(scope, &p.display().to_string()) {
+            let _ = seen.set(scope, k.into(), m.into());
+        }
+    }
+    *j.cjs_seen.borrow_mut() = Some(v8::Global::new(scope, seen));
+    seen
+}
+
+/// What hangs on a `require`: `resolve`, `cache`, and `main`.
+pub(crate) fn dress_require(scope: &mut v8::PinScope, require: v8::Local<v8::Function>, dir: &str) {
+    let j = job();
+    // `require.resolve(spec)` — the path a require would load, without loading
+    // it. esbuild's entry asks for it before it can start (`downloadedBinPath`),
+    // and it is the ordinary way a CommonJS package finds a file it means to
+    // hand to something else.
+    if let Some(d) = v8::String::new(scope, dir) {
+        if let Some(rf) = v8::Function::builder(cb_cjs_resolve).data(d.into()).build(scope) {
+            if let Some(key) = v8::String::new(scope, "resolve") {
+                let _ = require.set(scope, key.into(), rf.into());
+            }
+        }
+    }
+    let seen = cjs_seen(scope);
+    if let Some(key) = v8::String::new(scope, "cache") {
+        let _ = require.set(scope, key.into(), seen.into());
+    }
+    if let Some(key) = v8::String::new(scope, "main") {
+        let main = match j.cjs_main.borrow().as_ref() {
+            Some(g) => v8::Local::new(scope, g).into(),
+            None => v8::undefined(scope).into(),
+        };
+        let _ = require.set(scope, key.into(), main);
+    }
+}
+
+/// The `module` a CommonJS file sees.
+fn cjs_module<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path, exports: v8::Local<v8::Value>) -> Option<v8::Local<'s, v8::Object>> {
+    let j = job();
+    let module = v8::Object::new(scope);
+    let first = j.entry_file.borrow().as_deref() == Some(abs);
+    let name = v8::String::new(scope, &abs.display().to_string())?;
+    let dir = v8::String::new(scope, &abs.parent().map(|p| p.display().to_string()).unwrap_or_default())?;
+    let dot = v8::String::new(scope, ".")?;
+    let paths: Vec<v8::Local<v8::Value>> = abs
+        .ancestors()
+        .skip(1)
+        .filter(|d| d.file_name().is_none_or(|n| n != "node_modules"))
+        .filter_map(|d| v8::String::new(scope, &d.join("node_modules").display().to_string()).map(Into::into))
+        .collect();
+    let paths = v8::Array::new_with_elements(scope, &paths);
+    // Who asked for it: the file running now, or the program when none is.
+    let parent = j.cjs_running.borrow().last().cloned().or_else(|| j.cjs_main.borrow().clone());
+    let parent: v8::Local<v8::Value> = match (&parent, first) {
+        (_, true) => v8::null(scope).into(),
+        (Some(g), _) => v8::Local::new(scope, g).into(),
+        (None, _) => v8::undefined(scope).into(),
+    };
+    let children = v8::Array::new(scope, 0);
+    let no = v8::Boolean::new(scope, false);
+    let id = if first { dot } else { name };
+    for (key, v) in [
+        ("id", id.into()),
+        ("path", dir.into()),
+        ("exports", exports),
+        ("filename", name.into()),
+        ("loaded", no.into()),
+        ("children", children.into()),
+        ("paths", paths.into()),
+    ] {
+        let k = v8::String::new(scope, key)?;
+        module.set(scope, k.into(), v)?;
+    }
+    let k = v8::String::new(scope, "parent")?;
+    module.define_own_property(scope, k.into(), parent, v8::PropertyAttribute::DONT_ENUM)?;
+    if first {
+        *j.cjs_main.borrow_mut() = Some(v8::Global::new(scope, module));
+    }
+    let seen = cjs_seen(scope);
+    let _ = seen.set(scope, name.into(), module.into());
+    Some(module)
+}
+
 /// `module.exports` of a CommonJS file, Node-style: a function wrapper called
 /// with exports/require/module/__filename/__dirname, cached before it runs so
 /// a require cycle sees the partial exports.
 fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Local<'s, v8::Value>> {
     let j = job();
-    if let Some(g) = j.cjs.borrow().get(abs) {
-        let m = v8::Local::new(scope, g);
-        let k = v8::String::new(scope, "exports")?;
-        return m.get(scope, k.into());
+    let held = j.cjs.borrow().get(abs).cloned();
+    if let Some(g) = held {
+        // What the program took out of `require.cache` is loaded anew.
+        let name = v8::String::new(scope, &abs.display().to_string())?;
+        let seen = cjs_seen(scope);
+        if seen.has_own_property(scope, name.into()).unwrap_or(true) {
+            let m = v8::Local::new(scope, g);
+            let k = v8::String::new(scope, "exports")?;
+            return m.get(scope, k.into());
+        }
+        j.cjs.borrow_mut().remove(abs);
     }
     // A `.node` file reaches here too, and from an ES module as well as from
     // `require`: its exports are CommonJS `module.exports`, so it loads and
@@ -602,9 +701,7 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
             return None;
         }
         let exports = crate::napi::open(scope, abs).ok()?;
-        let holder = v8::Object::new(scope);
-        let key = v8::String::new(scope, "exports")?;
-        let _ = holder.set(scope, key.into(), exports);
+        let holder = cjs_module(scope, abs, exports)?;
         j.cjs
             .borrow_mut()
             .insert(abs.to_path_buf(), v8::Global::new(scope, holder));
@@ -638,10 +735,8 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
     // or unexpected token` at 2:1 — which is the first line of every npm bin
     // shim, so no CommonJS CLI started at all.
     let raw = strip_hashbang(raw);
-    let module = v8::Object::new(scope);
     let exports = v8::Object::new(scope);
-    let ek = v8::String::new(scope, "exports")?;
-    let _ = module.set(scope, ek.into(), exports.into());
+    let module = cjs_module(scope, abs, exports.into())?;
     j.cjs
         .borrow_mut()
         .insert(abs.to_path_buf(), v8::Global::new(scope, module));
@@ -653,17 +748,9 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
     let require = v8::Function::builder(cb_cjs_require)
         .data(dir_s.into())
         .build(scope)?;
-    // `require.resolve(spec)` — the path a require would load, without loading
-    // it. esbuild's entry asks for it before it can start (`downloadedBinPath`),
-    // and it is the ordinary way a CommonJS package finds a file it means to
-    // hand to something else.
-    if let Some(rf) = v8::Function::builder(cb_cjs_resolve)
-        .data(v8::String::new(scope, &dir.display().to_string())?.into())
-        .build(scope)
-    {
-        if let Some(key) = v8::String::new(scope, "resolve") {
-            let _ = require.set(scope, key.into(), rf.into());
-        }
+    dress_require(scope, require, &dir.display().to_string());
+    if let Some(k) = v8::String::new(scope, "require") {
+        let _ = module.define_own_property(scope, k.into(), require.into(), v8::PropertyAttribute::DONT_ENUM);
     }
     let filename = v8::String::new(scope, &abs.display().to_string())?;
     let made;
@@ -706,6 +793,7 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
     // which is the text V8 compiles.
     let cache_key = (stamps.is_none() && crate::codecache::enabled() && crate::codecache::worth(wrapped.len()))
         .then(|| crate::codecache::key(wrapped, "cjs", job().deterministic));
+    let mut thrown: Option<v8::Global<v8::Value>> = None;
     let fail = {
         v8::tc_scope!(let tc, scope);
         let from_file = cache_key.as_deref().and_then(crate::codecache::load);
@@ -760,7 +848,6 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
                         "the CommonJS wrapper did not evaluate to a function".into(),
                     )),
                     Ok(f) => {
-                        let undef = v8::undefined(tc);
                         let argv = [
                             exports.into(),
                             require.into(),
@@ -768,9 +855,26 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
                             filename.into(),
                             dir_s.into(),
                         ];
-                        match f.call(tc, undef.into(), &argv) {
-                            Some(_) => None,
-                            None => Some(caught(tc)),
+                        // The program's own file is a turn of the loop: its ticks come
+                        // before its promises.
+                        let first = job().entry_file.borrow().as_deref() == Some(abs);
+                        let f = if first { ticked(tc, f).unwrap_or(f) } else { f };
+                        let held = v8::Global::new(tc, module);
+                        job().cjs_running.borrow_mut().push(held);
+                        let done = f.call(tc, exports.into(), &argv);
+                        job().cjs_running.borrow_mut().pop();
+                        match done {
+                            Some(_) => {
+                                let yes = v8::Boolean::new(tc, true).into();
+                                if let Some(k) = v8::String::new(tc, "loaded") {
+                                    let _ = module.set(tc, k.into(), yes);
+                                }
+                                None
+                            }
+                            None => {
+                                thrown = tc.exception().filter(|e| e.is_object()).map(|e| v8::Global::new(tc, e));
+                                Some(caught(tc))
+                            }
                         }
                     }
                 },
@@ -788,6 +892,29 @@ fn load_cjs<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::Loca
         // A cycle may have handed those half-built exports to a module that
         // stayed in the table; a kept realm must not serve it to another call.
         j.tainted.set(true);
+        if let Some(name) = v8::String::new(scope, &abs.display().to_string()) {
+            let seen = cjs_seen(scope);
+            let _ = seen.delete(scope, name.into());
+        }
+        // The error it threw is what the one who asked catches, the same object. Where
+        // it came from goes with it, for a report that is all it comes to.
+        if let Some(e) = thrown.map(|g| v8::Local::new(scope, g)) {
+            if let (Ok(o), Some(file)) = (v8::Local::<v8::Object>::try_from(e), &c.file) {
+                let key = v8::String::new(scope, "__aetoxLoc")?;
+                if !o.has_own_property(scope, key.into()).unwrap_or(true) {
+                    let loc = v8::Object::new(scope);
+                    let f: v8::Local<v8::Value> = v8::String::new(scope, file)?.into();
+                    let (line, col) = (v8::Number::new(scope, c.line as f64).into(), v8::Number::new(scope, c.col as f64).into());
+                    for (n, v) in [("file", f), ("line", line), ("col", col)] {
+                        let n = v8::String::new(scope, n)?;
+                        let _ = loc.set(scope, n.into(), v);
+                    }
+                    let _ = o.define_own_property(scope, key.into(), loc.into(), v8::PropertyAttribute::DONT_ENUM);
+                }
+            }
+            scope.throw_exception(e);
+            return None;
+        }
         // `caught` has already formatted the text as "<name>: <message>", so
         // passing it whole to a new Error makes the outer catch print
         // "Error: Error: …". Our own throw_full is the source of a rethrow
@@ -920,6 +1047,18 @@ pub(crate) fn cb_cjs_require(
             throw_code(scope, &msg, &msg);
             return;
         }
+        // Read once: whoever asks again gets the same object, changes and all.
+        let held = j.cjs.borrow().get(&p).cloned();
+        if let (Some(g), Some(name)) = (held, v8::String::new(scope, &p.display().to_string())) {
+            let seen = cjs_seen(scope);
+            if seen.has_own_property(scope, name.into()).unwrap_or(false) {
+                let m = v8::Local::new(scope, g);
+                if let Some(v) = v8::String::new(scope, "exports").and_then(|k| m.get(scope, k.into())) {
+                    rv.set(v);
+                    return;
+                }
+            }
+        }
         note_stamp(j, &p);
         let text = match std::fs::read_to_string(&p) {
             Ok(t) => t,
@@ -929,7 +1068,12 @@ pub(crate) fn cb_cjs_require(
             }
         };
         match (v8::String::new(scope, &text)).and_then(|s| v8::json::parse(scope, s)) {
-            Some(v) => rv.set(v),
+            Some(v) => {
+                if let Some(m) = cjs_module(scope, &p, v) {
+                    j.cjs.borrow_mut().insert(p.clone(), v8::Global::new(scope, m));
+                }
+                rv.set(v)
+            }
             None => throw_code(scope, "error", &format!("Invalid JSON in {}", p.display())),
         }
         return;
@@ -1016,7 +1160,13 @@ fn require_esm<'s>(scope: &mut v8::PinScope<'s, '_>, abs: &Path) -> Option<v8::L
             }
         }
     }
-    Some(module.get_module_namespace())
+    let ns = module.get_module_namespace();
+    let global = scope.get_current_context().global(scope);
+    let face = get_prop(scope, global, "__aetoxRequired").and_then(|f| v8::Local::<v8::Function>::try_from(f).ok());
+    match face {
+        Some(f) => f.call(scope, global.into(), &[ns]),
+        None => Some(ns),
+    }
 }
 
 /// `__aetox.cjsExports(sid)` — the exports a CJS module already produced,
@@ -1797,7 +1947,8 @@ fn resolve_code(spec: &str) -> String {
     if loader::unimplemented(spec).is_some() {
         format!("unimplemented:{}", spec)
     } else {
-        "module:not-found".into()
+        // Node's own word, which packages look for before they try another name.
+        "MODULE_NOT_FOUND".into()
     }
 }
 
@@ -1895,6 +2046,10 @@ pub fn describe(scope: &v8::PinScope, exc: v8::Local<v8::Value>) -> Caught {
         if let Some(c) = get_prop(scope, obj, "code") {
             if c.is_string() {
                 code = js_str(scope, c);
+                // In a report it has the name reports have always given it.
+                if code == "MODULE_NOT_FOUND" || code == "ERR_MODULE_NOT_FOUND" {
+                    code = "module:not-found".into();
+                }
             }
         }
         if let Some(l) = get_prop(scope, obj, "__aetoxLoc") {
@@ -2389,48 +2544,91 @@ fn process_end(scope: &mut v8::PinScope, j: &Job, asked: bool) -> Result<bool, s
 
 /// A throw inside a `process.nextTick` callback, handed back to the loop.
 ///
-/// The callback itself still runs as a microtask, which is where Node's tick
-/// queue and the promise queue share a turn boundary; what changes is the throw.
+/// The queue is node's: it runs when what the host called has returned and when the
+/// promises have settled, so this runs what is waiting first, and says whether it did.
 /// The prelude keeps it (`rust/src/js/prelude.js` `__aetoxTickError`) instead of
 /// letting it become a rejected promise nobody holds, and this throws it here, in
 /// the host's own `tc_scope` — so it takes the one path a throwing timer callback
 /// already takes: `caught`, `job.error`, and the job's exit status (see the fire
 /// at the bottom of `pump`). The value thrown is the caller's own error, so the
 /// line and stack the report names are still the tick's.
-fn tick_error(scope: &mut v8::PinScope, j: &Job) -> Result<(), serde_json::Value> {
+fn tick_error(scope: &mut v8::PinScope, j: &Job) -> Result<bool, serde_json::Value> {
     let global = scope.get_current_context().global(scope);
     let Some(f) = get_prop(scope, global, "__aetoxTickError") else {
         // A context without the prelude's hook (a bare snapshot) has nothing to
         // report, which is not an error.
-        return Ok(());
+        return Ok(false);
     };
     let Ok(f) = v8::Local::<v8::Function>::try_from(f) else {
-        return Ok(());
+        return Ok(false);
     };
     let res = {
         v8::tc_scope!(let tc, scope);
         match f.call(tc, global.into(), &[]) {
-            Some(_) => Ok(()),
+            Some(v) => Ok(v.is_true()),
             None => Err(caught(tc)),
         }
     };
     match res {
-        Ok(()) => Ok(()),
+        Ok(ran) => Ok(ran),
         Err(c) => {
             // `process.exit()` inside a tick leaves this scope with a
             // termination exception; the loop ends on the exit code, as it does
             // for a timer callback.
             if j.exit_code.get().is_some() {
-                return Ok(());
+                return Ok(false);
             }
             Err(j.error_event(c))
         }
     }
 }
 
+/// `f` with the tick queue run before it returns (`__aetoxTicked`, prelude.js).
+fn ticked<'s>(scope: &mut v8::PinScope<'s, '_>, f: v8::Local<'s, v8::Function>) -> Option<v8::Local<'s, v8::Function>> {
+    let global = scope.get_current_context().global(scope);
+    let wrap = v8::Local::<v8::Function>::try_from(get_prop(scope, global, "__aetoxTicked")?).ok()?;
+    let out = wrap.call(scope, global.into(), &[f.into()])?;
+    v8::Local::<v8::Function>::try_from(out).ok()
+}
+
+/// Calls one of the prelude's questions, and whether the answer was yes.
+fn asked_yes(scope: &mut v8::PinScope, name: &str, args: &[v8::Local<v8::Value>]) -> Result<bool, Caught> {
+    let global = scope.get_current_context().global(scope);
+    let Some(f) = get_prop(scope, global, name).and_then(|f| v8::Local::<v8::Function>::try_from(f).ok()) else {
+        return Ok(false);
+    };
+    v8::tc_scope!(let tc, scope);
+    match f.call(tc, global.into(), args) {
+        Some(v) => Ok(v.is_true()),
+        None => Err(caught(tc)),
+    }
+}
+
+/// Hands the promises rejected with nobody to take them to the program, if it listens
+/// for them (`process.on('unhandledRejection')`). Those it takes are no failure.
+fn tell_rejections(scope: &mut v8::PinScope, j: &Job) -> Option<serde_json::Value> {
+    if REJECTS.with(|r| r.borrow().open.is_empty()) {
+        return None;
+    }
+    for e in REJECTS.with(|r| std::mem::take(&mut r.borrow_mut().open)) {
+        let reason = match &e.reason {
+            Some(g) => v8::Local::new(scope, g),
+            None => v8::undefined(scope).into(),
+        };
+        let promise = v8::Local::new(scope, &e.promise);
+        match asked_yes(scope, "__aetoxRejected", &[reason, promise.into()]) {
+            Ok(true) => {}
+            Ok(false) => REJECTS.with(|r| r.borrow_mut().open.push(e)),
+            Err(_) if j.exit_code.get().is_some() => return None,
+            Err(c) => return Some(j.error_event(c)),
+        }
+    }
+    None
+}
+
 fn pump(
     scope: &mut v8::PinScope,
-    promise: Option<v8::Local<v8::Promise>>,
+    mut promise: Option<v8::Local<v8::Promise>>,
 ) -> Option<serde_json::Value> {
     use std::sync::atomic::Ordering::SeqCst;
     let j = job();
@@ -2444,18 +2642,24 @@ fn pump(
     // The program was asked for more work at its end, and none has come since.
     let mut asked = false;
     loop {
-        // A tick that threw during the last turn's microtasks is the job's
-        // failure, reported here the way a throwing timer callback is: Node's
-        // tick queue is the loop's, so its exception is the loop's too.
-        if let Err(ev) = tick_error(scope, j) {
-            return Some(ev);
-        }
         // A microtask checkpoint is where a chain of `await`s actually runs —
         // svelte compiling 200 components is one of them, 20 s long, with no
         // event and no dynamic import in sight. Measured, so that work is not
         // reported as a job that has nothing to do.
         let t_checkpoint = std::time::Instant::now();
         j.iso().perform_microtask_checkpoint();
+        // Then the ticks, and the promises those settled, until neither is left. One
+        // that threw is the job's failure, reported as a throwing timer's is.
+        loop {
+            match tick_error(scope, j) {
+                Err(ev) => return Some(ev),
+                Ok(true) if j.exit_code.get().is_none() && !j.cancel.timed_out.load(SeqCst) => {}
+                Ok(_) => break,
+            }
+        }
+        if let Some(ev) = tell_rejections(scope, j) {
+            return Some(ev);
+        }
         if t_checkpoint.elapsed().as_millis() >= 1 {
             last_progress = j.real_now_ms();
         }
@@ -2606,6 +2810,17 @@ fn pump(
                 v8::PromiseState::Fulfilled => {}
                 v8::PromiseState::Rejected => {
                     let r = p.result(scope);
+                    let origin = v8::String::new(scope, "uncaughtException")?.into();
+                    let yes = v8::Boolean::new(scope, true).into();
+                    match asked_yes(scope, "__aetoxUncaught", &[r, origin, yes]) {
+                        Ok(true) => {
+                            promise = None;
+                            continue;
+                        }
+                        Err(_) if j.exit_code.get().is_some() => return None,
+                        Err(c) => return Some(j.error_event(c)),
+                        Ok(false) => {}
+                    }
                     let c = describe(scope, r);
                     return Some(j.error_event(c));
                 }
@@ -2635,12 +2850,13 @@ fn pump(
         let held = j.timers.borrow().iter().any(|t| !t.fake && !t.unref);
         // A live socket keeps the loop alive the way an open handle does in
         // Node: no timer left is not the end of the job while one is open.
-        let net_busy = j.net_live() > 0;
+        // (The last word of one that has just gone may still be in the queue.)
+        let net_busy = j.net_live() > 0 || j.net.queued();
         // A file operation in flight is an open handle in Node's terms: the
         // loop is not finished while one is outstanding, whatever the timers
         // say. An open descriptor on its own is not (`Job.io` counts the
         // operations, not the fds).
-        let io_busy = j.io.live() > 0;
+        let io_busy = j.io.live() > 0 || j.io.queued();
         // Async work an addon queued keeps the loop alive the way a socket
         // does: `napi_queue_async_work` is an open handle in Node's terms.
         let napi_busy = crate::napi::async_work::live() > 0;
@@ -2654,8 +2870,10 @@ fn pump(
                 // A tick that threw in this turn's checkpoint (`await`
                 // continuations, a socket callback) has to be reported before
                 // the loop can call the job finished.
-                if let Err(ev) = tick_error(scope, j) {
-                    return Some(ev);
+                match tick_error(scope, j) {
+                    Err(ev) => return Some(ev),
+                    Ok(true) => continue,
+                    Ok(false) => {}
                 }
                 if busy {
                     asked = false;

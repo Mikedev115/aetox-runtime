@@ -123,6 +123,10 @@ pub struct Endpoint {
     pub id: u64,
     inbox: Mutex<VecDeque<Vec<u8>>>,
     pub open: AtomicBool,
+    /// The other end: what is posted here arrives there.
+    peer: AtomicU64,
+    /// Somebody listens on it, which keeps the loop as an open handle does.
+    refd: AtomicBool,
 }
 
 impl Endpoint {
@@ -162,6 +166,8 @@ fn new_endpoint() -> Arc<Endpoint> {
         id,
         inbox: Mutex::new(VecDeque::new()),
         open: AtomicBool::new(true),
+        peer: AtomicU64::new(0),
+        refd: AtomicBool::new(false),
     });
     if let Ok(mut m) = registry().lock() {
         m.insert(id, ep.clone());
@@ -199,7 +205,19 @@ pub fn wait(ms: u64) {
 
 // ---- structured clone ----------------------------------------------------
 
-struct SerImpl;
+type Shared = HashMap<u32, v8::SharedRef<v8::BackingStore>>;
+
+/// Shared memory on its way to another thread, which takes it out by its number:
+/// a message is read once.
+fn shared() -> &'static Mutex<(u32, Shared)> {
+    static S: OnceLock<Mutex<(u32, Shared)>> = OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// The ports met on the way, whose numbers go ahead of the value.
+struct SerImpl {
+    ports: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+}
 
 impl v8::ValueSerializerImpl for SerImpl {
     fn throw_data_clone_error<'s>(
@@ -213,6 +231,17 @@ impl v8::ValueSerializerImpl for SerImpl {
             let e = v8::Exception::error(scope, s);
             scope.throw_exception(e);
         }
+    }
+    fn get_shared_array_buffer_id<'s>(
+        &self,
+        _scope: &mut v8::PinScope<'s, '_>,
+        buffer: v8::Local<'s, v8::SharedArrayBuffer>,
+    ) -> Option<u32> {
+        let mut s = shared().lock().ok()?;
+        s.0 = s.0.wrapping_add(1);
+        let id = s.0;
+        s.1.insert(id, buffer.get_backing_store());
+        Some(id)
     }
     fn has_custom_host_object(&self, _isolate: &v8::Isolate) -> bool {
         true
@@ -238,6 +267,7 @@ impl v8::ValueSerializerImpl for SerImpl {
     ) -> Option<bool> {
         let v = crate::host::get_prop(scope, object, PORT_TAG)?;
         let id = v.number_value(scope)? as u64;
+        self.ports.borrow_mut().push(id);
         helper.write_uint32(TAG_PORT);
         helper.write_uint32((id & 0xffff_ffff) as u32);
         helper.write_uint32((id >> 32) as u32);
@@ -245,9 +275,20 @@ impl v8::ValueSerializerImpl for SerImpl {
     }
 }
 
-struct DeImpl;
+/// The value's ports, made before it is read: V8 runs no JavaScript while it reads.
+struct DeImpl {
+    ports: HashMap<u64, v8::Global<v8::Object>>,
+}
 
 impl v8::ValueDeserializerImpl for DeImpl {
+    fn get_shared_array_buffer_from_id<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        id: u32,
+    ) -> Option<v8::Local<'s, v8::SharedArrayBuffer>> {
+        let store = shared().lock().ok()?.1.remove(&id)?;
+        Some(v8::SharedArrayBuffer::with_backing_store(scope, &store))
+    }
     fn read_host_object<'s>(
         &self,
         scope: &mut v8::PinScope<'s, '_>,
@@ -263,12 +304,7 @@ impl v8::ValueDeserializerImpl for DeImpl {
             return None;
         }
         let id = ((hi as u64) << 32) | lo as u64;
-        let global = scope.get_current_context().global(scope);
-        let f = crate::host::get_prop(scope, global, "__aetoxPortNew")?;
-        let f = v8::Local::<v8::Function>::try_from(f).ok()?;
-        let arg = v8::Number::new(scope, id as f64);
-        let r = f.call(scope, global.into(), &[arg.into()])?;
-        v8::Local::<v8::Object>::try_from(r).ok()
+        self.ports.get(&id).map(|p| v8::Local::new(&*scope, p))
     }
 }
 
@@ -300,8 +336,13 @@ fn get_u32(data: &[u8], at: &mut usize) -> Option<u32> {
     Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-fn envelope(side: &[(u32, Vec<u8>)], body: &[u8]) -> Vec<u8> {
+fn envelope(ports: &[u64], side: &[(u32, Vec<u8>)], body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + 16);
+    put_u32(&mut out, ports.len() as u32);
+    for id in ports {
+        put_u32(&mut out, *id as u32);
+        put_u32(&mut out, (*id >> 32) as u32);
+    }
     put_u32(&mut out, side.len() as u32);
     for (id, bytes) in side {
         put_u32(&mut out, *id);
@@ -313,10 +354,15 @@ fn envelope(side: &[(u32, Vec<u8>)], body: &[u8]) -> Vec<u8> {
     out
 }
 
-type Envelope<'a> = (Vec<(u32, Vec<u8>)>, &'a [u8]);
+type Envelope<'a> = (Vec<u64>, Vec<(u32, Vec<u8>)>, &'a [u8]);
 
 fn unwrap_envelope(data: &[u8]) -> Option<Envelope<'_>> {
     let mut at = 0usize;
+    let mut ports = Vec::new();
+    for _ in 0..get_u32(data, &mut at)? {
+        let lo = get_u32(data, &mut at)? as u64;
+        ports.push(((get_u32(data, &mut at)? as u64) << 32) | lo);
+    }
     let n = get_u32(data, &mut at)? as usize;
     let mut side = Vec::with_capacity(n);
     for _ in 0..n {
@@ -330,7 +376,7 @@ fn unwrap_envelope(data: &[u8]) -> Option<Envelope<'_>> {
     let len = get_u32(data, &mut at)? as usize;
     let end = at.checked_add(len)?;
     let body = data.get(at..end)?;
-    Some((side, body))
+    Some((ports, side, body))
 }
 
 /// Serialise `value`, moving the ArrayBuffers named in `transfers` (their
@@ -353,7 +399,8 @@ fn serialize<'s>(
     transfers: &[v8::Local<'s, v8::Value>],
 ) -> Result<Vec<u8>, String> {
     let context = scope.get_current_context();
-    let ser = v8::ValueSerializer::new(scope, Box::new(SerImpl));
+    let ports = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let ser = v8::ValueSerializer::new(scope, Box::new(SerImpl { ports: ports.clone() }));
     let mut side: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut tid = 0u32;
     for t in transfers {
@@ -379,13 +426,25 @@ fn serialize<'s>(
         return Err("the value could not be cloned".into());
     }
     let body = ser.release();
-    Ok(envelope(&side, &body))
+    let ports = ports.borrow();
+    Ok(envelope(&ports, &side, &body))
 }
 
 fn deserialize<'s>(scope: &mut v8::PinScope<'s, '_>, data: &[u8]) -> Option<v8::Local<'s, v8::Value>> {
-    let (side, body) = unwrap_envelope(data)?;
+    let (ids, side, body) = unwrap_envelope(data)?;
     let context = scope.get_current_context();
-    let de = v8::ValueDeserializer::new(scope, Box::new(DeImpl), body);
+    let mut ports = HashMap::new();
+    if !ids.is_empty() {
+        let global = context.global(scope);
+        let f = crate::host::get_prop(scope, global, "__aetoxPortNew")?;
+        let f = v8::Local::<v8::Function>::try_from(f).ok()?;
+        for id in ids {
+            let arg = v8::Number::new(scope, id as f64);
+            let p = v8::Local::<v8::Object>::try_from(f.call(scope, global.into(), &[arg.into()])?).ok()?;
+            ports.insert(id, v8::Global::new(scope, p));
+        }
+    }
+    let de = v8::ValueDeserializer::new(scope, Box::new(DeImpl { ports }), body);
     for (id, bytes) in side {
         let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
         let ab = v8::ArrayBuffer::with_backing_store(scope, &store);
@@ -642,10 +701,20 @@ pub fn drain(scope: &mut v8::PinScope, j: &Job) -> WDrain {
     let ports: Vec<Arc<Endpoint>> = j.ports.borrow().values().cloned().collect();
     for p in ports {
         while let Some(data) = p.pop() {
+            let id = num(scope, p.id as f64);
+            if data.is_empty() {
+                p.close();
+                j.ports.borrow_mut().remove(&p.id);
+                let nothing = v8::undefined(scope).into();
+                let ended = v8::Boolean::new(scope, true).into();
+                if let Err(c) = call_js(scope, "__aetoxPortMessage", &[id, nothing, ended]) {
+                    return stop(scope, j, c);
+                }
+                break;
+            }
             let Some(v) = deserialize(scope, &data) else {
                 continue;
             };
-            let id = num(scope, p.id as f64);
             if let Err(c) = call_js(scope, "__aetoxPortMessage", &[id, v]) {
                 return stop(scope, j, c);
             }
@@ -697,7 +766,7 @@ pub fn live(j: &Job) -> u64 {
             n += 1;
         }
     }
-    n
+    n + j.ports.borrow().values().filter(|p| p.refd.load(Ordering::SeqCst)).count() as u64
 }
 
 /// Job end: no worker of this job may outlive it, or a `test` run of many
@@ -752,7 +821,9 @@ fn cb_worker_new(
     let parent = job();
     let path = arg(scope, &a, 0);
     let value = rebind(scope, a.get(1));
-    let data = match serialize(scope, value, &[]) {
+    let list = rebind(scope, a.get(3));
+    let transfers = transfer_list(scope, list);
+    let data = match serialize(scope, value, &transfers) {
         Ok(b) => b,
         Err(e) => {
             throw(scope, &format!("DataCloneError: {}", e));
@@ -842,12 +913,17 @@ fn cb_worker_ref(
     }
 }
 
+/// `portNew(other)`: a port, joined to `other` when that is given.
 fn cb_port_new(
     scope: &mut v8::PinScope,
-    _a: v8::FunctionCallbackArguments,
+    a: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let ep = new_endpoint();
+    if let Some(other) = arg(scope, &a, 0).parse::<u64>().ok().and_then(endpoint) {
+        other.peer.store(ep.id, Ordering::SeqCst);
+        ep.peer.store(other.id, Ordering::SeqCst);
+    }
     job().ports.borrow_mut().insert(ep.id, ep.clone());
     rv.set(v8::Number::new(scope, ep.id as f64).into());
 }
@@ -867,7 +943,12 @@ fn cb_port_post(
     let list = rebind(scope, a.get(2));
     let transfers = transfer_list(scope, list);
     match serialize(scope, value, &transfers) {
-        Ok(b) => ep.post(b),
+        // To a port whose other end has closed: node drops it, and so does this.
+        Ok(b) => {
+            if let Some(other) = endpoint(ep.peer.load(Ordering::SeqCst)) {
+                other.post(b);
+            }
+        }
         Err(e) => throw(scope, &format!("DataCloneError: {}", e)),
     }
 }
@@ -885,6 +966,11 @@ fn cb_port_receive(
     let Some(data) = ep.pop() else {
         return;
     };
+    if data.is_empty() {
+        // The end is for the loop to tell.
+        ep.post(data);
+        return;
+    }
     let Some(v) = deserialize(scope, &data) else {
         return;
     };
@@ -921,6 +1007,13 @@ fn cb_port_release(
     job().ports.borrow_mut().remove(&id);
 }
 
+/// `portRef(id, on)`: whether the port keeps the loop.
+fn cb_port_ref(scope: &mut v8::PinScope, a: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
+    if let Some(ep) = arg(scope, &a, 0).parse::<u64>().ok().and_then(endpoint) {
+        ep.refd.store(a.get(1).is_true(), Ordering::SeqCst);
+    }
+}
+
 fn cb_port_close(
     scope: &mut v8::PinScope,
     a: v8::FunctionCallbackArguments,
@@ -930,6 +1023,10 @@ fn cb_port_close(
     job().ports.borrow_mut().remove(&id);
     if let Some(ep) = endpoint(id) {
         ep.close();
+        // An empty word is the end: it comes after all that was posted before it.
+        if let Some(other) = endpoint(ep.peer.load(Ordering::SeqCst)) {
+            other.post(Vec::new());
+        }
     }
     if let Ok(mut m) = registry().lock() {
         m.remove(&id);
@@ -1001,6 +1098,7 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_port_receive.map_fn_to() },
         v8::ExternalReference { function: cb_port_adopt.map_fn_to() },
         v8::ExternalReference { function: cb_port_release.map_fn_to() },
+        v8::ExternalReference { function: cb_port_ref.map_fn_to() },
         v8::ExternalReference { function: cb_port_close.map_fn_to() },
         v8::ExternalReference { function: cb_parent_port_post.map_fn_to() },
         v8::ExternalReference { function: cb_parent_port_ref.map_fn_to() },
@@ -1031,6 +1129,7 @@ pub fn install(scope: &mut v8::PinScope, obj: v8::Local<v8::Object>) {
     put(scope, obj, "portReceive", cb_port_receive);
     put(scope, obj, "portAdopt", cb_port_adopt);
     put(scope, obj, "portRelease", cb_port_release);
+    put(scope, obj, "portRef", cb_port_ref);
     put(scope, obj, "portClose", cb_port_close);
     put(scope, obj, "parentPortPost", cb_parent_port_post);
     put(scope, obj, "parentPortRef", cb_parent_port_ref);
