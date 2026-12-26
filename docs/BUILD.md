@@ -39,6 +39,7 @@ JavaScript, and the second compiles it in. Make the snapshot again after a chang
 | `node verify/python-lane.mjs` | Python: the sandbox, the limits, sessions |
 | `node verify/go-lane.mjs` | `aetox-rt go` answers as `go` does |
 | `node verify/cargo-lane.mjs` | `aetox-rt cargo` answers as `cargo` does |
+| `node verify/cmake-lane.mjs` | `aetox-rt cmake` answers as `cmake` with GCC does; needs cmake, ninja and g++ |
 | `node verify/mcp-session.mjs` | what an MCP session promises an agent |
 
 Each takes the path of an `aetox-rt` as its argument, except the first two, which use `bin/`.
@@ -59,7 +60,7 @@ What the last release showed is at the end of [its notes](releases/v0.4.2.md).
 ## The layout
 
     rust/src/           aetox-rt: V8 host, loader, TypeScript transform, Node surface, permissions
-    rust/src/cli/       the commands: run, test, build, dev, check, py, go, cargo, mcp, install
+    rust/src/cli/       the commands: run, test, build, dev, check, py, go, cargo, cmake, mcp, install
     rust/src/js/        the runtime's own JavaScript
     rust/src/py, go/    the small files of Python and Go that the lanes use
     tools/              benchmark and N-API symbol tools

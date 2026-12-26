@@ -607,6 +607,23 @@ fn launch(
     Ok(code as i32)
 }
 
+/// Starts a program outside any sandbox that holds no handle of this one, and does
+/// not wait for it. std::process always lets a child inherit, and then it keeps
+/// open the pipes of whoever started this process. Without a window.
+pub(super) fn start_alone(argv: &[String], cwd: &str) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let (Some(exe), mut line, cwd) = (argv.first().map(|e| wide(e)), command_line(argv), wide(cwd)) else { return };
+    // Both are plain records, and all zeros is the empty one.
+    let (mut si, mut pi): (StartupInfoEx, ProcessInformation) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+    si.info.cb = std::mem::size_of::<StartupInfoW>() as u32;
+    unsafe {
+        if CreateProcessW(exe.as_ptr(), line.as_mut_ptr(), null(), null(), 0, CREATE_NO_WINDOW, null(), cwd.as_ptr(), &mut si, &mut pi) != 0 {
+            CloseHandle(pi.thread as isize);
+            CloseHandle(pi.process as isize);
+        }
+    }
+}
+
 fn run(spec: &Spec) -> Result<i32, String> {
     if spec.argv.is_empty() {
         return Err("no command in the spec".into());

@@ -3,9 +3,9 @@
 What each command does, and what holds it back. `aetox-rt --help` has every flag. Numbers are in
 [the report on the languages](reports/2026-12-25-lanes.md) and in [the arena](ARENA.md).
 
-## Python, Go and Rust
+## Python, Go, Rust, C and C++
 
-CPython, `go` and `cargo` do the work: the ones on the computer. [ADR 0006](adr/0006-other-languages-are-lanes.md)
+CPython, `go`, `cargo`, and `cmake` with GCC do the work: the ones on the computer. [ADR 0006](adr/0006-other-languages-are-lanes.md)
 says why, and how each is made to wait less.
 
 - `aetox-rt py [--allow-fs=DIR]... <file.py> | -c <code> | --session` runs Python in a sandbox of the
@@ -26,8 +26,24 @@ says why, and how each is made to wait less.
   test files X does not reach. `go run`, and `go test -count=N` of one package, keep what they linked.
 - `aetox-rt cargo <cargo command>` copies a dependency that any project here has compiled. On Windows a
   program that is not optimised is linked by the LLD of the same Rust.
+- `aetox-rt cmake <cmake arguments>` is for C and C++ with GCC, and is a prototype. Configure with it once
+  (`aetox-rt cmake -G Ninja -S . -B build`); `aetox-rt cmake --build build`, `cmake --build build` and `ninja`
+  go through it from then on.
+  - An object that this computer has made is taken instead of compiled: after a clean, on another branch, in
+    another checkout. The debug information, and what an `assert` prints, name the folder it is in. An object that
+    holds its folder in another way, as most logging macros do with `__FILE__`, is taken in that folder only.
+  - A source that is edited again and again gets its leading `#include` lines precompiled in the background
+    (about 150 MB each, six at most). They are used once the source has come out the same with them.
+    Not where cmake looks for modules, as it does for C++20 from `cmake_minimum_required` 3.28 on; `CMAKE_CXX_SCAN_FOR_MODULES=OFF`
+    ends that.
+  - A program that is not optimised is linked by LLD where there is one: `ld.lld` on PATH, or the one of an
+    installed Rust.
+  - Clang, MSVC, C++ modules, coverage, LTO and a project's own precompiled headers are compiled as ever. A
+    launcher you chose, such as ccache, stays.
+  - The objects are in `aetox-rt/cc` of the user cache, 4 GB at most. The build folder names this `aetox-rt`: after
+    moving it, configure again with `aetox-rt cmake --fresh`.
 
-`go` and `cargo` have the permissions of your account, as they have without the runtime.
+`go`, `cargo` and `cmake` have the permissions of your account, as they have without the runtime.
 
 ## JavaScript and TypeScript
 
@@ -117,7 +133,7 @@ says why, and how each is made to wait less.
 
 ## What holds a job back
 
-This is about JavaScript. Python runs inside the sandbox above; `go` and `cargo` have none.
+This is about JavaScript. Python runs inside the sandbox above; `go`, `cargo` and `cmake` have none.
 
 What a job starts is confined where a
 backend exists: on Linux with bubblewrap a job's child process runs in a rebuilt root
