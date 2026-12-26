@@ -100,6 +100,50 @@ fn refused_note(paths: &[String]) -> String {
     )
 }
 
+fn same_name(f: &str) -> String {
+    super::to_slash(&super::abs_string(f)).to_lowercase()
+}
+
+/// Which of `files` the project's own vitest passes. It runs on node, with all
+/// that the account may do, and so only when it is asked for (`--confirm`).
+fn ask_vitest(cwd: &str, files: &[&str]) -> Result<std::collections::HashSet<String>, String> {
+    let vitest = join(&[cwd, "node_modules", "vitest", "vitest.mjs"]);
+    if !std::path::Path::new(&vitest).is_file() {
+        return Err("the project has no vitest installed".into());
+    }
+    let node = super::replay::look_path("node").ok_or("there is no node")?;
+    let dir = join(&[cwd, ".aetox-rt", "tmp"]);
+    std::fs::create_dir_all(&dir).map_err(|e| super::io_err_op("mkdir", std::path::Path::new(&dir), &e))?;
+    #[derive(serde::Deserialize)]
+    struct Said {
+        #[serde(rename = "testResults")]
+        files: Vec<File>,
+    }
+    #[derive(serde::Deserialize)]
+    struct File {
+        name: String,
+        status: String,
+    }
+    let mut passed = std::collections::HashSet::new();
+    // A command line has an end.
+    for (n, some) in files.chunks(100).enumerate() {
+        let out = join(&[&dir, &format!("confirm-{}-{n}.json", std::process::id())]);
+        let mut args = vec![vitest.clone(), "run".into(), "--reporter=json".into(), format!("--outputFile={out}")];
+        args.extend(some.iter().map(|f| super::to_slash(f)));
+        // Without it vitest writes the snapshots it has not seen before.
+        if std::env::var_os("CI").is_none() {
+            std::env::set_var("CI", "1");
+        }
+        let ran = super::check::outside(&node, &args, cwd, Duration::from_secs(1800));
+        let text = std::fs::read(&out);
+        let _ = std::fs::remove_file(&out);
+        ran?;
+        let said: Said = serde_json::from_slice(&text.map_err(|_| "vitest gave no result")?).map_err(|e| format!("vitest: {e}"))?;
+        passed.extend(said.files.iter().filter(|f| f.status == "passed").map(|f| same_name(&f.name)));
+    }
+    Ok(passed)
+}
+
 fn dom_tag(l: &DomLookup) -> String {
     if l.name.is_empty() {
         String::new()
@@ -205,6 +249,7 @@ pub fn cmd_test(args: &[String]) -> i32 {
     fs.bool("verbose", false);
     fs.string("include", "");
     fs.string("dom", "auto");
+    fs.bool("confirm", false);
     fs.coverage("coverage");
     if let Err(e) = fs.parse(args) {
         failf(format!("test: {e}"));
@@ -231,6 +276,7 @@ pub fn cmd_test(args: &[String]) -> i32 {
     bundle::sidecar::set_memlimit_mb(env_num0("AETOX_MEMLIMIT_MB", DEFAULT_MEMLIMIT_MB));
     let recycle = env_num0("AETOX_SIDECAR_RECYCLE", DEFAULT_SIDECAR_RECYCLE) as u32;
     let verbose = fs.get_bool("verbose");
+    let confirm = fs.get_bool("confirm");
     let cov = fs.get_cov("coverage");
     let rest = fs.args().to_vec();
     let mut files: Vec<String> = Vec::new();
@@ -380,6 +426,7 @@ pub fn cmd_test(args: &[String]) -> i32 {
     let dom = |f: &str| is_dom.get(f).copied().unwrap_or(false);
 
     let cache = Arc::new(SvelteCache::new_test(&cwd, &cwd, &rtd_s));
+    bundle::mocks::ONE_RUN.store(true, Ordering::Relaxed);
     let start = Instant::now();
     let (plain_results, test_err) = rn.test(&plain);
     rn.close();
@@ -578,7 +625,7 @@ pub fn cmd_test(args: &[String]) -> i32 {
                 }
                 let s = suites.get_mut(&lib.spec).unwrap();
                 if !bundled.is_empty() {
-                    s.run_bundled_dom(bundled, need)
+                    s.run_bundled_dom(f, bundled, need)
                 } else {
                     s.run_file_dom(f, need)
                 }
@@ -630,7 +677,8 @@ pub fn cmd_test(args: &[String]) -> i32 {
                 let mut res = report_result(&f, &rep);
                 res.via = via.to_string();
                 results.lock().unwrap()[job.index] = res.clone();
-                if stream {
+                // One that failed is said when vitest has said it too.
+                if stream && (res.ok || !confirm) {
                     emit(&res);
                 }
             }
@@ -661,7 +709,31 @@ pub fn cmd_test(args: &[String]) -> i32 {
     if let Some(b) = &shared {
         b.kill();
     }
-    let results = results_by_index.lock().unwrap().clone();
+    let mut results = results_by_index.lock().unwrap().clone();
+    if confirm {
+        let red: Vec<usize> = (0..files.len()).filter(|i| suite(&files[*i]) && !results[*i].ok).collect();
+        if !red.is_empty() {
+            let names: Vec<&str> = red.iter().map(|i| files[*i].as_str()).collect();
+            match ask_vitest(&cwd, &names) {
+                Ok(passed) => {
+                    let mut only_here = Vec::new();
+                    for i in &red {
+                        if passed.contains(&same_name(&files[*i])) {
+                            only_here.push(files[*i].as_str());
+                            results[*i] = TestResult { file: files[*i].clone(), ok: true, via: "vitest".into(), ..Default::default() };
+                        }
+                    }
+                    if !only_here.is_empty() {
+                        eprintln!("test: vitest passes these, and this runtime does not: {}", only_here.join(", "));
+                    }
+                }
+                Err(e) => eprintln!("test: --confirm: {e}; the failures stand as they are"),
+            }
+        }
+        if stream {
+            red.iter().for_each(|i| emit(&results[*i]));
+        }
+    }
     let wall = start.elapsed().as_millis() as i64;
     if set_env("AETOX_TIMING") {
         eprintln!(

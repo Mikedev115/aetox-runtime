@@ -6,6 +6,9 @@ import { createRequire } from 'node:module'
 
 const args = process.argv.slice(2)
 const file = args[args.length - 1]
+const given = (name) => (args.find((a) => a.startsWith(name)) ?? name).slice(name.length)
+const config = JSON.parse(given('--config=') || '{}')
+Object.assign(process.env, config.env)
 
 // The require of the packages in the bundle, from the project (bundle/entry.rs).
 globalThis.__aetoxRequire = createRequire(process.cwd().replace(/[\\/]*$/, '/') + 'package.json')
@@ -67,7 +70,7 @@ if (!runner) {
 } else {
   let out
   try {
-    out = await runner.run()
+    out = await runner.run({ file: given('--test='), config })
   } catch (e) {
     // A hook that throws outside a test — beforeAll, afterAll — escapes the
     // shim's own catch. It is still this file failing, and it still says why.

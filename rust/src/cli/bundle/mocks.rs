@@ -8,6 +8,7 @@ use super::{dir, from_slash, is_abs, is_file, join, metafile, read_string, to_sl
 use crate::cli::go_quote;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
 #[derive(Clone, Debug, Default)]
@@ -19,6 +20,10 @@ pub struct Mock {
     /// The test file, and what the factory uses of it.
     pub file: String,
     pub outer: Vec<String>,
+    /// The file has a `vi.doMock` of it: what stands for it is asked when it runs.
+    pub late: bool,
+    /// And a `vi.mock` as well, or only that.
+    pub early: bool,
 }
 
 /// The mocks of one test file, placed, with their factories asking the file for
@@ -70,19 +75,53 @@ const PROBE_ENTRY: &str = "aetox-vitest-probe-entry";
 
 pub fn scan_mocks(src: &str) -> Vec<Mock> {
     let hoisted = scan_hoisted(src);
-    let mut out = Vec::new();
-    let mut i = 0;
-    loop {
-        let Some(j) = src[i..].find("vi.mock(") else { return out };
-        let start = i + j + "vi.mock(".len();
-        let (spec, factory, end) = parse_mock_args(src, start);
-        if !spec.is_empty() {
-            out.push(Mock { spec, factory, dir: String::new(), hoisted: hoisted.clone(), ..Default::default() });
+    let mut out: Vec<Mock> = Vec::new();
+    for call in ["vi.mock(", "vi.doMock("] {
+        let late = call == "vi.doMock(";
+        let mut i = 0;
+        while let Some(j) = src[i..].find(call) {
+            let start = i + j + call.len();
+            // `vi.mock(import('./x'), …)`, the form that has types.
+            let typed = src[start..].trim_start().strip_prefix("import(").map(|r| src.len() - r.len());
+            let (spec, factory, end) = match typed {
+                None => parse_mock_args(src, start),
+                Some(at) => {
+                    let (spec, _, close) = parse_mock_args(src, at);
+                    let close = close.min(src.len());
+                    let rest = src[close..].trim_start();
+                    if rest.starts_with(',') {
+                        // The rest of the call, with a name put before it.
+                        let from = src.len() - rest.len();
+                        let (_, factory, n) = parse_mock_args(&format!("''{}", &src[from..]), 0);
+                        (spec, factory, from + n.saturating_sub(2))
+                    } else {
+                        (spec, String::new(), close)
+                    }
+                }
+            };
+            if late {
+                match out.iter_mut().find(|m| m.spec == spec) {
+                    Some(m) => m.late = true,
+                    None if spec.is_empty() => {}
+                    None => out.push(Mock { spec, late, ..Default::default() }),
+                }
+            } else if !spec.is_empty() {
+                out.push(Mock { spec, factory, hoisted: hoisted.clone(), early: true, ..Default::default() });
+            }
+            if end <= start {
+                break;
+            }
+            i = end.min(src.len());
         }
-        if end <= start {
-            return out;
-        }
-        i = end.min(src.len());
+    }
+    out
+}
+
+/// `fs` and `node:fs` are one module, and a test may name it the other way.
+fn node_twin(spec: &str) -> Option<String> {
+    match spec.strip_prefix("node:") {
+        Some(bare) => crate::loader::is_node_builtin(bare).then(|| bare.to_string()),
+        None => crate::loader::is_node_builtin(spec).then(|| format!("node:{spec}")),
     }
 }
 
@@ -353,12 +392,29 @@ pub struct MockProbe {
 
 pub type MockProbes = BTreeMap<String, MockProbe>;
 
+/// Set by a run that ends with its tests. What a module exports and imports is
+/// the same for every test file that mocks it, and each time it is asked for is a
+/// build of all that lies behind it. A session outlives the files, and asks again.
+pub static ONE_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn probe_once(m: &Mock, tmpl: &BuildOptions, svc: &Option<sidecar::Service>) -> Result<MockProbe, String> {
+    type Known = HashMap<(String, String), Arc<std::sync::OnceLock<Result<MockProbe, String>>>>;
+    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
+    if !ONE_RUN.load(std::sync::atomic::Ordering::Relaxed) {
+        return probe_exports(&m.dir, &m.spec, tmpl, svc);
+    }
+    let what = if m.spec.starts_with('.') { join(&[&m.dir, &from_slash(&m.spec)]) } else { m.spec.clone() };
+    let slot = KNOWN.lock().unwrap().entry((tmpl.abs_working_dir.clone(), what)).or_default().clone();
+    // Two that ask at once wait for one build.
+    slot.get_or_init(|| probe_exports(&m.dir, &m.spec, tmpl, svc)).clone()
+}
+
 pub fn probe_mocks(mocks: &[Mock], tmpl: &BuildOptions, svc: &Option<sidecar::Service>) -> MockProbes {
     let mut seen = BTreeSet::new();
     let todo: Vec<&Mock> = mocks.iter().filter(|m| !m.dir.is_empty() && seen.insert(m.spec.clone())).collect();
     // Each is a build of its own, and none waits for another.
     std::thread::scope(|s| {
-        let runs: Vec<_> = todo.iter().map(|m| (m, s.spawn(|| probe_exports(&m.dir, &m.spec, tmpl, svc)))).collect();
+        let runs: Vec<_> = todo.iter().map(|m| (m, s.spawn(|| probe_once(m, tmpl, svc)))).collect();
         runs.into_iter()
             .filter_map(|(m, h)| Some((m.spec.clone(), h.join().ok()?.ok()?)))
             .filter(|(_, p)| !p.names.is_empty())
@@ -403,7 +459,25 @@ fn probe_exports(d: &str, spec: &str, tmpl: &BuildOptions, svc: &Option<sidecar:
         graph.insert(clean_path(&p));
     }
     let resolved = resolved.lock().unwrap().clone();
+    if names.is_empty() {
+        names = commonjs_names(&resolved);
+    }
     Ok(MockProbe { resolved, names, graph })
+}
+
+/// What a CommonJS file exports, as its text says: esbuild knows it only when it runs.
+fn commonjs_names(file: &str) -> Vec<String> {
+    static SAID: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"Object\.defineProperty\(exports,\s*["']([A-Za-z_$][\w$]*)["']|\bexports\.([A-Za-z_$][\w$]*)\s*="#).unwrap()
+    });
+    let Ok(src) = read_string(file) else { return Vec::new() };
+    let all: BTreeSet<String> = SAID
+        .captures_iter(&src)
+        .filter_map(|c| c.get(1).or_else(|| c.get(2)))
+        .map(|m| m.as_str().to_string())
+        .filter(|n| n != "__esModule")
+        .collect();
+    all.into_iter().collect()
 }
 
 fn strip_namespace(p: &str) -> String {
@@ -426,6 +500,7 @@ fn clean_path(p: &str) -> String {
 
 static JS_IDENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_$][\w$]*$").unwrap());
 const MOCK_LOCAL: &str = "__aetoxMock";
+const TOP_NAMESPACE: &str = "aetox-vitest-top";
 
 fn write_exports(js: &mut String, names: &[String], default_expr: &str) {
     for (i, n) in names.iter().enumerate() {
@@ -482,18 +557,48 @@ struct MockState {
     resolved: HashMap<String, String>,
 }
 
+/// One file under one name, whichever link or address led to it: a test may mock a
+/// package of another package by the path of its file.
+fn real_file(p: &str) -> String {
+    let p = match url::Url::parse(p) {
+        Ok(u) if u.scheme() == "file" => u.to_file_path().map(|f| crate::cli::path_string(&f)).unwrap_or_else(|_| p.to_string()),
+        _ => p.to_string(),
+    };
+    match std::fs::canonicalize(&p) {
+        Ok(r) if is_abs(&p) => {
+            let r = crate::cli::path_string(&r);
+            r.strip_prefix(r"\\?\").filter(|s| !s.starts_with("UNC")).unwrap_or(&r).to_string()
+        }
+        _ => p,
+    }
+}
+
+/// The file node loads for `spec` from a file in `dir`.
+fn node_file(spec: &str, dir: &str) -> Option<String> {
+    let real = real_file(dir);
+    let at = Path::new(&real);
+    match crate::loader::resolve(spec, Some(&at.join("entry.mjs")), at, at) {
+        Ok(crate::loader::Resolved::File(f)) => Some(real_file(&crate::cli::path_string(&f))),
+        _ => None,
+    }
+}
+
 pub fn mock_plugin(mocks: &[Mock], probes: &MockProbes, find: &super::Finder) -> Plugin {
     let mut by_spec: HashMap<String, Mock> = HashMap::new();
     for m in mocks {
+        if let Some(twin) = node_twin(&m.spec) {
+            by_spec.entry(twin).or_insert_with(|| m.clone());
+        }
         by_spec.insert(m.spec.clone(), m.clone());
     }
     let mut by_resolved: HashMap<String, MockProbe> = HashMap::new();
     let mut by_spec_path: HashMap<String, Mock> = HashMap::new();
     for m in mocks {
         if let Some(p) = probes.get(&m.spec) {
-            if !p.resolved.is_empty() && !by_resolved.contains_key(&p.resolved) {
-                by_resolved.insert(p.resolved.clone(), p.clone());
-                by_spec_path.insert(p.resolved.clone(), m.clone());
+            let real = real_file(&p.resolved);
+            if !p.resolved.is_empty() && !by_resolved.contains_key(&real) {
+                by_resolved.insert(real.clone(), p.clone());
+                by_spec_path.insert(real, m.clone());
             }
         }
     }
@@ -526,7 +631,7 @@ pub fn mock_plugin(mocks: &[Mock], probes: &MockProbes, find: &super::Finder) ->
     };
     plugin
         .resolve(".*", "", move |args, ctx| {
-            if args.namespace == VITEST_MOCK_NAMESPACE || args.importer.is_empty() {
+            if args.namespace == VITEST_MOCK_NAMESPACE || args.namespace == super::loaders::INTEROP || args.importer.is_empty() {
                 return Ok(ResolveResult::default());
             }
             let d = dir(&args.importer);
@@ -555,6 +660,18 @@ pub fn mock_plugin(mocks: &[Mock], probes: &MockProbes, find: &super::Finder) ->
                 Some(a) => a,
                 None => {
                     let path = find.file(&args.path, &d).unwrap_or_else(|| find.ask(&args.path, &d, "entry-point", ctx).path);
+                    let mut path = real_file(&path);
+                    // A mock may name the file of a package, and the one node takes for
+                    // it: esbuild takes another where a package has one for bundlers.
+                    if !by_resolved.contains_key(&path) && !args.path.starts_with('.') && !is_abs(&args.path) {
+                        let f = node_file(&args.path, &d);
+                        if super::debug() {
+                            eprintln!("mock: {} from {d}: {path}, node {f:?}, mocked {:?}", args.path, by_resolved.keys());
+                        }
+                        if let Some(f) = f.filter(|f| by_resolved.contains_key(f)) {
+                            path = f;
+                        }
+                    }
                     st.lock().unwrap().resolved.insert(key, path.clone());
                     path
                 }
@@ -609,6 +726,48 @@ fn mock_module_source(t: &MockTarget) -> String {
     } else {
         t.spec.clone()
     };
+    // One double for all who import it, by whatever name.
+    let key = if !t.resolved.is_empty() {
+        t.resolved.clone()
+    } else if !t.original.is_empty() {
+        t.original.clone()
+    } else if t.spec.starts_with('.') {
+        join(&[&dir(&t.importer), &from_slash(&t.spec)])
+    } else {
+        t.spec.trim_start_matches("node:").to_string()
+    };
+    let once = |make: &str| format!("await globalThis.__aetoxOnce({}, {make})", go_quote(&key));
+    if m.late {
+        names.push("default".into());
+        let names = unique_sorted(names);
+        js.push_str("import { vi, __aetoxAutomock, __aetoxRegisterActual } from 'vitest'\n");
+        if !m.outer.is_empty() {
+            js.push_str(&super::scopes::asks(&m.file));
+        }
+        for h in &hoisted_for(&m.factory, &m.hoisted) {
+            js.push_str(&format!("const {} = __aetoxHoist({}, {})\n", h.name, h.index, h.factory));
+        }
+        if !hoisted_for(&m.factory, &m.hoisted).is_empty() {
+            js.insert_str(0, "import { __aetoxHoist } from 'vitest'\n");
+        }
+        let auto = format!("__aetoxAutomock(await __aetoxImportOriginal(), {})", json_array(&names));
+        let early = if !m.early {
+            "await __aetoxImportOriginal()".to_string()
+        } else if m.factory.is_empty() {
+            auto.clone()
+        } else {
+            once(&format!("() => ({})(__aetoxImportOriginal)", m.factory))
+        };
+        js.push_str(&format!(
+            "const __aetoxImportOriginal = () => import({})\n__aetoxRegisterActual({}, __aetoxImportOriginal)\n\
+             const __late = globalThis.__aetoxLate({})\n\
+             const {MOCK_LOCAL} = !__late ? {early} : __late.real ? await __aetoxImportOriginal() : \
+             __late.factory ? await (__late.made ??= __late.factory(__aetoxImportOriginal)) : {auto}\n",
+            go_quote(&original), go_quote(&m.spec), go_quote(&m.spec)
+        ));
+        write_exports(&mut js, &names, &default_of(MOCK_LOCAL));
+        return js;
+    }
     if m.factory.is_empty() {
         names.push("default".into());
         let names = unique_sorted(names);
@@ -630,20 +789,49 @@ fn mock_module_source(t: &MockTarget) -> String {
     for h in &hoisted {
         js.push_str(&format!("const {} = __aetoxHoist({}, {})\n", h.name, h.index, h.factory));
     }
-    if !t.resolved.is_empty() {
+    let wanted = wants_original(m);
+    if wanted == Wanted::Never {
+        // Nobody asks for the real one, and then it does not run: what it does when it
+        // is loaded, and what it imports, is no part of the test.
+        js.push_str("const __aetoxImportOriginal = undefined\n");
+    } else if wanted == Wanted::Now && !t.resolved.is_empty() {
         js.push_str(&format!("import * as __aetoxOriginal from {}\n", go_quote(&original)));
         js.push_str("const __aetoxImportOriginal = () => Promise.resolve(__aetoxOriginal)\n");
     } else {
         js.push_str(&format!("const __aetoxImportOriginal = () => import({})\n", go_quote(&original)));
     }
-    js.push_str(&format!("__aetoxRegisterActual({}, __aetoxImportOriginal)\n", go_quote(&m.spec)));
-    js.push_str(&format!("const {MOCK_LOCAL} = await ("));
-    js.push_str(&m.factory);
-    js.push_str(")(__aetoxImportOriginal)\n");
+    if wanted != Wanted::Never {
+        js.push_str(&format!("__aetoxRegisterActual({}, __aetoxImportOriginal)\n", go_quote(&m.spec)));
+    }
+    js.push_str(&format!("const {MOCK_LOCAL} = {}\n", once(&format!("() => ({})(__aetoxImportOriginal)", m.factory))));
     names.push("default".into());
-    let default = format!("({MOCK_LOCAL} && typeof {MOCK_LOCAL} === \"object\" && \"default\" in {MOCK_LOCAL} ? {MOCK_LOCAL}.default : {MOCK_LOCAL})");
-    write_exports(&mut js, &unique_sorted(names), &default);
+    write_exports(&mut js, &unique_sorted(names), &default_of(MOCK_LOCAL));
     js
+}
+
+/// When the module a factory stands in for is asked for.
+#[derive(PartialEq, Clone, Copy)]
+enum Wanted {
+    Never,
+    /// By `vi.importActual` or `vi.doUnmock`, if the test gets there.
+    Perhaps,
+    /// By the factory's own parameter.
+    Now,
+}
+
+fn wants_original(m: &Mock) -> Wanted {
+    static NO_PARAMETER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(?:async\s*)?(?:function\s*[\w$]*\s*)?\(\s*\)").unwrap());
+    if !NO_PARAMETER.is_match(&m.factory) {
+        return Wanted::Now;
+    }
+    match read_string(&m.file) {
+        Ok(s) if !["importActual", "unmock", "doUnmock"].iter().any(|w| s.contains(w)) => Wanted::Never,
+        _ => Wanted::Perhaps,
+    }
+}
+
+fn default_of(m: &str) -> String {
+    format!("({m} && typeof {m} === \"object\" && \"default\" in {m} ? {m}.default : {m})")
 }
 
 fn word_re(name: &str) -> Regex {
@@ -670,7 +858,17 @@ fn lower_clean(p: &str) -> String {
 pub fn test_source_plugin(files: &BTreeSet<String>, root: &str, dev: bool) -> Plugin {
     let set: BTreeSet<String> = files.iter().map(|f| lower_clean(f)).collect();
     let root = root.to_string();
-    Plugin::new("aetox-vitest-hoisted").load(r"\.[cm]?[jt]sx?$", "", move |args, _| {
+    let tops: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+    let said = tops.clone();
+    let plugin = Plugin::new("aetox-vitest-hoisted")
+        .resolve(r"\?aetox-top=\d+$", "", |args, _| {
+            Ok(ResolveResult { path: args.path.clone(), namespace: TOP_NAMESPACE.into(), ..Default::default() })
+        })
+        .load(".*", TOP_NAMESPACE, move |args, _| {
+            let js = said.lock().unwrap().get(&args.path).cloned().unwrap_or_default();
+            Ok(LoadResult::text(js, "js").dir(&dir(&args.path)))
+        });
+    plugin.load(r"\.[cm]?[jt]sx?$", "", move |args, _| {
         if !set.contains(&lower_clean(&args.path)) {
             return Ok(LoadResult::default());
         }
@@ -692,9 +890,33 @@ pub fn test_source_plugin(files: &BTreeSet<String>, root: &str, dev: bool) -> Pl
             out = ep;
             changed = true;
         }
+        let place = super::dirname_header(&out, &args.path);
+        if !place.is_empty() {
+            out.insert_str(0, &place.replace('\n', " "));
+            changed = true;
+        }
+        if let Some(js) = super::with_metadata(&root, &out, &args.path) {
+            out = js;
+            changed = true;
+        }
+        let (globbed, any) = super::rewrite_globs(&out, &args.path)?;
+        if any {
+            out = globbed;
+            changed = true;
+        }
         if !given.is_empty() {
-            let head = super::scopes::gives(&args.path, &out, &given);
-            out.insert_str(0, &head);
+            let mut rest = given.clone();
+            // From the last to the first, so that the places stay true.
+            for (i, (end, names, js)) in super::scopes::gives_imports(&args.path, &out, &given).into_iter().enumerate().rev() {
+                let name = format!("{}?aetox-top={i}", args.path);
+                out.insert_str(end, &format!("; import {};", go_quote(&name)));
+                rest.retain(|n| !names.contains(n));
+                tops.lock().unwrap().insert(name, js);
+            }
+            if !rest.is_empty() {
+                let head = super::scopes::gives(&args.path, &out, &rest);
+                out.insert_str(0, &head);
+            }
             changed = true;
         }
         if !changed {
@@ -765,11 +987,17 @@ static NAMESPACE_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?m)^\s*import\s+\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+from\s+(?:'([^']+)'|"([^"]+)")"#).unwrap()
 });
 
+/// `const mod = await import('./x')`, which a test makes to spy on it.
+static NAMESPACE_AWAITED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+import(?:<[^>]*>)?\(\s*(?:'([^']+)'|"([^"]+)")\s*\)"#).unwrap()
+});
+
 pub fn scan_live_spies(s: &str) -> Vec<(String, Vec<String>)> {
-    let mut alias_of: BTreeMap<String, String> = BTreeMap::new();
-    for m in NAMESPACE_IMPORT.captures_iter(s) {
+    // One name may stand for a different module in every test.
+    let mut alias_of: BTreeSet<(String, String)> = BTreeSet::new();
+    for m in NAMESPACE_IMPORT.captures_iter(s).chain(NAMESPACE_AWAITED.captures_iter(s)) {
         let spec = m.get(2).or_else(|| m.get(3)).map(|x| x.as_str()).unwrap_or("");
-        alias_of.insert(m[1].to_string(), spec.to_string());
+        alias_of.insert((m[1].to_string(), spec.to_string()));
     }
     let mut order: Vec<String> = Vec::new();
     let mut by_spec: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -904,7 +1132,22 @@ pub fn wrap_live_exports(src: &str, names: &[String]) -> Option<String> {
     let mut wrapped = 0;
     for name in names {
         let re = Regex::new(&format!(r"(?m)^export\s+(async\s+)?function\s+{}\s*\(", regex::escape(name))).unwrap();
-        let Some(loc) = re.captures(&s) else { continue };
+        let Some(loc) = re.captures(&s) else {
+            // The same of a function kept in a constant.
+            let held = Regex::new(&format!(
+                r"(?m)^export\s+const\s+{}\b([^=\n]*)=(\s*(?:async\s+|async\s*)?(?:function\b|\([^;{{}}]*\)\s*(?::[^=;{{}}]+)?=>|[\w$]+\s*=>))",
+                regex::escape(name)
+            ))
+            .unwrap();
+            if held.is_match(&s) {
+                wrapped += 1;
+                let imp = format!("__aetoxLiveImpl{wrapped}");
+                s = held.replace(&s, format!("const {imp}${{1}}=${{2}}")).into_owned();
+                tail.push_str(&format!("export function {name}(...args) {{ return __aetoxLive({name}, {imp}, this, args) }}\n"));
+                tail.push_str(&format!("__aetoxLiveCell({name}, {imp});\n"));
+            }
+            continue;
+        };
         let whole = loc.get(0).unwrap();
         let after = &s[whole.end()..];
         let open = after.find('{');
@@ -1099,7 +1342,7 @@ fn build_epoch(root: &str, test_file: &str, specs: &[String], dev: bool, tmpl: &
         if f.path.is_empty() || !f.path.ends_with(".mjs") {
             continue;
         }
-        let body = configurable_exports(&f.contents);
+        let body = super::entry::with_require(configurable_exports(&f.contents));
         let tmp = format!("{}.{}.tmp", out, std::process::id());
         std::fs::write(&tmp, body).map_err(|e| crate::cli::io_err_op("open", std::path::Path::new(&tmp), &e))?;
         if let Err(e) = std::fs::rename(&tmp, &out) {

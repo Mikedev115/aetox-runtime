@@ -542,11 +542,13 @@ pub const USAGE: &str = r#"aetox-rt — run JavaScript and TypeScript on the Aet
                 [--deterministic] [--coverage[=DIR]]
                 [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]...
                 [--allow-env=NAME]... [--allow-run=PROGRAM]... [--allow-native=PATH]...
-                [--verbose] [--include=GLOB] [<file> | <dir>]...
+                [--confirm] [--verbose] [--include=GLOB] [<file> | <dir>]...
                 without a name: every test the vitest or vite config takes.
                 Its alias, setupFiles, globals, environment and define are
                 read, and resolveId hooks written in it; aetox.config.json,
                 where there is one, is read instead
+                --confirm runs the files that failed again with the project's own
+                vitest, on node and outside every grant, and takes its word
                 a test reads the current directory and the PATHs of --allow-fs
                 (AETOX_TEST_GRANT=DIR[;DIR...] says the same); nothing else
   aetox-rt compile [-o FILE] [--minify] [--host=FILE] <entry>

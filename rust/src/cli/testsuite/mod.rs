@@ -7,7 +7,8 @@ use super::runner::{self, Runner};
 use super::{base, dir, go_quote, join};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use regex::Regex;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 const DRIVER: &str = include_str!("runner.mjs");
@@ -154,6 +155,7 @@ pub struct Suite {
     out: Arc<Mutex<Vec<String>>>,
     globals: bool,
     setup: Vec<String>,
+    options: String,
     seq: i64,
     dom: String,
 }
@@ -197,6 +199,7 @@ impl Suite {
             out,
             globals: o.globals || cfg.test.globals,
             setup: cfg.test.setup_files,
+            options: serde_json::Value::Object(cfg.test.options).to_string(),
             seq: 0,
             dom: o.dom,
         })
@@ -238,15 +241,15 @@ impl Suite {
             Ok(b) => b,
             Err(e) => return Ok(Report::load(e)),
         };
-        self.run(&drv, &bundled, need_dom)
+        self.run(&drv, &abs, &bundled, need_dom)
     }
 
-    pub fn run_bundled_dom(&mut self, bundled: &str, need_dom: bool) -> Result<Report, String> {
+    pub fn run_bundled_dom(&mut self, file: &str, bundled: &str, need_dom: bool) -> Result<Report, String> {
         let drv = write_driver(&self.dir)?;
-        self.run(&drv, bundled, need_dom)
+        self.run(&drv, &super::abs_string(file), bundled, need_dom)
     }
 
-    fn run(&mut self, drv: &str, bundled: &str, need_dom: bool) -> Result<Report, String> {
+    fn run(&mut self, drv: &str, file: &str, bundled: &str, need_dom: bool) -> Result<Report, String> {
         self.out.lock().unwrap().clear();
         let mut argv = Vec::new();
         if self.globals {
@@ -255,6 +258,8 @@ impl Suite {
         if need_dom && !self.dom.is_empty() {
             argv.push(format!("--dom={}", self.dom));
         }
+        argv.push(format!("--test={file}"));
+        argv.push(format!("--config={}", self.options));
         argv.push(bundled.to_string());
         let term = self.rn.job(drv, &argv);
         let out = self.out.lock().unwrap().clone();
@@ -294,31 +299,10 @@ pub fn needs_dom(src: &str) -> bool {
     src.contains("@testing-library/svelte")
 }
 
+/// The first one anywhere in the file: vitest looks for it with this very pattern.
 fn docblock_environment(src: &str) -> String {
-    const MARKER: &str = "@vitest-environment";
-    let mut in_block = false;
-    for raw in src.split('\n') {
-        let line = raw.trim();
-        if !in_block {
-            if line.is_empty() {
-                continue;
-            } else if line.starts_with("//") {
-            } else if line.starts_with("/*") {
-                in_block = !line.contains("*/");
-            } else if line.starts_with('*') {
-            } else {
-                return String::new();
-            }
-        } else if line.contains("*/") {
-            in_block = false;
-        }
-        let Some(i) = line.find(MARKER) else { continue };
-        let rest = line[i + MARKER.len()..].trim();
-        let rest = rest.strip_prefix('=').unwrap_or(rest).trim();
-        let Some(first) = rest.split_whitespace().next() else { continue };
-        return first.trim_matches(|c| "*/\"'` ".contains(c)).to_string();
-    }
-    String::new()
+    static MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"@(?:vitest|jest)-environment\s+([\w-]+)\b").unwrap());
+    MARK.captures(src).map(|c| c[1].to_string()).unwrap_or_default()
 }
 
 pub fn needs_dom_for(src: &str, project_env: &str) -> (bool, String) {
@@ -546,6 +530,12 @@ pub fn dom_library(root: &str, env: &str) -> Result<DomLookup, String> {
 
 fn find_dom_library(root: &str, name: &str) -> Option<DomLookup> {
     let mut cands = vec![join(&[root, "node_modules", name]), join(&[root, ".aetox-rt", "store", "node_modules", name])];
+    // The packages of a workspace lie above the package that is tested.
+    let mut up = dir(root);
+    while !up.is_empty() && up != dir(&up) {
+        cands.push(join(&[&up, "node_modules", name]));
+        up = dir(&up);
+    }
     if let Some(c) = bundle::sidecar::user_cache_dir() {
         cands.push(join(&[&super::path_string(&c), "aetox-rt", "dom", "node_modules", name]));
     }
@@ -586,6 +576,10 @@ fn lookup_package(d: &str) -> Result<DomLookup, String> {
         #[serde(default, deserialize_with = "bundle::null_default")]
         module: String,
     }
+    // Where a package really is, its own packages are found: pnpm has them beside
+    // it there, and nothing under the name it is linked by.
+    let real = std::fs::canonicalize(d).map(|p| super::path_string(&p)).unwrap_or_default();
+    let d = real.strip_prefix(r"\\?\").filter(|p| !p.starts_with("UNC")).unwrap_or(if real.is_empty() { d } else { &real });
     let p = join(&[d, "package.json"]);
     let raw = std::fs::read(&p).map_err(|e| super::io_err_op("open", Path::new(&p), &e))?;
     let pj: Pj = serde_json::from_slice(&raw).map_err(|e| format!("{d}/package.json: {e}"))?;
@@ -739,7 +733,9 @@ mod tests {
     #[test]
     fn docblock_and_vite() {
         assert_eq!(docblock_environment("/**\n * @vitest-environment jsdom\n */\nimport x"), "jsdom");
-        assert_eq!(docblock_environment("import x\n// @vitest-environment jsdom"), "");
+        // vitest 4.1.10 reads the whole file (`detectCodeBlock`).
+        assert_eq!(docblock_environment("import x\n// @vitest-environment jsdom"), "jsdom");
+        assert_eq!(docblock_environment("import x"), "");
         assert_eq!(environment_from_vite_config("export default { test: { environment: 'happy-dom' } }"), "happy-dom");
         assert!(dom_route("auto", "jsdom"));
         assert!(!dom_route("auto", ""));

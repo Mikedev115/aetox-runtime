@@ -103,6 +103,7 @@ fn sources(dir: &Path, n: &mut u64, sum: &mut u64) {
 #[derive(serde::Deserialize, serde::Serialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 struct Said {
+    options: serde_json::Map<String, serde_json::Value>,
     vitest: bool,
     globals: bool,
     pass_with_no_tests: bool,
@@ -151,6 +152,7 @@ pub fn read(root: &str) -> TestConfig {
         alias: said.alias,
         exact: said.exact,
         dedupe: said.dedupe,
+        options: said.options,
     };
     asked.insert(root.to_string(), c.clone());
     c

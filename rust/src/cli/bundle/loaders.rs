@@ -3,12 +3,17 @@
 
 use super::sidecar::{self, BuildOptions, LoadResult, Plugin, ResolveResult};
 use super::{asset_loaders, dir, from_slash, is_abs, is_dir, is_file, join, metafile, read_string, rel_slash, store_node_modules};
+use crate::cli::to_slash;
 use crate::cli::go_quote;
 use regex::Regex;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
-const INTEROP: &str = "aetox-interop";
+/// A CommonJS package seen as an ES module; what it imports is that package.
+pub const INTEROP: &str = "aetox-interop";
+/// What a bundled file `require`s and the host keeps: `<folder>|<name>`.
+const REQUIRED: &str = "aetox-required";
 
 #[derive(Clone, Copy)]
 enum Host {
@@ -129,15 +134,21 @@ impl LoaderPlugin {
                 return Ok(ResolveResult { path: format!("node:{name}"), external: true, ..Default::default() });
             }
             if p.host && args.kind != "require-call" {
-                let external = ResolveResult { path: args.path.clone(), external: true, ..Default::default() };
-                match p.host_loads(&args.path) {
-                    _ if args.namespace == INTEROP => return Ok(external),
-                    Host::Module => return Ok(external),
-                    Host::CommonJs => {
-                        return Ok(ResolveResult { path: args.path.clone(), namespace: INTEROP.into(), ..Default::default() })
-                    }
-                    Host::No => {}
+                let external = |path: String| ResolveResult { path, external: true, ..Default::default() };
+                if args.namespace == INTEROP {
+                    return Ok(external(args.path.clone()));
                 }
+                match p.host_loads(&args.path, &args.resolve_dir) {
+                    (Host::Module, name) => return Ok(external(name)),
+                    (Host::CommonJs, name) => return Ok(ResolveResult { path: name, namespace: INTEROP.into(), ..Default::default() }),
+                    (Host::No, _) => {}
+                }
+            }
+            // The one copy the rest of the test has: a second one of a package that keeps
+            // a list (class-transformer, React) would not know what the first was told.
+            if p.host && args.kind == "require-call" && matches!(p.host_loads(&args.path, &args.resolve_dir), (Host::CommonJs, _)) {
+                let path = format!("{}|{}", to_slash(&args.resolve_dir), args.path);
+                return Ok(ResolveResult { path, namespace: REQUIRED.into(), ..Default::default() });
             }
             let (pkg, rest) = split_spec(&args.path);
             let one = p.dedupe.iter().any(|n| n == pkg);
@@ -168,25 +179,16 @@ impl LoaderPlugin {
     /// run. vitest does the same: a package is part of the test's bundle only
     /// when node could not load it. A project with Svelte keeps everything in
     /// the bundle, because its packages have to agree on Svelte's browser build.
-    fn host_loads(&self, spec: &str) -> Host {
-        static SEEN: LazyLock<Mutex<HashMap<(String, String), Host>>> = LazyLock::new(Default::default);
+    ///
+    /// With it comes the name to load it by: its own where the project has the
+    /// package, and its file where only the one that imports it does, as pnpm keeps
+    /// what a package of the workspace needs.
+    fn host_loads(&self, spec: &str, dir: &str) -> (Host, String) {
+        type Seen = HashMap<(String, String), Option<(Host, String)>>;
+        static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Default::default);
         static ESM: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r#"(?m)^\s*(?:import\s*[\w{*"']|export\s*[\w{*])"#).unwrap());
-        let key = (self.root.clone(), spec.to_string());
-        if let Some(y) = SEEN.lock().unwrap().get(&key) {
-            return *y;
-        }
-        let ask = || {
-            if is_dir(&join(&[&self.root, "node_modules", "svelte"])) {
-                return Host::No;
-            }
-            // Asked from where the bundle will lie.
-            let root = std::path::PathBuf::from(&self.root);
-            let from = root.join(".aetox-rt").join("tmp").join("tests").join("entry.mjs");
-            let store = root.join(".aetox-rt").join("store");
-            let Ok(crate::loader::Resolved::File(f)) = crate::loader::resolve(spec, Some(&from), &root, &store) else {
-                return Host::No;
-            };
+            LazyLock::new(|| Regex::new(r#"(?m)^\s*(?:import\s+\w|import\s*[{*"']|export\s+\w|export\s*[{*])"#).unwrap());
+        let of = |f: &Path| {
             if !f.components().any(|c| c.as_os_str() == "node_modules") {
                 return Host::No;
             }
@@ -205,7 +207,7 @@ impl LoaderPlugin {
                     // An import in a file node takes for CommonJS: only a bundler reads it.
                     if module {
                         Host::Module
-                    } else if std::fs::read_to_string(&f).is_ok_and(|s| !ESM.is_match(&s)) {
+                    } else if std::fs::read_to_string(f).is_ok_and(|s| !ESM.is_match(&s)) {
                         Host::CommonJs
                     } else {
                         Host::No
@@ -214,9 +216,41 @@ impl LoaderPlugin {
                 _ => Host::No,
             }
         };
-        let y = ask();
-        SEEN.lock().unwrap().insert(key, y);
-        y
+        let root = std::path::PathBuf::from(&self.root);
+        let from = |at: &Path| {
+            let key = (at.to_string_lossy().into_owned(), spec.to_string());
+            if let Some(y) = SEEN.lock().unwrap().get(&key) {
+                return y.clone();
+            }
+            let store = root.join(".aetox-rt").join("store");
+            let y = match crate::loader::resolve(spec, Some(&at.join("entry.mjs")), &root, &store) {
+                Ok(crate::loader::Resolved::File(f)) => Some((of(&f), url::Url::from_file_path(&f).map(String::from).unwrap_or_default())),
+                _ => None,
+            };
+            if super::debug() {
+                eprintln!("host: {spec} from {}: {}", at.display(), match &y {
+                    None => "not found",
+                    Some((Host::No, _)) => "bundled",
+                    Some((Host::Module, _)) => "module",
+                    Some((Host::CommonJs, _)) => "commonjs",
+                });
+            }
+            SEEN.lock().unwrap().insert(key, y.clone());
+            y
+        };
+        if is_dir(&join(&[&self.root, "node_modules", "svelte"])) {
+            return (Host::No, String::new());
+        }
+        // Asked from where the bundle will lie, and then from who imports it.
+        if let Some((h, _)) = from(&root.join(".aetox-rt").join("tmp").join("tests")) {
+            return (h, spec.to_string());
+        }
+        let real = std::fs::canonicalize(dir).map(|p| crate::cli::path_string(&p)).unwrap_or_default();
+        let real = real.strip_prefix(r"\\?\").filter(|p| !p.starts_with("UNC")).unwrap_or(&real);
+        match from(Path::new(real)) {
+            Some((h, file)) if !file.is_empty() => (h, file),
+            _ => (Host::No, String::new()),
+        }
     }
 
     /// The default of a CommonJS package that was once an ES module: node gives
@@ -230,6 +264,13 @@ impl LoaderPlugin {
                     "import * as ns from {q}\nexport * from {q}\nconst d = ns.default\n\
                      export default d && typeof d === \"object\" && d.__esModule && \"default\" in d ? d.default : d\n"
                 ),
+                "js",
+            ))
+        })
+        .load(".*", REQUIRED, |args, _| {
+            let (dir, spec) = args.path.split_once('|').unwrap_or(("", &args.path));
+            Ok(LoadResult::text(
+                format!("module.exports = globalThis.__aetox.makeRequire({})({})\n", go_quote(dir), go_quote(spec)),
                 "js",
             ))
         })
@@ -280,8 +321,10 @@ impl LoaderPlugin {
                 let from = args.plugin_data.clone().unwrap_or_default();
                 let file = p3.resolve_asset(&args.path, &from)?;
                 let r = p3.build_worker(&file)?;
+                // A function, as vite makes it: where there is no Worker, that is said
+                // when one is made and not when the file is loaded.
                 let js = format!(
-                    "export default class AetoxWorker extends Worker {{\n  constructor(options) {{\n    super(new URL({}, import.meta.url), Object.assign({{ type: \"module\" }}, options))\n  }}\n}}\n",
+                    "export default function WorkerWrapper(options) {{\n  return new Worker(new URL({}, import.meta.url), Object.assign({{ type: \"module\" }}, options))\n}}\n",
                     go_quote(&format!("/{}", crate::cli::to_slash(&r)))
                 );
                 Ok(LoadResult::text(js, "js"))

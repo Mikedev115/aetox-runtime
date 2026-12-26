@@ -9,6 +9,7 @@
 
 use crate::cli::go_quote;
 use oxc_allocator::Allocator;
+use oxc_ast::ast::{ImportDeclarationSpecifier, Statement};
 use oxc_ast::AstKind;
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
@@ -100,10 +101,52 @@ fn changeable(file: &str, src: &str, names: &BTreeSet<String>) -> BTreeSet<Strin
 pub fn asks(file: &str) -> String {
     format!(
         "const {TOP} = (() => {{ const top = (k) => {{ const t = globalThis.__aetoxTops?.[{}]; \
-         if (!t) throw new ReferenceError(\"Cannot access '\" + String(k) + \"' before initialization\"); return t }}; \
+         if (!t || !(k in t)) throw new ReferenceError(\"Cannot access '\" + String(k) + \"' before initialization\"); return t }}; \
          return new Proxy({{}}, {{ get: (_, k) => top(k)[k], set: (_, k, v) => Reflect.set(top(k), k, v) }}) }})()\n",
         go_quote(file)
     )
+}
+
+/// The names of `names` that come from an import, each given as soon as that import
+/// has run: where it ends, and a module that says so. A test's imports run one after
+/// another, and a factory called by a later one may use what an earlier one brought.
+pub fn gives_imports(file: &str, src: &str, names: &BTreeSet<String>) -> Vec<(usize, BTreeSet<String>, String)> {
+    let a = Allocator::default();
+    let parsed = Parser::new(&a, src, kind_of(file)).parse();
+    let mut out = Vec::new();
+    for st in &parsed.program.body {
+        let Statement::ImportDeclaration(d) = st else { continue };
+        if d.import_kind.is_type() {
+            continue;
+        }
+        let mut brought = BTreeSet::new();
+        let mut js = String::new();
+        let Some(from) = d.source.value.as_str().map(go_quote) else { continue };
+        for one in d.specifiers.iter().flatten() {
+            let (local, line) = match one {
+                ImportDeclarationSpecifier::ImportSpecifier(s) if s.import_kind.is_type() => continue,
+                ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                    let what = go_quote(s.imported.name().as_str());
+                    (s.local.name.to_string(), format!("import {{ {what} as {} }} from {from}\n", s.local.name))
+                }
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                    (s.local.name.to_string(), format!("import {} from {from}\n", s.local.name))
+                }
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                    (s.local.name.to_string(), format!("import * as {} from {from}\n", s.local.name))
+                }
+            };
+            if names.contains(&local) {
+                js.push_str(&line);
+                brought.insert(local);
+            }
+        }
+        if !brought.is_empty() {
+            js.push_str(&gives(file, "", &brought));
+            out.push((d.span.end as usize, brought, js));
+        }
+    }
+    out
 }
 
 /// What the test file says first. On its first line, so that no line moves.
@@ -112,7 +155,12 @@ pub fn gives(file: &str, src: &str, names: &BTreeSet<String>) -> String {
     let set = changeable(file, src, names);
     let mut all: Vec<String> = names.iter().map(|n| format!("get {n}() {{ return {n} }}")).collect();
     all.extend(set.iter().map(|n| format!("set {n}(v) {{ {n} = v }}")));
-    format!("(globalThis.__aetoxTops ??= {{}})[{}] = {{ {} }}; ", go_quote(file), all.join(", "))
+    format!(
+        "{{ const tops = globalThis.__aetoxTops ??= {{}}, file = {}; tops[file] = Object.defineProperties(tops[file] ?? {{}}, \
+         Object.getOwnPropertyDescriptors({{ {} }})) }}; ",
+        go_quote(file),
+        all.join(", ")
+    )
 }
 
 #[cfg(test)]
@@ -134,5 +182,8 @@ mod tests {
         let names = ["React", "flags", "x"].map(String::from).into();
         let out = gives("a.test.tsx", src, &names);
         assert!(out.contains("set x(v) { x = v }") && !out.contains("set flags") && !out.contains("set React"), "{out}");
+        let got = gives_imports("a.test.tsx", src, &names);
+        assert_eq!(got.len(), 1);
+        assert!(src[..got[0].0].ends_with("from 'react'") && got[0].2.starts_with("import React from \"react\"\n"), "{:?}", got[0]);
     }
 }

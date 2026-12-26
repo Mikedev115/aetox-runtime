@@ -20,7 +20,13 @@ c = (await c) ?? {}
 const plain = (v) => (typeof v === "function" && v[Symbol.for("aetox.stub")] ? undefined : v)
 const list = (v) => (v === undefined || v === null ? [] : Array.isArray(v) ? v : [v]).map(plain).filter((s) => typeof s === "string")
 const test = plain(c.test) ?? {}
+const options = {}
+for (const k of ["testTimeout", "retry", "clearMocks", "mockReset", "restoreMocks", "unstubEnvs", "unstubGlobals"]) {
+  if (typeof test[k] === "number" || typeof test[k] === "boolean") options[k] = test[k]
+}
+for (const [k, v] of Object.entries(plain(test.env) ?? {})) if (typeof v === "string") (options.env ??= {})[k] = v
 const out = {
+  options,
   vitest: plain(c.test) !== undefined,
   globals: test.globals === true,
   passWithNoTests: test.passWithNoTests === true,

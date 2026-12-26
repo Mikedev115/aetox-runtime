@@ -176,7 +176,7 @@ pub fn build(opt: &Options) -> Result<BuildOut, String> {
         loader: asset_loaders(),
         plugins: vec![
             loaders.bare_plugin(),
-            glob_plugin(false),
+            glob_plugin(&root, false),
             loaders.plugin(),
             katex_plugin(),
             svelte::svelte_plugin(cache.clone()),
@@ -438,6 +438,9 @@ pub struct TestConfig {
     /// `resolve.dedupe`: packages that are the project's own whoever imports them.
     #[serde(skip)]
     pub dedupe: Vec<String>,
+    /// What every test starts from: `testTimeout`, `restoreMocks` and their kind.
+    #[serde(skip)]
+    pub options: serde_json::Map<String, serde_json::Value>,
 }
 
 /// `resolve.alias` of a vite config.
@@ -689,8 +692,56 @@ pub fn linked_modules(root: &str) -> Option<String> {
 static DIRNAME_DECL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?:const|let|var|function|class)\s*\*?\s*(__dirname|__filename)\b").unwrap());
 
+/// A native addon is the host's to load, from where it lies; there is nothing of
+/// it to bundle.
+pub fn addon_plugin() -> Plugin {
+    Plugin::new("native-addon").load(r"\.node$", "", |args, _| {
+        let js = format!("module.exports = globalThis.__aetoxRequire({})\n", go_quote(&args.path));
+        Ok(LoadResult::text(js, "js"))
+    })
+}
+
+/// Whether the project's tsconfig, or one it extends, asks for `emitDecoratorMetadata`.
+pub fn wants_metadata(root: &str) -> bool {
+    static ON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""emitDecoratorMetadata"\s*:\s*(true|false)"#).unwrap());
+    static BASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""extends"\s*:\s*"(\.{1,2}/[^"]+)""#).unwrap());
+    static SEEN: LazyLock<std::sync::Mutex<BTreeMap<String, bool>>> = LazyLock::new(Default::default);
+    if let Some(y) = SEEN.lock().unwrap().get(root) {
+        return *y;
+    }
+    let mut at = Some(join(&[root, "tsconfig.json"]));
+    let mut yes = false;
+    for _ in 0..5 {
+        let Some(file) = at.take() else { break };
+        let Ok(text) = read_string(&file) else { break };
+        if let Some(c) = ON.captures(&text) {
+            yes = &c[1] == "true";
+            break;
+        }
+        at = BASE.captures(&text).map(|c| join(&[&dir(&file), &from_slash(&c[1])])).map(|p| if p.ends_with(".json") { p } else { p + ".json" });
+    }
+    SEEN.lock().unwrap().insert(root.to_string(), yes);
+    yes
+}
+
+/// A decorated file with the types its decorators may ask for. esbuild has the
+/// decorators and not the types.
+pub fn with_metadata(root: &str, src: &str, file: &str) -> Option<String> {
+    static DECORATED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\s*@[A-Za-z_$]|[(,]\s*@[A-Z][\w$]*\(").unwrap());
+    if !(file.ends_with(".ts") || file.ends_with(".mts")) || !DECORATED.is_match(src) || !wants_metadata(root) {
+        return None;
+    }
+    crate::transform::transform_with(src, Path::new(file), file, true).ok()
+}
+
 pub fn dirname_header(src: &str, file: &str) -> String {
-    if !src.contains("__dirname") && !src.contains("__filename") {
+    // `require.main === module` in an ES module: a runner gives it a `module` that is
+    // nobody's main.
+    static MODULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[=!]==?\s*module\b|\bmodule\s*[=!]==?|\bmodule\.(?:exports|id|children|parent|filename)\b").unwrap());
+    static ES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\s*(?:import|export)\b").unwrap());
+    static OWN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:const|let|var|function|class)\s+module\b|\bimport\s+(?:\*\s+as\s+)?module\b|\bmodule\s*\)?\s*=>").unwrap());
+    let wants_module = src.contains("module") && MODULE.is_match(src) && ES.is_match(src) && !OWN.is_match(src);
+    if !src.contains("__dirname") && !src.contains("__filename") && !wants_module {
         return String::new();
     }
     if to_slash(file).contains("/node_modules/") {
@@ -706,6 +757,9 @@ pub fn dirname_header(src: &str, file: &str) -> String {
         }
         let val = if name == "__dirname" { &d } else { &abs };
         b.push_str(&format!("var {} = {};\n", name, go_quote(val)));
+    }
+    if wants_module {
+        b.push_str(&format!("var module = {{ exports: {{}}, id: {0}, filename: {0}, children: [] }};\n", go_quote(&abs)));
     }
     b
 }
@@ -729,7 +783,8 @@ pub fn js_loader(ext: &str) -> Option<&'static str> {
     })
 }
 
-pub fn glob_plugin(esm_dirname: bool) -> Plugin {
+pub fn glob_plugin(root: &str, esm_dirname: bool) -> Plugin {
+    let root = root.to_string();
     Plugin::new("import-meta-glob").load(r"\.[cm]?[jt]sx?$", "", move |args, _| {
         if args.namespace != "file" {
             return Ok(LoadResult::default());
@@ -737,6 +792,12 @@ pub fn glob_plugin(esm_dirname: bool) -> Plugin {
         let Some(loader) = js_loader(&ext(&args.path).to_lowercase()) else { return Ok(LoadResult::default()) };
         let mut src = read_string(&args.path)?;
         let mut injected = false;
+        if esm_dirname && !to_slash(&args.path).contains("/node_modules/") {
+            if let Some(js) = with_metadata(&root, &src, &args.path) {
+                src = js;
+                injected = true;
+            }
+        }
         if esm_dirname {
             let header = dirname_header(&src, &args.path);
             if !header.is_empty() {
