@@ -326,6 +326,9 @@ fn cb_versions(
 /// what went wrong.
 pub fn fs_code(e: &std::io::Error) -> (&'static str, i32, &'static str) {
     use std::io::ErrorKind::*;
+    if e.raw_os_error() == Some(BAD_FD) {
+        return ("EBADF", -4083, "bad file descriptor");
+    }
     match e.kind() {
         // ERROR_ACCESS_DENIED, which libuv calls this and not EACCES.
         PermissionDenied if cfg!(windows) && e.raw_os_error() == Some(5) => ("EPERM", -4048, "operation not permitted"),
@@ -349,7 +352,19 @@ pub fn throw_fs(
 ) {
     let (code, errno, what) = fs_code(e);
     let msg = format!("{}: {}, {} '{}'", code, what, syscall, p.display());
-    let Some(m) = v8::String::new(scope, &msg) else { return };
+    throw_fs_as(scope, syscall, p, code, errno, &msg);
+}
+
+/// The fields of a Node fs error on an error whose sentence is already made.
+fn throw_fs_as(
+    scope: &mut v8::PinScope,
+    syscall: &str,
+    p: &std::path::Path,
+    code: &str,
+    errno: i32,
+    msg: &str,
+) {
+    let Some(m) = v8::String::new(scope, msg) else { return };
     let err = v8::Exception::error(scope, m);
     if let Ok(obj) = v8::Local::<v8::Object>::try_from(err) {
         let pairs: [(&str, v8::Local<v8::Value>); 4] = [
@@ -610,6 +625,13 @@ fn bytes_arg(scope: &mut v8::PinScope, a: &v8::FunctionCallbackArguments) -> Vec
     raw_bytes(scope, a.get(0))
 }
 
+/// `writeFile` and `appendFile`: the whole file in one call, opened the way the
+/// caller's `flag` says. The two differ only in the flag that stands when none
+/// was given, and `prelude.js` fills that in.
+///
+/// Emptying the file is not left to the open: the handle first proves it is the
+/// file the grant was checked on, so a link swapped in between costs nobody
+/// their contents.
 fn cb_write_file(
     scope: &mut v8::PinScope,
     a: v8::FunctionCallbackArguments,
@@ -621,13 +643,15 @@ fn cb_write_file(
     // generation advances before the write happens, not after it.
     crate::loader::fs_changed();
     let data = raw_bytes(scope, a.get(1));
-    let mut f = match std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&real)
-    {
-        Ok(f) => f,
+    let opened = match open_flags(&arg(scope, &a, 2)) {
+        Some(mut how) => {
+            how.opts.truncate(false);
+            how.opts.open(&real).map(|f| (f, how.truncate))
+        }
+        None => Err(std::io::ErrorKind::InvalidInput.into()),
+    };
+    let (mut f, truncate) = match opened {
+        Ok(o) => o,
         Err(e) => {
             throw_fs(scope, "open", &disp, &e);
             return;
@@ -638,41 +662,9 @@ fn cb_write_file(
         throw_code(scope, &msg, &msg);
         return;
     }
-    match f.set_len(0).and_then(|_| f.write_all(&data)) {
-        Ok(_) => {}
-        Err(e) => throw_fs(scope, "write", &disp, &e),
-    }
-}
-
-fn cb_append_file(
-    scope: &mut v8::PinScope,
-    a: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    let j = job();
-    let Some((disp, real)) = fs_path(scope, &a) else { return };
-    crate::loader::fs_changed();
-    let data = raw_bytes(scope, a.get(1));
-    let r = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&real)
-        .and_then(|mut f| {
-            if !opened_is(&f, &real) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "link changed",
-                ));
-            }
-            f.write_all(&data)
-        });
-    if let Err(e) = r {
-        if e.kind() == std::io::ErrorKind::PermissionDenied && e.to_string() == "link changed" {
-            let msg = j.denied("fs", &disp.display().to_string());
-            throw_code(scope, &msg, &msg);
-        } else {
-            throw_fs(scope, "open", &disp, &e);
-        }
+    let emptied = if truncate { f.set_len(0) } else { Ok(()) };
+    if let Err(e) = emptied.and_then(|_| f.write_all(&data)).map_err(write_err) {
+        throw_fs(scope, "write", &disp, &e);
     }
 }
 
@@ -951,47 +943,93 @@ fn fs_err_of(syscall: &str, p: &std::path::Path, e: &std::io::Error) -> Vec<u8> 
     fs_err_data(code, syscall, &p.display().to_string(), &msg)
 }
 
-/// The Node flag strings, as an `OpenOptions`. The set is exactly the one
-/// `fs.open` documents; anything else is `EINVAL`, which is what Node answers
-/// for a flag it does not know.
-fn open_options(flags: &str) -> Option<std::fs::OpenOptions> {
-    let mut o = std::fs::OpenOptions::new();
-    match flags {
-        "r" | "rs" | "sr" => {
-            o.read(true);
-        }
-        "r+" | "rs+" | "sr+" => {
-            o.read(true).write(true);
-        }
-        "w" => {
-            o.write(true).create(true).truncate(true);
-        }
-        "wx" | "xw" => {
-            o.write(true).create(true).truncate(true).create_new(true);
-        }
-        "w+" => {
-            o.read(true).write(true).create(true).truncate(true);
-        }
-        "wx+" | "xw+" => {
-            o.read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .create_new(true);
-        }
-        "a" | "as" | "sa" => {
-            o.append(true).create(true);
-        }
-        "ax" | "xa" | "ax+" | "xa+" => {
-            o.append(true).create(true).create_new(true);
-        }
-        "a+" | "as+" | "sa+" => {
-            o.read(true).append(true).create(true);
-        }
-        _ => return None,
-    }
-    Some(o)
+/// What a flag asks of an open: the options themselves, and the three facts a
+/// caller needs that `OpenOptions` does not give back.
+struct OpenFlags {
+    opts: std::fs::OpenOptions,
+    writable: bool,
+    append: bool,
+    truncate: bool,
 }
+
+/// The `O_*` bits of this system, the numbers `fs.constants` gives a script
+/// (`prelude.js`) and so the ones that come back as a numeric flag.
+#[cfg(windows)]
+mod oflag {
+    pub const CREAT: i32 = 0x100;
+    pub const EXCL: i32 = 0x400;
+    pub const TRUNC: i32 = 0x200;
+    pub const APPEND: i32 = 0x8;
+}
+#[cfg(target_os = "macos")]
+mod oflag {
+    pub const CREAT: i32 = 0x200;
+    pub const EXCL: i32 = 0x800;
+    pub const TRUNC: i32 = 0x400;
+    pub const APPEND: i32 = 0x8;
+}
+#[cfg(not(any(windows, target_os = "macos")))]
+mod oflag {
+    pub const CREAT: i32 = 0o100;
+    pub const EXCL: i32 = 0o200;
+    pub const TRUNC: i32 = 0o1000;
+    pub const APPEND: i32 = 0o2000;
+}
+
+/// A Node flag, by name (`wx`) or as the number `O_CREAT | O_EXCL | O_WRONLY`
+/// makes. The names are exactly the ones `fs.open` documents; anything else is
+/// `EINVAL`.
+fn open_flags(flags: &str) -> Option<OpenFlags> {
+    use oflag::*;
+    const RDONLY: i32 = 0;
+    const WRONLY: i32 = 1;
+    const RDWR: i32 = 2;
+    let bits = match flags {
+        "r" | "rs" | "sr" => RDONLY,
+        "r+" | "rs+" | "sr+" => RDWR,
+        "w" => WRONLY | CREAT | TRUNC,
+        "wx" | "xw" => WRONLY | CREAT | TRUNC | EXCL,
+        "w+" => RDWR | CREAT | TRUNC,
+        "wx+" | "xw+" => RDWR | CREAT | TRUNC | EXCL,
+        "a" | "as" | "sa" => WRONLY | CREAT | APPEND,
+        "ax" | "xa" => WRONLY | CREAT | APPEND | EXCL,
+        "a+" | "as+" | "sa+" => RDWR | CREAT | APPEND,
+        "ax+" | "xa+" => RDWR | CREAT | APPEND | EXCL,
+        n => n.parse().ok().filter(|b| *b >= 0)?,
+    };
+    let access = bits & 3;
+    let writable = access == WRONLY || access == RDWR;
+    let append = writable && bits & APPEND != 0;
+    let truncate = bits & TRUNC != 0;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(access == RDONLY || access == RDWR)
+        .write(writable && !append)
+        .append(append)
+        .truncate(truncate)
+        .create(bits & CREAT != 0)
+        // O_EXCL says something only beside O_CREAT.
+        .create_new(bits & CREAT != 0 && bits & EXCL != 0);
+    Some(OpenFlags {
+        opts,
+        writable,
+        append,
+        truncate,
+    })
+}
+
+/// A write on a handle that was opened to read. Windows calls it "access
+/// denied", the words it also has for a file the user may not touch; libuv
+/// answers EBADF there, as every other system does by itself.
+fn write_err(e: std::io::Error) -> std::io::Error {
+    #[cfg(windows)]
+    if e.raw_os_error() == Some(5) {
+        return std::io::Error::from_raw_os_error(BAD_FD);
+    }
+    e
+}
+
+/// ERROR_INVALID_HANDLE on Windows, EBADF elsewhere.
+const BAD_FD: i32 = if cfg!(windows) { 6 } else { 9 };
 
 /// What an `open` is for, decided on the job's thread before any work starts: a
 /// path that exists (and its real form, for the after-open proof), or one about
@@ -1038,7 +1076,8 @@ fn under(roots: &[std::path::PathBuf], p: &std::path::Path) -> bool {
     roots.iter().any(|a| p == a || p.starts_with(a))
 }
 
-type FdErr = (String, String, String);
+/// The code, the errno and the sentence of an `open` that failed.
+type FdErr = (&'static str, i32, String);
 
 /// Open one descriptor, on whichever thread called this: it reaches for the job
 /// only through `gate`, which the caller has already done on the job's own
@@ -1053,36 +1092,34 @@ fn fd_open_at(
         OpenTarget::Existing(d, r) => (d, Some(r)),
         OpenTarget::Create(d) => (d, None),
     };
-    let Some(opts) = open_options(flags) else {
+    let Some(how) = open_flags(flags) else {
         let msg = format!("EINVAL: invalid argument, open '{}'", disp.display());
-        return Err(("EINVAL".to_string(), "open".to_string(), msg));
+        return Err(("EINVAL", -4071, msg));
     };
-    let append = flags.starts_with('a');
-    let writable = flags.contains('w') || flags.contains('a') || flags.contains('+');
     // The resolved path, not the typed one: see `cb_read_file`.
     let at = real.as_deref().unwrap_or(&disp);
-    let f = match opts.open(at) {
+    let f = match how.opts.open(at) {
         Ok(f) => f,
         Err(e) => {
-            let (code, _, what) = fs_code(&e);
+            let (code, errno, what) = fs_code(&e);
             let msg = format!("{}: {}, open '{}'", code, what, disp.display());
-            return Err((code.to_string(), "open".to_string(), msg));
+            return Err((code, errno, msg));
         }
     };
     // Only a write can move what a specifier resolves to. This used to fire on
     // every open, read or write, and each one dropped the whole real-path
     // cache: `fs.openSync` measured 294 µs against node's 43 µs because of it.
-    if writable {
+    if how.writable {
         crate::loader::fs_changed();
     }
     match real {
         Some(real) => {
-            if writable && !same_file(&f, &real) {
+            if how.writable && !same_file(&f, &real) {
                 let msg = format!(
                     "denied: fs {} (the path is a link to a file outside the grant)",
                     disp.display()
                 );
-                return Err(("EACCES".to_string(), "open".to_string(), msg));
+                return Err(("EACCES", -4092, msg));
             }
         }
         None => {
@@ -1101,7 +1138,7 @@ fn fd_open_at(
                     "denied: fs {} (the path led outside the grant)",
                     disp.display()
                 );
-                return Err(("EACCES".to_string(), "open".to_string(), msg));
+                return Err(("EACCES", -4092, msg));
             }
         }
     }
@@ -1111,7 +1148,7 @@ fn fd_open_at(
             file: f,
             pos: std::sync::Mutex::new(0),
             path: disp,
-            append,
+            append: how.append,
         }),
     );
     Ok(fd)
@@ -1243,7 +1280,7 @@ fn cb_fs_open_sync(
     };
     match fd_open_at(target, &flags, job_id, &roots) {
         Ok(fd) => rv.set(v8::Number::new(scope, fd as f64).into()),
-        Err((code, _, msg)) => throw_code(scope, &code, &msg),
+        Err((code, errno, msg)) => throw_fs_as(scope, "open", &j.resolve_path(&raw), code, errno, &msg),
     }
 }
 
@@ -1344,7 +1381,7 @@ fn cb_fs_write_sync(
         throw_code(scope, "EBADF", "EBADF: bad file descriptor, write");
         return;
     };
-    match fd_write(&e, &data, pos) {
+    match fd_write(&e, &data, pos).map_err(write_err) {
         Ok(n) => rv.set(v8::Number::new(scope, n as f64).into()),
         Err(err) => throw_fs(scope, "write", &e.path, &err),
     }
@@ -1415,9 +1452,9 @@ fn cb_fs_open_async(
     std::thread::spawn(move || {
         match fd_open_at(target, &flags, job_id, &roots) {
             Ok(fd) => st2.push(id, "open", fd.to_string().into_bytes()),
-            Err((code, syscall, msg)) => {
+            Err((code, _, msg)) => {
                 let path = disp.display().to_string();
-                st2.push(id, "error", fs_err_data(&code, &syscall, &path, &msg));
+                st2.push(id, "error", fs_err_data(code, "open", &path, &msg));
             }
         }
         st2.closed();
@@ -1470,7 +1507,7 @@ fn cb_fs_write_async(
     st.opened();
     let st2 = st.clone();
     std::thread::spawn(move || {
-        match fd_write(&e, &data, pos) {
+        match fd_write(&e, &data, pos).map_err(write_err) {
             Ok(n) => st2.push(id, "write", n.to_string().into_bytes()),
             Err(err) => st2.push(id, "error", fs_err_of("write", &e.path, &err)),
         }
@@ -7263,7 +7300,6 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "versionsJson", cb_versions);
     put!(scope, obj, "readFile", cb_read_file);
     put!(scope, obj, "writeFile", cb_write_file);
-    put!(scope, obj, "appendFile", cb_append_file);
     put!(scope, obj, "exists", cb_exists);
     put!(scope, obj, "readdir", cb_readdir);
     put!(scope, obj, "readdirTypes", cb_readdir_types);
@@ -7470,7 +7506,6 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_fs_fchmod_sync.map_fn_to() },
         v8::ExternalReference { function: cb_decode_utf8.map_fn_to() },
         v8::ExternalReference { function: cb_write_file.map_fn_to() },
-        v8::ExternalReference { function: cb_append_file.map_fn_to() },
         v8::ExternalReference { function: cb_exists.map_fn_to() },
         v8::ExternalReference { function: cb_readdir.map_fn_to() },
         v8::ExternalReference { function: cb_stat.map_fn_to() },

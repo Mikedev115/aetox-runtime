@@ -286,7 +286,7 @@
 
   // ---- the sync half ------------------------------------------------------
   fs.openSync = function (p, flags, mode) {
-    return N.fsOpenSync(toPath(p), String(flags === undefined ? 'r' : flags), mode | 0);
+    return N.fsOpenSync(toPath(p), G.__aetoxOpenFlag(flags), mode | 0);
   };
   fs.readSync = function (fd, buffer, offset, length, position) {
     var off = offset || 0;
@@ -330,7 +330,7 @@
     }
     mustCb(cb, 'cb');
     var openPath = toPath(p);
-    ioStart(N.fsOpenAsync, [openPath, String(flags === undefined ? 'r' : flags), mode | 0], function (err, kind, data) {
+    ioStart(N.fsOpenAsync, [openPath, G.__aetoxOpenFlag(flags), mode | 0], function (err, kind, data) {
       if (err) return cb(err);
       cb(null, parseInt(data, 10));
     }, 'fs.open ' + openPath);

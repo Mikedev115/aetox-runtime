@@ -605,7 +605,7 @@ wait "$f21_pid" 2>/dev/null
 # host's JSON lines; a shell regex would lose the escaped quotes in them.
 f22_bad=""
 f22_seen=0
-for f22_file in fixtures/nodecompat/surface.mjs fixtures/nodecompat/surface.cjs; do
+for f22_file in fixtures/nodecompat/surface.mjs fixtures/nodecompat/surface.cjs fixtures/nodecompat/surface/fs-flags.mjs; do
   f22_base=$(basename "$f22_file")
   timeout 120 "$NODE" "$f22_file" >"$TMP/f22-node-$f22_base.txt" 2>&1 || f22_bad="$f22_bad node:$f22_base"
   timeout 120 "$AETOX" run --json --allow-fs="$ROOT" "$f22_file" >"$TMP/f22-rt-$f22_base.jsonl" 2>&1 || f22_bad="$f22_bad aetox:$f22_base"
@@ -616,7 +616,7 @@ for f22_file in fixtures/nodecompat/surface.mjs fixtures/nodecompat/surface.cjs;
   f22_seen=$((f22_seen + $(wc -l <"$TMP/f22-rt-$f22_base.txt")))
 done
 if [ -z "$f22_bad" ]; then
-  record F22 PASS "$f22_seen lines identical to node across events/stream/util/os/async_hooks/module (ESM and CJS)"
+  record F22 PASS "$f22_seen lines identical to node across events/stream/util/os/async_hooks/module (ESM and CJS) and the fs flags"
 else
   record F22 FAIL "$f22_bad"
 fi

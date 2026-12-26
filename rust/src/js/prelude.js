@@ -2238,6 +2238,34 @@
   // lived only here would be re-typed there, and the two would drift.
   G.__aetoxToPath = toPath;
 
+  // How a file is opened, as the host reads it: one of Node's names, or the
+  // number the `O_*` bits of `fs.constants` make. A flag that is neither is
+  // refused here, with Node's own error, before anything is opened.
+  var OPEN_FLAGS = [
+    'r', 'rs', 'sr', 'r+', 'rs+', 'sr+', 'w', 'wx', 'xw', 'w+', 'wx+', 'xw+',
+    'a', 'ax', 'xa', 'as', 'sa', 'a+', 'ax+', 'xa+', 'as+', 'sa+',
+  ];
+  function openFlag(flag) {
+    if (flag === undefined || flag === null) return 'r';
+    if (typeof flag === 'number' || OPEN_FLAGS.indexOf(flag) !== -1) return String(flag);
+    throw argValueErr(
+      "The argument 'flags' is invalid. Received " + (typeof flag === 'string' ? "'" + flag + "'" : String(flag))
+    );
+  }
+  G.__aetoxOpenFlag = openFlag;
+  // `writeFileSync` and `appendFileSync` are one call with another default. The
+  // flag goes to the host with the bytes: `wx` is what a lock file and a "do not
+  // overwrite" are made of, and dropping it writes over somebody's file.
+  function writeWhole(p, data, opts, flag) {
+    var enc = opts;
+    if (opts && typeof opts !== 'string') {
+      enc = opts.encoding;
+      flag = opts.flag || flag;
+    }
+    flag = openFlag(flag);
+    N.writeFile(toPath(p), latin1(globalThis.__aetoxToBytes(data, enc)), flag);
+  }
+
   // The one shape for "this runtime does not have that": a name that exists so
   // the import resolves, and an error that names it when it is called.
   function unsupportedFn(what) {
@@ -2257,12 +2285,10 @@
       return globalThis.__aetoxSetBuf(u8);
     },
     writeFileSync: function (p, data, enc) {
-      var u8 = globalThis.__aetoxToBytes(data, typeof enc === 'string' ? enc : enc && enc.encoding);
-      N.writeFile(toPath(p), latin1(u8));
+      writeWhole(p, data, enc, 'w');
     },
     appendFileSync: function (p, data, enc) {
-      var u8 = globalThis.__aetoxToBytes(data, typeof enc === 'string' ? enc : enc && enc.encoding);
-      N.appendFile(toPath(p), latin1(u8));
+      writeWhole(p, data, enc, 'a');
     },
     existsSync: function (p) {
       return N.exists(toPath(p));
@@ -2311,8 +2337,19 @@
     renameSync: function (a, b) {
       N.rename(toPath(a), toPath(b));
     },
-    constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 },
+    constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1, O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2 },
   };
+  // The bits a numeric flag is made of are the system's own (`oflag` in
+  // native.rs reads them back). A name missing here is `undefined`, and
+  // `O_CREAT | O_EXCL | O_WRONLY` of three missing names is 0: a plain write.
+  Object.assign(
+    fs.constants,
+    N.platform() === 'win32'
+      ? { O_CREAT: 256, O_EXCL: 1024, O_TRUNC: 512, O_APPEND: 8 }
+      : N.platform() === 'darwin'
+        ? { O_CREAT: 512, O_EXCL: 2048, O_TRUNC: 1024, O_APPEND: 8 }
+        : { O_CREAT: 64, O_EXCL: 128, O_TRUNC: 512, O_APPEND: 1024 }
+  );
   fs.Stats = Stats;
   fs.Dirent = Dirent;
   // The bytes as the one-byte-per-char string the bridge carries, in 8 K steps.

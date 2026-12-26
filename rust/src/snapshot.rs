@@ -121,7 +121,6 @@ const BRIDGE_NAMES: &[&str] = &[
     "versionsJson",
     "readFile",
     "writeFile",
-    "appendFile",
     "exists",
     "readdir",
     "stat",
