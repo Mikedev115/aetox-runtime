@@ -410,6 +410,7 @@ fn fs_path_probe(
     match real {
         Some(real) if j.allow_real(&real) => Some((disp, real)),
         _ => {
+            j.note_refused(&disp);
             throw_code(
                 scope,
                 "ENOENT",
@@ -4362,9 +4363,10 @@ fn cb_fake_tick(
             return;
         }
     }
-    let _ = one;
-    if fake_live(j) && target.is_finite() && j.fake_now.get() < target {
-        // The clock ends where the tick was asked to end. A setSystemTime from
+    if !one && fake_live(j) && target.is_finite() && j.fake_now.get() < target {
+        // The clock ends where the tick was asked to end, and after one timer of
+        // many it stands at that timer: what a promise does before the next one
+        // happens at this instant (`settle` moves it on at the end). A setSystemTime from
         // inside a callback may already have put it further on, and that one
         // stands.
         j.fake_now.set(target);
@@ -4431,6 +4433,31 @@ fn cb_modules_reset(
 ) {
     let dropped = crate::module::reset_project_modules();
     rv.set(v8::Number::new(scope, dropped as f64).into());
+}
+
+/// `__aetox.refused()`: the paths outside the grant this job asked for and that
+/// exist, one a line. A look at one answers ENOENT, so the program cannot tell.
+fn cb_refused(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let all = job().refused.borrow().join("\n");
+    if let Some(s) = v8::String::new(scope, &all) {
+        rv.set(s.into());
+    }
+}
+
+/// `__aetox.rejected()`: a rejection that nobody has handled, or "".
+fn cb_rejected(
+    scope: &mut v8::PinScope,
+    _a: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let text = crate::module::first_reject();
+    if let Some(s) = v8::String::new(scope, &text) {
+        rv.set(s.into());
+    }
 }
 
 // ---- fetch ---------------------------------------------------------------
@@ -6982,6 +7009,8 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "fakeLast", cb_fake_last);
     put!(scope, obj, "fakeCount", cb_fake_count);
     put!(scope, obj, "modulesReset", cb_modules_reset);
+    put!(scope, obj, "refused", cb_refused);
+    put!(scope, obj, "rejected", cb_rejected);
     put!(scope, obj, "fetch", cb_fetch);
     // The streaming half of the same call: a head event, then a chunk per
     // pull (`native.rs` "streaming fetch"). `fetch` itself stays for the
@@ -7156,6 +7185,8 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_fake_last.map_fn_to() },
         v8::ExternalReference { function: cb_fake_count.map_fn_to() },
         v8::ExternalReference { function: cb_modules_reset.map_fn_to() },
+        v8::ExternalReference { function: cb_refused.map_fn_to() },
+        v8::ExternalReference { function: cb_rejected.map_fn_to() },
         v8::ExternalReference { function: cb_fetch.map_fn_to() },
     ];
     // The order below is the order `install_bridge` registers them in, and V8

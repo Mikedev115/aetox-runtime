@@ -1,6 +1,6 @@
 # ADR 0006 — Python, Rust and Go are lanes around their own engines
 
-- Status: accepted. The three lanes exist, on Windows and Linux
+- Status: accepted. The three lanes exist, on Windows and Linux; C and C++ is a prototype
 - Date: 2026-12-25
 - Deciders: mike (that the runtime takes these languages, and what each must gain);
   main assistant (the shape)
@@ -111,7 +111,31 @@ of ours makes a Go program itself use less CPU.
 - On Windows a program that is not optimised is linked by the LLD of the person's own
   Rust, and by their linker where LLD fails or they chose one.
 
+## The C and C++ lane
+
+Added on 26 Dec 2026, a prototype: cmake with GCC. MSVC, Clang and C# are not in it.
+
+- cmake writes this binary in front of the compiler and the linker, in the build folder's own cache. So
+  whoever builds there, by whatever command, goes through it.
+- An object is kept under a key of the compiler, the arguments and the source, with the list of the files
+  GCC says it read. A project's files count by their text, the others by size and time. A header that would now be found
+  before one of those, or that `__has_include` would now find, is a miss.
+- GCC writes the folder into the debug information. It is told to write a stand-in that is longer than any folder, and
+  each checkout gets its own path in that place (DWARF 5 keeps those strings in a table, so
+  nothing moves). ccache leaves the choice: no hit in another folder, or a debugger that opens the wrong one.
+- An `assert` puts the folder into the program, and with it the length of the string. Of such an object the text for the
+  assembler is kept; another folder gets it with its own path, assembled again.
+- `sizeof(__FILE__)` leaves no trace of the folder, and still makes another program in another folder. So where the project's
+  files speak of `__FILE__`, the first other folder that asks has the source preprocessed: every path in
+  that text must be one that `assert` prints. If not, as with Abseil's log macro, the object serves its own
+  folder. Not noticed: a macro of an installed library, other than `assert`, that only counts the letters.
+- The head of a source, its leading `#include` lines, is precompiled when the source comes a second time with
+  another text. It is used only after two proofs on the version before: the same object to the byte, and the same
+  macros at the end. So a header that says something else each time it is read is out. The source itself is not touched.
+- What it cannot be sure of goes to GCC as it came: modules, coverage, LTO, `.incbin`, `__TIME__`, a precompiled header of the
+  project.
+
 ## What it measured
 
-`docs/reports/2026-12-25-lanes.md`. The 0.2 ms of the first table left out the end
+`docs/reports/2026-12-25-lanes.md`, and `2026-12-26-cmake-lane.md` for C and C++. The 0.2 ms of the first table left out the end
 of the process, which a job in a fresh process has to wait for; it is 9.

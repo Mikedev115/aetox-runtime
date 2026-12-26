@@ -111,6 +111,7 @@ struct Said {
     define: BTreeMap<String, String>,
     alias: Vec<Alias>,
     exact: BTreeMap<String, String>,
+    dedupe: Vec<String>,
     hooks: bool,
     #[serde(default)]
     stamp: String,
@@ -143,6 +144,7 @@ pub fn read(root: &str) -> TestConfig {
         define: said.define,
         alias: said.alias,
         exact: said.exact,
+        dedupe: said.dedupe,
     };
     asked.insert(root.to_string(), c.clone());
     c
@@ -223,7 +225,7 @@ fn run(root: &str, file: &str, home: &str, id: &str) -> Result<Said, String> {
                 return Ok(ResolveResult::default());
             }
             let name = a.path.strip_prefix("node:").unwrap_or(&a.path);
-            if a.path.starts_with("node:") || !crate::module::builtin_source(name).is_empty() {
+            if a.path.starts_with("node:") || crate::loader::is_node_builtin(name) {
                 return Ok(ResolveResult { path: format!("node:{name}"), external: true, ..Default::default() });
             }
             Ok(ResolveResult { path: a.path.clone(), namespace: STUB.into(), ..Default::default() })

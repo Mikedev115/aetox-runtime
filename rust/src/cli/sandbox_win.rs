@@ -35,6 +35,7 @@ const STD_OUTPUT: u32 = 0xFFFF_FFF5;
 const STD_ERROR: u32 = 0xFFFF_FFF4;
 const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
 const SE_FILE_OBJECT: u32 = 1;
+const ERROR_ACCESS_DENIED: u32 = 5;
 const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
 const GRANT_ACCESS: u32 = 1;
 const SUB_CONTAINERS_AND_OBJECTS_INHERIT: u32 = 3;
@@ -381,6 +382,12 @@ fn grant(path: &str, mask: u32, sid: Psid) -> Result<Restore, String> {
     unsafe { LocalFree(new_dacl) };
     if e != 0 {
         unsafe { LocalFree(sd) };
+        if e == ERROR_ACCESS_DENIED {
+            // Common after a new Windows: the disk's folders keep their old owner.
+            return Err(format!(
+                "{text} cannot be allowed: the sandbox lets a job into a folder by adding to its permissions, and only its owner may do that. Allow a folder below it that is yours, or make this one yours in a terminal opened as administrator: takeown /F \"{text}\""
+            ));
+        }
         return Err(format!(
             "SetNamedSecurityInfoW {}: {}",
             text,
@@ -598,6 +605,23 @@ fn launch(
         return Err(format!("GetExitCodeProcess: {}", err));
     }
     Ok(code as i32)
+}
+
+/// Starts a program outside any sandbox that holds no handle of this one, and does
+/// not wait for it. std::process always lets a child inherit, and then it keeps
+/// open the pipes of whoever started this process. Without a window.
+pub(super) fn start_alone(argv: &[String], cwd: &str) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let (Some(exe), mut line, cwd) = (argv.first().map(|e| wide(e)), command_line(argv), wide(cwd)) else { return };
+    // Both are plain records, and all zeros is the empty one.
+    let (mut si, mut pi): (StartupInfoEx, ProcessInformation) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+    si.info.cb = std::mem::size_of::<StartupInfoW>() as u32;
+    unsafe {
+        if CreateProcessW(exe.as_ptr(), line.as_mut_ptr(), null(), null(), 0, CREATE_NO_WINDOW, null(), cwd.as_ptr(), &mut si, &mut pi) != 0 {
+            CloseHandle(pi.thread as isize);
+            CloseHandle(pi.process as isize);
+        }
+    }
 }
 
 fn run(spec: &Spec) -> Result<i32, String> {

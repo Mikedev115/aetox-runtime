@@ -693,7 +693,8 @@ pub fn test_source_plugin(files: &BTreeSet<String>, root: &str, dev: bool) -> Pl
             changed = true;
         }
         if !given.is_empty() {
-            out.insert_str(0, &super::scopes::gives(&args.path, &given));
+            let head = super::scopes::gives(&args.path, &out, &given);
+            out.insert_str(0, &head);
             changed = true;
         }
         if !changed {
@@ -746,12 +747,16 @@ fn escape_path(p: &str) -> String {
 }
 
 pub fn rewrite_meta_url(src: &str, file: &str) -> Option<String> {
-    if !src.contains("import.meta.url") {
+    if !["url", "dirname", "filename"].iter().any(|k| src.contains(&format!("import.meta.{k}"))) {
         return None;
     }
     let esc = escape_path(&to_slash(file));
     let lit = go_quote(&format!("file:///{}", esc.strip_prefix('/').unwrap_or(&esc)));
-    Some(src.replace("import.meta.url", &lit))
+    Some(
+        src.replace("import.meta.url", &lit)
+            .replace("import.meta.dirname", &go_quote(&dir(file)))
+            .replace("import.meta.filename", &go_quote(file)),
+    )
 }
 
 // ---------------------------------------------------------------- live

@@ -5,12 +5,13 @@
 - [The commands](COMMANDS.md): what each one does, its limits, and what holds a job back
 - [The tool contract](A1-TOOL-CONTRACT.md): the MCP tools, their parameters, answers and error codes
 - [The Node surface](COMPAT.md): which `node:` modules load, and their edges
-- Release notes: [v0.4.2](releases/v0.4.2.md), [v0.4.1](releases/v0.4.1.md), [v0.4.0](releases/v0.4.0.md), which brought Python, Go and Rust, and
+- Release notes: [v0.4.3](releases/v0.4.3.md), [v0.4.2](releases/v0.4.2.md), [v0.4.1](releases/v0.4.1.md), [v0.4.0](releases/v0.4.0.md), which brought Python, Go and Rust, and
   [all of them](releases/)
 
 ## How fast it is
 
 - [JavaScript, Python, Rust, Go and video, before and after](reports/2026-12-25-lanes.md), 25 Dec 2026
+- [C and C++ with GCC, before and after](reports/2026-12-26-cmake-lane.md), 26 Dec 2026, a prototype
 - [The arena](ARENA.md): the rows it wins against node and bun, and the rows it does not
 - [All reports](reports/), each with its date and method
 

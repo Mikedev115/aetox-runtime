@@ -3,9 +3,9 @@
 What each command does, and what holds it back. `aetox-rt --help` has every flag. Numbers are in
 [the report on the languages](reports/2026-12-25-lanes.md) and in [the arena](ARENA.md).
 
-## Python, Go and Rust
+## Python, Go, Rust, C and C++
 
-CPython, `go` and `cargo` do the work: the ones on the computer. [ADR 0006](adr/0006-other-languages-are-lanes.md)
+CPython, `go`, `cargo`, and `cmake` with GCC do the work: the ones on the computer. [ADR 0006](adr/0006-other-languages-are-lanes.md)
 says why, and how each is made to wait less.
 
 - `aetox-rt py [--allow-fs=DIR]... <file.py> | -c <code> | --session` runs Python in a sandbox of the
@@ -18,14 +18,32 @@ says why, and how each is made to wait less.
     extras up to 40 MB each, 100 MB together). `--with=PACKAGE` is for any other that the code does not
     import by name; when a job missed one that is installed, the answer says which. `--python=PATH` picks the
     interpreter, `--max-memory=1024MB`, `--max-procs=1` and `--timeout=30s` are the limits.
+  - On Windows a job that starts another program, such as `git`, needs `--allow-env=PATH` to find it and
+    `--max-procs=8` to run it. The program gets the job's sandbox.
   - Needs Windows, or Linux with `bwrap`, user namespaces and kernel 5.3. macOS answers `unimplemented`.
 - `aetox-rt go [--cores=N] <go command>` gives the compiler, linker and vet half the logical cores and a larger
   garbage limit; a test or a program gets neither. `go test -run X` of a big package leaves out the
   test files X does not reach. `go run`, and `go test -count=N` of one package, keep what they linked.
 - `aetox-rt cargo <cargo command>` copies a dependency that any project here has compiled. On Windows a
   program that is not optimised is linked by the LLD of the same Rust.
+- `aetox-rt cmake <cmake arguments>` is for C and C++ with GCC, and is a prototype. Configure with it once
+  (`aetox-rt cmake -G Ninja -S . -B build`); `aetox-rt cmake --build build`, `cmake --build build` and `ninja`
+  go through it from then on.
+  - An object that this computer has made is taken instead of compiled: after a clean, on another branch, in
+    another checkout. The debug information, and what an `assert` prints, name the folder it is in. An object that
+    holds its folder in another way, as most logging macros do with `__FILE__`, is taken in that folder only.
+  - A source that is edited again and again gets its leading `#include` lines precompiled in the background
+    (about 150 MB each, six at most). They are used once the source has come out the same with them.
+    Not where cmake looks for modules, as it does for C++20 from `cmake_minimum_required` 3.28 on; `CMAKE_CXX_SCAN_FOR_MODULES=OFF`
+    ends that.
+  - A program that is not optimised is linked by LLD where there is one: `ld.lld` on PATH, or the one of an
+    installed Rust.
+  - Clang, MSVC, C++ modules, coverage, LTO and a project's own precompiled headers are compiled as ever. A
+    launcher you chose, such as ccache, stays.
+  - The objects are in `aetox-rt/cc` of the user cache, 4 GB at most. The build folder names this `aetox-rt`: after
+    moving it, configure again with `aetox-rt cmake --fresh`.
 
-`go` and `cargo` have the permissions of your account, as they have without the runtime.
+`go`, `cargo` and `cmake` have the permissions of your account, as they have without the runtime.
 
 ## JavaScript and TypeScript
 
@@ -43,6 +61,9 @@ says why, and how each is made to wait less.
   nine pass; `--workers=N` drives N host processes at once, and the report says
   `"hosts":N`, `"execution":"parallel"` — the peak it prints is the sum over
   those hosts, so it scales with N.
+  The tests read the project's folder and nothing else on the disk, where vitest reads all of it.
+  `--allow-fs=DIR` adds a folder, and a file that fails after such a refusal says which path it was.
+  `--allow-net`, `--allow-run` and `--allow-native` (a package with a native addon, such as `sharp`) work as they do for `run`.
 - `aetox-rt mcp` — the agent's door, MCP over stdio: `run_js`, `run_tests`, `run_build`,
   `run_python` and `run_node`, and a session that keeps its packages loaded across calls (`--stateful`, on by default). Every call
   runs the entry and the project files behind it from what is on disk now, so an edit is
@@ -104,14 +125,15 @@ says why, and how each is made to wait less.
 - `aetox-rt dev <dir>` — serves that build, rebuilds on change and reloads the
   page (F21). Full reload, not HMR.
 - `aetox-rt check [dir]` — the project's own TypeScript compiler or svelte-check,
-  incrementally.
+  incrementally. A project that uses a Svelte component from outside its folder is checked in full every
+  time: an incremental svelte-check takes such a component for `any`.
 - `aetox-rt test --dom=auto` — a file that imports `@testing-library/svelte`
   runs inside a real headless browser page and its result comes back over CDP
   (F19); three of the harness's own tests run there unchanged (F20).
 
 ## What holds a job back
 
-This is about JavaScript. Python runs inside the sandbox above; `go` and `cargo` have none.
+This is about JavaScript. Python runs inside the sandbox above; `go`, `cargo` and `cmake` have none.
 
 What a job starts is confined where a
 backend exists: on Linux with bubblewrap a job's child process runs in a rebuilt root

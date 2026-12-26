@@ -13,6 +13,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+/// Whether a bare `name` is one of node's own modules. `vitest` is in the list for
+/// the loader's sake, and `test` is node's only when it is written `node:test`.
+pub fn is_node_builtin(name: &str) -> bool {
+    BUILTINS.contains(&name) && !matches!(name, "vitest" | "test" | "test/reporters")
+}
+
 pub const BUILTINS: [&str; 53] = [
     "fs",
     "fs/promises",
@@ -456,7 +462,8 @@ pub fn format_of(abs: &Path) -> Format {
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "mjs" | "ts" | "mts" | "tsx" => return Format::Esm,
+        // A `require` of json never asks; an import gets it as a default export.
+        "mjs" | "ts" | "mts" | "tsx" | "json" => return Format::Esm,
         "cjs" => return Format::Cjs,
         _ => {}
     }

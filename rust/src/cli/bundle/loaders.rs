@@ -25,6 +25,8 @@ pub struct LoaderPlugin {
     pub dev: bool,
     /// The bundle is for the test host, which has node's modules and can load a package.
     host: bool,
+    /// Packages the project has one copy of, whoever imports them.
+    dedupe: Vec<String>,
     workers: Mutex<Vec<String>>,
     svc: Option<sidecar::Service>,
 }
@@ -38,6 +40,10 @@ impl LoaderPlugin {
             minify,
             dev,
             host: false,
+            // What vite-plugin-svelte asks of vite: a component from a folder with
+            // a Svelte of its own would otherwise run on a second one, which knows
+            // nothing of the component around it.
+            dedupe: vec!["svelte".into()],
             workers: Mutex::new(Vec::new()),
             svc: None,
         }
@@ -50,6 +56,11 @@ impl LoaderPlugin {
 
     pub fn for_host(mut self) -> LoaderPlugin {
         self.host = self.dev;
+        self
+    }
+
+    pub fn with_dedupe(mut self, names: &[String]) -> LoaderPlugin {
+        self.dedupe.extend_from_slice(names);
         self
     }
 
@@ -114,7 +125,7 @@ impl LoaderPlugin {
             }
             // Node asks its own modules first, whoever imports them.
             let name = args.path.strip_prefix("node:").unwrap_or(&args.path);
-            if p.host && !crate::module::builtin_source(name).is_empty() {
+            if p.host && crate::loader::is_node_builtin(name) {
                 return Ok(ResolveResult { path: format!("node:{name}"), external: true, ..Default::default() });
             }
             if p.host && args.kind != "require-call" {
@@ -129,7 +140,8 @@ impl LoaderPlugin {
                 }
             }
             let (pkg, rest) = split_spec(&args.path);
-            for d in p.node_paths(&args.resolve_dir) {
+            let one = p.dedupe.iter().any(|n| n == pkg);
+            for d in p.node_paths(if one { &p.root } else { &args.resolve_dir }) {
                 let cand = join(&[&d, &from_slash(pkg)]);
                 if is_dir(&cand) {
                     let (f, ok) = package_entry(&cand, rest, p.dev);

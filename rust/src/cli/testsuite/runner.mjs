@@ -2,9 +2,25 @@
 // one JSON object. The test file is imported like any module; the driver only
 // asks the shim what it collected and what happened when it ran it.
 import { } from 'vitest'
+import { createRequire } from 'node:module'
 
 const args = process.argv.slice(2)
 const file = args[args.length - 1]
+
+// The require of the packages in the bundle, from the project (bundle/entry.rs).
+globalThis.__aetoxRequire = createRequire(process.cwd().replace(/[\\/]*$/, '/') + 'package.json')
+
+// Taken before a test can fake it.
+const later = globalThis.setTimeout
+
+// say is the one line this job answers with. What the file asked for and was
+// not allowed to read goes along: a look at such a path answers "not there", so
+// neither the test nor its reader could tell a refusal from a missing file.
+function say(o) {
+  const all = globalThis.__aetox && globalThis.__aetox.refused ? globalThis.__aetox.refused() : ''
+  if (all) o.refused = all.split('\n')
+  console.log(JSON.stringify(o))
+}
 
 // globals before anything else is imported: a library that registers its
 // cleanup by looking for a global afterEach (testing-library among them) asks
@@ -31,7 +47,7 @@ if (domArg !== undefined) {
   } catch (e) {
     // A DOM that could not be installed is this file failing to load, not a
     // test that failed: there is no run to report on.
-    console.log(JSON.stringify({ loadError: 'dom: ' + String((e && e.message) || e) }))
+    say({ loadError: 'dom: ' + String((e && e.message) || e) })
     process.exit(0)
   }
 }
@@ -41,13 +57,13 @@ if (domArg !== undefined) {
 try {
   await import(file)
 } catch (e) {
-  console.log(JSON.stringify({ loadError: String((e && e.message) || e) }))
+  say({ loadError: String((e && e.message) || e) })
   process.exit(0)
 }
 
 const runner = globalThis.__aetoxVitest
 if (!runner) {
-  console.log(JSON.stringify({ loadError: 'the vitest shim did not load' }))
+  say({ loadError: 'the vitest shim did not load' })
 } else {
   let out
   try {
@@ -55,7 +71,7 @@ if (!runner) {
   } catch (e) {
     // A hook that throws outside a test — beforeAll, afterAll — escapes the
     // shim's own catch. It is still this file failing, and it still says why.
-    console.log(JSON.stringify({ loadError: String((e && e.message) || e) }))
+    say({ loadError: String((e && e.message) || e) })
     process.exit(0)
   }
   // Where a failing test threw, when the shim names it: the fields it set on
@@ -74,16 +90,20 @@ if (!runner) {
   if (dom) {
     out.dom = { library: dom.library, ms: dom.ms, globals: dom.globals }
   }
-  console.log(JSON.stringify(out))
-  if (dom) {
-    // The page is done and this job has its answer. A DOM library is the one
-    // thing in this driver that keeps a clock of its own running — observers,
-    // an animation frame, a task manager — and a host that waited for those to
-    // run out would be waiting on a page nobody is looking at any more. In a
-    // browser that costs nothing; here it is the job's whole wall time.
-    await dom.close()
-    process.exit(0)
+  say(out)
+  // The answer is given, so whatever the file left running ends here, as it does
+  // when vitest ends a file: an interval nobody cleared, a page's observers and
+  // frames. Waiting for them is the job's wall time, and an error out of one
+  // would fail a file whose every test has passed.
+  if (dom) await dom.close()
+  else {
+    // A rejection nobody handled is still the file's failure. One turn first, in
+    // which a handler may come.
+    await new Promise((r) => later(r, 0))
+    const why = globalThis.__aetox.rejected()
+    if (why) say({ loadError: 'UnhandledPromiseRejection: ' + why })
   }
+  process.exit(0)
 }
 
 // place is one failure's file and line, or null when nothing named them.

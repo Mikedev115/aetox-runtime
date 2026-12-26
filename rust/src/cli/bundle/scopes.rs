@@ -83,19 +83,36 @@ pub fn reach(file: &str, factory: &str, top: &BTreeSet<String>, own: &[&str]) ->
     (out, used)
 }
 
+/// Those of `names` that `src` declares with `let` or `var`: a factory may give
+/// them a new value.
+fn changeable(file: &str, src: &str, names: &BTreeSet<String>) -> BTreeSet<String> {
+    let a = Allocator::default();
+    let parsed = Parser::new(&a, src, kind_of(file)).parse();
+    let s = SemanticBuilder::new().build(&parsed.program).semantic.into_scoping();
+    let ids = s.iter_bindings_in(s.root_scope_id()).filter(|id| {
+        let f = s.symbol_flags(*id);
+        f.is_variable() && !f.is_const_variable()
+    });
+    ids.map(|id| s.symbol_name(id).to_string()).filter(|n| names.contains(n)).collect()
+}
+
 /// What the mock's module says before its factory.
 pub fn asks(file: &str) -> String {
     format!(
-        "const {TOP} = new Proxy({{}}, {{ get(_, k) {{ const t = globalThis.__aetoxTops?.[{}]; \
-         if (!t) throw new ReferenceError(\"Cannot access '\" + String(k) + \"' before initialization\"); return t[k] }} }})\n",
+        "const {TOP} = (() => {{ const top = (k) => {{ const t = globalThis.__aetoxTops?.[{}]; \
+         if (!t) throw new ReferenceError(\"Cannot access '\" + String(k) + \"' before initialization\"); return t }}; \
+         return new Proxy({{}}, {{ get: (_, k) => top(k)[k], set: (_, k, v) => Reflect.set(top(k), k, v) }}) }})()\n",
         go_quote(file)
     )
 }
 
 /// What the test file says first. On its first line, so that no line moves.
-pub fn gives(file: &str, names: &BTreeSet<String>) -> String {
-    let get: Vec<String> = names.iter().map(|n| format!("get {n}() {{ return {n} }}")).collect();
-    format!("(globalThis.__aetoxTops ??= {{}})[{}] = {{ {} }}; ", go_quote(file), get.join(", "))
+/// A name the factory may write has a setter; a write to any other fails there.
+pub fn gives(file: &str, src: &str, names: &BTreeSet<String>) -> String {
+    let set = changeable(file, src, names);
+    let mut all: Vec<String> = names.iter().map(|n| format!("get {n}() {{ return {n} }}")).collect();
+    all.extend(set.iter().map(|n| format!("set {n}(v) {{ {n} = v }}")));
+    format!("(globalThis.__aetoxTops ??= {{}})[{}] = {{ {} }}; ", go_quote(file), all.join(", "))
 }
 
 #[cfg(test)]
@@ -113,5 +130,9 @@ mod tests {
             assert_eq!(r(f), f);
         }
         assert_eq!(r("() => <x.y a={z}>t</x.y>"), "() => <__aetoxTop.x.y a={__aetoxTop.z}>t</__aetoxTop.x.y>");
+        assert_eq!(r("() => { x++; z = 1 }"), "() => { __aetoxTop.x++; __aetoxTop.z = 1 }");
+        let names = ["React", "flags", "x"].map(String::from).into();
+        let out = gives("a.test.tsx", src, &names);
+        assert!(out.contains("set x(v) { x = v }") && !out.contains("set flags") && !out.contains("set React"), "{out}");
     }
 }

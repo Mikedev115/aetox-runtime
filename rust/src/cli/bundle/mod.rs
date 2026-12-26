@@ -55,7 +55,8 @@ pub fn test_defines() -> BTreeMap<String, String> {
         ("process.env.NODE_ENV".to_string(), r#""test""#.to_string()),
         (
             "import.meta.env".to_string(),
-            r#"{"MODE":"test","DEV":true,"PROD":false,"BASE_URL":"/","SSR":false}"#.to_string(),
+            // Kept by the vitest shim, where `vi.stubEnv` can change it.
+            "globalThis.__aetoxMetaEnv".to_string(),
         ),
     ])
 }
@@ -429,6 +430,9 @@ pub struct TestConfig {
     /// Import name to file, as the config's own `resolveId` hooks answered.
     #[serde(skip)]
     pub exact: BTreeMap<String, String>,
+    /// `resolve.dedupe`: packages that are the project's own whoever imports them.
+    #[serde(skip)]
+    pub dedupe: Vec<String>,
 }
 
 /// `resolve.alias` of a vite config.

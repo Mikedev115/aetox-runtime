@@ -1216,6 +1216,12 @@ fn js_string_literal(s: &str) -> String {
 pub fn strip_types(raw: String, abs: &Path, display: &str) -> Result<String, transform::TransformError> {
     match abs.extension().and_then(|e| e.to_str()) {
         Some("ts" | "mts" | "tsx") => transform::transform(&raw, abs, display),
+        // `import x from './x.json' with { type: 'json' }`. Parsed, not read as an
+        // object literal, where a `__proto__` key means something else.
+        Some("json") => {
+            let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+            Ok(format!("export default JSON.parse({});", js_string_literal(text)))
+        }
         _ => Ok(raw),
     }
 }
@@ -2161,6 +2167,12 @@ pub fn clear_rejects() {
         r.open.clear();
         r.taken = 0;
     });
+}
+
+/// The first one that is still open, or nothing: for a job that ends itself and
+/// so never comes to `unhandled_rejection_event`.
+pub fn first_reject() -> String {
+    REJECTS.with(|r| r.borrow().open.first().map(|e| e.text.clone()).unwrap_or_default())
 }
 
 /// What the wait report says about them. Only the ones nobody has taken back:

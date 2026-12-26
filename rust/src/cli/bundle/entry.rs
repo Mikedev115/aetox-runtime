@@ -90,6 +90,18 @@ fn log_override() -> BTreeMap<String, String> {
     BTreeMap::from([("import-is-undefined".to_string(), "silent".to_string())])
 }
 
+/// `process.env.NODE_ENV` is a constant in a test bundle, so that a package brings
+/// one of its two builds and not both. A test that names it means to change it
+/// (`vi.stubEnv('NODE_ENV', …)`), and there it is read when the code runs.
+fn defines(cache: &SvelteCache, test: &super::TestConfig, files: &std::collections::BTreeSet<String>) -> BTreeMap<String, String> {
+    let mut d = defines_for(cache);
+    if cache.dev() && files.iter().any(|f| read_string(f).is_ok_and(|s| s.contains("NODE_ENV"))) {
+        d.insert("process.env.NODE_ENV".into(), "globalThis.process.env.NODE_ENV".into());
+    }
+    d.extend(test.define.clone());
+    d
+}
+
 fn metafile_wanted() -> bool {
     std::env::var("AETOX_METAFILE").map(|v| !v.is_empty()).unwrap_or(false)
 }
@@ -98,10 +110,13 @@ fn metafile_wanted() -> bool {
 /// host; returns the path written, a scratch name beside `out_file`.
 pub fn build_entry(opt: &Options, entry: &str, out_file: &str) -> Result<String, String> {
     let s = setup(opt);
-    let loaders = Arc::new(
-        LoaderPlugin::new(&s.root, &dir(out_file), &s.store, opt.minify, s.cache.dev()).with_service(&opt.service).for_host(),
-    );
     let cfg = read_config(&s.root)?;
+    let loaders = Arc::new(
+        LoaderPlugin::new(&s.root, &dir(out_file), &s.store, opt.minify, s.cache.dev())
+            .with_service(&opt.service)
+            .with_dedupe(&cfg.test.dedupe)
+            .for_host(),
+    );
     let entry_src = read_string(entry)?;
     let mut mocks = mocks_in(entry, &entry_src);
     mocks.extend(entry_mocks(&entry_src));
@@ -126,7 +141,7 @@ pub fn build_entry(opt: &Options, entry: &str, out_file: &str) -> Result<String,
         node_paths: vec![store_node_modules(&s.store)],
         external: vec!["vitest".into(), "node:*".into()],
         jsx: super::viteconf::jsx(&s.root).into(),
-        define: defines_for(&s.cache).into_iter().chain(cfg.test.define.clone()).collect(),
+        define: defines(&s.cache, &cfg.test, &entry_test_files(entry, &entry_src)),
         write: false,
         preserve_symlinks: true,
         metafile: metafile_wanted(),
@@ -194,10 +209,13 @@ pub fn build_entries(opt: &Options, entries: &[String], out_dir: &str) -> Result
     }
     let s = setup(opt);
     std::fs::create_dir_all(out_dir).map_err(|e| crate::cli::io_err_op("mkdir", Path::new(out_dir), &e))?;
-    let loaders = Arc::new(
-        LoaderPlugin::new(&s.root, out_dir, &s.store, opt.minify, s.cache.dev()).with_service(&opt.service).for_host(),
-    );
     let cfg = read_config(&s.root)?;
+    let loaders = Arc::new(
+        LoaderPlugin::new(&s.root, out_dir, &s.store, opt.minify, s.cache.dev())
+            .with_service(&opt.service)
+            .with_dedupe(&cfg.test.dedupe)
+            .for_host(),
+    );
     let wrap_dir = join(&[out_dir, ".aetox-entries"]);
     std::fs::create_dir_all(&wrap_dir).map_err(|e| crate::cli::io_err_op("mkdir", Path::new(&wrap_dir), &e))?;
     let mut by_wrapper: BTreeMap<String, String> = BTreeMap::new();
@@ -247,7 +265,7 @@ pub fn build_entries(opt: &Options, entries: &[String], out_dir: &str) -> Result
         node_paths: vec![store_node_modules(&s.store)],
         external: vec!["vitest".into(), "node:*".into()],
         jsx: super::viteconf::jsx(&s.root).into(),
-        define: defines_for(&s.cache).into_iter().chain(cfg.test.define.clone()).collect(),
+        define: defines(&s.cache, &cfg.test, &test_files),
         write: false,
         preserve_symlinks: true,
         log_override: log_override(),
@@ -293,7 +311,14 @@ fn write_outputs(files: &[OutputFile]) -> Result<(), String> {
         if f.path.is_empty() {
             continue;
         }
-        let body = arm_resets(&f.contents).map_err(|e| format!("{}: {}", f.path, e))?;
+        let mut body = arm_resets(&f.contents).map_err(|e| format!("{}: {}", f.path, e))?;
+        // esbuild leaves a `require` it cannot follow (one of node's modules in a
+        // CommonJS package, a name put together at run time) to a `require` that a
+        // module does not have. On the first line, so that no line moves.
+        const CALLS: &[u8] = b"var __require = ";
+        if body.windows(CALLS.len()).any(|w| w == CALLS) {
+            body.splice(0..0, *b"const require = globalThis.__aetoxRequire; ");
+        }
         std::fs::create_dir_all(dir(&f.path)).map_err(|e| crate::cli::io_err_op("mkdir", Path::new(&dir(&f.path)), &e))?;
         std::fs::write(&f.path, body).map_err(|e| crate::cli::io_err_op("open", Path::new(&f.path), &e))?;
     }

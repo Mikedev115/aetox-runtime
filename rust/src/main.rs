@@ -117,6 +117,13 @@ fn main() {
             std::process::exit(cli::cargo::rustc(&argv[1..]));
         }
     }
+    // The launcher that cmake writes in front of a compiler: every argument
+    // after the verb is the compiler's.
+    match argv.get(1).map(String::as_str) {
+        Some(cli::cc::WRAP_VERB) => std::process::exit(cli::cc::wrap(&argv[2..])),
+        Some(cli::cc::HEAD_VERB) => std::process::exit(cli::cc::cmd_head(&argv[2..])),
+        _ => {}
+    }
     // `--inspect[=host:port]` / `--inspect-brk[=host:port]` are taken out of
     // the line here, before `run` parses its own flags, so both orders work.
     inspector::remember(inspector::take_flags(&mut argv));
@@ -732,6 +739,7 @@ fn is_verb(s: &str) -> bool {
             | "py"
             | "go"
             | "cargo"
+            | "cmake"
             | "sandbox"
             | "x"
     ) || s.starts_with('-')

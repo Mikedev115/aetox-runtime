@@ -171,6 +171,13 @@ fn finish(python: PathBuf, index: Index, root: PathBuf) -> Result<Home, String> 
     Ok(Home { exe: dir.join("python.exe"), boot: dir.join("aetox_boot.py"), python, index, root })
 }
 
+/// Whether a traceback ends in a program that `subprocess` could not find, or that
+/// went over the one process a job has.
+fn other_program(stderr: &str) -> bool {
+    let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+    stderr.contains("subprocess.py\"") && (last.starts_with("FileNotFoundError: [WinError 2]") || last.contains("[WinError 1816]"))
+}
+
 impl Home {
     pub fn version(&self) -> &str {
         &self.index.version
@@ -276,6 +283,11 @@ impl Home {
 
     /// What to say when a job missed a module that is installed here.
     pub fn missed(&self, stderr: &str) -> Option<String> {
+        if cfg!(windows) && other_program(stderr) {
+            return Some(
+                "aetox-rt py: the job starts another program. It is found with --allow-env=PATH and may run with --max-procs=8; it gets the sandbox of the job, its folders included.".into(),
+            );
+        }
         let name = stderr.lines().rev().find_map(|l| l.strip_prefix("ModuleNotFoundError: No module named '"))?.split('\'').next()?;
         let package = self.index.imports.get(name)?.first()?;
         Some(format!("aetox-rt py: {} is installed here, but nothing the job names needs it. Give it with --with={} (packages, in run_python).", name, package))

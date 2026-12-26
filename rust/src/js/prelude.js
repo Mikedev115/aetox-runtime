@@ -317,8 +317,15 @@
     return u8;
   }
 
+  // Stricter than Buffer's base64: what is not base64 is an error, not skipped.
   G.atob = function (s) {
-    return latin1Decode(b64decode(s));
+    var t = String(s).replace(/[\t\n\f\r ]/g, '');
+    if (t.length % 4 === 0) t = t.replace(/==?$/, '');
+    if (t.length % 4 === 1 || /[^A-Za-z0-9+/]/.test(t)) {
+      throw new G.DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError');
+    }
+    while (t.length % 4) t += '=';
+    return latin1Decode(b64decode(t));
   };
   G.btoa = function (s) {
     return b64encode(latin1Encode(String(s)));
@@ -1314,6 +1321,8 @@
     title: 'aetox-rt',
     features: {},
   };
+  // Electron's, undefined under node: packages ask for it to know which they run in.
+  Object.defineProperty(processObj, 'type', { value: undefined, writable: true, configurable: true });
   Object.defineProperty(processObj, 'exitCode', {
     get: function () {
       return exitCode;
@@ -5917,6 +5926,7 @@
     this.redirect = String(init.redirect || (base && base.redirect) || 'follow');
     this.credentials = String(init.credentials || (base && base.credentials) || 'same-origin');
     this.mode = String(init.mode || (base && base.mode) || 'cors');
+    this.cache = String(init.cache || (base && base.cache) || 'default');
     this.referrer = 'about:client';
     this.destination = '';
     this.integrity = String(init.integrity || '');
@@ -5939,6 +5949,7 @@
       redirect: this.redirect,
       credentials: this.credentials,
       mode: this.mode,
+      cache: this.cache,
       signal: this.signal,
       duplex: this.duplex,
     });
