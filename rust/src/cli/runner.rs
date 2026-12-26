@@ -65,6 +65,8 @@ pub struct TestResult {
     pub code: String,
     pub reason: String,
     pub internal: String,
+    /// The name of every test that failed; `internal` tells about the first.
+    pub failed: Vec<String>,
     pub loc: Option<Loc>,
     pub via: String,
     pub skipped: i64,

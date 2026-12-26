@@ -31,6 +31,9 @@ struct TestLine<'a> {
     reason: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
     message: &'a str,
+    /// Every test that failed, by name; `message` is about the first of them.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    failed: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     loc: &'a Option<Loc>,
     #[serde(skip_serializing_if = "str::is_empty")]
@@ -53,6 +56,7 @@ pub fn test_line(res: &TestResult) -> String {
         code: &res.code,
         reason: &res.reason,
         message: &res.internal,
+        failed: &res.failed,
         loc: &res.loc,
         via: &res.via,
         runtime: runtime_tag(),
@@ -74,6 +78,7 @@ pub fn report_result(file: &str, rep: &Result<Report, String>) -> TestResult {
                 res.internal = r.load_error.clone() + &note;
             } else if r.failed > 0 {
                 res.code = "tests".into();
+                res.failed = r.failures.iter().map(|f| f.name.clone()).collect();
                 if let Some(f) = r.failures.first() {
                     res.internal = format!("{}: {}{}", f.name, f.message, note);
                 }
@@ -833,4 +838,24 @@ pub fn cmd_test(args: &[String]) -> i32 {
     }
     let _ = PathBuf::new();
     0
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    #[test]
+    fn a_red_file_names_every_test_that_failed() {
+        let rep = |json: &str| Ok(serde_json::from_str::<Report>(json).unwrap());
+        let line = |r: Result<Report, String>| serde_json::from_str::<serde_json::Value>(&test_line(&report_result("a.test.ts", &r))).unwrap();
+
+        let red = line(rep(r#"{"passed":1,"failed":2,"failures":[{"name":"s > one","message":"no"},{"name":"s > \"two\"","message":"nor"}]}"#));
+        assert_eq!(red["failed"], serde_json::json!(["s > one", "s > \"two\""]));
+        assert_eq!(red["message"], "s > one: no");
+
+        // No test failed by name: a green file, one that did not load, one that did not run.
+        for r in [rep(r#"{"passed":2,"failures":null}"#), rep(r#"{"loadError":"gone"}"#), Err("x".into())] {
+            assert!(line(r).get("failed").is_none());
+        }
+    }
 }
