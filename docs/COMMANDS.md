@@ -62,6 +62,7 @@ says why, and how each is made to wait less.
   nine pass; `--workers=N` drives N host processes at once, and the report says
   `"hosts":N`, `"execution":"parallel"` — the peak it prints is the sum over
   those hosts, so it scales with N.
+  The line of a file with failing tests names each of them in `failed`; `message` is what the first one said.
   The tests read the project's folder and nothing else on the disk, where vitest reads all of it.
   `--allow-fs=DIR` adds a folder, and a file that fails after such a refusal says which path it was.
   `--confirm` runs what failed once more with the project's own vitest and takes its word, so that a gap of
