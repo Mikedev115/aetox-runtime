@@ -63,6 +63,10 @@ says why, and how each is made to wait less.
   those hosts, so it scales with N.
   The tests read the project's folder and nothing else on the disk, where vitest reads all of it.
   `--allow-fs=DIR` adds a folder, and a file that fails after such a refusal says which path it was.
+  `--confirm` runs what failed once more with the project's own vitest and takes its word, so that a gap of
+  this runtime is not read as a broken test; that run is node's, with the permissions of your account.
+  Two kinds of test want node for good: one that needs vitest's own pool (`cloudflare:test`), and one that
+  catches requests inside Node's sockets (msw 3). Snapshots are compared, never written.
   `--allow-net`, `--allow-run` and `--allow-native` (a package with a native addon, such as `sharp`) work as they do for `run`.
   In a vitest project a test file need not import `vitest`: with `globals` nothing does. One with no test in it fails, and so
   does an empty `describe`, unless the config has `passWithNoTests`. Elsewhere a script that does not throw passes.

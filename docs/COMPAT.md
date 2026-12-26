@@ -1,32 +1,69 @@
 # Where the `node:` surface stands
 
-Counted again on v0.4.0, 25 Dec 2026, by importing each name of
-`require('module').builtinModules` on node 22.23.2 without the `_` ones: **50 of 54 load**.
-`stream/consumers`, `sys`, `trace_events` and `wasi` do not. That a module loads does not mean
+Counted again after v0.4.3, 26 Dec 2026, by importing each name of
+`require('module').builtinModules` on node 22.23.2 without the `_` ones: **51 of 54 load**.
+`sys`, `trace_events` and `wasi` do not. That a module loads does not mean
 that all of it works: what is missing fails with an error that names it.
 
 The edges below were written from 6 to 8 Dec 2026, on aetox-rt 0.1.0. Some are gone since.
+
+## Node's own files (26 Dec 2026)
+
+`stream`, `stream/promises`, `stream/consumers`, `fs`'s streams, `events`, `buffer`, `path`,
+`querystring`, `assert`, `Console`, and what `util.inspect` and `util.format` print, are the
+files of Node v22.23.2's own `lib/`, unchanged (`rust/src/js/node-lib/`, MIT, see `NOTICE`),
+over a thin floor (`rust/src/js/node/node-lib.js`). They were written by hand before, and
+Node's own tests say how that stood. Files of `test/parallel` that pass, both builds on the
+same machine and the same files. node 22.23.2 passes every one, but 6 of the `fs` row:
+
+| node's tests | files | 0.4.3 | now |
+|---|---|---|---|
+| `test-stream*.js` | 199 | 26 | 184 |
+| `test-event*.js` | 44 | 19 | 31 |
+| `test-buffer-*.js` | 66 | 10 | 52 |
+| `test-path*.js` | 17 | 3 | 15 |
+| `test-querystring*.js` | 4 | 0 | 4 |
+| `test-string-decoder*.js` | 3 | 0 | 2 |
+| `test-util*.js` | 28 | 5 | 8 |
+| `test-assert*.js` | 19 | 4 | 13 |
+| `test-console*.js` | 21 | 6 | 12 |
+| `test-next-tick*.js` | 9 | 6 | 8 |
+| `test-timers*.js` | 57 | 22 | 25 |
+| `test-net-*.js` | 148 | 29 | 37 |
+| `test-worker-*.js` | 136 | 27 | 40 |
+| `test-fs-*stream*.js` | 41 | 1 | 10 |
+
+What is left of the first seven rows is mostly a test of Node's inside (`internal/...`) or of a
+command line flag. The rows below them are this runtime's own code still: sockets, workers and
+timers have the shape of Node's and not all of its corners, and the `fs` row wants
+`process.chdir`, which is not there. `verify/node-parity.mjs` runs the same programs under
+node and here and compares what they print.
+
+The tick queue runs where Node's does: before the promises of a turn, and again when those
+have settled. `AsyncLocalStorage` follows an `await`. `process.on('uncaughtException')` and
+`process.on('unhandledRejection')` are told. `require.main`, `require.cache` and
+`module.parent` are what they are in Node.
 
 ## What the main modules carry
 
 | module | what it carries in this runtime |
 |---|---|
 | `fs` | read/write/append/exists/readdir/stat/lstat/mkdir/rm/unlink/rename/realpath (sync only), path/Buffer/`file:` URL accepted, constants |
-| `path` | join/resolve/dirname/basename/extname/normalize/isAbsolute/relative/parse/posix/sep/delimiter |
+| `path` | Node's own |
 | `url` | URL, URLSearchParams, fileURLToPath, pathToFileURL, format |
 | `process` | argv/env/exit/cwd/platform/versions/nextTick, guarded |
-| `buffer` | Buffer (from/alloc/concat/slice/toString/toJSON), constants |
+| `buffer` | Node's own. One difference: no shared pool, a small Buffer has its `.buffer` to itself |
 | `crypto` | **extended 8 Dec**: hashing/HMAC/ciphers (`createHash`, `createHmac`, `createCipheriv`/`createDecipheriv`), `pbkdf2`, `scrypt`, `hkdf`/`hkdfSync`, `KeyObject`, `createPublicKey`/`createPrivateKey`, generic `sign`/`verify`, `generateKeyPair` (callback; promise through `promisify`), RSA `publicEncrypt`/`privateDecrypt`/`publicEncrypt`/`publicDecrypt` four ways, `generateKey`/`generateKeySync`, `randomFill`, `X509Certificate`, `Certificate`, `constants`, `getCipherInfo`, `getFips`/`setFips`/`setEngine`/`secureHeapUsed`, `webcrypto` and `subtle`. The 68-name export list matches node 22.23.2 exactly (`fixtures/crypto/exports.mjs`). Gaps named below |
-| `events` | EventEmitter, `once`/`on` helpers, errorMonitor, captureRejections, newListener |
-| `stream` | Readable/Writable/Duplex/Transform/PassThrough, pipe + backpressure, pipeline/finished, toWeb/fromWeb |
-| `util` | format, inspect, promisify, callbackify, inherits, types, parseArgs, isDeepStrictEqual, stripVTControlCharacters |
+| `events` | Node's own |
+| `stream` | Node's own, `stream/consumers` too. `createHash`, `createHmac`, the ciphers and `createSign` are streams |
+| `util` | `format` and `inspect` are Node's own; promisify, callbackify, inherits, types, parseArgs, isDeepStrictEqual, stripVTControlCharacters |
 | `os` | platform/arch/type/release/version/hostname/homedir/tmpdir/cpus/totalmem/freemem/uptime/loadavg/userInfo/networkInterfaces, EOL, devNull |
-| `async_hooks` | AsyncLocalStorage (across timers, nextTick, queueMicrotask), AsyncResource, createHook (no-op) |
+| `async_hooks` | AsyncLocalStorage (across `await`, timers, nextTick, file callbacks), AsyncResource, createHook (no-op) |
 | `module` | createRequire, builtinModules, isBuiltin, Module |
 | `fs/promises` | readFile/writeFile/appendFile/readdir/stat/lstat/mkdir/rm/unlink/rename/copyFile/access/realpath, constants |
-| `assert` | ok/equal/strictEqual/deepStrictEqual/throws/rejects/match/ifError, AssertionError, `strict` |
-| `querystring` | parse/stringify/escape/unescape |
-| `string_decoder` | StringDecoder |
+| `assert` | Node's own, but `assert(x)` does not quote the source line in its message |
+| `querystring` | Node's own |
+| `string_decoder` | StringDecoder: a letter cut in two by a chunk waits for its other half |
 | `tty` | isatty() → false (a job has no terminal) |
 | `readline` | createInterface/Interface + the cursor helpers, an interface that never yields a line |
 | `perf_hooks` | performance.now/mark/measure/getEntries, PerformanceObserver (never called) |
@@ -39,8 +76,9 @@ The edges below were written from 6 to 8 Dec 2026, on aetox-rt 0.1.0. Some are g
 | `http2` | **added 8 Dec**: `createSecureServer`/`createServer` (h2c), `connect`, `Http2Session`/`Http2Stream` and the compat request/response objects, ALPN with `allowHTTP1`, `additionalHeaders`, trailers, `getDefaultSettings`/`getPackedSettings`/`getUnpackedSettings`. Verified against node in both directions (`fixtures/http2`). Edges named below |
 
 Globals: `console`, `process`, `Buffer`, `URL`/`URLSearchParams`, timers,
-`TextEncoder`/`TextDecoder`, `structuredClone`, `atob`/`btoa`, `fetch` behind
-the `net` grant, EventTarget/Event/CustomEvent/AbortController.
+`TextEncoder`/`TextDecoder` (every encoding of the WHATWG list, `windows-874` among them),
+`structuredClone`, `atob`/`btoa`, `fetch` behind the `net` grant (redirects, `signal`, gzip,
+deflate and br; a request's body is sent whole), EventTarget/Event/CustomEvent/AbortController.
 
 ## Not shipped, and what each one needs
 
@@ -77,8 +115,9 @@ driver reports it; and the `allowHTTP1` fallback is decided by ALPN alone, not b
 the connection's first bytes.
 
 `crypto`'s edges: JWK import/export is not implemented (it throws by name), so
-`KeyObject.export({format:'jwk'})` works only for secret keys; RSA-PSS
-signatures, AES-CTR, AES-KW, ECDH agreement, SHA-3 and Ed25519 are absent; the
+`KeyObject.export({format:'jwk'})` works only for secret keys; AES-CTR, AES-KW,
+ECDH agreement, SHA-3 and X25519 are absent; an EC key signs with its curve's digest
+only (P-256 with SHA-256, P-384 with SHA-384) and refuses another; the
 Diffie-Hellman, ECDH and prime families (`checkPrime`, `generatePrime`,
 `createDiffieHellman`, `createECDH`, `getDiffieHellman`, ...) throw
 `AetoxUnsupported` with the name in the message rather than answering wrongly;
