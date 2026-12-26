@@ -148,7 +148,7 @@
     };
     function put(p, data, opts, flag, plain) {
       var o = typeof opts === 'string' ? { encoding: opts } : opts || {};
-      var f = o.flag === undefined ? flag : o.flag;
+      var f = o.flag || flag;
       if (typeof p !== 'number' && f === flag && (win || o.mode === undefined)) return plain(p, data, opts);
       var bytes = G.__aetoxToBytes(data, o.encoding || 'utf8');
       var fd = typeof p === 'number' ? p : fs.openSync(p, f, o.mode === undefined ? 0o666 : modeOf(o.mode));
