@@ -16,15 +16,28 @@
     if (typeof cb !== 'function') {
       throw new TypeError('The "cb" argument must be of type function. Received ' + typeof cb);
     }
-    queueMicrotask(function () {
+    var ctx = G.__aetoxContext.now();
+    soon.push(function () {
       var out;
       try {
         out = fn.apply(null, args);
       } catch (e) {
-        cb(e);
+        G.__aetoxContext.call(ctx, cb, undefined, [e]);
         return;
       }
-      cb(null, out);
+      G.__aetoxContext.call(ctx, cb, undefined, [null, out]);
+    });
+    if (soon.length === 1) later(answerSoon);
+  }
+  // A callback comes in a turn of its own, after the ticks and the promises of this
+  // one: node's order. One turn answers all that waited for it, each apart.
+  var later = G.setImmediate;
+  var soon = [];
+  function answerSoon() {
+    var now = soon;
+    soon = [];
+    now.forEach(function (answer) {
+      queueMicrotask(G.__aetoxTicked(answer));
     });
   }
 
@@ -190,7 +203,7 @@
     return e;
   }
   // The one function the host calls for a finished file operation.
-  G.__aetoxIoEvent = function (id, kind, data) {
+  G.__aetoxIoEvent = G.__aetoxTicked(function (id, kind, data) {
     var t = ioTable();
     var e = t[id];
     if (!e) return;
@@ -200,7 +213,7 @@
       return;
     }
     e.cb(null, kind, data);
-  };
+  });
   // Every operation still in flight, as the host's "nothing settling" report
   // prints it: what it is, when it started, and how long ago. A job that waits
   // forever says which file it is waiting for, not just that it is waiting.
@@ -216,6 +229,13 @@
   };
   function ioStart(native, args, cb, label) {
     var id = native.apply(null, args);
+    var ctx = G.__aetoxContext.now();
+    var own = cb;
+    if (ctx) {
+      cb = function () {
+        return G.__aetoxContext.call(ctx, own, undefined, arguments);
+      };
+    }
     ioTable()[id] = { cb: cb, label: label || '', t: Date.now() };
     return id;
   }
@@ -266,7 +286,7 @@
 
   // ---- the sync half ------------------------------------------------------
   fs.openSync = function (p, flags, mode) {
-    return N.fsOpenSync(toPath(p), String(flags === undefined ? 'r' : flags), mode | 0);
+    return N.fsOpenSync(toPath(p), G.__aetoxOpenFlag(flags), mode | 0);
   };
   fs.readSync = function (fd, buffer, offset, length, position) {
     var off = offset || 0;
@@ -310,7 +330,7 @@
     }
     mustCb(cb, 'cb');
     var openPath = toPath(p);
-    ioStart(N.fsOpenAsync, [openPath, String(flags === undefined ? 'r' : flags), mode | 0], function (err, kind, data) {
+    ioStart(N.fsOpenAsync, [openPath, G.__aetoxOpenFlag(flags), mode | 0], function (err, kind, data) {
       if (err) return cb(err);
       cb(null, parseInt(data, 10));
     }, 'fs.open ' + openPath);
@@ -595,263 +615,15 @@
 
   // ---- createReadStream / createWriteStream -------------------------------
   // Node's two streams, built on the classes `stream.js` already has: a
-  // ReadStream is a Readable whose `_read` asks the fd for the next chunk, and
-  // a WriteStream is a Writable whose `_write` hands the chunk to the fd. No
-  // new stream core — the pipe, the backpressure and the pipeline that connect
-  // them are the ones every other stream in this runtime uses.
-  //
-  // Built on first use, like `stream` itself: the floor corpus imports `fs`
-  // without ever streaming a file, and this is two constructors and their
-  // method tables.
-  var rsClass = null;
+  // `ReadStream` and `WriteStream` are Node's own (`js/node-lib/`), over the calls
+  // above. Built on first use, like `stream` itself.
   function readStreamClass() {
-    if (rsClass !== null) return rsClass;
-    var Readable = streamModule().Readable;
-
-    function ReadStream(p, opts) {
-      opts = opts || {};
-      var self = this;
-      Readable.call(this, {
-        highWaterMark: opts.highWaterMark || 64 * 1024,
-        encoding: opts.encoding || null,
-        read: function () {
-          self.__readMore();
-        },
-        destroy: function (err, cb) {
-          self.__shut(err, true);
-          if (typeof cb === 'function') cb(err || null);
-        },
-      });
-      this.path = p === undefined || p === null ? undefined : toPath(p);
-      this.fd = opts.fd === undefined || opts.fd === null ? null : opts.fd;
-      this.flags = opts.flags || 'r';
-      this.mode = opts.mode === undefined ? 0o666 : opts.mode;
-      this.start = opts.start === undefined ? 0 : opts.start;
-      this.end = opts.end === undefined ? Infinity : opts.end;
-      this.pos = this.start;
-      this.bytesRead = 0;
-      this.autoClose = opts.autoClose !== false;
-      this.pending = false;
-      this._reading = false;
-      this._done = false;
-      this._closed = false;
-      this._opening = false;
-      if (opts.encoding) this.setEncoding(opts.encoding);
-      if (this.fd === null) this.__openStream();
-    }
-    Object.setPrototypeOf(ReadStream.prototype, Readable.prototype);
-    ReadStream.prototype.constructor = ReadStream;
-
-    ReadStream.prototype.__openStream = function () {
-      var self = this;
-      if (this.fd !== null || this._closed) return;
-      this._opening = true;
-      fs.open(this.path, this.flags, this.mode, function (err, fd) {
-        self._opening = false;
-        if (self._closed) {
-          // Destroyed while the open was in flight: the fd it produced has
-          // nobody to read it, so it closes here rather than leaking.
-          if (!err) fs.close(fd, function () {});
-          return;
-        }
-        if (err) {
-          self.destroy(err);
-          return;
-        }
-        self.fd = fd;
-        if (self.pending) {
-          self.pending = false;
-          self.__readMore();
-        }
-        self.emit('open', fd);
-        self.emit('ready');
-      });
-    };
-
-    ReadStream.prototype.__readMore = function () {
-      var self = this;
-      if (this._reading || this._done || this._readableState.destroyed) return;
-      if (this.fd === null) {
-        this.pending = true;
-        return;
-      }
-      var want = this._readableState.highWaterMark;
-      if (this.end !== Infinity && this.end !== null) {
-        var left = this.end - this.pos + 1;
-        if (left < want) want = left;
-      }
-      if (want <= 0) {
-        this.__finishNow();
-        return;
-      }
-      this._reading = true;
-      var buf = ioBuf(new Uint8Array(want));
-      fs.read(this.fd, buf, 0, want, this.pos, function (err, n) {
-        self._reading = false;
-        if (err) {
-          self.destroy(err);
-          return;
-        }
-        if (n === 0) {
-          self.__finishNow();
-          return;
-        }
-        self.pos += n;
-        self.bytesRead += n;
-        self.push(n === buf.length ? buf : buf.subarray(0, n));
-      });
-    };
-
-    ReadStream.prototype.__finishNow = function () {
-      if (this._done) return;
-      this._done = true;
-      this.push(null);
-      if (this.autoClose) this.__shut(null, false);
-    };
-
-    ReadStream.prototype.__shut = function (err, fromDestroy) {
-      var self = this;
-      if (this._closed) return;
-      this._closed = true;
-      var fd = this.fd;
-      this.fd = null;
-      function after() {
-        if (!fromDestroy) queueMicrotask(function () {
-          self.emit('close');
-        });
-      }
-      if (fd !== null && fd !== undefined) {
-        fs.close(fd, function () {
-          after();
-        });
-      } else {
-        after();
-      }
-    };
-    ReadStream.prototype.close = function (cb) {
-      var self = this;
-      this.__shut(null, false);
-      if (typeof cb === 'function') this.once('close', cb);
-      return this;
-    };
-    ReadStream.prototype.open = function () {
-      this.__openStream();
-      return this;
-    };
-
-    rsClass = ReadStream;
-    return rsClass;
+    streamModule();
+    return nodeRequire('internal/fs/streams').ReadStream;
   }
-
-  var wsClass = null;
   function writeStreamClass() {
-    if (wsClass !== null) return wsClass;
-    var Writable = streamModule().Writable;
-
-    function WriteStream(p, opts) {
-      opts = opts || {};
-      var self = this;
-      Writable.call(this, {
-        highWaterMark: opts.highWaterMark || 16 * 1024,
-        write: function (chunk, enc, cb) {
-          self.__writeChunk(chunk, cb);
-        },
-        final: function (cb) {
-          self.__finishWrite(cb);
-        },
-        destroy: function (err, cb) {
-          self.__shutStream(err);
-          if (typeof cb === 'function') cb(err || null);
-        },
-      });
-      this.path = p === undefined || p === null ? undefined : toPath(p);
-      this.fd = opts.fd === undefined || opts.fd === null ? null : opts.fd;
-      this.flags = opts.flags || 'w';
-      this.mode = opts.mode === undefined ? 0o666 : opts.mode;
-      this.start = opts.start === undefined ? undefined : opts.start;
-      this.pos = this.start;
-      this.bytesWritten = 0;
-      this.autoClose = opts.autoClose !== false;
-      this._queued = [];
-      this._closed = false;
-      if (this.fd === null) this.__openStream();
-    }
-    Object.setPrototypeOf(WriteStream.prototype, Writable.prototype);
-    WriteStream.prototype.constructor = WriteStream;
-
-    WriteStream.prototype.__openStream = function () {
-      var self = this;
-      if (this.fd !== null || this._closed) return;
-      fs.open(this.path, this.flags, this.mode, function (err, fd) {
-        if (self._closed) {
-          if (!err) fs.close(fd, function () {});
-          return;
-        }
-        if (err) {
-          self.destroy(err);
-          return;
-        }
-        self.fd = fd;
-        self.emit('open', fd);
-        self.emit('ready');
-        var q = self._queued;
-        self._queued = [];
-        for (var i = 0; i < q.length; i++) self.__writeChunk(q[i].chunk, q[i].cb);
-      });
-    };
-
-    // The Writable half calls one write at a time and waits for its callback,
-    // so the chunks reach the fd in the order they were written; a chunk that
-    // arrives before the open finished waits in `_queued`.
-    WriteStream.prototype.__writeChunk = function (chunk, cb) {
-      var self = this;
-      if (this.fd === null) {
-        if (this._closed) {
-          cb(new Error('EBADF: bad file descriptor, write'));
-          return;
-        }
-        this._queued.push({ chunk: chunk, cb: cb });
-        return;
-      }
-      var pos = this.pos === undefined ? null : this.pos;
-      fs.write(this.fd, chunk, 0, chunk.length, pos, function (err, n) {
-        if (err) {
-          cb(err);
-          return;
-        }
-        self.bytesWritten += n;
-        if (self.pos !== undefined) self.pos += n;
-        cb();
-      });
-    };
-
-    WriteStream.prototype.__finishWrite = function (cb) {
-      this.__shutStream(null);
-      cb();
-    };
-
-    WriteStream.prototype.__shutStream = function (err) {
-      var self = this;
-      if (this._closed) return;
-      this._closed = true;
-      var fd = this.fd;
-      this.fd = null;
-      if (fd !== null && fd !== undefined && this.autoClose) {
-        fs.close(fd, function () {});
-      }
-    };
-    WriteStream.prototype.close = function (cb) {
-      this.__shutStream(null);
-      if (typeof cb === 'function') queueMicrotask(cb);
-      return this;
-    };
-    WriteStream.prototype.open = function () {
-      this.__openStream();
-      return this;
-    };
-
-    wsClass = WriteStream;
-    return wsClass;
+    streamModule();
+    return nodeRequire('internal/fs/streams').WriteStream;
   }
 
   fs.createReadStream = function (p, opts) {

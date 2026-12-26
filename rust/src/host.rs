@@ -527,15 +527,11 @@ pub fn raw_write(fd: i32, bytes: &[u8]) {
     use std::io::Write;
     let _g = RAW_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if fd == 1 {
-        let out = std::io::stdout();
-        let mut lock = out.lock();
-        let _ = lock.write_all(bytes);
-        let _ = lock.flush();
+        let mut out = crate::out::stdout();
+        let _ = out.write_all(bytes);
+        let _ = out.flush();
     } else {
-        let err = std::io::stderr();
-        let mut lock = err.lock();
-        let _ = lock.write_all(bytes);
-        let _ = lock.flush();
+        let _ = crate::out::stderr().write_all(bytes);
     }
 }
 
@@ -658,6 +654,12 @@ pub struct Job {
     pub heap_peak: Cell<usize>,
     pub modules: RefCell<HashMap<PathBuf, v8::Global<v8::Module>>>,
     pub cjs: RefCell<HashMap<PathBuf, v8::Global<v8::Object>>>,
+    /// `require.cache`: the same modules by their file names, for the program.
+    pub cjs_seen: RefCell<Option<v8::Global<v8::Object>>>,
+    /// The CommonJS files running now, innermost last: who asks is a module's parent.
+    pub cjs_running: RefCell<Vec<v8::Global<v8::Object>>>,
+    /// `require.main`, when the program is CommonJS.
+    pub cjs_main: RefCell<Option<v8::Global<v8::Object>>>,
     pub cjs_by_sid: RefCell<HashMap<u32, (PathBuf, v8::Global<v8::Value>)>>,
     /// Whether this job's module tables outlive it (a session's realm). Only
     /// such a job pays for the two fields below.
@@ -914,6 +916,9 @@ impl Job {
             entry_file: RefCell::new(None),
             modules: RefCell::new(HashMap::new()),
             cjs: RefCell::new(HashMap::new()),
+            cjs_seen: RefCell::new(None),
+            cjs_running: RefCell::new(Vec::new()),
+            cjs_main: RefCell::new(None),
             cjs_by_sid: RefCell::new(HashMap::new()),
             keeps_realm: Cell::new(false),
             stamps: RefCell::new(HashMap::new()),
@@ -1250,33 +1255,29 @@ impl Job {
             // without one and the event stream used to add it back per
             // segment. So a line goes out as a line — one write, ending in
             // the newline the program's `console.log` meant.
-            let t = text.strip_suffix('\n').unwrap_or(text);
             let mut buf = Vec::with_capacity(text.len() + 2);
-            for seg in t.split('\n') {
+            for seg in text.split('\n') {
                 buf.extend_from_slice(seg.as_bytes());
                 buf.push(b'\n');
             }
             raw_write(1, &buf);
             return;
         }
-        let t = text.strip_suffix('\n').unwrap_or(text);
-        for seg in t.split('\n') {
+        for seg in text.split('\n') {
             self.send(json!({"v":0,"ev":"out","id":self.id,"text":seg}));
         }
     }
     pub fn err_lines(&self, text: &str) {
         if self.raw {
-            let t = text.strip_suffix('\n').unwrap_or(text);
             let mut buf = Vec::with_capacity(text.len() + 2);
-            for seg in t.split('\n') {
+            for seg in text.split('\n') {
                 buf.extend_from_slice(seg.as_bytes());
                 buf.push(b'\n');
             }
             raw_write(2, &buf);
             return;
         }
-        let t = text.strip_suffix('\n').unwrap_or(text);
-        for seg in t.split('\n') {
+        for seg in text.split('\n') {
             self.send(json!({"v":0,"ev":"err","id":self.id,"text":seg}));
         }
     }
@@ -1288,14 +1289,16 @@ impl Job {
         if self.raw {
             raw_write(1, b);
         } else {
-            self.out_lines(&String::from_utf8_lossy(b));
+            let text = String::from_utf8_lossy(b);
+            self.out_lines(text.strip_suffix('\n').unwrap_or(&text));
         }
     }
     pub fn err_bytes(&self, b: &[u8]) {
         if self.raw {
             raw_write(2, b);
         } else {
-            self.err_lines(&String::from_utf8_lossy(b));
+            let text = String::from_utf8_lossy(b);
+            self.err_lines(text.strip_suffix('\n').unwrap_or(&text));
         }
     }
     pub fn ms(&self) -> u64 {
@@ -1500,13 +1503,8 @@ pub fn attr_of(p: &Path) -> Option<Attr> {
     let raw = unsafe { out.assume_init() };
     let ticks = ((raw.write[1] as u64) << 32) | raw.write[0] as u64;
     let dir = raw.attributes & DIRECTORY != 0;
-    let mode = if dir {
-        0o755
-    } else if raw.attributes & READONLY == 0 {
-        0o644
-    } else {
-        0o444
-    };
+    // As libuv answers it: the one bit Windows has is whether it may be written.
+    let mode = if raw.attributes & READONLY == 0 || dir { 0o666 } else { 0o444 };
     Some(Attr {
         len: ((raw.size_high as u64) << 32) | raw.size_low as u64,
         dir,
@@ -3033,6 +3031,7 @@ fn run_in(
         // File operations in flight finish before the isolate goes: one that
         // outlived it would push at a queue with no reader, and one holding an
         // fd keeps a handle open for the next job in this process.
+        crate::native::cancel_fetches(j.id);
         j.io.close_all();
         crate::native::close_job_fds(j.id);
         // A codec a job opened and never finished holds its dictionaries; the

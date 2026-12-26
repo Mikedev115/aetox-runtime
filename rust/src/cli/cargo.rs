@@ -156,7 +156,7 @@ fn linked(tool: &str, rest: &[String], with: &[String]) -> i32 {
             let text = String::from_utf8_lossy(&line);
             held |= !again && ["linking with `", "linker `"].iter().any(|m| text.contains(m)) && text.contains("error");
             if if again { !said.contains(&line) } else { !held } {
-                let _ = std::io::stderr().write_all(&line);
+                let _ = crate::out::stderr().write_all(&line);
             }
             if !again {
                 said.insert(line.clone());
@@ -296,7 +296,7 @@ impl Unit {
             let mut r = BufReader::new(e);
             let mut line = Vec::new();
             while r.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-                let _ = std::io::stderr().write_all(&line);
+                let _ = crate::out::stderr().write_all(&line);
                 said.push_str(&String::from_utf8_lossy(&line));
                 line.clear();
             }

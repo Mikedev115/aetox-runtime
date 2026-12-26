@@ -13,25 +13,28 @@
   var wtEarlyPorts = [];
   var wtEarlyEvents = [];
   G.__aetoxPortNew = function (id) {
+    // A worker's own data may hold one, and that is read before its script has
+    // asked for this module.
+    if (wtHooks.portNew === null || wtBuiltFor !== (G.__aetoxWorkerInfo || null)) workerThreadsModule();
     if (wtHooks.portNew === null) {
       throw new Error('MessagePort is not available in this context');
     }
     return wtHooks.portNew(id);
   };
-  G.__aetoxPortMessage = function (id, value) {
+  G.__aetoxPortMessage = G.__aetoxTicked(function (id, value, ended) {
     if (wtHooks.deliver === null) {
-      wtEarlyPorts.push([id, value]);
+      wtEarlyPorts.push([id, value, ended]);
       return;
     }
-    wtHooks.deliver(id, value);
-  };
-  G.__aetoxWorkerEvent = function (id, kind, payload) {
+    wtHooks.deliver(id, value, ended);
+  });
+  G.__aetoxWorkerEvent = G.__aetoxTicked(function (id, kind, payload) {
     if (wtHooks.event === null) {
       wtEarlyEvents.push([id, kind, payload]);
       return;
     }
     wtHooks.event(id, kind, payload);
-  };
+  });
 
   var wtBuilt = null;
   // The prelude is snapshotted once, in an isolate that is not a worker, so the
@@ -89,7 +92,7 @@
     MessagePort.prototype.start = function () {
       if (this._started || this._closed) return;
       this._started = true;
-      if (this._id === 0) N.parentPortRef(true);
+      this.ref();
       var q = this._queue;
       this._queue = [];
       for (var i = 0; i < q.length; i++) this.emit('message', q[i]);
@@ -101,25 +104,64 @@
       ports.delete(this._id);
       if (this._id === 0) N.parentPortRef(false);
       else N.portClose(this._id);
+      this._bye();
+    };
+    // The other end has closed, and this one with it.
+    MessagePort.prototype._end = function () {
+      if (this._closed) return;
+      this._closed = true;
+      ports.delete(this._id);
+      this._bye();
+    };
+    MessagePort.prototype._bye = function () {
+      var self = this;
+      G.process.nextTick(function () {
+        self.emit('close');
+      });
     };
 
     MessagePort.prototype.postMessage = function (value, transferList) {
-      if (this._closed) throw new Error('MessagePort is closed');
+      if (this._closed) return;
+      if (transferList && !Array.isArray(transferList) && Array.isArray(transferList.transfer)) transferList = transferList.transfer;
       var list = checkTransfers(transferList);
       if (this._id === 0) N.parentPortPost(value, list);
       else N.portPost(this._id, value, list);
       detachTransfers(list);
     };
 
+    MessagePort.prototype._keep = function (on) {
+      if (this._closed) return;
+      this._refd = on;
+      if (this._id === 0) N.parentPortRef(on);
+      else N.portRef(this._id, on);
+    };
     MessagePort.prototype.ref = function () {
-      return this;
+      this._keep(true);
     };
     MessagePort.prototype.unref = function () {
-      return this;
+      this._keep(false);
     };
     MessagePort.prototype.hasRef = function () {
-      return true;
+      return !!this._refd;
     };
+    // The browser's way to listen: the message comes inside an event.
+    Object.defineProperty(MessagePort.prototype, 'onmessage', {
+      configurable: true,
+      get: function () {
+        return this._onmessage || null;
+      },
+      set: function (fn) {
+        if (this._heard) this.removeListener('message', this._heard);
+        this._onmessage = this._heard = null;
+        if (typeof fn !== 'function') return;
+        var self = this;
+        this._onmessage = fn;
+        this._heard = function (data) {
+          fn.call(self, G.MessageEvent ? new G.MessageEvent('message', { data: data }) : { data: data, target: self });
+        };
+        this.on('message', this._heard);
+      },
+    });
 
     // Called by the host for a message that reached this endpoint.
     MessagePort.prototype._deliver = function (value) {
@@ -164,7 +206,7 @@
 
     function MessageChannel() {
       this.port1 = new MessagePort(N.portNew());
-      this.port2 = new MessagePort(N.portNew());
+      this.port2 = new MessagePort(N.portNew(this.port1._id));
     }
 
     // ---- Worker ----------------------------------------------------------
@@ -174,14 +216,28 @@
       }
       EventEmitter.call(this);
       options = options || {};
-      var file = workerFile(filename);
-      var res = JSON.parse(N.workerNew(file, options.workerData, options.name || ''));
+      var file = options.eval ? evalFile(this, String(filename)) : workerFile(filename);
+      var list = checkTransfers(options.transferList);
+      var res = JSON.parse(N.workerNew(file, options.workerData, options.name || '', list));
       this.threadId = res.threadId;
       this._id = res.id;
       this._exited = false;
       this._refd = true;
       handles.set(this._id, this);
-      if (options.transferList) detachTransfers(checkTransfers(options.transferList));
+      detachTransfers(list);
+    }
+    // A worker starts from a file, so its text becomes one until it has ended.
+    var evals = 0;
+    function evalFile(w, text) {
+      var fs = G.__aetoxBuiltins.fs;
+      var dir = G.__nodePath.join(G.process.cwd(), '.aetox-rt', 'tmp', 'worker');
+      fs.mkdirSync(dir, { recursive: true });
+      var f = G.__nodePath.join(dir, G.process.pid + '-' + Date.now() + '-' + ++evals + '.cjs');
+      fs.writeFileSync(f, text);
+      w.once('exit', function () {
+        fs.rmSync(f, { force: true });
+      });
+      return f;
     }
     Object.setPrototypeOf(Worker.prototype, EventEmitter.prototype);
     Worker.prototype.constructor = Worker;
@@ -247,9 +303,11 @@
       N.portAdopt(id);
       return new MessagePort(id);
     };
-    wtHooks.deliver = function (id, value) {
+    wtHooks.deliver = function (id, value, ended) {
       var p = ports.get(id);
-      if (p) p._deliver(value);
+      if (!p) return;
+      if (ended) p._end();
+      else p._deliver(value);
     };
     wtHooks.event = function (id, kind, payload) {
       var w = handles.get(id);
@@ -279,7 +337,7 @@
     // Anything the host delivered before this module was built.
     var early = wtEarlyPorts;
     wtEarlyPorts = [];
-    for (var i = 0; i < early.length; i++) wtHooks.deliver(early[i][0], early[i][1]);
+    for (var i = 0; i < early.length; i++) wtHooks.deliver(early[i][0], early[i][1], early[i][2]);
     var earlyEv = wtEarlyEvents;
     wtEarlyEvents = [];
     for (var j = 0; j < earlyEv.length; j++) {
@@ -308,7 +366,9 @@
       // worker of this runtime is never an internal one.
       threadName: '',
       isInternalThread: false,
-      workerData: isMain ? undefined : G.__aetoxWorkerData,
+      get workerData() {
+        return isMain ? undefined : G.__aetoxWorkerData;
+      },
       parentPort: parentPort,
       resourceLimits: {},
       SHARE_ENV: Symbol.for('nodejs.worker_threads.SHARE_ENV'),

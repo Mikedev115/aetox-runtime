@@ -234,7 +234,7 @@ pub fn run_check(rtd: std::path::PathBuf, root: &str, config: &str, timeout: Dur
 }
 
 /// Runs a program to its end or its limit; the lines it said.
-fn outside(program: &std::path::Path, args: &[String], cwd: &str, limit: Duration) -> Result<Vec<String>, String> {
+pub fn outside(program: &std::path::Path, args: &[String], cwd: &str, limit: Duration) -> Result<Vec<String>, String> {
     use std::io::Read;
     let mut c = std::process::Command::new(program);
     c.args(args).current_dir(cwd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());

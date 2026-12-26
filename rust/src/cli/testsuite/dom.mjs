@@ -27,7 +27,9 @@
 export async function install(spec) {
   const started = performance.now()
   const mod = await import(spec)
-  const Window = mod.Window || (mod.default && mod.default.Window)
+  // happy-dom's GlobalWindow is the one whose language is this realm's: its Window
+  // has none until it is run in a context of its own.
+  const Window = mod.GlobalWindow || mod.Window || (mod.default && mod.default.Window)
   if (typeof Window !== 'function') {
     throw new Error(spec + ' does not export Window')
   }
@@ -49,7 +51,7 @@ export async function install(spec) {
   let installed = 0
   for (const name of Object.getOwnPropertyNames(win)) {
     if (name === 'window' || name === 'self' || name === 'top' || name === 'parent') continue
-    if (kept.has(name) || name.startsWith('__aetox')) continue
+    if (kept.has(name) || LANGUAGE.has(name) || name.startsWith('__aetox')) continue
     Object.defineProperty(G, name, {
       get() {
         return overrides.has(name) ? overrides.get(name) : win[name]
@@ -108,6 +110,15 @@ export async function install(spec) {
 // are the window's own name space rather than the page's.
 // KEEP is what a DOM library must not replace: the host's own surface. See the
 // comment at the top for why the timers are in it.
+// And the language, which happy-dom's window has a copy of.
+const LANGUAGE = new Set([
+  'Infinity', 'NaN', 'undefined', 'eval', 'isFinite', 'isNaN', 'parseFloat', 'parseInt', 'decodeURI', 'decodeURIComponent', 'encodeURI',
+  'encodeURIComponent', 'escape', 'unescape', 'Object', 'Function', 'Boolean', 'Symbol', 'Error', 'AggregateError', 'EvalError', 'RangeError',
+  'ReferenceError', 'SyntaxError', 'TypeError', 'URIError', 'Number', 'BigInt', 'Math', 'Date', 'String', 'RegExp', 'Array', 'Int8Array',
+  'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array',
+  'BigInt64Array', 'BigUint64Array', 'Map', 'Set', 'WeakMap', 'WeakSet', 'ArrayBuffer', 'SharedArrayBuffer', 'DataView', 'Atomics', 'JSON',
+  'WeakRef', 'FinalizationRegistry', 'Promise', 'Reflect', 'Proxy', 'Intl', 'WebAssembly', 'Iterator',
+])
 const KEEP = new Set([
   'globalThis',
   'global',

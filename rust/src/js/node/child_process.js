@@ -76,15 +76,30 @@
         if (this._closed) return;
         this._closed = true;
         delete tables.children[this._id];
-        if (this._out) this._out.push(null);
-        if (this._err) this._err.push(null);
+        // 'close' is the last word: it waits for what was said on both pipes to be
+        // read, and what nobody reads is let run out.
+        var self = this;
+        var open = 1;
+        var shut = function () {
+          if (--open === 0) self.emit('close', self.exitCode, null);
+        };
+        [this._out, this._err].forEach(function (s) {
+          if (!s) return;
+          s.push(null);
+          if (s.closed) return;
+          open++;
+          s.once('close', shut);
+          G.process.nextTick(function () {
+            if (s.readable) s.resume();
+          });
+        });
         if (this._dropped) {
           this.emit(
             'warning',
             new Error('child_process dropped ' + this._dropped + ' bytes of output: no reader')
           );
         }
-        this.emit('close', this.exitCode, null);
+        shut();
         return;
       }
       if (kind === 'error') {
@@ -163,8 +178,8 @@
       cp.spawnfile = n.command;
       cp.spawnargs = [n.command].concat(n.args);
       var quiet = o.stdio === 'ignore' || o.stdio === null;
-      cp._out = new stream.PassThrough({highWaterMark: 1 << 20});
-      cp._err = new stream.PassThrough({highWaterMark: 1 << 20});
+      cp._out = new stream.Readable({highWaterMark: 1 << 20, read: function () {}});
+      cp._err = new stream.Readable({highWaterMark: 1 << 20, read: function () {}});
       if (!quiet) {
         cp.stdout = cp._out;
         cp.stderr = cp._err;

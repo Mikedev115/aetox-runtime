@@ -1,5 +1,4 @@
   // ------------------------------------------------------------------ util
-  var utilInspect = G.__aetoxInspect;
   var utilFormat = G.__aetoxFormat;
 
   function promisify(fn) {
@@ -72,148 +71,7 @@
     Object.setPrototypeOf(ctor, superCtor);
   }
 
-  function isDeepStrictEqual(a, b) {
-    var seen = new Map();
-    function eq(x, y) {
-      if (x === y) return true;
-      if (typeof x === 'number' && typeof y === 'number') return x !== x && y !== y;
-      if (x === null || y === null || typeof x !== 'object' || typeof y !== 'object') return false;
-      var prev = seen.get(x);
-      if (prev && prev.has(y)) return true;
-      if (!prev) seen.set(x, (prev = new Set()));
-      prev.add(y);
-      if (x instanceof Date && y instanceof Date) return x.getTime() === y.getTime();
-      if (x instanceof RegExp && y instanceof RegExp) return String(x) === String(y);
-      if (ArrayBuffer.isView(x) && ArrayBuffer.isView(y)) {
-        if (x.constructor !== y.constructor || x.byteLength !== y.byteLength) return false;
-        var xa = new Uint8Array(x.buffer, x.byteOffset, x.byteLength);
-        var ya = new Uint8Array(y.buffer, y.byteOffset, y.byteLength);
-        for (var i = 0; i < xa.length; i++) if (xa[i] !== ya[i]) return false;
-        return true;
-      }
-      if (Array.isArray(x) !== Array.isArray(y)) return false;
-      if (x instanceof Map && y instanceof Map) {
-        if (x.size !== y.size) return false;
-        var ok = true;
-        x.forEach(function (v, k) {
-          if (!eq(v, y.get(k))) ok = false;
-        });
-        return ok;
-      }
-      if (x instanceof Set && y instanceof Set) {
-        if (x.size !== y.size) return false;
-        var list = Array.from(x);
-        var other = Array.from(y);
-        return list.every(function (v) {
-          return other.some(function (w) {
-            return eq(v, w);
-          });
-        });
-      }
-      var kx = Object.keys(x);
-      var ky = Object.keys(y);
-      if (kx.length !== ky.length) return false;
-      for (var j = 0; j < kx.length; j++) {
-        if (!Object.prototype.hasOwnProperty.call(y, kx[j])) return false;
-        if (!eq(x[kx[j]], y[ky[j]])) return false;
-      }
-      return Object.getPrototypeOf(x) === Object.getPrototypeOf(y);
-    }
-    return eq(a, b);
-  }
-
-  var types = {
-    isAnyArrayBuffer: function (v) {
-      return v instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && v instanceof SharedArrayBuffer);
-    },
-    isArgumentsObject: function (v) {
-      return Object.prototype.toString.call(v) === '[object Arguments]';
-    },
-    isArrayBuffer: function (v) {
-      return v instanceof ArrayBuffer;
-    },
-    isAsyncFunction: function (v) {
-      return typeof v === 'function' && v.constructor && v.constructor.name === 'AsyncFunction';
-    },
-    isBigIntObject: function (v) {
-      return Object.prototype.toString.call(v) === '[object BigInt]';
-    },
-    isBooleanObject: function (v) {
-      return Object.prototype.toString.call(v) === '[object Boolean]';
-    },
-    isBoxedPrimitive: function (v) {
-      return /\[object (Boolean|Number|String|Symbol|BigInt)\]/.test(Object.prototype.toString.call(v));
-    },
-    isDataView: function (v) {
-      return v instanceof DataView;
-    },
-    isDate: function (v) {
-      return v instanceof Date;
-    },
-    isExternal: function () {
-      return false;
-    },
-    isFloat32Array: function (v) {
-      return v instanceof Float32Array;
-    },
-    isFloat64Array: function (v) {
-      return v instanceof Float64Array;
-    },
-    isGeneratorFunction: function (v) {
-      return typeof v === 'function' && v.constructor && v.constructor.name === 'GeneratorFunction';
-    },
-    isMap: function (v) {
-      return v instanceof Map;
-    },
-    isMapIterator: function (v) {
-      return Object.prototype.toString.call(v) === '[object Map Iterator]';
-    },
-    isModuleNamespaceObject: function (v) {
-      return Object.prototype.toString.call(v) === '[object Module]';
-    },
-    isNativeError: function (v) {
-      return v instanceof Error;
-    },
-    isNumberObject: function (v) {
-      return Object.prototype.toString.call(v) === '[object Number]';
-    },
-    isPromise: function (v) {
-      return v !== null && typeof v === 'object' && typeof v.then === 'function' && typeof v.catch === 'function';
-    },
-    isProxy: function () {
-      return false;
-    },
-    isRegExp: function (v) {
-      return v instanceof RegExp;
-    },
-    isSet: function (v) {
-      return v instanceof Set;
-    },
-    isSharedArrayBuffer: function (v) {
-      return typeof SharedArrayBuffer !== 'undefined' && v instanceof SharedArrayBuffer;
-    },
-    isStringObject: function (v) {
-      return Object.prototype.toString.call(v) === '[object String]';
-    },
-    isSymbolObject: function (v) {
-      return Object.prototype.toString.call(v) === '[object Symbol]';
-    },
-    isTypedArray: function (v) {
-      return ArrayBuffer.isView(v) && !(v instanceof DataView);
-    },
-    isUint8Array: function (v) {
-      return v instanceof Uint8Array;
-    },
-    isUint8ClampedArray: function (v) {
-      return v instanceof Uint8ClampedArray;
-    },
-    isWeakMap: function (v) {
-      return v instanceof WeakMap;
-    },
-    isWeakSet: function (v) {
-      return v instanceof WeakSet;
-    },
-  };
+  var types = nodeRequire('internal/util/types');
 
   function stripVTControlCharacters(s) {
     return String(s).replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '');
@@ -460,7 +318,7 @@
   // the same.
   function utilDebug() {
     var text = utilFormat(Array.prototype.slice.call(arguments));
-    N.eprint(text + '\n');
+    N.eprint(text);
   }
 
   function utilLog() {
@@ -815,30 +673,27 @@
   }
 
   var util = {
-    // The prelude's formatter takes the argument list; `util.format` is
-    // variadic. Handing it a rest array is what makes '%s=%d' a=3 print
-    // 'a=3' instead of the format string read one character at a time.
-    format: function () {
-      return utilFormat(Array.prototype.slice.call(arguments));
+    // Node's own (`js/node-lib/`), and not run before somebody asks.
+    get format() {
+      return nodeRequire('internal/util/inspect').format;
     },
-    formatWithOptions: function (opts, f) {
-      var rest = Array.prototype.slice.call(arguments, 1);
-      return utilFormat(rest);
+    get formatWithOptions() {
+      return nodeRequire('internal/util/inspect').formatWithOptions;
     },
-    inspect: function (v, opts) {
-      return utilInspect(v);
+    get inspect() {
+      return nodeRequire('internal/util/inspect').inspect;
     },
     isDeepStrictEqual: isDeepStrictEqual,
     promisify: promisify,
     callbackify: callbackify,
     inherits: inherits,
     types: types,
-    deprecate: function (fn, msg) {
+    deprecate: function (fn, msg, code) {
       var warned = false;
       return function () {
         if (!warned) {
           warned = true;
-          if (N) N.eprint('DeprecationWarning: ' + msg + '\n');
+          G.process.emitWarning(msg, 'DeprecationWarning', code);
         }
         return fn.apply(this, arguments);
       };
@@ -979,7 +834,6 @@
     MIMEType: UtilMimeType,
     MIMEParams: UtilMimeParams,
   };
-  util.inspect.custom = Symbol.for('nodejs.util.inspect.custom');
   util.types = types;
 
   // A small parseArgs: the options a CLI reads (string, boolean, multiple,

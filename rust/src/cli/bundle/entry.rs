@@ -15,10 +15,11 @@ use super::{
 };
 use crate::cli::go_quote;
 use sha2::{Digest, Sha256};
+use regex::Regex;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 static BUILD_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -133,10 +134,11 @@ pub fn build_entry(opt: &Options, entry: &str, out_file: &str) -> Result<String,
         plugins: vec![
             resolve_plugin(&s.root, &cfg.test),
             loaders.bare_plugin(),
-            glob_plugin(true),
+            glob_plugin(&s.root, true),
+            super::addon_plugin(),
             loaders.plugin(),
             katex_plugin(),
-            svelte::svelte_plugin(s.cache.clone()),
+            svelte::svelte_plugin(s.cache.clone(), true),
         ],
         node_paths: vec![store_node_modules(&s.store)],
         external: vec!["vitest".into(), "node:*".into()],
@@ -257,10 +259,11 @@ pub fn build_entries(opt: &Options, entries: &[String], out_dir: &str) -> Result
             test_source_plugin(&test_files, &s.root, s.cache.dev()),
             resolve_plugin(&s.root, &cfg.test),
             loaders.bare_plugin(),
-            glob_plugin(true),
+            glob_plugin(&s.root, true),
+            super::addon_plugin(),
             loaders.plugin(),
             katex_plugin(),
-            svelte::svelte_plugin(s.cache.clone()),
+            svelte::svelte_plugin(s.cache.clone(), true),
         ],
         node_paths: vec![store_node_modules(&s.store)],
         external: vec!["vitest".into(), "node:*".into()],
@@ -306,19 +309,67 @@ pub fn build_entries(opt: &Options, entries: &[String], out_dir: &str) -> Result
     Ok(out)
 }
 
+/// esbuild leaves a `require` it cannot follow (one of node's modules in a CommonJS
+/// package, a name put together at run time) to a `require` that a module does not
+/// have. On the first line, so that no line moves.
+pub fn with_require(mut body: Vec<u8>) -> Vec<u8> {
+    const CALLS: &[u8] = b"var __require = ";
+    if body.windows(CALLS.len()).any(|w| w == CALLS) {
+        body.splice(0..0, *b"const require = globalThis.__aetoxRequire; ");
+    }
+    body
+}
+
+/// Two files with a class of one name are one scope in a bundle, and esbuild calls the
+/// second `Name2` (or `_Name`, where the class speaks of itself). Each is told the name
+/// it was written with, which is what `error.name`, a DI container and a test go by.
+/// esbuild's own `--keep-names` does it to every function too, and then the text of one
+/// (`fn.toString()`, run in a page) calls a helper the page does not have.
+fn own_names(body: Vec<u8>) -> Vec<u8> {
+    static CLASS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^([ \t]*)(?:(?:var|let|const) )?(?:([A-Za-z_$][\w$]*) = )?(?:[A-Za-z_$][\w$]* = )?class(?: ([A-Za-z_$][\w$]*))?( extends [^\n{]+)? \{(\r?$|\})").unwrap()
+    });
+    let Ok(text) = String::from_utf8(body) else { return Vec::new() };
+    if !text.contains("class") {
+        return text.into_bytes();
+    }
+    // Every name the bundle declares, by itself or in a list (`var base, Thing;`), read
+    // once and only where a class has a number after its name: a bundle is megabytes.
+    static DECLARED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^[ \t]*(?:(?:var|let|const|class|(?:async )?function)[ \t]([^=(\n{]*)|import[ \t]([^\n]*))").unwrap());
+    let names = std::cell::OnceCell::new();
+    let declared = |name: &str| {
+        names
+            .get_or_init(|| -> std::collections::HashSet<&str> {
+                DECLARED
+                    .captures_iter(&text)
+                    .filter_map(|c| c.get(1).or_else(|| c.get(2)))
+                    .flat_map(|m| m.as_str().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')))
+                    .collect()
+            })
+            .contains(name)
+    };
+    let out = CLASS.replace_all(&text, |c: &regex::Captures| {
+        let whole = c[0].to_string();
+        let Some(bound) = c.get(2).or(c.get(3)).map(|m| m.as_str()) else { return whole };
+        let says = c.get(3).map_or(bound, |m| m.as_str());
+        let base = bound.trim_end_matches(|d: char| d.is_ascii_digit());
+        let wrote = if base.len() < bound.len() && !base.is_empty() && declared(base) { base } else { bound };
+        if says == wrote {
+            return whole;
+        }
+        let end = whole.len() - c[5].len();
+        format!("{} static {{ Object.defineProperty(this, \"name\", {{ value: \"{wrote}\", configurable: true }}); }}{}", &whole[..end], &c[5])
+    });
+    out.into_owned().into_bytes()
+}
+
 fn write_outputs(files: &[OutputFile]) -> Result<(), String> {
     for f in files {
         if f.path.is_empty() {
             continue;
         }
-        let mut body = arm_resets(&f.contents).map_err(|e| format!("{}: {}", f.path, e))?;
-        // esbuild leaves a `require` it cannot follow (one of node's modules in a
-        // CommonJS package, a name put together at run time) to a `require` that a
-        // module does not have. On the first line, so that no line moves.
-        const CALLS: &[u8] = b"var __require = ";
-        if body.windows(CALLS.len()).any(|w| w == CALLS) {
-            body.splice(0..0, *b"const require = globalThis.__aetoxRequire; ");
-        }
+        let body = own_names(with_require(arm_resets(&f.contents).map_err(|e| format!("{}: {}", f.path, e))?));
         std::fs::create_dir_all(dir(&f.path)).map_err(|e| crate::cli::io_err_op("mkdir", Path::new(&dir(&f.path)), &e))?;
         std::fs::write(&f.path, body).map_err(|e| crate::cli::io_err_op("open", Path::new(&f.path), &e))?;
     }
@@ -348,9 +399,9 @@ pub fn build_program(opt: &Options, entry: &str, out_file: &str) -> Result<Strin
         plugins: vec![
             resolve_plugin(&s.root, &cfg.test),
             loaders.bare_plugin(),
-            glob_plugin(false),
+            glob_plugin(&s.root, false),
             katex_plugin(),
-            svelte::svelte_plugin(s.cache.clone()),
+            svelte::svelte_plugin(s.cache.clone(), false),
         ],
         node_paths: vec![store_node_modules(&s.store)],
         external: vec!["vitest".into(), "test".into(), "test/reporters".into(), "node:*".into()],

@@ -176,10 +176,10 @@ pub fn build(opt: &Options) -> Result<BuildOut, String> {
         loader: asset_loaders(),
         plugins: vec![
             loaders.bare_plugin(),
-            glob_plugin(false),
+            glob_plugin(&root, false),
             loaders.plugin(),
             katex_plugin(),
-            svelte::svelte_plugin(cache.clone()),
+            svelte::svelte_plugin(cache.clone(), false),
         ],
         node_paths: vec![store_node_modules(&store)],
         define: bundle_defines(),
@@ -438,6 +438,9 @@ pub struct TestConfig {
     /// `resolve.dedupe`: packages that are the project's own whoever imports them.
     #[serde(skip)]
     pub dedupe: Vec<String>,
+    /// What every test starts from: `testTimeout`, `restoreMocks` and their kind.
+    #[serde(skip)]
+    pub options: serde_json::Map<String, serde_json::Value>,
 }
 
 /// `resolve.alias` of a vite config.
@@ -689,8 +692,56 @@ pub fn linked_modules(root: &str) -> Option<String> {
 static DIRNAME_DECL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?:const|let|var|function|class)\s*\*?\s*(__dirname|__filename)\b").unwrap());
 
+/// A native addon is the host's to load, from where it lies; there is nothing of
+/// it to bundle.
+pub fn addon_plugin() -> Plugin {
+    Plugin::new("native-addon").load(r"\.node$", "", |args, _| {
+        let js = format!("module.exports = globalThis.__aetoxRequire({})\n", go_quote(&args.path));
+        Ok(LoadResult::text(js, "js"))
+    })
+}
+
+/// Whether the project's tsconfig, or one it extends, asks for `emitDecoratorMetadata`.
+pub fn wants_metadata(root: &str) -> bool {
+    static ON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""emitDecoratorMetadata"\s*:\s*(true|false)"#).unwrap());
+    static BASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""extends"\s*:\s*"(\.{1,2}/[^"]+)""#).unwrap());
+    static SEEN: LazyLock<std::sync::Mutex<BTreeMap<String, bool>>> = LazyLock::new(Default::default);
+    if let Some(y) = SEEN.lock().unwrap().get(root) {
+        return *y;
+    }
+    let mut at = Some(join(&[root, "tsconfig.json"]));
+    let mut yes = false;
+    for _ in 0..5 {
+        let Some(file) = at.take() else { break };
+        let Ok(text) = read_string(&file) else { break };
+        if let Some(c) = ON.captures(&text) {
+            yes = &c[1] == "true";
+            break;
+        }
+        at = BASE.captures(&text).map(|c| join(&[&dir(&file), &from_slash(&c[1])])).map(|p| if p.ends_with(".json") { p } else { p + ".json" });
+    }
+    SEEN.lock().unwrap().insert(root.to_string(), yes);
+    yes
+}
+
+/// A decorated file with the types its decorators may ask for. esbuild has the
+/// decorators and not the types.
+pub fn with_metadata(root: &str, src: &str, file: &str) -> Option<String> {
+    static DECORATED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\s*@[A-Za-z_$]|[(,]\s*@[A-Z][\w$]*\(").unwrap());
+    if !(file.ends_with(".ts") || file.ends_with(".mts")) || !DECORATED.is_match(src) || !wants_metadata(root) {
+        return None;
+    }
+    crate::transform::transform_with(src, Path::new(file), file, true).ok()
+}
+
 pub fn dirname_header(src: &str, file: &str) -> String {
-    if !src.contains("__dirname") && !src.contains("__filename") {
+    // `require.main === module` in an ES module: a runner gives it a `module` that is
+    // nobody's main.
+    static MODULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[=!]==?\s*module\b|\bmodule\s*[=!]==?|\bmodule\.(?:exports|id|children|parent|filename)\b").unwrap());
+    static ES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\s*(?:import|export)\b").unwrap());
+    static OWN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:const|let|var|function|class)\s+module\b|\bimport\s+(?:\*\s+as\s+)?module\b|\bmodule\s*\)?\s*=>").unwrap());
+    let wants_module = src.contains("module") && MODULE.is_match(src) && ES.is_match(src) && !OWN.is_match(src);
+    if !src.contains("__dirname") && !src.contains("__filename") && !wants_module {
         return String::new();
     }
     if to_slash(file).contains("/node_modules/") {
@@ -707,17 +758,13 @@ pub fn dirname_header(src: &str, file: &str) -> String {
         let val = if name == "__dirname" { &d } else { &abs };
         b.push_str(&format!("var {} = {};\n", name, go_quote(val)));
     }
+    if wants_module {
+        b.push_str(&format!("var module = {{ exports: {{}}, id: {0}, filename: {0}, children: [] }};\n", go_quote(&abs)));
+    }
     b
 }
 
 // ---------------------------------------------------------------- glob
-
-static GLOB_CALL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"import\.meta\.glob(?:<[^>]*>)?\(\s*['"]([^'"]*)['"]\s*(?:,\s*(\{[^}]*\}))?\s*\)"#).unwrap()
-});
-static GLOB_EAGER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\beager\s*:\s*true\b").unwrap());
-static GLOB_QUERY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bquery\s*:\s*['"]([^'"]*)['"]"#).unwrap());
-static GLOB_IMPORT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bimport\s*:\s*['"]([^'"]*)['"]"#).unwrap());
 
 pub fn js_loader(ext: &str) -> Option<&'static str> {
     Some(match ext {
@@ -729,7 +776,8 @@ pub fn js_loader(ext: &str) -> Option<&'static str> {
     })
 }
 
-pub fn glob_plugin(esm_dirname: bool) -> Plugin {
+pub fn glob_plugin(root: &str, esm_dirname: bool) -> Plugin {
+    let root = root.to_string();
     Plugin::new("import-meta-glob").load(r"\.[cm]?[jt]sx?$", "", move |args, _| {
         if args.namespace != "file" {
             return Ok(LoadResult::default());
@@ -737,14 +785,24 @@ pub fn glob_plugin(esm_dirname: bool) -> Plugin {
         let Some(loader) = js_loader(&ext(&args.path).to_lowercase()) else { return Ok(LoadResult::default()) };
         let mut src = read_string(&args.path)?;
         let mut injected = false;
+        if esm_dirname && !to_slash(&args.path).contains("/node_modules/") {
+            if let Some(js) = with_metadata(&root, &src, &args.path) {
+                src = js;
+                injected = true;
+            }
+        }
         if esm_dirname {
+            if let Some(js) = mocks::rewrite_meta_url(&src, &args.path) {
+                src = js;
+                injected = true;
+            }
             let header = dirname_header(&src, &args.path);
             if !header.is_empty() {
                 src = header + &src;
                 injected = true;
             }
         }
-        let (code, changed) = rewrite_globs(&src, &args.path)?;
+        let (code, changed) = rewrite_globs(&src, &args.path, &root)?;
         if !changed && !injected {
             return Ok(LoadResult::default());
         }
@@ -752,39 +810,37 @@ pub fn glob_plugin(esm_dirname: bool) -> Plugin {
     })
 }
 
-pub fn rewrite_globs(src: &str, file: &str) -> Result<(String, bool), String> {
-    let matches: Vec<regex::Captures> = GLOB_CALL_RE.captures_iter(src).collect();
-    if matches.is_empty() {
+/// `src` with each `import.meta.glob(...)` written out as the object it makes, by Vite's
+/// rules: one pattern or a list, `!` takes away, a `/` in front is the project's root, and a
+/// pattern nothing matches makes an empty object.
+pub fn rewrite_globs(src: &str, file: &str, root: &str) -> Result<(String, bool), String> {
+    if !src.contains("import.meta.glob") {
+        return Ok((src.to_string(), false));
+    }
+    let calls = scopes::globs(file, src).map_err(|e| format!("{file}: import.meta.glob: {e}"))?;
+    if calls.is_empty() {
         return Ok((src.to_string(), false));
     }
     let mut imports = Vec::new();
     let mut out = src.to_string();
-    for m in matches.iter().rev() {
-        let whole = m.get(0).unwrap();
-        let pattern = &m[1];
-        let opts = m.get(2).map(|x| x.as_str()).unwrap_or("");
-        let files = expand_glob(file, pattern)?;
-        let eager = GLOB_EAGER.is_match(opts);
-        let query = GLOB_QUERY.captures(opts).map(|c| c[1].to_string()).unwrap_or_default();
-        let mode = GLOB_IMPORT.captures(opts).map(|c| c[1].to_string()).unwrap_or_default();
+    for g in calls.iter().rev() {
+        let files = expand_globs(file, root, g).map_err(|e| format!("{file}: import.meta.glob: {e}"))?;
         let mut entries = Vec::new();
-        for (j, f) in files.iter().enumerate() {
-            let spec = format!("{f}{query}");
-            let ident = format!("__aetox_glob_{}_{}", whole.start(), j);
-            if eager && mode == "*" {
-                imports.push(format!("import * as {} from {};", ident, go_quote(&spec)));
-                entries.push(format!("{}: {}", go_quote(f), ident));
-            } else if eager {
-                imports.push(format!("import {} from {};", ident, go_quote(&spec)));
-                entries.push(format!("{}: {}", go_quote(f), ident));
-            } else if mode == "default" {
-                entries.push(format!("{}: () => import({}).then((m) => m.default)", go_quote(f), go_quote(&spec)));
-            } else {
-                entries.push(format!("{}: () => import({})", go_quote(f), go_quote(&spec)));
-            }
+        for (j, (key, path)) in files.iter().enumerate() {
+            let (key, spec) = (go_quote(key), go_quote(&format!("{path}{}", g.query)));
+            let ident = format!("__aetox_glob_{}_{}", g.start, j);
+            let whole = g.import.is_empty() || g.import == "*";
+            entries.push(match (g.eager, whole) {
+                (true, _) => {
+                    let what = if whole { format!("* as {ident}") } else { format!("{{ {} as {ident} }}", g.import) };
+                    imports.push(format!("import {what} from {spec};"));
+                    format!("{key}: {ident}")
+                }
+                (false, true) => format!("{key}: () => import({spec})"),
+                (false, false) => format!("{key}: () => import({spec}).then((m) => m[{}])", go_quote(&g.import)),
+            });
         }
-        let repl = format!("{{{}}}", entries.join(", "));
-        out = format!("{}{}{}", &out[..whole.start()], repl, &out[whole.end()..]);
+        out.replace_range(g.start..g.end, &format!("({{{}}})", entries.join(", ")));
     }
     if !imports.is_empty() {
         out = format!("{}\n{}", imports.join("\n"), out);
@@ -792,54 +848,146 @@ pub fn rewrite_globs(src: &str, file: &str) -> Result<(String, bool), String> {
     Ok((out, true))
 }
 
-fn expand_glob(importer: &str, pattern: &str) -> Result<Vec<String>, String> {
-    let (d, name) = match pattern.rfind('/') {
-        Some(i) => (&pattern[..i + 1], &pattern[i + 1..]),
-        None => ("", pattern),
-    };
-    let d = d.strip_suffix('/').unwrap_or(d);
-    let d = if d.is_empty() { "." } else { d };
-    let base_dir = dir(importer);
-    if d.starts_with('/') {
-        return Err(format!(
-            "{}: import.meta.glob({}): only relative patterns are supported",
-            importer,
-            go_quote(pattern)
-        ));
-    }
-    let root = join(&[&base_dir, &from_slash(d)]);
-    let re = glob_regexp(name);
-    let mut ents: Vec<(String, bool)> = std::fs::read_dir(&root)
-        .map_err(|e| format!("{}: import.meta.glob({}): {}", importer, go_quote(pattern), super::io_err_op("open", Path::new(&root), &e)))?
-        .filter_map(|e| e.ok())
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().map(|t| t.is_dir()).unwrap_or(false)))
-        .collect();
-    ents.sort();
-    let mut files = Vec::new();
-    for (n, is_d) in ents {
-        if is_d || !re.is_match(&n) {
-            continue;
+/// The files a call takes: the key each has in the object, and how the importer names it.
+fn expand_globs(importer: &str, root: &str, g: &scopes::Glob) -> Result<Vec<(String, String)>, String> {
+    let from = to_slash(&dir(importer));
+    let root = to_slash(&super::abs_string(root));
+    let whole = |p: &str| -> Result<String, String> {
+        // What has no `*` yet is a path, and a folder's own name may hold a brace.
+        let at = |base: &str, p: &str| {
+            let (mut base, mut p) = (base.trim_end_matches('/').to_string(), p);
+            loop {
+                if let Some(rest) = p.strip_prefix("./") {
+                    p = rest;
+                } else if let Some(rest) = p.strip_prefix("../") {
+                    base.truncate(base.rfind('/').unwrap_or(0));
+                    p = rest;
+                } else {
+                    return format!("{}/{p}", glob_escape(&base));
+                }
+            }
+        };
+        match p {
+            _ if p.starts_with("./") || p.starts_with("../") => Ok(at(&from, p)),
+            _ if p.starts_with('/') => Ok(at(&root, &p[1..])),
+            _ if p.starts_with("**") => Ok(at(&root, p)),
+            _ => Err(format!("{} must start with '/', './' or '../'", go_quote(p))),
         }
-        files.push(if d == "." { format!("./{n}") } else { format!("{d}/{n}") });
+    };
+    let (mut take, mut leave) = (Vec::new(), Vec::new());
+    for p in &g.patterns {
+        match p.strip_prefix('!') {
+            Some(p) => leave.push(glob_regexp(&whole(p)?)?),
+            None => take.push(whole(p)?),
+        }
     }
-    files.sort();
-    if files.is_empty() {
-        return Err(format!("{}: import.meta.glob({}) matched no file", importer, go_quote(pattern)));
+    let mut files: BTreeSet<String> = BTreeSet::new();
+    for p in &take {
+        let re = glob_regexp(p)?;
+        // The folders that are named as they are need no search.
+        let segs: Vec<&str> = p.split('/').collect();
+        let plain = segs[..segs.len() - 1].iter().take_while(|s| !glob_unescape(s).1).count();
+        let top = segs[..plain].iter().map(|s| glob_unescape(s).0).collect::<Vec<_>>().join("/") + "/";
+        let depth = if p.contains("**") { usize::MAX } else { segs.len() - 1 - plain };
+        glob_walk(&top, depth, g.exhaustive, &mut |f| {
+            if re.is_match(f) && !leave.iter().any(|r| r.is_match(f)) {
+                files.insert(f.to_string());
+            }
+        });
     }
-    Ok(files)
+    files.remove(&to_slash(importer));
+    let relative = g.patterns.iter().all(|p| p.starts_with(['.', '!']));
+    let near = |base: &str, f: &str, lone: &str| {
+        let r = rel_slash(base, f);
+        if r.starts_with("./") || r.starts_with("../") { r } else { format!("{lone}{r}") }
+    };
+    Ok(files
+        .iter()
+        .map(|f| {
+            let path = near(&from, f, "./");
+            (if relative { path.clone() } else { near(&root, f, "/") }, path)
+        })
+        .collect())
 }
 
-fn glob_regexp(pat: &str) -> Regex {
-    let mut b = String::from("^");
-    for c in pat.chars() {
-        match c {
-            '*' => b.push_str("[^/]*"),
-            '?' => b.push_str("[^/]"),
-            c => b.push_str(&regex::escape(&c.to_string())),
+/// Each file under `top`, which ends in a slash, down to `depth` folders.
+fn glob_walk(top: &str, depth: usize, all: bool, f: &mut dyn FnMut(&str)) {
+    let Ok(ents) = std::fs::read_dir(top) else { return };
+    for e in ents.filter_map(|e| e.ok()) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !all && (name.starts_with('.') || name == "node_modules") {
+            continue;
+        }
+        let path = format!("{top}{name}");
+        if Path::new(&path).is_dir() {
+            if depth > 0 {
+                glob_walk(&(path + "/"), depth - 1, all, f);
+            }
+        } else {
+            f(&path);
         }
     }
+}
+
+fn glob_escape(path: &str) -> String {
+    path.chars().flat_map(|c| "*?[]{}()!\\".contains(c).then_some('\\').into_iter().chain([c])).collect()
+}
+
+/// One part of a pattern as a name, and whether it is more than a name.
+fn glob_unescape(seg: &str) -> (String, bool) {
+    let (mut out, mut cs) = (String::new(), seg.chars());
+    while let Some(c) = cs.next() {
+        match c {
+            '\\' => out.extend(cs.next()),
+            '*' | '?' | '[' | '{' => return (out, true),
+            c => out.push(c),
+        }
+    }
+    (out, false)
+}
+
+fn glob_regexp(pat: &str) -> Result<Regex, String> {
+    let mut b = String::from("^");
+    let cs: Vec<char> = pat.chars().collect();
+    let (mut i, mut open) = (0, 0);
+    while i < cs.len() {
+        match cs[i] {
+            '\\' if i + 1 < cs.len() => {
+                i += 1;
+                b.push_str(&regex::escape(&cs[i].to_string()));
+            }
+            '*' if cs.get(i + 1) == Some(&'*') => {
+                i += 1;
+                if cs.get(i + 1) == Some(&'/') {
+                    i += 1;
+                    b.push_str("(?:.*/)?");
+                } else {
+                    b.push_str(".*");
+                }
+            }
+            '*' => b.push_str("[^/]*"),
+            '?' => b.push_str("[^/]"),
+            '[' if cs[i..].contains(&']') => {
+                let to = i + cs[i..].iter().position(|c| *c == ']').unwrap();
+                let said: String = cs[i + 1..to].iter().collect();
+                b.push_str(&format!("[{}]", said.replace('!', "^").replace('[', "\\[")));
+                i = to;
+            }
+            '{' => {
+                open += 1;
+                b.push_str("(?:");
+            }
+            '}' if open > 0 => {
+                open -= 1;
+                b.push(')');
+            }
+            ',' if open > 0 => b.push('|'),
+            c => b.push_str(&regex::escape(&c.to_string())),
+        }
+        i += 1;
+    }
     b.push('$');
-    Regex::new(&b).unwrap_or_else(|_| Regex::new("^$").unwrap())
+    Regex::new(&b).map_err(|_| format!("{} is not a pattern", go_quote(pat)))
 }
 
 // ---------------------------------------------------------------- preprocess
@@ -879,4 +1027,41 @@ where
 {
     use serde::Deserialize;
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod glob_tests {
+    use super::*;
+
+    #[test]
+    fn a_glob_takes_what_vite_takes() {
+        let top = std::env::temp_dir().join(format!("aetox-glob-{}", std::process::id()));
+        for f in ["src/m/go.svg", "src/m/rust.svg", "src/m/vue.svg", "src/m/deep/a.svg", "src/m/.hid.svg", "src/main.ts", "src/{x}/n.md", "lib/node_modules/p/q.svg"] {
+            let p = top.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        }
+        let root = super::super::path_string(&top);
+        let at = |file: &str, src: &str| rewrite_globs(src, &join(&[&root, file]), &root);
+        let keys = |src: &str| {
+            let out = at("src/main.ts", src).unwrap().0;
+            Regex::new(r#""([^"]+)": "#).unwrap().captures_iter(&out).map(|c| c[1].to_string()).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(keys("import.meta.glob('./m/*.svg')"), "./m/go.svg ./m/rust.svg ./m/vue.svg");
+        assert_eq!(keys("import.meta.glob<string>([\n  './m/{go,vue}.svg', // two\n  `../src/m/r*.svg`,\n], { eager: true })"), "./m/go.svg ./m/rust.svg ./m/vue.svg");
+        assert_eq!(keys("import.meta.glob<Record<string, () => void>>(['./**/*.svg', '!./m/[gr]*.svg'])"), "./m/deep/a.svg ./m/vue.svg");
+        assert_eq!(keys("import.meta.glob('/src/m/?o.svg')"), "/src/m/go.svg");
+        assert_eq!(keys("import.meta.glob('./*.ts')"), "", "not the file itself");
+        assert_eq!(keys("import.meta.glob(['/lib/**/*.svg', './gone/*.svg'])"), "");
+        assert_eq!(at("src/{x}/a.ts", "x = import.meta.glob('./*.md')").unwrap().0, "x = ({\"./n.md\": () => import(\"./n.md\")})");
+        let eager = |o: &str| at("src/main.ts", &format!("x = import.meta.glob('./m/go.svg', {{ eager: true, {o} }})")).unwrap().0;
+        assert!(eager("query: '?raw', import: 'default'").starts_with("import { default as __aetox_glob_4_0 } from \"./m/go.svg?raw\";\n"));
+        assert!(eager("").starts_with("import * as __aetox_glob_4_0 from \"./m/go.svg\";\n"));
+        assert!(eager("import: 'setup', query: 'raw'").starts_with("import { setup as __aetox_glob_4_0 } from \"./m/go.svg?raw\";\n"));
+        assert_eq!(at("src/main.ts", "// import.meta.glob('./*')\nconst s = 'import.meta.glob(1)'").unwrap().1, false);
+        for bad in ["import.meta.glob(dir)", "import.meta.glob('m/*.svg')", "import.meta.glob('./*', { base: './m' })"] {
+            assert!(at("src/main.ts", bad).is_err(), "{bad}");
+        }
+        std::fs::remove_dir_all(&top).unwrap();
+    }
 }

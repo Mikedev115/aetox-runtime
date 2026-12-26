@@ -8,6 +8,14 @@
     enumerable: true,
     get: clusterModule,
   });
+  Object.defineProperty(G.__aetoxBuiltins, 'stream/consumers', {
+    configurable: true,
+    enumerable: true,
+    get: function () {
+      streamModule();
+      return nodeRequire('stream/consumers');
+    },
+  });
   // `node:stream/promises` is the same object `stream.promises` already is.
   Object.defineProperty(G.__aetoxBuiltins, 'stream/promises', {
     configurable: true,

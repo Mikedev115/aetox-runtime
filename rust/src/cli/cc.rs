@@ -498,7 +498,7 @@ impl Job {
                 None => return ("plain", plain(&self.tool, &self.args)),
             },
         };
-        let _ = std::io::stderr().write_all(said.as_bytes());
+        let _ = crate::out::stderr().write_all(said.as_bytes());
         // Taken away at once, whatever comes.
         let asm = std::fs::read(self.asm()).ok();
         let _ = std::fs::remove_file(self.asm());
@@ -683,7 +683,7 @@ impl Job {
         let out = self.cwd.join(&self.out);
         let _ = std::fs::remove_file(&out);
         std::fs::write(out, b).ok()?;
-        let _ = std::io::stderr().write_all(self.roots.show(&e.said).as_bytes());
+        let _ = crate::out::stderr().write_all(self.roots.show(&e.said).as_bytes());
         Some(())
     }
 
@@ -1293,8 +1293,8 @@ fn lld(tool: &str, rest: &[String]) -> Option<Vec<String>> {
 fn linked(tool: &str, rest: &[String], with: &[String]) -> (&'static str, i32) {
     match Command::new(tool).args(rest).args(with).stdin(Stdio::null()).output() {
         Ok(o) if o.status.success() => {
-            let _ = std::io::stdout().write_all(&o.stdout);
-            let _ = std::io::stderr().write_all(&o.stderr);
+            let _ = crate::out::stdout().write_all(&o.stdout);
+            let _ = crate::out::stderr().write_all(&o.stderr);
             ("lld", 0)
         }
         _ => ("linked", plain(tool, rest)),

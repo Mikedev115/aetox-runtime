@@ -43,3 +43,51 @@
     sayExit(processObj.exitCode || 0);
     return false;
   };
+
+  // Whether the program listens for an error nobody took (no arguments), or tells it.
+  G.__aetoxUncaught = function (e, origin, tell) {
+    if (processObj.listenerCount('uncaughtException') === 0) return false;
+    if (tell) {
+      processObj.emit('uncaughtExceptionMonitor', e, origin);
+      processObj.emit('uncaughtException', e, origin);
+    }
+    return true;
+  };
+  // A rejection nobody took, asked by the host once the promises have settled. True:
+  // the program had an ear for it, and it is not the job's failure.
+  G.__aetoxRejected = function (reason, promise) {
+    if (processObj.listenerCount('unhandledRejection') > 0) {
+      processObj.emit('unhandledRejection', reason, promise);
+      return true;
+    }
+    return G.__aetoxUncaught(reason, 'unhandledRejection', true);
+  };
+
+  // `process.emitWarning(warning, type | options, code)`: said on stderr, and to who
+  // listens for 'warning'.
+  processObj.emitWarning = function emitWarning(warning, type, code) {
+    var codes = nodeErrorsModule().codes;
+    var detail;
+    if (type !== null && typeof type === 'object') {
+      detail = typeof type.detail === 'string' ? type.detail : undefined;
+      code = type.code;
+      type = type.type;
+    } else if (typeof type === 'function') type = undefined;
+    if (type !== undefined && typeof type !== 'string') throw new codes.ERR_INVALID_ARG_TYPE('type', 'string', type);
+    if (typeof code === 'function') code = undefined;
+    if (code !== undefined && typeof code !== 'string') throw new codes.ERR_INVALID_ARG_TYPE('code', 'string', code);
+    if (typeof warning === 'string') {
+      warning = new Error(warning);
+      warning.name = String(type || 'Warning');
+      if (code !== undefined) warning.code = code;
+      if (detail !== undefined) warning.detail = detail;
+    } else if (!(warning instanceof Error)) {
+      throw new codes.ERR_INVALID_ARG_TYPE('warning', ['Error', 'string'], warning);
+    }
+    if (warning.name === 'DeprecationWarning' && processObj.noDeprecation) return;
+    processObj.nextTick(function () {
+      N.eprint('(node:' + processObj.pid + ') ' + (warning.code ? '[' + warning.code + '] ' : '') + warning.name + ': ' + warning.message +
+        (typeof warning.detail === 'string' ? '\n' + warning.detail : ''));
+      processObj.emit('warning', warning);
+    });
+  };

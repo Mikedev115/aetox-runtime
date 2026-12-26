@@ -377,7 +377,7 @@ fn run_script(dir: &str, pkg: &str, version: &str, name: &str, body: &str, opt: 
                         }
                         if verbose {
                             use std::io::Write;
-                            let _ = std::io::stderr().write_all(&b[..n]);
+                            let _ = crate::out::stderr().write_all(&b[..n]);
                         }
                         out.lock().unwrap().write(&b[..n]);
                     }

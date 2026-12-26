@@ -41,7 +41,7 @@ pub mod watch;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-pub const CLI_VERSION: &str = "0.4.3";
+pub const CLI_VERSION: &str = "0.4.4";
 pub const PROTOCOL_V: i64 = 0;
 
 /// The runtime and its version, on every result line.
@@ -258,7 +258,7 @@ pub fn go_indent(src: &str) -> String {
 /// Go's fmt.Fprintln did.
 pub fn println_line(s: &str) {
     use std::io::Write;
-    let mut o = std::io::stdout().lock();
+    let mut o = crate::out::stdout();
     let mut b = Vec::with_capacity(s.len() + 1);
     b.extend_from_slice(s.as_bytes());
     b.push(b'\n');
@@ -542,11 +542,13 @@ pub const USAGE: &str = r#"aetox-rt — run JavaScript and TypeScript on the Aet
                 [--deterministic] [--coverage[=DIR]]
                 [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]...
                 [--allow-env=NAME]... [--allow-run=PROGRAM]... [--allow-native=PATH]...
-                [--verbose] [--include=GLOB] [<file> | <dir>]...
+                [--confirm] [--verbose] [--include=GLOB] [<file> | <dir>]...
                 without a name: every test the vitest or vite config takes.
                 Its alias, setupFiles, globals, environment and define are
                 read, and resolveId hooks written in it; aetox.config.json,
                 where there is one, is read instead
+                --confirm runs the files that failed again with the project's own
+                vitest, on node and outside every grant, and takes its word
                 a test reads the current directory and the PATHs of --allow-fs
                 (AETOX_TEST_GRANT=DIR[;DIR...] says the same); nothing else
   aetox-rt compile [-o FILE] [--minify] [--host=FILE] <entry>

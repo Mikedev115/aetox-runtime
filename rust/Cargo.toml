@@ -1,6 +1,6 @@
 [package]
 name = "aetox-rtd"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2021"
 publish = false
 license = "MIT"
@@ -23,6 +23,10 @@ embedded-snapshot = []
 v8 = "=158.0.0"
 libloading = "0.9"
 serde = { version = "1", features = ["derive"] }
+# `URL`: the WHATWG rules, as Servo keeps them (`weburl.rs`).
+url = "2"
+# `TextDecoder` for what is neither UTF-8 nor UTF-16: windows-874, shift_jis.
+encoding_rs = "0.8"
 serde_json = { version = "1", features = ["raw_value"] }
 # The front door: the package manager's semver ranges and name checks.
 regex = "1"

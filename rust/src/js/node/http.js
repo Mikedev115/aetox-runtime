@@ -310,22 +310,7 @@
     Object.defineProperty(IncomingMessage.prototype, '_readableState', {
       configurable: true,
       get: function () {
-        // Same shape as Readable's constructor with {highWaterMark: 0}; its
-        // `|| 16384` fallback makes the stored mark 16384.
-        var st = {
-          buffer: [],
-          length: 0,
-          flowing: null,
-          ended: false,
-          endEmitted: false,
-          reading: false,
-          objectMode: false,
-          highWaterMark: 16384,
-          encoding: null,
-          pipes: [],
-          destroyed: false,
-          error: null,
-        };
+        var st = new Readable.ReadableState({highWaterMark: 16384}, this, false);
         Object.defineProperty(this, '_readableState', {
           value: st,
           writable: true,
@@ -360,7 +345,7 @@
     };
     IncomingMessage.prototype.addListener = function (name) {
       if (name === 'end') this._readableState;
-      return EE.prototype.addListener.apply(this, arguments);
+      return Readable.prototype.on.apply(this, arguments);
     };
     IncomingMessage.prototype.prependListener = function (name) {
       if (name === 'end') this._readableState;
@@ -387,23 +372,15 @@
     }
     Object.setPrototypeOf(ServerResponse.prototype, Writable.prototype);
     ServerResponse.prototype.constructor = ServerResponse;
+    // Its own words, not asked of a stream state that most answers never make.
+    ['writableEnded', 'headersSent', 'finished'].forEach(function (name) {
+      Object.defineProperty(ServerResponse.prototype, name, {value: false, writable: true, enumerable: false, configurable: true});
+    });
     Object.defineProperty(ServerResponse.prototype, '_writableState', {
       configurable: true,
       get: function () {
-        var done = !!this.writableEnded;
-        var st = {
-          length: 0,
-          writing: false,
-          needDrain: false,
-          ended: done,
-          finished: done,
-          destroyed: false,
-          objectMode: false,
-          highWaterMark: 1 << 20,
-          buffer: [],
-          corked: 0,
-          writev: false,
-        };
+        var st = new Writable.WritableState({highWaterMark: 1 << 20}, this, false);
+        if (this.writableEnded) st.ending = st.ended = st.finished = true;
         Object.defineProperty(this, '_writableState', {
           value: st,
           writable: true,
@@ -690,6 +667,7 @@
       var self = this;
       this.server = server;
       this.sock = sock;
+      server._conns.add(this);
       this.buf = EMPTY_BYTES;
       this.state = 'head';
       this.req = null;
@@ -707,6 +685,7 @@
       });
       sock.on('close', function () {
         self.state = 'closed';
+        server._conns.delete(self);
       });
       sock.on('error', function () {
         self.state = 'closed';
@@ -899,7 +878,7 @@
       this.res = null;
       this.chunked = null;
       this.left = 0;
-      if (res._keepAlive && this.state !== 'closed') {
+      if (res._keepAlive && this.state !== 'closed' && !this.server._closing) {
         this.state = 'head';
         this._pump();
       } else {
@@ -934,6 +913,8 @@
       EE.call(this);
       this._opts = opts || {};
       this._net = net.createServer();
+      this._conns = new Set();
+      this._closing = false;
       this.timeout = 0;
       this.keepAliveTimeout = 5000;
       this.headersTimeout = 60000;
@@ -976,8 +957,21 @@
     };
     Server.prototype.close = function (cb) {
       if (cb) this.once('close', cb);
+      this._closing = true;
       this._net.close();
+      this.closeIdleConnections();
       return this;
+    };
+    // A connection kept for a next request holds nothing up when the server closes.
+    Server.prototype.closeIdleConnections = function () {
+      this._conns.forEach(function (c) {
+        if (c.state === 'head' && !c.res && !c.buf.length) c.sock.destroy();
+      });
+    };
+    Server.prototype.closeAllConnections = function () {
+      this._conns.forEach(function (c) {
+        c.sock.destroy();
+      });
     };
     Server.prototype.address = function () {
       return this._net.address();

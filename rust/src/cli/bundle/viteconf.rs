@@ -103,6 +103,7 @@ fn sources(dir: &Path, n: &mut u64, sum: &mut u64) {
 #[derive(serde::Deserialize, serde::Serialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 struct Said {
+    options: serde_json::Map<String, serde_json::Value>,
     vitest: bool,
     globals: bool,
     pass_with_no_tests: bool,
@@ -151,6 +152,7 @@ pub fn read(root: &str) -> TestConfig {
         alias: said.alias,
         exact: said.exact,
         dedupe: said.dedupe,
+        options: said.options,
     };
     asked.insert(root.to_string(), c.clone());
     c
@@ -351,6 +353,13 @@ fn glob(g: &str) -> Option<regex::Regex> {
 
 /// Every test of the project, the way `vitest run` finds them.
 pub fn tests_of(root: &str) -> Vec<String> {
+    let c = super::read_config(root).unwrap_or_default().test;
+    let found = tests_in(&c, root, root);
+    found.iter().filter_map(|p| Path::new(p).strip_prefix(root).ok()).map(path_string).collect()
+}
+
+/// The tests below `dir`, a folder of the project at `root` or that project.
+pub fn tests_in(c: &TestConfig, root: &str, dir: &str) -> Vec<String> {
     fn walk(dir: &Path, root: &Path, c: &TestConfig, out: &mut Vec<PathBuf>) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -364,11 +373,10 @@ pub fn tests_of(root: &str) -> Vec<String> {
             }
         }
     }
-    let c = super::read_config(root).unwrap_or_default().test;
     let mut out = Vec::new();
-    walk(Path::new(root), Path::new(root), &c, &mut out);
+    walk(Path::new(dir), Path::new(root), c, &mut out);
     out.sort();
-    out.iter().filter_map(|p| p.strip_prefix(root).ok()).map(path_string).collect()
+    out.iter().map(|p| path_string(p)).collect()
 }
 
 #[cfg(test)]

@@ -8,28 +8,6 @@
   // This fragment loads after assert, dns and readline for that reason, and
   // before `registrations-final.js`.
 
-  // `node:assert/strict` is the assertion set with every comparison strict.
-  // Node's own `assert.strict` is that object; this runtime's `assert.strict`
-  // is the loose module itself (`assert.deepEqual` already means the strict
-  // one), so the four loose names are remapped here rather than inherited.
-  var assertStrictBuilt = null;
-  function assertStrictModule() {
-    if (assertStrictBuilt !== null) return assertStrictBuilt;
-    var base = G.__aetoxBuiltins.assert;
-    var out = {};
-    var keys = Object.keys(base);
-    for (var i = 0; i < keys.length; i++) out[keys[i]] = base[keys[i]];
-    if (base.strictEqual) out.equal = base.strictEqual;
-    if (base.deepStrictEqual) out.deepEqual = base.deepStrictEqual;
-    if (base.notStrictEqual) out.notEqual = base.notStrictEqual;
-    if (base.notDeepStrictEqual) out.notDeepEqual = base.notDeepStrictEqual;
-    // Node's `assert.strict.strict` is itself, which is how a module written
-    // against either spelling finds the strict API from the other.
-    out.strict = out;
-    assertStrictBuilt = out;
-    return out;
-  }
-
   // `node:readline/promises` — the same interface as `node:readline` with
   // `question()` returning a promise. Everything that reads bytes (the line
   // splitting, 'line', the async iterator, close on end) is the callback
@@ -67,21 +45,10 @@
   Object.defineProperty(G.__aetoxBuiltins, 'assert/strict', {
     configurable: true,
     enumerable: true,
-    get: assertStrictModule,
+    get: function () {
+      return assertModule().strict;
+    },
   });
-  // Node's two path implementations point at each other (`path.posix.win32`
-  // and `path.win32.posix`), which is how a module written against one flavour
-  // reaches the other without a second import. The pair this runtime built had
-  // only one of the two links, so the missing one is added here — on the same
-  // objects, additively.
-  (function linkPathFlavours() {
-    var p = G.__aetoxBuiltins.path;
-    if (p && p.posix && p.win32) {
-      if (!p.posix.win32) p.posix.win32 = p.win32;
-      if (!p.win32.posix) p.win32.posix = p.posix;
-    }
-  })();
-
   Object.defineProperty(G.__aetoxBuiltins, 'path/posix', {
     configurable: true,
     enumerable: true,

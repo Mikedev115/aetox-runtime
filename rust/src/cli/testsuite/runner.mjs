@@ -6,6 +6,9 @@ import { createRequire } from 'node:module'
 
 const args = process.argv.slice(2)
 const file = args[args.length - 1]
+const given = (name) => (args.find((a) => a.startsWith(name)) ?? name).slice(name.length)
+const config = JSON.parse(given('--config=') || '{}')
+Object.assign(process.env, config.env)
 
 // The require of the packages in the bundle, from the project (bundle/entry.rs).
 globalThis.__aetoxRequire = createRequire(process.cwd().replace(/[\\/]*$/, '/') + 'package.json')
@@ -67,7 +70,7 @@ if (!runner) {
 } else {
   let out
   try {
-    out = await runner.run()
+    out = await runner.run({ file: given('--test='), config })
   } catch (e) {
     // A hook that throws outside a test — beforeAll, afterAll — escapes the
     // shim's own catch. It is still this file failing, and it still says why.
@@ -122,10 +125,13 @@ function place(f, ran) {
 }
 
 // frameAt reads `... at fn (path:line:col)` and `... at path:line:col`, which
-// is the one shape the runtime's stacks use.
+// is the one shape the runtime's stacks use. A message stands in the stack too and
+// can be very long, so it is not searched: a frame says `at`, and its place comes last.
 function frameAt(raw) {
-  const frameRe = /\(?((?:[A-Za-z]:)?[^()\s]+?):(\d+):(\d+)\)?$/
-  const m = frameRe.exec(String(raw).trim())
+  const s = String(raw).trim()
+  if (!s.startsWith('at ')) return null
+  const from = Math.max(s.lastIndexOf('('), s.lastIndexOf(' ')) + 1
+  const m = /^((?:[A-Za-z]:)?[^()\s]+?):(\d+):(\d+)\)?$/.exec(s.slice(from))
   if (!m) return null
   const line = Number(m[2])
   if (!(line > 0)) return null

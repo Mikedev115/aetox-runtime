@@ -4,6 +4,7 @@ mod ahead;
 mod cli;
 mod codecache;
 mod coverage;
+mod fsops;
 mod host;
 mod http2;
 mod inspector;
@@ -15,6 +16,7 @@ mod native;
 mod netpoll;
 mod nodecompat;
 mod osinfo;
+mod out;
 mod proto;
 mod resolve;
 mod sea;
@@ -24,6 +26,7 @@ mod transform;
 mod vm;
 mod watchdog;
 mod websocket;
+mod weburl;
 mod worker;
 mod zlib;
 
@@ -1010,8 +1013,7 @@ fn run_one(spec: proto::JobSpec) -> ! {
                         code = c;
                     }
                 } else {
-                    println!("{}", l);
-                    let _ = std::io::stdout().flush();
+                    cli::println_line(&l);
                     if let Some(c) = terminal_code(&l) {
                         code = c;
                     }

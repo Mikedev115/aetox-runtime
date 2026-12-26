@@ -12,6 +12,9 @@
 // they were registered through, and `only` is settled after collection the way
 // interpretTaskModes does it (chunk-artifact.js:920-1010).
 
+// The runner's console is its own: a test that watches `process.stdout` does not see it.
+globalThis.__aetoxStd = null
+
 const MODE_RUN = 'run'
 const MODE_ONLY = 'only'
 const MODE_SKIP = 'skip'
@@ -313,6 +316,13 @@ function resolveMode(context, options) {
   return MODE_RUN
 }
 
+// What a suite is told holds for what is in it (`describe('x', { timeout }, ...)`),
+// unless that says otherwise. Whether it runs is the mode's business.
+function inherited(options) {
+  const { only, skip, todo, shuffle, ...rest } = options
+  return { ...current.options, ...rest }
+}
+
 function addSuite(context, name, factoryOrOptions, optionsOrFactory) {
   const { options, handler } = parseArguments(factoryOrOptions, optionsOrFactory)
   let mode = resolveMode(context, options)
@@ -321,6 +331,7 @@ function addSuite(context, name, factoryOrOptions, optionsOrFactory) {
   const suite = {
     name: formatName(name),
     mode,
+    options: inherited(options),
     tests: [],
     children: [],
     tasks: [],
@@ -353,12 +364,17 @@ function addTest(context, name, optionsOrFn, fnOrOptions) {
   let mode = resolveMode(context, options)
   // passed as test(name), assume it is a "todo" (chunk-artifact.js:1768-1770)
   if (mode === MODE_RUN && !handler) mode = MODE_TODO
+  const all = inherited(options)
   const task = {
     name: formatName(name),
     fn: handler,
-    timeout: options.timeout ?? 5000,
+    // null is the project's, which the driver hands over at the start.
+    timeout: all.timeout ?? null,
+    retry: all.retry ?? null,
+    repeats: all.repeats ?? 0,
+    fixtures: context[FIXTURES],
     mode,
-    fails: !!(context.fails ?? options.fails),
+    fails: !!(context.fails ?? all.fails),
   }
   current.tests.push(task)
   current.tasks.push({ type: 'test', task })
@@ -369,6 +385,7 @@ function addTest(context, name, optionsOrFn, fnOrOptions) {
 // one row is an object the row itself is the single argument, which is what
 // makes `({ favicon, src }) => …` and `$name` titles work.
 const CHAIN_CONTEXT = Symbol('aetox.chainable')
+const FIXTURES = Symbol('aetox.fixtures')
 
 function makeEach(register) {
   return function (cases, ...args) {
@@ -409,7 +426,9 @@ function createChainable(keys, fn) {
     }
     return chain
   }
-  return create({})
+  const made = create({})
+  Object.defineProperty(made, 'with', { value: create })
+  return made
 }
 
 function suiteFn(name, factoryOrOptions, optionsOrFactory) {
@@ -422,6 +441,63 @@ function testFn(name, optionsOrFn, fnOrOptions) {
 
 suiteFn.each = makeEach(addSuite)
 testFn.each = makeEach(addTest)
+
+// `for` hands the row over whole, and a test its context after it.
+function makeFor(register) {
+  return function (cases) {
+    const context = (this && this[CHAIN_CONTEXT]) || {}
+    return (name, optionsOrFn, fnOrOptions) => {
+      const { options, handler } = parseArguments(optionsOrFn, fnOrOptions)
+      cases.forEach((row, idx) => {
+        const title = formatTitle(formatName(name), Array.isArray(row) ? row : [row], idx)
+        register(context, title, options, handler && ((ctx) => handler(row, ctx)))
+      })
+    }
+  }
+}
+suiteFn.for = makeFor(addSuite)
+testFn.for = makeFor(addTest)
+
+// extend answers the same chainable with more in its context: values, or
+// functions that give theirs with `use` and tidy up when it returns. One runs
+// for a test that takes it out of its first argument, or for all with `auto`.
+testFn.extend = function (more, value) {
+  const context = (this && this[CHAIN_CONTEXT]) || {}
+  const given = typeof more === 'string' ? { [more]: value } : more
+  return it.with({ ...context, [FIXTURES]: { ...context[FIXTURES], ...given } })
+}
+
+function wanted(fn) {
+  const m = /^(?:async\s*)?(?:function\s*\w*\s*)?\(\s*\{([^}]*)\}/.exec(String(fn))
+  return m ? m[1].split(',').map((p) => p.split(/[:=]/)[0].trim()).filter(Boolean) : []
+}
+
+async function withFixtures(t, ctx, body) {
+  if (!t.fixtures) return body()
+  const made = new Set()
+  const need = async (names, then) => {
+    const name = names.find((n) => n in t.fixtures && !made.has(n))
+    if (!name) return then()
+    made.add(name)
+    const spec = t.fixtures[name]
+    const make = Array.isArray(spec) ? spec[0] : spec
+    if (typeof make !== 'function') {
+      ctx[name] = make
+      return need(names, then)
+    }
+    return need(wanted(make), async () => {
+      let used = false
+      await make(ctx, async (v) => {
+        used = true
+        ctx[name] = v
+        await need(names, then)
+      })
+      if (!used) throw new Error('the fixture ' + JSON.stringify(name) + ' never called use()')
+    })
+  }
+  const auto = Object.keys(t.fixtures).filter((n) => Array.isArray(t.fixtures[n]) && t.fixtures[n][1] && t.fixtures[n][1].auto)
+  return need([...auto, ...wanted(t.fn)], body)
+}
 
 // skipIf/runIf answer the chainable itself, so .each still exists on the
 // answer (chunk-artifact.js:1996-1997, 2062-2067).
@@ -580,6 +656,7 @@ function hasAsym(v) {
     v &&
     typeof v === 'object' &&
     (v.__custom ||
+      v.__test ||
       v.__any ||
       v.__anything ||
       v.__arrayContaining ||
@@ -598,6 +675,7 @@ function matchesAsym(actual, want) {
     const pass = !!(result && result.pass)
     return want.__not ? !pass : pass
   }
+  if (want.__test) return want.__test(actual)
   if (want.__anything) return actual !== null && actual !== undefined
   if (want.__any) {
     const C = want.__any
@@ -744,6 +822,7 @@ function matcherState(negated, promise) {
 // awaited first; the source does the same.
 function settleCustom(actual, negated, result) {
   const pass = !!(result && result.pass)
+  if (activeTest) activeTest.asserted++
   if (negated ? pass : !pass) {
     const message =
       result && typeof result.message === 'function'
@@ -769,6 +848,7 @@ function addCustomMatchers(api, actual, negated) {
 
 function matchers(actual, negated) {
   const verdict = (ok, message) => {
+    if (activeTest) activeTest.asserted++
     if (negated ? ok : !ok) {
       throw new Error((negated ? 'expected not: ' : '') + message)
     }
@@ -884,6 +964,61 @@ function matchers(actual, negated) {
       const calls = callsOf(actual)
       verdict(calls.length === 1 && deepEqual(calls[0], want), 'expected exactly one call with ' + show(want) + ', got ' + show(calls))
     },
+    toBeNullable: () => verdict(actual === null || actual === undefined, 'expected ' + show(actual) + ' to be null or undefined'),
+    toBeOneOf: (list) => verdict(Array.from(list).some((v) => deepEqual(actual, v)), 'expected ' + show(actual) + ' to be one of ' + show(list)),
+    toSatisfy: (fn, why) => verdict(!!fn(actual), 'expected ' + show(actual) + ' to satisfy ' + (why || show(fn))),
+    toHaveReturned: () => verdict(outcomes(actual).length > 0, 'expected the spy to have returned'),
+    toHaveReturnedTimes: (n) => verdict(outcomes(actual).length === n, 'expected ' + n + ' return(s), got ' + outcomes(actual).length),
+    toHaveReturnedWith: (v) => verdict(outcomes(actual).some((r) => deepEqual(r.value, v)), 'expected the spy to have returned ' + show(v)),
+    toHaveLastReturnedWith: (v) => {
+      const r = actual.mock.results.at(-1)
+      verdict(!!r && r.type === 'return' && deepEqual(r.value, v), 'expected the last call to return ' + show(v) + ', got ' + show(r && r.value))
+    },
+    toHaveNthReturnedWith: (n, v) => {
+      const r = callsOf(actual) && actual.mock.results[n - 1]
+      verdict(!!r && r.type === 'return' && deepEqual(r.value, v), 'expected call ' + n + ' to return ' + show(v) + ', got ' + show(r && r.value))
+    },
+    toHaveResolved: () => verdict(settled(actual).length > 0, 'expected the spy to have resolved'),
+    toHaveResolvedTimes: (n) => verdict(settled(actual).length === n, 'expected ' + n + ' resolved call(s), got ' + settled(actual).length),
+    toHaveResolvedWith: (v) => verdict(settled(actual).some((r) => deepEqual(r.value, v)), 'expected the spy to have resolved to ' + show(v)),
+    toHaveLastResolvedWith: (v) => {
+      const r = actual.mock.settledResults.at(-1)
+      verdict(!!r && r.type === 'fulfilled' && deepEqual(r.value, v), 'expected the last call to resolve to ' + show(v))
+    },
+    toHaveNthResolvedWith: (n, v) => {
+      const r = actual.mock.settledResults[n - 1]
+      verdict(!!r && r.type === 'fulfilled' && deepEqual(r.value, v), 'expected call ' + n + ' to resolve to ' + show(v))
+    },
+    toHaveBeenCalledBefore: (other, evenIfNever = true) => {
+      const [a, b] = [callsOf(actual) && actual.mock.invocationCallOrder, callsOf(other) && other.mock.invocationCallOrder]
+      verdict(a.length > 0 && (b.length > 0 ? a[0] < b.at(-1) : !evenIfNever), 'expected the spy to have been called before the other')
+    },
+    toHaveBeenCalledAfter: (other, evenIfNever = true) => {
+      const [a, b] = [callsOf(actual) && actual.mock.invocationCallOrder, callsOf(other) && other.mock.invocationCallOrder]
+      verdict(a.length > 0 && (b.length > 0 ? a.at(-1) > b[0] : !evenIfNever), 'expected the spy to have been called after the other')
+    },
+    toMatchSnapshot: (a, b) => {
+      const [shape, hint] = typeof a === 'string' ? [undefined, a] : [a, b]
+      if (shape && !subset(actual, shape)) verdict(false, 'expected ' + show(actual) + ' to match ' + show(shape))
+      const count = (activeTest.shots[hint || ''] = (activeTest.shots[hint || ''] || 0) + 1)
+      const key = activeTest.name + (hint ? ' > ' + hint : '') + ' ' + count
+      againstSnapshot(shape ? { ...actual, ...shape } : actual, keptSnapshots()[key], key)
+    },
+    toMatchInlineSnapshot: (a, b) => {
+      const [shape, kept] = a !== null && typeof a === 'object' ? [a, b] : [undefined, a]
+      if (shape && !subset(actual, shape)) verdict(false, 'expected ' + show(actual) + ' to match ' + show(shape))
+      againstSnapshot(shape ? { ...actual, ...shape } : actual, kept === undefined ? undefined : unindent(kept), 'inline')
+    },
+    toThrowErrorMatchingInlineSnapshot: (kept) => {
+      const threw = capture(typeof actual === 'function' ? actual : () => { throw actual })
+      if (!threw) verdict(false, 'expected the function to throw')
+      againstSnapshot(threw.e, kept === undefined ? undefined : unindent(kept), 'inline')
+    },
+    toThrowErrorMatchingSnapshot: (hint) => {
+      const threw = capture(typeof actual === 'function' ? actual : () => { throw actual })
+      if (!threw) verdict(false, 'expected the function to throw')
+      matchers(threw.e, false).toMatchSnapshot(hint)
+    },
     get not() {
       return matchers(actual, !negated)
     },
@@ -894,8 +1029,90 @@ function matchers(actual, negated) {
       return asyncMatchers(actual, negated, true)
     },
   }
+  for (const [name, as] of Object.entries(ALIASES)) api[name] = api[as]
   addCustomMatchers(api, actual, negated)
   return api
+}
+
+const ALIASES = {
+  toBeCalled: 'toHaveBeenCalled', toBeCalledTimes: 'toHaveBeenCalledTimes', toBeCalledWith: 'toHaveBeenCalledWith',
+  lastCalledWith: 'toHaveBeenLastCalledWith', nthCalledWith: 'toHaveBeenNthCalledWith', toReturn: 'toHaveReturned',
+  toReturnTimes: 'toHaveReturnedTimes', toReturnWith: 'toHaveReturnedWith', lastReturnedWith: 'toHaveLastReturnedWith',
+  nthReturnedWith: 'toHaveNthReturnedWith',
+}
+const outcomes = (spy) => callsOf(spy) && spy.mock.results.filter((r) => r.type === 'return')
+const settled = (spy) => callsOf(spy) && spy.mock.settledResults.filter((r) => r.type === 'fulfilled')
+
+// ------------------------------------------------------------- snapshots
+//
+// They are compared and never written: a new one, or one that is to change, is
+// vitest's to keep (`vitest -u`), and the message says so.
+
+let testPath = ''
+let kept = null
+function keptSnapshots() {
+  if (kept) return kept
+  kept = {}
+  const at = Math.max(testPath.lastIndexOf('/'), testPath.lastIndexOf('\\'))
+  const file = testPath.slice(0, at + 1) + '__snapshots__/' + testPath.slice(at + 1) + '.snap'
+  const fs = globalThis.__aetoxBuiltins && globalThis.__aetoxBuiltins.fs
+  if (fs && fs.existsSync(file)) new Function('exports', fs.readFileSync(file, 'utf8'))(kept)
+  return kept
+}
+
+function againstSnapshot(value, want, name) {
+  if (activeTest) activeTest.asserted++
+  const got = pretty(value, '')
+  const clean = (t) => t.replace(/\r\n/g, '\n').replace(/^\n|\n\s*$/g, '')
+  if (want === undefined) throw new Error('there is no snapshot for ' + JSON.stringify(name) + ' yet; vitest writes it. Now it is:\n' + got)
+  if (clean(got) !== clean(want)) throw new Error('snapshot ' + JSON.stringify(name) + ' is another one (vitest -u keeps the new one)\nkept:\n' + clean(want) + '\nnow:\n' + got)
+}
+
+function unindent(text) {
+  const by = /^([^\S\n]*)\S/m.exec(text)
+  const lines = text.split('\n')
+  if (!by || !by[1] || lines.length <= 2 || lines[0].trim() !== '' || lines.at(-1).trim() !== '') return text
+  const inner = lines.slice(1, -1)
+  if (inner.some((l) => l !== '' && !l.startsWith(by[1]))) return text
+  return ['', ...inner.map((l) => l.slice(by[1].length)), ''].join('\n')
+}
+
+// The words of pretty-format as vitest sets it for a snapshot: keys in order,
+// no class for a plain object or array, no escapes in a string.
+function pretty(v, pad, seen = []) {
+  if (typeof v === 'string') return '"' + v + '"'
+  if (typeof v === 'bigint') return v + 'n'
+  if (typeof v === 'function') return '[Function ' + (v._isMockFunction ? '' : v.name || 'anonymous') + ']'
+  if (typeof v === 'symbol') return String(v)
+  if (Object.is(v, -0)) return '-0'
+  if (v === null || typeof v !== 'object') return String(v)
+  if (seen.includes(v)) return '[Circular]'
+  if (isErr(v)) return '[' + (v.name || 'Error') + (v.message ? ': ' + v.message : '') + ']'
+  if (isNode(v)) throw new Error('a snapshot of a DOM node is not supported here: run this file with vitest')
+  const tag = tagOf(v)
+  if (tag === '[object Date]') return Number.isNaN(+v) ? 'Date { NaN }' : v.toISOString()
+  if (tag === '[object RegExp]') return String(v)
+  if (hasAsym(v)) return asymName(v)
+  const below = pad + '  '
+  const inner = seen.concat([v])
+  const list = (items, open, close) => (items.length ? open + '\n' + items.map((i) => below + i + ',\n').join('') + pad + close : open + close)
+  const p = (x) => pretty(x, below, inner)
+  if (Array.isArray(v)) return list(v.map(p), '[', ']')
+  if (tag === '[object Map]') return list([...v].map(([k, x]) => p(k) + ' => ' + p(x)), 'Map {', '}')
+  if (tag === '[object Set]') return list([...v].map(p), 'Set {', '}')
+  if (ArrayBuffer.isView(v)) return list([...v].map(p), v.constructor.name + ' [', ']')
+  if (typeof v.toJSON === 'function') return pretty(v.toJSON(), pad, inner)
+  const keys = Object.keys(v).sort().concat(Object.getOwnPropertySymbols(v))
+  const name = v.constructor && v.constructor !== Object && v.constructor.name ? v.constructor.name + ' ' : ''
+  return list(keys.map((k) => (typeof k === 'symbol' ? String(k) : '"' + k + '"') + ': ' + p(v[k])), name + '{', '}')
+}
+function asymName(v) {
+  if (v.__any) return 'Any<' + v.__any.name + '>'
+  if (v.__anything) return 'Anything'
+  for (const [k, n] of [['__objectContaining', 'ObjectContaining '], ['__arrayContaining', 'ArrayContaining '], ['__stringContaining', 'StringContaining '], ['__stringMatching', 'StringMatching ']]) {
+    if (v[k]) return n + pretty(v[k], '')
+  }
+  return 'Asymmetric'
 }
 
 // resolves/rejects settle the promise first and hand the value — or the
@@ -907,28 +1124,33 @@ function asyncMatchers(thenable, negated, wantRejection) {
     {
       get(_target, name) {
         if (typeof name !== 'string') return undefined
+        if (name === 'not') return asyncMatchers(thenable, !negated, wantRejection)
         return async (...args) => {
           let value
           let err = null
           try {
-            value = await thenable
+            value = await (typeof thenable === 'function' && wantRejection ? thenable() : thenable)
           } catch (e) {
-            err = e
+            // In a box of its own when it is null: that is a rejection too.
+            err = e === null ? new Error('null') : e
           }
-          if (wantRejection) {
-            if (negated) {
-              if (err !== null) throw new Error('expected the promise not to reject')
-              return
+          try {
+            if (wantRejection) {
+              if (err === null) throw new Error('expected the promise to reject, it resolved to ' + show(value))
+              // .rejects.toThrow(msg) asks about the rejection reason, not about a
+              // function: toThrow's own contract is "this call throws", so the
+              // reason is handed to it as a call that does exactly that.
+              const target = name === 'toThrow' || name === 'toThrowError' ? () => { throw err } : err
+              return matchers(target, negated)[name](...args)
             }
-            if (err === null) throw new Error('expected the promise to reject, it resolved to ' + show(value))
-            // .rejects.toThrow(msg) asks about the rejection reason, not about a
-            // function: toThrow's own contract is "this call throws", so the
-            // reason is handed to it as a call that does exactly that.
-            const target = name === 'toThrow' || name === 'toThrowError' ? () => { throw err } : err
-            return matchers(target, false)[name](...args)
+            if (err !== null) throw err
+            // What came of the promise is no call to make: nothing threw.
+            if (negated && (name === 'toThrow' || name === 'toThrowError') && typeof value !== 'function') return
+            return matchers(value, negated)[name](...args)
+          } finally {
+            // vitest's own chain is this much longer (fixtures/vitest-api/expect-turns).
+            for (let turn = 0; turn < 5; turn++) await null
           }
-          if (err !== null) throw err
-          return matchers(value, negated)[name](...args)
         }
       },
     },
@@ -944,7 +1166,75 @@ expect.objectContaining = (obj) => ({ __objectContaining: obj })
 expect.arrayContaining = (arr) => ({ __arrayContaining: arr })
 expect.stringContaining = (s) => ({ __stringContaining: String(s) })
 expect.stringMatching = (re) => ({ __stringMatching: re })
+expect.closeTo = (n, digits) => ({ __test: (v) => typeof v === 'number' && (Object.is(v, n) || Math.abs(v - n) < Math.pow(10, -(digits ?? 2)) / 2) })
+expect.toSatisfy = (fn) => ({ __test: (v) => !!fn(v) })
+expect.toBeOneOf = (list) => ({ __test: (v) => Array.from(list).some((x) => deepEqual(v, x)) })
 expect.not = {}
+for (const name of ['objectContaining', 'arrayContaining', 'stringContaining', 'stringMatching', 'closeTo', 'toSatisfy', 'toBeOneOf']) {
+  expect.not[name] = (...args) => {
+    const m = expect[name](...args)
+    return { __test: (v) => !matchesAsym(v, m) }
+  }
+}
+expect.unreachable = expect.fail = (message) => {
+  throw new Error(message || 'expected not to be reached')
+}
+expect.getState = () => ({
+  assertionCalls: activeTest ? activeTest.asserted : 0,
+  currentTestName: activeTest ? activeTest.name : undefined,
+  testPath,
+  ...(activeTest ? activeTest.state : {}),
+})
+expect.setState = (s) => {
+  if (activeTest) Object.assign(activeTest.state, s)
+}
+expect.assertions = (n) => {
+  if (activeTest) activeTest.expected = n
+}
+expect.hasAssertions = () => {
+  if (activeTest) activeTest.expected = 'some'
+}
+expect.addSnapshotSerializer = () => {
+  throw new Error('expect.addSnapshotSerializer is not supported here: run this file with vitest')
+}
+// The first failure is kept for the end and the test goes on.
+expect.soft = (actual) => softly(matchers(actual, false))
+function softly(api) {
+  return new Proxy(api, {
+    get(t, name) {
+      const m = t[name]
+      if (name === 'not') return softly(m)
+      if (typeof m !== 'function') return m
+      return (...args) => {
+        const keep = (e) => void (activeTest ? activeTest.soft.push(e) : (() => { throw e })())
+        try {
+          const r = m(...args)
+          return r && typeof r.then === 'function' ? r.catch(keep) : r
+        } catch (e) {
+          keep(e)
+        }
+      }
+    },
+  })
+}
+// Asks again until the matcher holds.
+expect.poll = (fn, options) => {
+  const ask = (negated) =>
+    new Proxy({}, {
+      get(_t, name) {
+        if (typeof name !== 'string' || name === 'then') return undefined
+        if (name === 'not') return ask(!negated)
+        if (/^(resolves|rejects|toThrow|toMatch(File|Inline)?Snapshot)/.test(name)) {
+          throw new SyntaxError('expect.poll() is not supported in combination with .' + name)
+        }
+        return (...args) =>
+          poll(async () => {
+            await matchers(await fn(), negated)[name](...args)
+          }, options, false).then(() => {})
+      },
+    })
+  return ask(false)
+}
 
 // extend installs a custom matcher under its own name, and beside it the
 // asymmetric form the source also installs (expect.toBeFoo(sample) inside
@@ -1067,6 +1357,27 @@ function makeSpy(impl) {
   spy.mockRejectedValue = (v) => spy.mockImplementation(() => Promise.reject(v))
   spy.mockRejectedValueOnce = (v) => spy.mockImplementationOnce(() => Promise.reject(v))
   spy.mockReturnThis = () => spy.mockImplementation(function () { return this })
+  let title = ''
+  spy.mockName = (n) => {
+    title = String(n)
+    return spy
+  }
+  spy.getMockName = () => title || (impl && impl.name) || 'vi.fn()'
+  spy.mockThrow = (e) => spy.mockImplementation(() => { throw e })
+  spy.mockThrowOnce = (e) => spy.mockImplementationOnce(() => { throw e })
+  spy.withImplementation = (fn, body) => {
+    const was = [current, once.splice(0)]
+    current = fn
+    const back = () => {
+      current = was[0]
+      once.push(...was[1])
+      return spy
+    }
+    const r = body()
+    return r && typeof r.then === 'function' ? r.then(back) : back()
+  }
+  // spyOn puts the method back as well; on a function of its own this is a reset.
+  spy.mockRestore = () => void spy.mockReset()
   spy.mockClear = () => {
     calls.length = 0
     contexts.length = 0
@@ -1650,6 +1961,22 @@ function aetoxRegisterActual(spec, load) {
 // file, and this registry is where the answer lands.
 const mockRegistry = new Map()
 
+// vi.doMock stands for the imports that come after it, so its module asks here
+// when it runs (bundle/mocks.rs): undefined, a double, or word to use the real one.
+const lateMocks = new Map()
+globalThis.__aetoxLate = (spec) => lateMocks.get(spec)
+function late(spec, factory) {
+  const said = typeof factory === 'function' ? { factory } : { spy: !!(factory && factory.spy) }
+  // import('x') as the name is a promise with the name lost; the build put it back.
+  lateMocks.set(String(spec), said)
+}
+// A factory runs once, however many modules import what it stands for.
+const madeMocks = new Map()
+globalThis.__aetoxOnce = (key, make) => {
+  if (!madeMocks.has(key)) madeMocks.set(key, make())
+  return madeMocks.get(key)
+}
+
 // stubGlobal puts a global in place and unstubAllGlobals puts it back, exactly
 // as vitest 4.1.12 does it (chunks/test.DNmyFkvJ.js:3619-3642): the DESCRIPTOR
 // is what is saved, and the stub is installed with defineProperty. That is what
@@ -1751,7 +2078,8 @@ const vi = {
     mockRegistry.set(spec, factory)
   },
   doMock: (spec, factory) => {
-    mockRegistry.set(spec, factory)
+    late(spec, factory)
+    return vi
   },
   unmock: (spec) => {
     mockRegistry.delete(spec)
@@ -1767,6 +2095,36 @@ const vi = {
   restoreAllMocks: () => {
     for (const restore of MOCK_RESTORE) restore()
     MOCK_RESTORE.clear()
+  },
+  doUnmock: (spec) => {
+    lateMocks.set(String(spec), { real: true })
+    return vi
+  },
+  mockObject: (value, options) => {
+    const seen = new Map()
+    const copy = automockValue(value, seen)
+    if (options && options.spy) {
+      for (const [from, to] of seen) if (typeof from === 'function') to.mockImplementation(from)
+      for (const k of Object.keys(value)) if (typeof value[k] === 'function' && !seen.has(value[k])) copy[k] = makeSpy(value[k])
+    }
+    return copy
+  },
+  setConfig: (c) => {
+    Object.assign(config, c)
+  },
+  resetConfig: () => {
+    config = { ...projectConfig }
+  },
+  // Every import a test started has had its turn when a macrotask has gone by
+  // with none settling; two are enough for a chain that is already loaded.
+  dynamicImportSettled: async () => {
+    for (let i = 0; i < 3; i++) await clockTurn()
+  },
+  // Microtasks and nextTick are never fake here, so there is none to run.
+  runAllTicks: () => vi,
+  advanceTimersToNextFrame: () => {
+    advanceTimers(16 - (Math.floor(clock.backend.now() - clock.startAt) % 16))
+    return vi
   },
   importActual: (path) => (actualLoaders.has(path) ? actualLoaders.get(path)() : import(path)),
   setSystemTime,
@@ -2004,6 +2362,37 @@ const HOPS = (() => {
   return d
 })()
 
+// What the project's config says a test starts from (`viteconf.rs`).
+let projectConfig = { testTimeout: 5000 }
+let config = { ...projectConfig }
+function freshMocks() {
+  if (config.restoreMocks) vi.restoreAllMocks()
+  if (config.mockReset) vi.resetAllMocks()
+  if (config.clearMocks) vi.clearAllMocks()
+  if (config.unstubEnvs) vi.unstubAllEnvs()
+  if (config.unstubGlobals) vi.unstubAllGlobals()
+}
+
+const SKIPPED = Symbol('aetox.skipped')
+function contextOf(suite, t, name, hooks) {
+  const stop = new AbortController()
+  const file = { type: 'suite', name: testPath, filepath: testPath, meta: {} }
+  hooks.stop = stop
+  return {
+    task: { type: 'test', name: t.name, fullName: name, id: name, mode: 'run', meta: {}, file, suite: { name: suite.name, file }, result: undefined, timeout: t.timeout ?? config.testTimeout },
+    expect,
+    signal: stop.signal,
+    skip: (a, b) => {
+      if (a === false) return
+      const note = typeof a === 'string' ? a : b
+      throw { [SKIPPED]: true, message: 'skipped' + (note ? ': ' + note : '') }
+    },
+    annotate: async () => {},
+    onTestFinished,
+    onTestFailed,
+  }
+}
+
 async function hops(k) {
   for (let i = 0; i < k; i++) await null
 }
@@ -2020,28 +2409,71 @@ async function runTask(suite, t, before, after, out, off) {
     out.flat.push({ name, skipped: true })
     return
   }
+  // `retry` gives a test that failed another chance, `repeats` asks it again of one
+  // that passed; every turn has its hooks.
+  const wants = t.retry ?? config.retry ?? 0
+  const again = typeof wants === 'object' ? wants.count ?? 0 : wants
+  let end
+  for (let turn = 0; turn <= t.repeats; turn++) {
+    for (let left = again; ; left--) {
+      end = await runOnce(suite, t, name, before, after)
+      if (!end.failure || left <= 0) break
+    }
+    if (end.failure) break
+  }
+  const { failure, stack, skipped } = end
+  if (skipped && !failure) {
+    out.skipped++
+    out.flat.push({ name, skipped: true })
+  } else if (failure) {
+    out.failed++
+    out.failures.push({ name, message: failure, stack })
+    out.flat.push({ name, ok: false, message: failure })
+  } else {
+    out.passed++
+    out.flat.push({ name, ok: true })
+  }
+  if (HOPS.between) await hops(HOPS.between)
+}
+
+async function runOnce(suite, t, name, before, after) {
   let failure = null
+  let stack = ''
   // The test's own end hooks: onTestFinished runs after afterEach whatever
   // the outcome, onTestFailed only when the test failed, and both newest
   // first ("stack") — @vitest/runner chunk-artifact.js:2939-2990, 2573-2605.
-  const hooks = { finished: [], failed: [] }
+  const hooks = { finished: [], failed: [], name, asserted: 0, expected: null, soft: [], shots: {}, state: {} }
   const cleanups = []
+  let skipped = false
   activeTest = hooks
+  const ctx = contextOf(suite, t, name, hooks)
+  freshMocks()
   try {
     for (const fn of before) {
-      const r = await callHook(fn, [])
+      const r = await callHook(fn, [ctx, ctx.task.suite])
       if (typeof r === 'function') cleanups.push(r)
     }
     if (HOPS.toBody) await hops(HOPS.toBody)
-    await withTimeout(t.fn, t.timeout)
+    const body = t.fixtures ? () => withFixtures(t, ctx, () => t.fn(ctx)) : () => t.fn(ctx)
+    await withTimeout(body, t.timeout ?? config.testTimeout)
+    if (hooks.soft.length) throw hooks.soft[0]
+    if (hooks.expected === 'some' && hooks.asserted === 0) throw new Error('expected any number of assertion, but got none')
+    if (typeof hooks.expected === 'number' && hooks.expected !== hooks.asserted) {
+      throw new Error('expected number of assertions to be ' + hooks.expected + ', but got ' + hooks.asserted)
+    }
   } catch (e) {
-    failure = String((e && e.message) || e)
+    if (e && e[SKIPPED]) skipped = true
+    else {
+      failure = String((e && e.message) || e)
+      stack = (e && e.stack) || ''
+    }
   }
+  ctx.task.result = { state: skipped ? 'skip' : failure ? 'fail' : 'pass', errors: failure ? [{ message: failure }] : undefined }
   // inline, not through hops(): a call to an async function costs a tick of its own
   for (let i = 0; i < HOPS.afterBody; i++) await null
   for (const fn of after) {
     try {
-      await callHook(fn, [])
+      await callHook(fn, [ctx, ctx.task.suite])
     } catch (e) {
       if (!failure) failure = 'afterEach: ' + String((e && e.message) || e)
     }
@@ -2074,15 +2506,7 @@ async function runTask(suite, t, before, after, out, off) {
   // test.fails flips the verdict after the hooks, exactly where the source
   // flips it (chunk-artifact.js:3037-3046)
   if (t.fails) failure = failure ? null : 'Expect test to fail'
-  if (failure) {
-    out.failed++
-    out.failures.push({ name, message: failure })
-    out.flat.push({ name, ok: false, message: failure })
-  } else {
-    out.passed++
-    out.flat.push({ name, ok: true })
-  }
-  if (HOPS.between) await hops(HOPS.between)
+  return { failure, stack, skipped }
 }
 
 async function runSuite(suite, inheritedBefore, inheritedAfter, out, inheritedOff) {
@@ -2128,7 +2552,12 @@ function testless() {
 globalThis.__aetoxVi = { vi }
 
 globalThis.__aetoxVitest = {
-  run: async () => {
+  run: async (given) => {
+    if (given) {
+      testPath = given.file || ''
+      projectConfig = { ...projectConfig, ...given.config }
+      config = { ...projectConfig }
+    }
     const out = { passed: 0, failed: 0, skipped: 0, failures: [], flat: [] }
     interpretModes(root, false, someTasksAreOnly(root))
     out.testless = testless()
@@ -2137,7 +2566,58 @@ globalThis.__aetoxVitest = {
   },
 }
 
+// Types are the checker's; at run time these do nothing, whatever is asked.
+const nothing = new Proxy(function () {}, { get: (_t, k) => (k === 'then' || typeof k === 'symbol' ? undefined : nothing), apply: () => nothing })
+const expectTypeOf = () => nothing
+const assertType = () => {}
+const inject = () => undefined
+const absent = (name) => () => {
+  throw new Error(name + ' is not supported here: run this file with vitest')
+}
+const bench = absent('bench')
+const aroundEach = absent('aroundEach')
+const aroundAll = absent('aroundAll')
+const createExpect = absent('createExpect')
+const vitest = vi
+const suite = describe
+
+// The words of chai's `assert` that tests use, over the matchers above.
+function assert(ok, message) {
+  if (!ok) throw new Error(message || 'expected ' + show(ok) + ' to be truthy')
+}
+const say = (check) => (...args) => {
+  try {
+    check(...args)
+  } catch (e) {
+    const last = args[check.length]
+    throw typeof last === 'string' ? new Error(last + ': ' + e.message) : e
+  }
+}
+Object.assign(assert, {
+  ok: say((v) => expect(v).toBeTruthy()), isOk: say((v) => expect(v).toBeTruthy()), isNotOk: say((v) => expect(v).toBeFalsy()),
+  equal: say((a, b) => { if (a != b) expect(a).toBe(b) }), notEqual: say((a, b) => { if (a == b) expect(a).not.toBe(b) }),
+  strictEqual: say((a, b) => expect(a).toBe(b)), notStrictEqual: say((a, b) => expect(a).not.toBe(b)),
+  deepEqual: say((a, b) => expect(a).toStrictEqual(b)), notDeepEqual: say((a, b) => expect(a).not.toStrictEqual(b)),
+  isTrue: say((v) => expect(v).toBe(true)), isFalse: say((v) => expect(v).toBe(false)),
+  isNull: say((v) => expect(v).toBeNull()), isNotNull: say((v) => expect(v).not.toBeNull()),
+  isUndefined: say((v) => expect(v).toBeUndefined()), isDefined: say((v) => expect(v).toBeDefined()), exists: say((v) => expect(v).not.toBeNullable()),
+  isArray: say((v) => expect(Array.isArray(v)).toBe(true)), typeOf: say((v, t) => expect(v).toBeTypeOf(t)), instanceOf: say((v, c) => expect(v).toBeInstanceOf(c)),
+  include: say((v, x) => expect(v).toContain(x)), notInclude: say((v, x) => expect(v).not.toContain(x)),
+  match: say((v, re) => expect(v).toMatch(re)), lengthOf: say((v, n) => expect(v).toHaveLength(n)), property: say((v, k) => expect(v).toHaveProperty(k)),
+  throws: (fn, want) => expect(fn).toThrow(want), fail: expect.fail,
+})
+
 export {
+  expectTypeOf,
+  assertType,
+  inject,
+  bench,
+  aroundEach,
+  aroundAll,
+  createExpect,
+  vitest,
+  suite,
+  assert,
   describe,
   it,
   test,

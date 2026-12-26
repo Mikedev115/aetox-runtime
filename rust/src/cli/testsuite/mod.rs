@@ -7,7 +7,8 @@ use super::runner::{self, Runner};
 use super::{base, dir, go_quote, join};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use regex::Regex;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 const DRIVER: &str = include_str!("runner.mjs");
@@ -154,6 +155,7 @@ pub struct Suite {
     out: Arc<Mutex<Vec<String>>>,
     globals: bool,
     setup: Vec<String>,
+    options: String,
     seq: i64,
     dom: String,
 }
@@ -197,6 +199,7 @@ impl Suite {
             out,
             globals: o.globals || cfg.test.globals,
             setup: cfg.test.setup_files,
+            options: serde_json::Value::Object(cfg.test.options).to_string(),
             seq: 0,
             dom: o.dom,
         })
@@ -238,15 +241,15 @@ impl Suite {
             Ok(b) => b,
             Err(e) => return Ok(Report::load(e)),
         };
-        self.run(&drv, &bundled, need_dom)
+        self.run(&drv, &abs, &bundled, need_dom)
     }
 
-    pub fn run_bundled_dom(&mut self, bundled: &str, need_dom: bool) -> Result<Report, String> {
+    pub fn run_bundled_dom(&mut self, file: &str, bundled: &str, need_dom: bool) -> Result<Report, String> {
         let drv = write_driver(&self.dir)?;
-        self.run(&drv, bundled, need_dom)
+        self.run(&drv, &super::abs_string(file), bundled, need_dom)
     }
 
-    fn run(&mut self, drv: &str, bundled: &str, need_dom: bool) -> Result<Report, String> {
+    fn run(&mut self, drv: &str, file: &str, bundled: &str, need_dom: bool) -> Result<Report, String> {
         self.out.lock().unwrap().clear();
         let mut argv = Vec::new();
         if self.globals {
@@ -255,6 +258,8 @@ impl Suite {
         if need_dom && !self.dom.is_empty() {
             argv.push(format!("--dom={}", self.dom));
         }
+        argv.push(format!("--test={file}"));
+        argv.push(format!("--config={}", self.options));
         argv.push(bundled.to_string());
         let term = self.rn.job(drv, &argv);
         let out = self.out.lock().unwrap().clone();
@@ -294,31 +299,10 @@ pub fn needs_dom(src: &str) -> bool {
     src.contains("@testing-library/svelte")
 }
 
+/// The first one anywhere in the file: vitest looks for it with this very pattern.
 fn docblock_environment(src: &str) -> String {
-    const MARKER: &str = "@vitest-environment";
-    let mut in_block = false;
-    for raw in src.split('\n') {
-        let line = raw.trim();
-        if !in_block {
-            if line.is_empty() {
-                continue;
-            } else if line.starts_with("//") {
-            } else if line.starts_with("/*") {
-                in_block = !line.contains("*/");
-            } else if line.starts_with('*') {
-            } else {
-                return String::new();
-            }
-        } else if line.contains("*/") {
-            in_block = false;
-        }
-        let Some(i) = line.find(MARKER) else { continue };
-        let rest = line[i + MARKER.len()..].trim();
-        let rest = rest.strip_prefix('=').unwrap_or(rest).trim();
-        let Some(first) = rest.split_whitespace().next() else { continue };
-        return first.trim_matches(|c| "*/\"'` ".contains(c)).to_string();
-    }
-    String::new()
+    static MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"@(?:vitest|jest)-environment\s+([\w-]+)\b").unwrap());
+    MARK.captures(src).map(|c| c[1].to_string()).unwrap_or_default()
 }
 
 pub fn needs_dom_for(src: &str, project_env: &str) -> (bool, String) {
@@ -546,6 +530,12 @@ pub fn dom_library(root: &str, env: &str) -> Result<DomLookup, String> {
 
 fn find_dom_library(root: &str, name: &str) -> Option<DomLookup> {
     let mut cands = vec![join(&[root, "node_modules", name]), join(&[root, ".aetox-rt", "store", "node_modules", name])];
+    // The packages of a workspace lie above the package that is tested.
+    let mut up = dir(root);
+    while !up.is_empty() && up != dir(&up) {
+        cands.push(join(&[&up, "node_modules", name]));
+        up = dir(&up);
+    }
     if let Some(c) = bundle::sidecar::user_cache_dir() {
         cands.push(join(&[&super::path_string(&c), "aetox-rt", "dom", "node_modules", name]));
     }
@@ -586,6 +576,10 @@ fn lookup_package(d: &str) -> Result<DomLookup, String> {
         #[serde(default, deserialize_with = "bundle::null_default")]
         module: String,
     }
+    // Where a package really is, its own packages are found: pnpm has them beside
+    // it there, and nothing under the name it is linked by.
+    let real = std::fs::canonicalize(d).map(|p| super::path_string(&p)).unwrap_or_default();
+    let d = real.strip_prefix(r"\\?\").filter(|p| !p.starts_with("UNC")).unwrap_or(if real.is_empty() { d } else { &real });
     let p = join(&[d, "package.json"]);
     let raw = std::fs::read(&p).map_err(|e| super::io_err_op("open", Path::new(&p), &e))?;
     let pj: Pj = serde_json::from_slice(&raw).map_err(|e| format!("{d}/package.json: {e}"))?;
@@ -657,8 +651,7 @@ impl Vitest {
     pub fn around(at: &str, top: &str, may: impl Fn(&str) -> bool) -> Vitest {
         let mut d = super::abs_string(at);
         loop {
-            let says = is_file(&join(&[&d, "aetox.config.json"])) || bundle::viteconf::find(&d).is_some() || depends_on_vitest(&d);
-            if says && may(&d) {
+            if says_vitest(&d) && may(&d) {
                 return Vitest::of(&d);
             }
             if below(top, &d).is_none() {
@@ -668,8 +661,56 @@ impl Vitest {
         }
     }
 
+    /// The project `at` is in, looked for up to the top of its repository.
+    pub fn near(at: &str) -> Vitest {
+        let mut d = super::abs_string(at);
+        loop {
+            if says_vitest(&d) {
+                return Vitest::of(&d);
+            }
+            let up = dir(&d);
+            if up.len() >= d.len() || Path::new(&d).join(".git").exists() {
+                return Vitest::of(at);
+            }
+            d = up;
+        }
+    }
+
     pub fn globals(&self) -> bool {
         self.cfg.globals
+    }
+
+    /// The files to run of `folder`, a folder somebody named; `here` is where
+    /// they stand. In a vitest project they are what its config takes, elsewhere
+    /// what is named *.test.* or *.spec.*. Only a plain folder with none of those
+    /// is run whole: the other scripts of a project build, publish and write files.
+    pub fn files_in(&self, folder: &str, here: &str, include: &str) -> Result<Vec<String>, String> {
+        let hit = |f: &String| include.is_empty() || super::pkg::workspace::go_match(include, &base(f)).unwrap_or(false);
+        let abs = super::abs_string(folder);
+        let found = bundle::viteconf::tests_in(&self.cfg, &self.root, &abs);
+        let found: Vec<String> = found
+            .iter()
+            .filter_map(|p| Path::new(p).strip_prefix(&abs).ok())
+            .map(|rel| join(&[folder, &super::path_string(rel)]))
+            .filter(hit)
+            .collect();
+        if !found.is_empty() {
+            return Ok(found);
+        }
+        let matching = if include.is_empty() { String::new() } else { format!(" that matches {include}") };
+        if self.project {
+            return Err(format!("no file in {folder}{matching} is a test by the project's vitest config; name the files to run"));
+        }
+        let has = |f: &str| Path::new(&abs).join(f).exists();
+        let project = same(&abs, here) || below(&abs, here).is_some() || has("package.json") || has(".git") || says_vitest(&abs);
+        if project && include.is_empty() {
+            return Err(format!("no *.test.* or *.spec.* file in {folder}; name the files to run"));
+        }
+        let all: Vec<String> = runner::discover(folder)?.into_iter().filter(hit).collect();
+        if all.is_empty() {
+            return Err(format!("no .ts/.mts/.js/.mjs files in {folder}{matching}"));
+        }
+        Ok(all)
     }
 
     /// Whether `file` is vitest's to run. One of a vitest project need not name
@@ -700,6 +741,16 @@ impl Vitest {
     fn takes(&self, file: &str) -> bool {
         below(&self.root, file).is_some_and(|rel| bundle::viteconf::takes(&self.cfg, &rel))
     }
+}
+
+/// Whether the folder itself says how its tests are run.
+fn says_vitest(d: &str) -> bool {
+    is_file(&join(&[d, "aetox.config.json"])) || bundle::viteconf::find(d).is_some() || depends_on_vitest(d)
+}
+
+fn same(a: &str, b: &str) -> bool {
+    let [a, b] = [a, b].map(|p| super::to_slash(&super::abs_string(p)).trim_end_matches('/').to_string());
+    if cfg!(windows) { a.eq_ignore_ascii_case(&b) } else { a == b }
 }
 
 /// `p` as seen from `root`, with slashes; `None` where it is not in there.
@@ -739,7 +790,9 @@ mod tests {
     #[test]
     fn docblock_and_vite() {
         assert_eq!(docblock_environment("/**\n * @vitest-environment jsdom\n */\nimport x"), "jsdom");
-        assert_eq!(docblock_environment("import x\n// @vitest-environment jsdom"), "");
+        // vitest 4.1.10 reads the whole file (`detectCodeBlock`).
+        assert_eq!(docblock_environment("import x\n// @vitest-environment jsdom"), "jsdom");
+        assert_eq!(docblock_environment("import x"), "");
         assert_eq!(environment_from_vite_config("export default { test: { environment: 'happy-dom' } }"), "happy-dom");
         assert!(dom_route("auto", "jsdom"));
         assert!(!dom_route("auto", ""));

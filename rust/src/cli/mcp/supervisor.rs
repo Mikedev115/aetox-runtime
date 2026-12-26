@@ -200,7 +200,7 @@ impl Supervisor {
 
     fn forward(&self, line: &str) {
         let _g = self.wmu.lock().unwrap();
-        let mut o = std::io::stdout().lock();
+        let mut o = crate::out::stdout();
         let mut b = line.as_bytes().to_vec();
         b.push(b'\n');
         let _ = o.write_all(&b);
@@ -283,7 +283,7 @@ impl Supervisor {
                     json!({
                         "protocolVersion": version,
                         "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "aetox-supervisor", "version": "0.4.3"},
+                        "serverInfo": {"name": "aetox-supervisor", "version": "0.4.4"},
                     }),
                 );
             }
@@ -495,7 +495,7 @@ impl Agent {
         let params = json!({
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "aetox-rt-supervisor", "version": "0.4.3"},
+            "clientInfo": {"name": "aetox-rt-supervisor", "version": "0.4.4"},
         });
         let res = self.request(gen, "initialize", &params.to_string(), HANDSHAKE_TIMEOUT).map_err(|e| format!("{}: {}", e.code, e.message))?;
         if let Some(e) = res.error {
@@ -799,7 +799,7 @@ impl Agent {
 fn forward_line(line: &str) {
     static WMU: Mutex<()> = Mutex::new(());
     let _g = WMU.lock().unwrap();
-    let mut o = std::io::stdout().lock();
+    let mut o = crate::out::stdout();
     let mut b = line.as_bytes().to_vec();
     b.push(b'\n');
     let _ = o.write_all(&b);

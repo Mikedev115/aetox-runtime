@@ -160,51 +160,32 @@
     return out;
   }
 
+  // A line of the console. A program that put its own `write` on `process.stdout`
+  // hears it there, as in node; not in a test, where the runner keeps the console.
   function emit(fn, text) {
-    fn(text);
+    var std = G.__aetoxStd;
+    var s = std && (fn === N.print ? std.out : std.err);
+    if (s && s.write !== (fn === N.print ? std.outWrite : std.errWrite)) s.write(text + '\n');
+    else fn(text);
   }
+  G.__aetoxLine = emit;
 
   var console_ = {
     log: function () {
-      emit(N.print, format(arguments));
+      emit(N.print, G.__aetoxFormat(arguments));
     },
     info: function () {
-      emit(N.print, format(arguments));
+      emit(N.print, G.__aetoxFormat(arguments));
     },
     debug: function () {
-      emit(N.print, format(arguments));
+      emit(N.print, G.__aetoxFormat(arguments));
     },
     warn: function () {
-      emit(N.eprint, format(arguments));
+      emit(N.eprint, G.__aetoxFormat(arguments));
     },
     error: function () {
-      emit(N.eprint, format(arguments));
+      emit(N.eprint, G.__aetoxFormat(arguments));
     },
-    trace: function () {
-      var e = new Error(format(arguments));
-      var lines = String(e.stack || '').split('\n');
-      lines.shift();
-      emit(N.eprint, 'Trace' + (arguments.length ? ': ' + format(arguments) : '') + lines.join('\n'));
-    },
-    dir: function (v) {
-      emit(N.print, inspect(v));
-    },
-    assert: function (cond) {
-      if (!cond) {
-        var rest = Array.prototype.slice.call(arguments, 1);
-        emit(N.eprint, 'Assertion failed' + (rest.length ? ': ' + format(rest) : ''));
-      }
-    },
-    time: function () {},
-    timeEnd: function () {},
-    group: function () {
-      emit(N.print, format(arguments));
-    },
-    groupEnd: function () {},
-    table: function (v) {
-      emit(N.print, inspect(v));
-    },
-    count: function () {},
   };
   G.console = console_;
 
@@ -246,19 +227,103 @@
     return N.decodeUtf8(copy.buffer, 0, copy.length);
   }
 
-  function TextDecoderShim(enc) {
-    this.encoding = (enc || 'utf-8').toLowerCase();
-  }
-  TextDecoderShim.prototype.decode = function (buf) {
-    if (buf === undefined || buf === null) return '';
-    var u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf.buffer || buf, buf.byteOffset || 0, buf.byteLength);
-    if (this.encoding === 'utf-8' || this.encoding === 'utf8') return decodeUtf8(u8);
-    if (this.encoding === 'hex') {
-      var h = '';
-      for (var i = 0; i < u8.length; i++) h += (u8[i] < 16 ? '0' : '') + u8[i].toString(16);
-      return h;
+  var LABELS = {
+    'utf-8': 'utf-8', utf8: 'utf-8', 'unicode-1-1-utf-8': 'utf-8', hex: 'hex',
+    'utf-16le': 'utf-16le', 'utf-16': 'utf-16le', 'ucs-2': 'utf-16le', unicode: 'utf-16le', 'utf-16be': 'utf-16be',
+    latin1: 'windows-1252', 'iso-8859-1': 'windows-1252', 'windows-1252': 'windows-1252', ascii: 'windows-1252', 'us-ascii': 'windows-1252', l1: 'windows-1252',
+  };
+  // 0x80 to 0x9f of windows-1252; every other byte is its own code point.
+  var CP1252 = '\u20ac\u0081\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\u008d\u017d\u008f\u0090\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\u009d\u017e\u0178';
+  function TextDecoderShim(enc, opts) {
+    var label = String(enc === undefined ? 'utf-8' : enc).trim().toLowerCase();
+    var other = LABELS[label] ? '' : N.encodingName(label);
+    if (!LABELS[label] && !other) {
+      var e = new RangeError('The "' + enc + '" encoding is not supported');
+      e.code = 'ERR_ENCODING_NOT_SUPPORTED';
+      throw e;
     }
-    return decodeUtf8(u8);
+    this.encoding = LABELS[label] || other;
+    this.fatal = !!(opts && opts.fatal);
+    this.ignoreBOM = !!(opts && opts.ignoreBOM);
+    // Bytes of a character that the next chunk ends, and whether one has come.
+    Object.defineProperty(this, '_rest', { value: null, writable: true });
+    Object.defineProperty(this, '_begun', { value: false, writable: true });
+  }
+  // How many bytes at the end begin a character that is not whole yet.
+  function unfinished(u8) {
+    for (var back = 1; back <= 3 && back <= u8.length; back++) {
+      var b = u8[u8.length - back];
+      if ((b & 0xc0) === 0x80) continue;
+      var need = b >= 0xf0 && b < 0xf5 ? 4 : b >= 0xe0 && b < 0xf0 ? 3 : b >= 0xc2 && b < 0xe0 ? 2 : 1;
+      return need > back ? back : 0;
+    }
+    return 0;
+  }
+  TextDecoderShim.prototype.decode = function (buf, opts) {
+    if (buf !== undefined && !ArrayBuffer.isView(buf) && !/ArrayBuffer\]$/.test(Object.prototype.toString.call(buf))) {
+      var bad = new TypeError('The "list" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.');
+      bad.code = 'ERR_INVALID_ARG_TYPE';
+      throw bad;
+    }
+    var more = !!(opts && opts.stream);
+    var u8 =
+      buf === undefined || buf === null
+        ? new Uint8Array(0)
+        : buf instanceof Uint8Array ? buf : new Uint8Array(buf.buffer || buf, buf.byteOffset || 0, buf.byteLength);
+    if (this._rest) {
+      var joined = new Uint8Array(this._rest.length + u8.length);
+      joined.set(this._rest);
+      joined.set(u8, this._rest.length);
+      u8 = joined;
+      this._rest = null;
+    }
+    var enc = this.encoding;
+    if (more) {
+      var keep = enc === 'utf-8' ? unfinished(u8) : enc.slice(0, 6) === 'utf-16' ? u8.length % 2 : 0;
+      if (keep) {
+        this._rest = u8.slice(u8.length - keep);
+        u8 = u8.subarray(0, u8.length - keep);
+      }
+    }
+    var out = '';
+    if (enc === 'utf-8') {
+      out = decodeUtf8(u8);
+      if (this.fatal && out.indexOf('\ufffd') >= 0) {
+        // One that was sent as such is no error.
+        var again = new TextEncoderShim().encode(out);
+        var same = again.length === u8.length;
+        for (var i = 0; same && i < u8.length; i++) same = again[i] === u8[i];
+        if (!same) {
+          var e = new TypeError('The encoded data was not valid for encoding utf-8');
+          e.code = 'ERR_ENCODING_INVALID_ENCODED_DATA';
+          throw e;
+        }
+      }
+    } else if (enc === 'hex') {
+      for (var h = 0; h < u8.length; h++) out += (u8[h] < 16 ? '0' : '') + u8[h].toString(16);
+    } else if (enc === 'windows-1252') {
+      for (var l = 0; l < u8.length; l++) out += u8[l] >= 0x80 && u8[l] < 0xa0 ? CP1252[u8[l] - 0x80] : String.fromCharCode(u8[l]);
+    } else if (LABELS[enc]) {
+      var hi = enc === 'utf-16be' ? 0 : 1;
+      for (var u = 0; u + 1 < u8.length; u += 2) out += String.fromCharCode((u8[u + hi] << 8) | u8[u + 1 - hi]);
+      if (u8.length % 2) out += '\ufffd';
+      out = out.toWellFormed();
+    }
+    if (enc !== 'hex' && !LABELS[enc]) {
+      // One of the old encodings, by the host's tables. Its bytes wait for the end:
+      // only there is it known that the last character is whole.
+      if (more) {
+        this._rest = u8.slice();
+        return '';
+      }
+      out = N.decodeText(enc, u8.buffer, u8.byteOffset, u8.byteLength);
+    }
+    if (!this._begun && out.length) {
+      if (!this.ignoreBOM && enc !== 'hex' && out.charCodeAt(0) === 0xfeff) out = out.slice(1);
+      this._begun = true;
+    }
+    if (!more) this._begun = false;
+    return out;
   };
   G.TextDecoder = TextDecoderShim;
 
@@ -432,8 +497,9 @@
     throw new TypeError('The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object.');
   };
   function setBuf(u8) {
-    if (u8 instanceof BufferCtor) return u8;
-    Object.setPrototypeOf(u8, BufferCtor.prototype);
+    // Of the Buffer in place by now (js/node/node-base.js).
+    if (u8 instanceof G.Buffer) return u8;
+    Object.setPrototypeOf(u8, G.Buffer.prototype);
     return u8;
   }
   BufferCtor.isBuffer = function (v) {
@@ -658,7 +724,42 @@
       BufferCtor.prototype[lowerSet] = BufferCtor.prototype['write' + name];
     }
   });
-  BufferCtor.isEncodingUnused = function (enc) {
+  ['BigUInt64LE', 'BigUInt64BE', 'UIntLE', 'UIntBE'].forEach(function (name) {
+    ['read', 'write'].forEach(function (verb) {
+      BufferCtor.prototype[verb + name.replace('UInt', 'Uint')] = BufferCtor.prototype[verb + name];
+    });
+  });
+  [[16, 2], [32, 4], [64, 8]].forEach(function (s) {
+    BufferCtor.prototype['swap' + s[0]] = function () {
+      if (this.length % s[1]) {
+        var e = new RangeError('Buffer size must be a multiple of ' + s[0] + '-bits');
+        e.code = 'ERR_INVALID_BUFFER_SIZE';
+        throw e;
+      }
+      for (var i = 0; i < this.length; i += s[1]) this.subarray(i, i + s[1]).reverse();
+      return this;
+    };
+  });
+  [['ascii', 'ascii'], ['base64', 'base64'], ['base64url', 'base64url'], ['latin1', 'latin1'], ['hex', 'hex'], ['ucs2', 'utf16le'], ['utf8', 'utf8']].forEach(function (p) {
+    BufferCtor.prototype[p[0] + 'Slice'] = function (a, b) {
+      return this.toString(p[1], a, b);
+    };
+    BufferCtor.prototype[p[0] + 'Write'] = function (s, off, len) {
+      return this.write(s, off === undefined ? 0 : off, len === undefined ? this.length : len, p[1]);
+    };
+  });
+  BufferCtor.poolSize = 8192;
+  BufferCtor.allocUnsafeSlow = function (n) {
+    return BufferCtor.alloc(n);
+  };
+  BufferCtor.of = function () {
+    return BufferCtor.from(Array.prototype.slice.call(arguments));
+  };
+  BufferCtor.copyBytesFrom = function (view, off, len) {
+    var part = view.subarray(off || 0, len === undefined ? undefined : (off || 0) + len);
+    return BufferCtor.from(new Uint8Array(part.buffer, part.byteOffset, part.byteLength));
+  };
+  BufferCtor.isEncoding = function (enc) {
     if (typeof enc !== 'string') return false;
     var e = enc.toLowerCase();
     return (
@@ -667,12 +768,19 @@
       e === 'ucs2' || e === 'ucs-2' || e === 'utf16le' || e === 'utf-16le'
     );
   };
-  BufferCtor.prototype.fillUnused = function (value, start, end, enc) {
+  BufferCtor.prototype.fill = function (value, start, end, enc) {
+    if (typeof start === 'string') {
+      enc = start;
+      start = undefined;
+    } else if (typeof end === 'string') {
+      enc = end;
+      end = undefined;
+    }
     var s = start === undefined ? 0 : start | 0;
     var e = end === undefined ? this.length : end | 0;
     var pattern;
-    if (typeof value === 'number') {
-      pattern = [value & 0xff];
+    if (typeof value === 'number' || typeof value === 'boolean' || value === undefined) {
+      pattern = [Number(value || 0) & 0xff];
     } else {
       var src = typeof value === 'string' ? BufferCtor.from(value, enc || 'utf8') : BufferCtor.from(value);
       if (src.length === 0) {
@@ -684,12 +792,13 @@
     for (var i = s; i < e; i++) this[i] = pattern[(i - s) % pattern.length];
     return this;
   };
-  BufferCtor.prototype.copyUnused = function (target, targetStart, sourceStart, sourceEnd) {
+  BufferCtor.prototype.copy = function (target, targetStart, sourceStart, sourceEnd) {
     var ts = targetStart === undefined ? 0 : targetStart | 0;
     var ss = sourceStart === undefined ? 0 : sourceStart | 0;
     var se = sourceEnd === undefined ? this.length : Math.min(sourceEnd | 0, this.length);
     var n = Math.max(0, Math.min(se - ss, target.length - ts));
-    for (var i = 0; i < n; i++) target[ts + i] = this[ss + i];
+    // Through `set`: source and target may be one buffer, and overlap.
+    target.set(this.subarray(ss, ss + n), ts);
     return n;
   };
   BufferCtor.prototype.indexOfUnused = function (value, byteOffset, enc) {
@@ -802,12 +911,14 @@
   var envTarget = {};
   var envAll = false;
   var envGranted = [];
-  var envStamp = null;
+  var envRead = false;
   function envRefresh() {
+    // A job's environment is one from its start to its end, and `__aetoxResetJob` says
+    // when that is. Asked on every read, the host was 15 us of each: a page of React
+    // reads NODE_ENV thousands of times.
+    if (envRead) return;
     var keys = N.envKeys();
     var names = Array.isArray(keys) ? keys : [];
-    var stamp = N.argvJson() + '\u0000' + N.cwd() + '\u0000' + names.join('\u0000');
-    if (stamp === envStamp) return;
     var fresh = {};
     var all = false;
     for (var i = 0; i < names.length; i++) {
@@ -827,7 +938,7 @@
     // the reader guessing which line of the grant to add.
     envGranted = now;
     envAll = all;
-    envStamp = stamp;
+    envRead = true;
   }
   var envProxy = new Proxy(envTarget, {
     get: function (t, k) {
@@ -849,10 +960,13 @@
     },
     set: function (t, k, v) {
       if (typeof k === 'string') t[k] = String(v);
+      // The clock of every Date from here on, as in node.
+      if (k === 'TZ') N.setTimeZone(t[k]);
       return true;
     },
     deleteProperty: function (t, k) {
       delete t[k];
+      if (k === 'TZ') N.setTimeZone('');
       return true;
     },
     ownKeys: function (t) {
@@ -871,7 +985,9 @@
   // The host calls this at the start of every job: everything that belongs to
   // one job and could otherwise be served from the snapshot is dropped here.
   G.__aetoxResetJob = function () {
-    envStamp = null;
+    G.__aetoxEnv = undefined;
+    if (contextOn) N.contextSet(undefined);
+    envRead = false;
     argvRaw = null;
     argvArr = null;
   };
@@ -987,6 +1103,7 @@
 
   var stdout = stdStream(1, N.ttyFd ? N.ttyFd(1) : false);
   var stderr = stdStream(2, N.ttyFd ? N.ttyFd(2) : false);
+  G.__aetoxStd = { out: stdout, err: stderr, outWrite: stdout.write, errWrite: stderr.write };
 
   // ------------------------------------------------------------------ stdin
   //
@@ -1019,6 +1136,7 @@
     }
     return true;
   }
+  // Wrapped where its caller is (fs.js): it is one more kind of io event.
   G.__aetoxStdinEvent = stdinEvent;
 
   function stdinStart() {
@@ -1104,11 +1222,9 @@
   }
 
   // ------------------------------------------------------------- next tick
-  // Node's tick queue is drained to empty before the promise queue of the same
-  // turn, and the drain is a microtask here because a microtask is the one turn
-  // boundary this runtime shares with it: `nextTick(f)` still runs before a
-  // `Promise.then(g)` queued after it, and a tick queued by a tick runs in the
-  // same drain rather than behind everything else already queued.
+  // Node's tick queue: it runs when what the host called into has returned, before the
+  // promises of that turn go on (`__aetoxTicked`), and again whenever those have all
+  // settled (`module.rs` `pump`). A tick queued by a tick runs in the same drain.
   //
   // What a throw inside a tick does is the part that was wrong. Node's tick
   // queue belongs to the loop, so a throw there is an uncaught exception —
@@ -1117,34 +1233,87 @@
   // (`rust/src/module.rs` `tick_error`), which reports it exactly as it reports
   // a throwing timer callback: same `caught`, same `job.error`, same exit
   // status. Before this the throw was silent: no line, no event, exit 0.
+  // The async context: one frozen map from a store's owner to its value, kept by
+  // V8 across every `await` and `then` (`__aetox.contextGet`), and by what waits
+  // here for a turn of its own. Nobody pays for it before the first store.
+  var contextOn = false;
+  function contextNow() {
+    return contextOn ? N.contextGet() : undefined;
+  }
+  function contextCall(ctx, fn, self, args) {
+    if (!contextOn) return fn.apply(self, args);
+    var was = N.contextGet();
+    N.contextSet(ctx);
+    try {
+      return fn.apply(self, args);
+    } finally {
+      N.contextSet(was);
+    }
+  }
+  G.__aetoxContext = {
+    on: function () {
+      contextOn = true;
+    },
+    now: contextNow,
+    call: contextCall,
+  };
+
+  // `process.on('uncaughtException')`: the program's own say on an error nobody took.
+  function heardUncaught() {
+    return !!G.__aetoxUncaught && G.__aetoxUncaught();
+  }
+  function uncaught(e, origin) {
+    return heardUncaught() && G.__aetoxUncaught(e, origin, true);
+  }
+
   var tickQueue = [];
   var tickHead = 0;
-  var tickDrainQueued = false;
   var tickErrors = [];
 
   function tickDrain() {
-    tickDrainQueued = false;
+    var ran = tickHead < tickQueue.length;
     while (tickHead < tickQueue.length) {
       var t = tickQueue[tickHead];
       tickQueue[tickHead] = undefined;
       tickHead++;
       try {
-        t.fn.apply(undefined, t.args);
+        contextCall(t.ctx, t.fn, undefined, t.args);
       } catch (e) {
+        if (uncaught(e, 'uncaughtException')) continue;
         // Node ends the process on the first one: the rest of this turn's ticks
         // are not run, and the error is the job's to report.
         tickQueue.length = 0;
         tickHead = 0;
         tickFailed(e);
-        return;
+        return ran;
       }
     }
     tickQueue.length = 0;
     tickHead = 0;
+    return ran;
   }
+  // What the host calls into runs its ticks before it returns, which is before the
+  // promises it settled go on: node's order.
+  G.__aetoxTicked = function (fn) {
+    return function () {
+      tickDrain();
+      try {
+        // A throw goes on to the host as it is, unless the program listens for it.
+        if (!heardUncaught()) return fn.apply(this, arguments);
+        try {
+          return fn.apply(this, arguments);
+        } catch (e) {
+          if (!uncaught(e, 'uncaughtException')) throw e;
+        }
+      } finally {
+        if (!tickErrors.length) tickDrain();
+      }
+    };
+  };
 
   G.__aetoxTickError = function () {
-    if (!tickErrors.length) return undefined;
+    var ran = !tickErrors.length && tickDrain();
+    if (!tickErrors.length) return ran;
     var e = tickErrors[0];
     tickErrors.length = 0;
     throw e;
@@ -1168,6 +1337,32 @@
     return argTypeErr('The "callback" argument must be of type function. Received ' + got);
   }
 
+  // What `require` gives for an ES module, as node decides it: the export named
+  // `module.exports` alone, or the namespace; and one with a default export says
+  // `__esModule`, or a compiled `require(x).default` would take the namespace for
+  // the default.
+  var faces = new WeakMap();
+  G.__aetoxRequired = function (ns) {
+    if ('module.exports' in ns) return ns['module.exports'];
+    if (!('default' in ns) || '__esModule' in ns) return ns;
+    var face = faces.get(ns);
+    if (!face) {
+      face = Object.create(null);
+      Object.keys(ns).forEach(function (k) {
+        Object.defineProperty(face, k, {
+          enumerable: true,
+          get: function () {
+            return ns[k];
+          },
+        });
+      });
+      Object.defineProperty(face, '__esModule', { value: true, enumerable: true });
+      Object.defineProperty(face, Symbol.toStringTag, { value: 'Module' });
+      faces.set(ns, face);
+    }
+    return face;
+  };
+
   // Created on first access, as Node creates it, and not before: a program that
   // reads nothing from it pays for nothing.
 
@@ -1179,7 +1374,11 @@
       return jobArgv()[0];
     },
     get env() {
-      return jobEnv();
+      return G.__aetoxEnv || jobEnv();
+    },
+    // A test puts a whole new object there, and later the old one back.
+    set env(v) {
+      Object.defineProperty(G, '__aetoxEnv', { value: v, writable: true, configurable: true });
     },
     exit: function (code) {
       var c = code === undefined ? (exitCode || 0) : Number(code) | 0;
@@ -1250,11 +1449,7 @@
     stderr: stderr,
     nextTick: function (fn) {
       if (typeof fn !== 'function') throw nextTickArgErr(fn);
-      tickQueue.push({ fn: fn, args: Array.prototype.slice.call(arguments, 1) });
-      if (!tickDrainQueued) {
-        tickDrainQueued = true;
-        queueMicrotask(tickDrain);
-      }
+      tickQueue.push({ fn: fn, args: Array.prototype.slice.call(arguments, 1), ctx: contextNow() });
     },
     hrtime: (function () {
       var f = function (prev) {
@@ -1279,7 +1474,7 @@
     uptime: function () {
       return N.perf() / 1000;
     },
-    memoryUsage: function () {
+    memoryUsage: Object.assign(function () {
       var h = N.heap();
       return {
         // The job's real resident set, from the OS, the way Node reports it: a
@@ -1291,7 +1486,11 @@
         external: 0,
         arrayBuffers: 0,
       };
-    },
+    }, {
+      rss: function () {
+        return processObj.memoryUsage().rss;
+      },
+    }),
     on: function () {
       return processObj;
     },
@@ -1584,7 +1783,7 @@
     var id = nextId++;
     var delay = Math.max(0, Number(ms) || 0);
     N.timerAdd(id, delay, !!repeat, !!fake);
-    timers.set(id, { fn: fn, args: args, repeat: repeat, delay: delay, frame: !!frame });
+    timers.set(id, { fn: fn, args: args, repeat: repeat, delay: delay, frame: !!frame, ctx: contextNow() });
     var h = mkHandle(id, delay, immediate);
     handles.set(id, h);
     return h;
@@ -1637,7 +1836,7 @@
       Promise.resolve().then(fn);
     };
 
-  G.__aetoxTimerFire = function (id) {
+  G.__aetoxTimerFire = G.__aetoxTicked(function (id) {
     var t = timers.get(id);
     if (!t) return;
     if (!t.repeat) {
@@ -1646,8 +1845,8 @@
     }
     // A frame callback is handed the frame's own timestamp — `performance.now`
     // of the instant it was called at — rather than the args it was armed with.
-    t.fn.apply(undefined, t.frame ? [N.perf()] : t.args);
-  };
+    contextCall(t.ctx, t.fn, undefined, t.frame ? [N.perf()] : t.args);
+  });
   G.__aetoxTimerCount = function () {
     return timers.size;
   };
@@ -1954,7 +2153,7 @@
       return this.__t === 'dir';
     },
     isSymbolicLink: function () {
-      return false;
+      return this.__t === 'link';
     },
     isBlockDevice: function () {
       return false;
@@ -2039,6 +2238,34 @@
   // lived only here would be re-typed there, and the two would drift.
   G.__aetoxToPath = toPath;
 
+  // How a file is opened, as the host reads it: one of Node's names, or the
+  // number the `O_*` bits of `fs.constants` make. A flag that is neither is
+  // refused here, with Node's own error, before anything is opened.
+  var OPEN_FLAGS = [
+    'r', 'rs', 'sr', 'r+', 'rs+', 'sr+', 'w', 'wx', 'xw', 'w+', 'wx+', 'xw+',
+    'a', 'ax', 'xa', 'as', 'sa', 'a+', 'ax+', 'xa+', 'as+', 'sa+',
+  ];
+  function openFlag(flag) {
+    if (flag === undefined || flag === null) return 'r';
+    if (typeof flag === 'number' || OPEN_FLAGS.indexOf(flag) !== -1) return String(flag);
+    throw argValueErr(
+      "The argument 'flags' is invalid. Received " + (typeof flag === 'string' ? "'" + flag + "'" : String(flag))
+    );
+  }
+  G.__aetoxOpenFlag = openFlag;
+  // `writeFileSync` and `appendFileSync` are one call with another default. The
+  // flag goes to the host with the bytes: `wx` is what a lock file and a "do not
+  // overwrite" are made of, and dropping it writes over somebody's file.
+  function writeWhole(p, data, opts, flag) {
+    var enc = opts;
+    if (opts && typeof opts !== 'string') {
+      enc = opts.encoding;
+      flag = opts.flag || flag;
+    }
+    flag = openFlag(flag);
+    N.writeFile(toPath(p), latin1(globalThis.__aetoxToBytes(data, enc)), flag);
+  }
+
   // The one shape for "this runtime does not have that": a name that exists so
   // the import resolves, and an error that names it when it is called.
   function unsupportedFn(what) {
@@ -2058,12 +2285,10 @@
       return globalThis.__aetoxSetBuf(u8);
     },
     writeFileSync: function (p, data, enc) {
-      var u8 = globalThis.__aetoxToBytes(data, typeof enc === 'string' ? enc : enc && enc.encoding);
-      N.writeFile(toPath(p), latin1(u8));
+      writeWhole(p, data, enc, 'w');
     },
     appendFileSync: function (p, data, enc) {
-      var u8 = globalThis.__aetoxToBytes(data, typeof enc === 'string' ? enc : enc && enc.encoding);
-      N.appendFile(toPath(p), latin1(u8));
+      writeWhole(p, data, enc, 'a');
     },
     existsSync: function (p) {
       return N.exists(toPath(p));
@@ -2112,8 +2337,19 @@
     renameSync: function (a, b) {
       N.rename(toPath(a), toPath(b));
     },
-    constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 },
+    constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1, O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2 },
   };
+  // The bits a numeric flag is made of are the system's own (`oflag` in
+  // native.rs reads them back). A name missing here is `undefined`, and
+  // `O_CREAT | O_EXCL | O_WRONLY` of three missing names is 0: a plain write.
+  Object.assign(
+    fs.constants,
+    N.platform() === 'win32'
+      ? { O_CREAT: 256, O_EXCL: 1024, O_TRUNC: 512, O_APPEND: 8 }
+      : N.platform() === 'darwin'
+        ? { O_CREAT: 512, O_EXCL: 2048, O_TRUNC: 1024, O_APPEND: 8 }
+        : { O_CREAT: 64, O_EXCL: 128, O_TRUNC: 512, O_APPEND: 1024 }
+  );
   fs.Stats = Stats;
   fs.Dirent = Dirent;
   // The bytes as the one-byte-per-char string the bridge carries, in 8 K steps.
@@ -2163,310 +2399,228 @@
   delete fs.promises;
 
   // ------------------------------------------------------------------ url
-  function URLShim(input, base) {
-    var href = String(input);
-    if (base !== undefined) href = new URLShim(base).__resolve(href);
-    var m = /^([a-zA-Z][a-zA-Z0-9+.-]*:)(\/\/)?([^/?#]*)?([^?#]*)(\?[^#]*)?(#.*)?$/.exec(href);
-    if (!m) throw new TypeError('Invalid URL: ' + href);
-    this.protocol = m[1].toLowerCase();
-    // A scheme without `//` has no authority at all: `javascript:alert(1)` and
-    // `data:text/html,…` keep everything after the colon as their path, and
-    // their host is empty. Reading that text as a host made `javascript:alert(1)`
-    // into `javascript://alert(1)/` — a web address with a host.
-    this.__opaque = !m[2];
-    if (this.__opaque) {
-      this.host = '';
-      this.hostname = '';
-      this.port = '';
-      this.username = '';
-      this.password = '';
-      this.pathname = (m[3] || '') + (m[4] || '');
-      this.search = m[5] || '';
-      this.hash = m[6] || '';
-      this.origin = 'null';
-      defineSearchParams(this);
+  // The parser is the host's (`weburl.rs`); an address here is the list of its
+  // parts, and a part that is set comes back as a new list.
+  var PARTS = ['href', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin'];
+  var addressOf = new WeakMap();
+  function badUrl(input, base) {
+    var e = new TypeError('Invalid URL');
+    e.code = 'ERR_INVALID_URL';
+    e.input = input;
+    if (base !== undefined) e.base = base;
+    return e;
+  }
+  function takeParts(u, said) {
+    var a = said.split('\u0000');
+    var was = addressOf.get(u);
+    addressOf.set(u, a);
+    // `searchParams` is one object for the life of its address.
+    if (was && was.params) {
+      a.params = was.params;
+      if (was[8] !== a[8]) a.params._p = readPairs(a[8]);
+    }
+  }
+  class URLShim {
+    constructor(input, base) {
+      if (arguments.length === 0) throw new TypeError('The "url" argument must be specified');
+      input = String(input);
+      if (base !== undefined) base = String(base);
+      var said = N.urlParse(input, base);
+      if (said === undefined) throw badUrl(input, base);
+      takeParts(this, said);
+    }
+    get href() {
+      return addressOf.get(this)[0];
+    }
+    set href(v) {
+      var said = N.urlParse(String(v), undefined);
+      if (said === undefined) throw badUrl(String(v));
+      takeParts(this, said);
+    }
+    get origin() {
+      return addressOf.get(this)[10];
+    }
+    get searchParams() {
+      var self = this;
+      var a = addressOf.get(this);
+      if (!a.params) {
+        a.params = new URLSearchParamsShim(a[8]);
+        a.params.onChange = function () {
+          var now = addressOf.get(self);
+          var params = now.params;
+          now.params = null;
+          takeParts(self, N.urlSet(now[0], 'search', params.toString()));
+          addressOf.get(self).params = params;
+        };
+      }
+      return a.params;
+    }
+    toString() {
+      return this.href;
+    }
+    toJSON() {
+      return this.href;
+    }
+    static canParse(input, base) {
+      return N.urlParse(String(input), base === undefined ? undefined : String(base)) !== undefined;
+    }
+    static parse(input, base) {
+      return URLShim.canParse(input, base) ? new URLShim(input, base) : null;
+    }
+  }
+  PARTS.forEach(function (name, at) {
+    if (name === 'href' || name === 'origin') {
+      Object.defineProperty(URLShim.prototype, name, { enumerable: true });
       return;
     }
-    // The authority may carry credentials: `https://user:secret@host/`. WHATWG
-    // keeps them apart from the host (and out of origin), and a page that asks
-    // `url.username` is asking whether the address has them at all — the
-    // browser-history test refuses to load an icon whose URL does.
-    var authority = m[3] || '';
-    var userinfo = '';
-    var at = authority.lastIndexOf('@');
-    if (at >= 0) {
-      userinfo = authority.slice(0, at);
-      authority = authority.slice(at + 1);
-    }
-    checkAuthority(authority, href);
-    this.host = authority;
-    var hostname = this.host;
-    var port = '';
-    var idx = hostname.lastIndexOf(':');
-    if (idx > 0 && hostname.indexOf(']') < idx) {
-      port = hostname.slice(idx + 1);
-      hostname = hostname.slice(0, idx);
-    }
-    this.hostname = hostname;
-    this.port = port;
-    this.pathname = m[4] || '/';
-    this.search = m[5] || '';
-    this.hash = m[6] || '';
-    var colon = userinfo.indexOf(':');
-    this.username = colon < 0 ? userinfo : userinfo.slice(0, colon);
-    this.password = colon < 0 ? '' : userinfo.slice(colon + 1);
-    // A file: address has no origin to name (WHATWG answers the string "null"
-    // for it, as it does for an opaque one).
-    this.origin = this.protocol === 'file:' ? 'null' : this.protocol + '//' + this.host;
-    // `url.searchParams` is a URLSearchParams, built from `search` the first
-    // time it is asked for and writing back through the same field, so
-    // `u.searchParams.set('t', 1)` moves `u.search` as it does in Node.
-    defineSearchParams(this);
-  }
-  function defineSearchParams(self) {
-    Object.defineProperty(self, 'searchParams', {
+    Object.defineProperty(URLShim.prototype, name, {
       configurable: true,
       enumerable: true,
       get: function () {
-        var sp = new URLSearchParamsShim(self.search);
-        sp.onChange = function () {
-          var s = sp.toString();
-          self.search = s ? '?' + s : '';
-        };
-        Object.defineProperty(self, 'searchParams', {
-          configurable: true,
-          enumerable: true,
-          value: sp,
-          writable: false,
-        });
-        return sp;
+        return addressOf.get(this)[at];
+      },
+      set: function (v) {
+        takeParts(this, N.urlSet(addressOf.get(this)[0], name, String(v)));
       },
     });
-  }
-  // checkAuthority is the half of host parsing a page can see: an address whose
-  // host cannot be a host is not a URL at all. WHATWG fails the parse on a
-  // bracket that is not an IPv6 literal and on the forbidden code points, and
-  // Node throws `TypeError: Invalid URL` for `https://[`, `https://]` and
-  // `http://a b/` — the shapes the markdown guard leans on when it refuses a
-  // malformed link instead of opening it.
-  var FORBIDDEN_HOST = /[\u0000-\u0020<>^|\\"`{}[\]]/;
-  var IPV6 = /^[0-9a-fA-F:.]+$/;
-  function checkAuthority(authority, href) {
-    if (authority === '') return;
-    var host = authority;
-    var port = '';
-    if (authority.charAt(0) === '[') {
-      var close = authority.indexOf(']');
-      if (close < 0) throw new TypeError('Invalid URL: ' + href);
-      var inner = authority.slice(1, close);
-      if (inner.indexOf(':') < 0 || !IPV6.test(inner)) throw new TypeError('Invalid URL: ' + href);
-      var rest = authority.slice(close + 1);
-      if (rest !== '' && rest.charAt(0) !== ':') throw new TypeError('Invalid URL: ' + href);
-      port = rest.slice(1);
-    } else {
-      var i = authority.lastIndexOf(':');
-      if (i >= 0) {
-        host = authority.slice(0, i);
-        port = authority.slice(i + 1);
-        if (host.indexOf(':') >= 0) throw new TypeError('Invalid URL: ' + href);
+  });
+  ['searchParams', 'toString', 'toJSON'].forEach(function (name) {
+    Object.defineProperty(URLShim.prototype, name, { enumerable: true });
+  });
+  Object.defineProperty(URLShim.prototype, Symbol.toStringTag, { value: 'URL', configurable: true });
+  Object.defineProperty(URLShim, 'name', { value: 'URL' });
+  // As node prints one: its parts, which are not properties of its own.
+  Object.defineProperty(URLShim.prototype, Symbol.for('nodejs.util.inspect.custom'), {
+    value: function (depth, opts, inspect) {
+      if (typeof inspect !== 'function') return this.href;
+      var o = {};
+      ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'searchParams', 'hash'].forEach(function (k) {
+        o[k] = this[k];
+      }, this);
+      return 'URL ' + inspect(o, opts);
+    },
+    configurable: true,
+  });
+  G.URL = URLShim;
+
+  // application/x-www-form-urlencoded, both ways. What is no valid escape stands
+  // for itself, so nothing a server or a person sends makes this throw.
+  function formDecode(s) {
+    s = s.replace(/\+/g, ' ');
+    if (s.indexOf('%') < 0) return s;
+    try {
+      return decodeURIComponent(s);
+    } catch (e) {
+      var bytes = [];
+      var raw = new TextEncoder().encode(s);
+      for (var i = 0; i < raw.length; i++) {
+        var hex = raw[i] === 37 ? String.fromCharCode(raw[i + 1] || 0, raw[i + 2] || 0) : '';
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          bytes.push(parseInt(hex, 16));
+          i += 2;
+        } else {
+          bytes.push(raw[i]);
+        }
       }
-      if (FORBIDDEN_HOST.test(host)) throw new TypeError('Invalid URL: ' + href);
+      return new TextDecoder().decode(new Uint8Array(bytes));
     }
-    if (port !== '' && !/^[0-9]+$/.test(port)) throw new TypeError('Invalid URL: ' + href);
+  }
+  function formEncode(s) {
+    return encodeURIComponent(s.toWellFormed()).replace(/%20/g, '+').replace(/[!'()~]/g, function (c) {
+      return '%' + c.charCodeAt(0).toString(16).toUpperCase();
+    });
+  }
+  function readPairs(s) {
+    var out = [];
+    s.replace(/^\?/, '').split('&').forEach(function (part) {
+      if (!part) return;
+      var eq = part.indexOf('=');
+      out.push(eq < 0 ? [formDecode(part), ''] : [formDecode(part.slice(0, eq)), formDecode(part.slice(eq + 1))]);
+    });
+    return out;
   }
   function parseSearch(s) {
     var m = new Map();
-    var q = s.replace(/^\?/, '');
-    if (!q) return m;
-    var parts = q.split('&');
-    for (var i = 0; i < parts.length; i++) {
-      if (!parts[i]) continue;
-      var kv = parts[i].split('=');
-      var k = decodeURIComponent(kv[0].replace(/\+/g, ' '));
-      var v = kv.length > 1 ? decodeURIComponent(kv.slice(1).join('=').replace(/\+/g, ' ')) : '';
-      if (!m.has(k)) m.set(k, v);
-    }
+    readPairs(s).forEach(function (p) {
+      if (!m.has(p[0])) m.set(p[0], p[1]);
+    });
     return m;
   }
-  function buildSearch(m) {
-    var out = [];
-    m.forEach(function (v, k) {
-      out.push(encodeURIComponent(k) + '=' + encodeURIComponent(v));
-    });
-    return out.length ? '?' + out.join('&') : '';
-  }
-  // host is the one field that holds authority: hostname and port read it and
-  // write back through it, as the WHATWG setters do. A page that rewrites
-  // `u.hostname = 'localhost'` expects the href to follow (devCards' every-
-  // interface address); with plain fields it did not.
-  Object.defineProperty(URLShim.prototype, 'hostname', {
-    configurable: true,
-    get: function () {
-      var h = this.host || '';
-      if (h.charAt(0) === '[') {
-        var close = h.indexOf(']');
-        return close >= 0 ? h.slice(0, close + 1) : h;
-      }
-      var i = h.lastIndexOf(':');
-      return i > 0 ? h.slice(0, i) : h;
-    },
-    set: function (v) {
-      this.host = v + (this.port ? ':' + this.port : '');
-    },
-  });
-  Object.defineProperty(URLShim.prototype, 'port', {
-    configurable: true,
-    get: function () {
-      var h = this.host || '';
-      if (h.charAt(0) === '[') {
-        var close = h.indexOf(']');
-        return close >= 0 ? h.slice(close + 1).replace(/^:/, '') : '';
-      }
-      var i = h.lastIndexOf(':');
-      return i > 0 ? h.slice(i + 1) : '';
-    },
-    set: function (v) {
-      this.host = this.hostname + (v ? ':' + v : '');
-    },
-  });
-  // __cred is the userinfo part of href, empty when the address carries none.
-  // An empty password drops its colon, as Node writes it (`user:@` is `user@`).
-  URLShim.prototype.__cred = function () {
-    if (!this.username && !this.password) return '';
-    return this.username + (this.password ? ':' + this.password : '') + '@';
-  };
-  Object.defineProperty(URLShim.prototype, 'href', {
-    get: function () {
-      // No `//` for a scheme that has no authority: `javascript:alert(1)` must
-      // read back as it was written.
-      if (this.__opaque) return this.protocol + this.pathname + this.search + this.hash;
-      return (
-        this.protocol + '//' + this.__cred() + this.host + this.pathname + this.search + this.hash
-      );
-    },
-    set: function (v) {
-      var u = new URLShim(v);
-      this.protocol = u.protocol;
-      this.host = u.host;
-      this.hostname = u.hostname;
-      this.port = u.port;
-      this.username = u.username;
-      this.password = u.password;
-      this.pathname = u.pathname;
-      this.search = u.search;
-      this.hash = u.hash;
-      this.origin = u.origin;
-    },
-    configurable: true,
-  });
-  URLShim.prototype.toString = function () {
-    return this.href;
-  };
-  URLShim.prototype.toJSON = function () {
-    return this.href;
-  };
-  URLShim.prototype.__resolve = function (rel) {
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rel)) return rel;
-    // A relative address needs a base with an authority to resolve against;
-    // `new URL('x', 'javascript:alert(1)')` is a TypeError in Node too.
-    if (this.__opaque) throw new TypeError('Invalid URL: ' + rel);
-    var baseHref = this.href;
-    // A relative address resolves against the base's credentials too: Node's
-    // new URL('/x', 'https://u:p@h/') keeps u:p. A query or fragment keeps the
-    // whole base but the part it replaces.
-    var prefix = this.protocol + '//' + this.__cred() + this.host;
-    if (rel.charAt(0) === '/') return prefix + rel;
-    if (rel.charAt(0) === '?') return prefix + this.pathname + rel;
-    if (rel.charAt(0) === '#') return baseHref.split('#')[0] + rel;
-    var dir = this.pathname.slice(0, this.pathname.lastIndexOf('/') + 1);
-    return prefix + normParts(dir + rel.split(/[?#]/)[0]);
-  };
-  G.URL = URLShim;
-  // A real URLSearchParams: ordered pairs, repeats kept, and iterable.
-  // `Object.fromEntries(new URLSearchParams(query))` is the ordinary way a
-  // Vite plugin reads a request's query string (@sveltejs/vite-plugin-svelte
-  // does it on every module id), and it needs Symbol.iterator, not get().
   function URLSearchParamsShim(init) {
-    this._p = [];
-    this.onChange = null;
-    if (typeof init === 'string') {
-      var q = init.replace(/^\?/, '');
-      if (q) {
-        var parts = q.split('&');
-        for (var i = 0; i < parts.length; i++) {
-          if (!parts[i]) continue;
-          var eq = parts[i].indexOf('=');
-          var k = eq < 0 ? parts[i] : parts[i].slice(0, eq);
-          var v = eq < 0 ? '' : parts[i].slice(eq + 1);
-          this._p.push([
-            decodeURIComponent(String(k).replace(/\+/g, ' ')),
-            decodeURIComponent(String(v).replace(/\+/g, ' ')),
-          ]);
+    if (new.target === undefined) throw new TypeError("Class constructor URLSearchParams cannot be invoked without 'new'");
+    Object.defineProperty(this, '_p', { value: [], writable: true });
+    Object.defineProperty(this, 'onChange', { value: null, writable: true });
+    if (init === undefined || init === null) return;
+    if (typeof init !== 'object' && typeof init !== 'function') {
+      this._p = readPairs(String(init));
+    } else if (typeof init[Symbol.iterator] === 'function') {
+      for (var pair of init) {
+        var kv = pair !== null && typeof pair === 'object' && typeof pair[Symbol.iterator] === 'function' ? Array.from(pair) : [];
+        if (kv.length !== 2) {
+          var e = new TypeError('Each query pair must be an iterable [name, value] tuple');
+          e.code = 'ERR_INVALID_TUPLE';
+          throw e;
         }
+        this._p.push([String(kv[0]), String(kv[1])]);
       }
-    } else if (init && typeof init[Symbol.iterator] === 'function') {
-      var it = init[Symbol.iterator]();
-      for (var step = it.next(); !step.done; step = it.next()) {
-        var pair = step.value;
-        if (!pair || typeof pair[Symbol.iterator] !== 'function') {
-          throw new TypeError('Each query pair must be an iterable [name, value] tuple');
-        }
-        this._p.push([String(pair[0]), String(pair[1])]);
-      }
-    } else if (init && typeof init === 'object') {
-      for (var key in init) {
-        if (Object.prototype.hasOwnProperty.call(init, key)) this._p.push([key, String(init[key])]);
+    } else {
+      for (var key of Reflect.ownKeys(init)) {
+        if (typeof key === 'string' && Object.prototype.propertyIsEnumerable.call(init, key)) this._p.push([key, String(init[key])]);
       }
     }
   }
+  Object.defineProperty(URLSearchParamsShim, 'name', { value: 'URLSearchParams' });
   var SP = URLSearchParamsShim.prototype;
-  SP._changed = function () {
-    if (typeof this.onChange === 'function') this.onChange();
-  };
+  Object.defineProperty(SP, '_changed', {
+    value: function () {
+      if (typeof this.onChange === 'function') this.onChange();
+    },
+  });
+  // Whether a pair is the one a call names; the value counts when it is given.
+  function isPair(p, k, v) {
+    return p[0] === String(k) && (v === undefined || p[1] === String(v));
+  }
   SP.append = function (k, v) {
     this._p.push([String(k), String(v)]);
     this._changed();
   };
-  SP.delete = function (k) {
-    k = String(k);
+  SP.delete = function (k, v) {
     this._p = this._p.filter(function (p) {
-      return p[0] !== k;
+      return !isPair(p, k, v);
     });
     this._changed();
   };
   SP.get = function (k) {
-    k = String(k);
-    for (var i = 0; i < this._p.length; i++) if (this._p[i][0] === k) return this._p[i][1];
-    return null;
+    var hit = this._p.find(function (p) {
+      return isPair(p, k);
+    });
+    return hit ? hit[1] : null;
   };
   SP.getAll = function (k) {
-    k = String(k);
     return this._p.filter(function (p) {
-      return p[0] === k;
+      return isPair(p, k);
     }).map(function (p) {
       return p[1];
     });
   };
-  SP.has = function (k) {
-    k = String(k);
-    for (var i = 0; i < this._p.length; i++) if (this._p[i][0] === k) return true;
-    return false;
+  SP.has = function (k, v) {
+    return this._p.some(function (p) {
+      return isPair(p, k, v);
+    });
   };
   SP.set = function (k, v) {
-    k = String(k);
-    v = String(v);
-    var seen = false;
-    var out = [];
-    for (var i = 0; i < this._p.length; i++) {
-      if (this._p[i][0] !== k) {
-        out.push(this._p[i]);
-      } else if (!seen) {
-        out.push([k, v]);
-        seen = true;
-      }
+    var at = this._p.findIndex(function (p) {
+      return isPair(p, k);
+    });
+    var pair = [String(k), String(v)];
+    if (at < 0) {
+      this._p.push(pair);
+    } else {
+      this._p = this._p.filter(function (p, i) {
+        return i <= at || !isPair(p, k);
+      });
+      this._p[at] = pair;
     }
-    if (!seen) out.push([k, v]);
-    this._p = out;
     this._changed();
   };
   SP.sort = function () {
@@ -2511,18 +2665,29 @@
     for (var i = 0; i < this._p.length; i++) fn.call(thisArg, this._p[i][1], this._p[i][0], this);
   };
   SP.toString = function () {
-    var out = [];
-    for (var i = 0; i < this._p.length; i++) {
-      out.push(encodeURIComponent(this._p[i][0]) + '=' + encodeURIComponent(this._p[i][1]));
-    }
-    return out.join('&');
+    return this._p.map(function (p) {
+      return formEncode(p[0]) + '=' + formEncode(p[1]);
+    }).join('&');
   };
   Object.defineProperty(SP, 'size', {
+    configurable: true,
+    enumerable: true,
     get: function () {
       return this._p.length;
     },
   });
-  SP[Symbol.iterator] = SP.entries;
+  Object.defineProperty(SP, Symbol.iterator, { value: SP.entries, configurable: true, writable: true });
+  Object.defineProperty(SP, Symbol.toStringTag, { value: 'URLSearchParams', configurable: true });
+  Object.defineProperty(SP, Symbol.for('nodejs.util.inspect.custom'), {
+    value: function (depth, opts, inspect) {
+      if (typeof inspect !== 'function') return this.toString();
+      var list = this._p.map(function (p) {
+        return inspect(p[0], opts) + ' => ' + inspect(p[1], opts);
+      });
+      return 'URLSearchParams ' + (list.length ? '{ ' + list.join(', ') + ' }' : '{}');
+    },
+    configurable: true,
+  });
   G.URLSearchParams = URLSearchParamsShim;
 
   // ------------------------------------------------- events, abort, exceptions
@@ -2636,9 +2801,18 @@
     return !ev.defaultPrevented;
   };
 
+  var DOM_CODES = {
+    IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5, NoModificationAllowedError: 7,
+    NotFoundError: 8, NotSupportedError: 9, InUseAttributeError: 10, InvalidStateError: 11, SyntaxError: 12, InvalidModificationError: 13,
+    NamespaceError: 14, InvalidAccessError: 15, TypeMismatchError: 17, SecurityError: 18, NetworkError: 19, AbortError: 20,
+    URLMismatchError: 21, QuotaExceededError: 22, TimeoutError: 23, InvalidNodeTypeError: 24, DataCloneError: 25,
+  };
   function AetoxDOMException(message, name) {
     this.message = message === undefined ? '' : String(message);
-    this.name = name === undefined ? 'Error' : String(name);
+    var cause = name !== null && typeof name === 'object' ? name : null;
+    this.name = name === undefined ? 'Error' : cause ? String(cause.name || 'Error') : String(name);
+    if (cause && 'cause' in cause) this.cause = cause.cause;
+    Object.defineProperty(this, 'code', { value: DOM_CODES[this.name] || 0, configurable: true });
     if (Error.captureStackTrace) Error.captureStackTrace(this, AetoxDOMException);
   }
   AetoxDOMException.prototype = Object.create(Error.prototype);
@@ -2768,10 +2942,10 @@
       return o;
     },
     domainToASCII: function (d) {
-      return String(d);
+      return N.urlDomain(String(d), false);
     },
     domainToUnicode: function (d) {
-      return String(d);
+      return N.urlDomain(String(d), true);
     },
     resolve: unsupportedFn('url.resolve'),
     // The legacy parser, and the `Url` class it answers with. Express's
@@ -2850,7 +3024,11 @@
     Url: Url,
     fileURLToPath: function (u) {
       var s = typeof u === 'string' ? u : u.href;
-      if (s.indexOf('file://') !== 0) throw new TypeError('The URL must be of scheme file');
+      if (s.indexOf('file://') !== 0) {
+        var bad = new TypeError('The URL must be of scheme file');
+        bad.code = 'ERR_INVALID_URL_SCHEME';
+        throw bad;
+      }
       var rest = s.slice('file://'.length);
       var hash = rest.indexOf('#');
       if (hash >= 0) rest = rest.slice(0, hash);
@@ -2876,14 +3054,16 @@
       return path;
     },
     pathToFileURL: function (p) {
-      var s = String(p);
       var win = jobPlatform() === 'win32';
-      if (win) s = s.replace(/\\/g, '/');
-      if (s.charAt(0) !== '/') s = '/' + s;
-      var enc = s.split('/').map(function (seg) {
-        return encodeURIComponent(seg).replace(/%2F/g, '/').replace(/%3A/g, ':');
-      }).join('/');
-      return new URLShim('file://' + enc);
+      p = String(p);
+      var full = path.resolve(p);
+      // The slash at the end says that it is a folder, and resolving drops it.
+      if (/[\\/]$/.test(win ? p : p.replace(/\\$/, '')) && !/[\\/]$/.test(full)) full += win ? '\\' : '/';
+      var s = full.replace(/%/g, '%25').replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/\t/g, '%09');
+      s = win ? s.replace(/\\/g, '/') : s.replace(/\\/g, '%5C');
+      s = s.replace(/\?/g, '%3F').replace(/#/g, '%23');
+      if (s.slice(0, 2) === '//') return new URLShim('file:' + s);
+      return new URLShim('file://' + (s.charAt(0) === '/' ? '' : '/') + s);
     },
     format: function (u) {
       return typeof u === 'string' ? u : u.href;
@@ -3128,7 +3308,7 @@
       this.asymmetricKeyDetails =
         o.info.asymmetricKeyType === 'rsa'
           ? { modulusLength: o.info.bits, publicExponent: BigInt(65537) }
-          : { namedCurve: o.info.namedCurve };
+          : o.info.namedCurve ? { namedCurve: o.info.namedCurve } : {};
     }
   }
   Object.defineProperty(KeyObject.prototype, '__aetoxKey', { value: true });
@@ -3279,18 +3459,25 @@
   // the last two pick a signature encoding this runtime has one of each for,
   // so only the key itself is read here.
   function signKeyArg(key) {
-    if (key !== null && typeof key === 'object' && key.__aetoxKey !== true) return key.key;
+    if (key !== null && typeof key === 'object' && key.__aetoxKey !== true && key.key !== undefined) return key.key;
     return key;
+  }
+  // RSA-PSS is asked for by the padding: `{ key, padding: RSA_PKCS1_PSS_PADDING, saltLength }`.
+  var DIGEST_SIZE = { sha256: 32, sha384: 48, sha512: 64 };
+  function signAlg(alg, key) {
+    if (!key || key.padding !== 6) return alg;
+    var salt = key.saltLength === undefined || key.saltLength < 0 ? DIGEST_SIZE[alg] : key.saltLength;
+    return 'pss:' + alg + ':' + salt;
   }
   Signer.prototype.sign = function (key, enc) {
     var data = concatU8(this._chunks);
-    var buf = bufOf(N.signKey(this._alg, pemOf(signKeyArg(key)), latin1(data)));
+    var buf = bufOf(N.signKey(signAlg(this._alg, key), pemOf(signKeyArg(key)), latin1(data)));
     return enc && enc !== 'buffer' ? buf.toString(enc) : buf;
   };
   Signer.prototype.verify = function (key, sig, enc) {
     var data = concatU8(this._chunks);
     var s = typeof sig === 'string' ? toU8(sig, enc) : toU8(sig);
-    return !!N.verifyKey(this._alg, pemOf(signKeyArg(key)), latin1(data), latin1(s));
+    return !!N.verifyKey(signAlg(this._alg, key), pemOf(signKeyArg(key)), latin1(data), latin1(s));
   };
 
   function encodeKey(info, priv, enc) {
@@ -3319,12 +3506,14 @@
   function keyPair(type, options) {
     var o = options || {};
     var t = String(type).toLowerCase();
-    if (t !== 'rsa' && t !== 'ec') {
+    if (t !== 'rsa' && t !== 'ec' && t !== 'ed25519') {
       throw argValueErr("The argument 'type' must be a supported key type. Received '" + type + "'");
     }
     var param;
     if (t === 'rsa') {
       param = String(o.modulusLength || 2048);
+    } else if (t === 'ed25519') {
+      param = '';
     } else {
       param = String(o.namedCurve || 'prime256v1');
       // The curves this build has, named the way OpenSSL names them.
@@ -3997,6 +4186,11 @@
     return digestName(hashLabel(alg.hash || key.algorithm.hash).name);
   }
 
+  function subtleAlg(name, alg, key) {
+    var digest = digestOf(alg, key);
+    return name === 'RSA-PSS' ? 'pss:' + digest + ':' + (alg.saltLength || 0) : digest;
+  }
+
   var subtle = {
     digest: async function (algorithm, data) {
       var h = new Hash(digestName(hashLabel(algorithm).name));
@@ -4147,7 +4341,7 @@
         return abOf(h.digest());
       }
       if (name === 'RSASSA-PKCS1-V1_5' || name === 'RSA-PSS') {
-        return abOf(N.signKey(digestOf(alg, key), pemOf(key._key), latin1(u8of(data))));
+        return abOf(N.signKey(subtleAlg(name, alg, key), pemOf(key._key), latin1(u8of(data))));
       }
       if (name === 'ECDSA') {
         var der = bufOf(N.signKey(digestOf(alg, key), pemOf(key._key), latin1(u8of(data))));
@@ -4164,7 +4358,7 @@
         return equalBytes(toU8(h.digest()), u8of(signature));
       }
       if (name === 'RSASSA-PKCS1-V1_5' || name === 'RSA-PSS') {
-        return !!N.verifyKey(digestOf(alg, key), pemOf(key._key), latin1(u8of(data)), latin1(u8of(signature)));
+        return !!N.verifyKey(subtleAlg(name, alg, key), pemOf(key._key), latin1(u8of(data)), latin1(u8of(signature)));
       }
       if (name === 'ECDSA') {
         var der = ecdsaRawToDer(u8of(signature));
@@ -4415,7 +4609,7 @@
     if (v instanceof ArrayBuffer) return v.slice(0);
     if (ArrayBuffer.isView(v)) {
       var ctor = v.constructor;
-      if (globalThis.__aetoxBuffer && v instanceof globalThis.Buffer) {
+      if (v instanceof globalThis.Buffer) {
         out = globalThis.__aetoxSetBuf(new Uint8Array(v.length));
         out.set(v);
         return out;
@@ -4458,13 +4652,15 @@
   };
 
   // ---------------------------------------------------------- unsupported
-  function guard(name, obj) {
+  function guard(_name, obj) {
     return new Proxy(obj, {
       get: function (t, k) {
         if (typeof k === 'symbol') return t[k];
         if (k in t) return t[k];
-        if (k === 'then' || k === 'toJSON' || k === 'inspect' || k === '__esModule') return undefined;
-        throw new Error('AetoxUnsupported: ' + name + '.' + String(k) + ' is not implemented');
+        // Every name node has is on the object, one that does nothing yet with an
+        // error of its own. So this one is not node's either, and a package that
+        // asks for it (`process.__nwjs`) wants to hear that.
+        return undefined;
       },
     });
   }
@@ -4965,6 +5161,7 @@
     this._busy = false;
     this._closeD = deferred();
     this._readyD = deferred();
+    if (this._hwm > 0) this._readyD.resolve();
     this._controller = {
       error: function (e) {
         self._error(e);
@@ -5279,53 +5476,20 @@
   // multi-byte character, and a decoder that decodes each chunk alone turns
   // one such split into a replacement character. The tail is held until the
   // rest of the sequence arrives.
-  function Utf8Incremental() {
-    this.tail = new Uint8Array(0);
-    this.broken = false;
-  }
-  Utf8Incremental.prototype.write = function (u8) {
-    if (this.tail.length) {
-      var merged = concatBytes([this.tail, u8]);
-      u8 = merged;
-      this.tail = new Uint8Array(0);
-    }
-    var cut = u8.length;
-    for (var back = Math.min(3, u8.length); back >= 1; back--) {
-      var b = u8[u8.length - back];
-      if (b < 0x80) break;
-      if (b >= 0xc0) {
-        var need = b >= 0xf0 ? 4 : b >= 0xe0 ? 3 : 2;
-        if (back < need) cut = u8.length - back;
-        break;
-      }
-    }
-    if (cut < u8.length) {
-      this.tail = u8.slice(cut);
-      u8 = u8.subarray(0, cut);
-    }
-    return utf8Decode(u8);
-  };
-  Utf8Incremental.prototype.flush = function () {
-    var rest = this.tail;
-    this.tail = new Uint8Array(0);
-    return rest.length ? utf8Decode(rest) : '';
-  };
-
   function TextDecoderStream(label, opts) {
     if (!(this instanceof TextDecoderStream)) return new TextDecoderStream(label, opts);
-    var dec = new Utf8Incremental();
-    var enc = String(label || 'utf-8').toLowerCase();
-    this.encoding = enc;
-    this.fatal = !!(opts && opts.fatal);
-    this.ignoreBOM = !!(opts && opts.ignoreBOM);
+    var dec = new G.TextDecoder(label, opts);
+    this.encoding = dec.encoding;
+    this.fatal = dec.fatal;
+    this.ignoreBOM = dec.ignoreBOM;
     var t = new TransformStream({
       transform: function (chunk, c) {
         var u8 = chunk instanceof Uint8Array ? chunk : new Uint8Array(bytesOf(chunk));
-        var out = dec.write(u8);
+        var out = dec.decode(u8, { stream: true });
         if (out) c.enqueue(out);
       },
       flush: function (c) {
-        var out = dec.flush();
+        var out = dec.decode();
         if (out) c.enqueue(out);
       },
     });
@@ -5918,7 +6082,7 @@
     try {
       url = String(new G.URL(url));
     } catch (e) {
-      throw new TypeError('Failed to construct Request: cannot parse URL from string "' + url + '"');
+      throw new TypeError('Failed to parse URL from ' + url);
     }
     this.url = url;
     this.method = String(init.method || (base && base.method) || 'GET').toUpperCase();
@@ -5934,7 +6098,14 @@
     this.signal = init.signal || (base && base.signal) || null;
     this.duplex = init.duplex || (base && base.duplex) || 'half';
     var body = init.body !== undefined ? init.body : null;
-    this._setBody(body);
+    if (body !== null && (this.method === 'GET' || this.method === 'HEAD')) {
+      throw new TypeError('Request with GET/HEAD method cannot have body.');
+    }
+    if (body === null && base && init.body === undefined && !base.bodyUsed && (base._stream || base._bytes)) {
+      // A request made of another takes its body.
+      this._setBody(base._stream || base._bytes);
+      base.bodyUsed = true;
+    } else this._setBody(body);
     if (this._bodyType && !this.headers.has('content-type')) {
       this.headers.set('content-type', this._bodyType);
     }
@@ -6040,47 +6211,164 @@
   // The promise settles when the *head* arrives, not when the body does. The
   // body is a stream whose pull asks `native.rs` for one more chunk, so what a
   // caller has not read yet is still in the socket, not in the heap.
+  var NO_BODY = { 101: 1, 103: 1, 204: 1, 205: 1, 304: 1 };
+  var MOVED = { 301: 1, 302: 1, 303: 1, 307: 1, 308: 1 };
+  var UNZIP = { gzip: 'createGunzip', 'x-gzip': 'createGunzip', deflate: 'createInflate', br: 'createBrotliDecompress' };
+
   G.fetch = function (input, init) {
     var req;
     try {
       req = input instanceof Request && !init ? input : new Request(input, init);
+      if (req.bodyUsed) throw new TypeError('Cannot construct a Request with a Request object that has already been used.');
     } catch (e) {
       return Promise.reject(e);
     }
-    var bytes = req.bodyUsed ? new Uint8Array(0) : req._bytes || new Uint8Array(0);
-    return new Promise(function (resolve, reject) {
-      var id;
-      try {
-        // The streamed body of a request is sent whole: `fetch`'s upload path
-        // is the one place a body is not read incrementally yet.
-        id = N.fetchStart(req.method, req.url, JSON.stringify(req._pairs()), latin1(bytes));
-      } catch (e) {
-        reject(e);
-        return;
-      }
-      var ctl = null;
-      var stream = new ReadableStream({
-        type: 'bytes',
-        start: function (c) {
-          ctl = c;
-        },
-        pull: function () {
-          N.fetchChunk(id);
-        },
-        cancel: function () {
-          N.fetchCancel(id);
-        },
+    var signal = req.signal;
+    if (signal && signal.aborted) return Promise.reject(signal.reason);
+    // A body that is a stream is read to its end first: what is sent is sent whole.
+    var bytes = req._stream ? req.arrayBuffer() : req._bytes || new Uint8Array(0);
+    if (!req._nullBody) req.bodyUsed = true;
+    return Promise.resolve(bytes).then(function (b) {
+      return new Promise(function (resolve, reject) {
+        var f = {
+          url: req.url,
+          method: req.method,
+          pairs: req._pairs(),
+          bytes: b instanceof Uint8Array ? b : new Uint8Array(b),
+          redirect: req.redirect,
+          hops: 0,
+          resolve: resolve,
+          reject: reject,
+          ctl: null,
+          res: null,
+          id: 0,
+        };
+        if (signal) {
+          if (signal.aborted) return reject(signal.reason);
+          f.signal = signal;
+          f.aborted = function () {
+            endFetch(f);
+            failFetch(f, signal.reason);
+          };
+          signal.addEventListener('abort', f.aborted);
+        }
+        startFetch(f);
       });
-      fetches[id] = {
-        url: req.url,
-        resolve: resolve,
-        reject: reject,
-        stream: stream,
-        ctl: ctl,
-        res: null,
-      };
     });
   };
+
+  function startFetch(f) {
+    var pairs = {};
+    var has = {};
+    Object.keys(f.pairs).forEach(function (k) {
+      var name = k.toLowerCase();
+      // These say how the bytes are framed, which is the host's to say.
+      if (name === 'content-length' || name === 'connection' || name === 'transfer-encoding') return;
+      has[name] = true;
+      pairs[k] = f.pairs[k];
+    });
+    if (!has.accept) pairs.accept = '*/*';
+    if (!has['user-agent']) pairs['user-agent'] = 'node';
+    if (!has['accept-encoding'] && !has.range) pairs['accept-encoding'] = 'gzip, deflate';
+    try {
+      f.id = N.fetchStart(f.method, f.url, JSON.stringify(pairs), f.bytes.slice().buffer);
+    } catch (e) {
+      endFetch(f);
+      f.reject(e);
+      return;
+    }
+    fetches[f.id] = f;
+  }
+
+  // Lets go of the request: nothing more is heard of it.
+  function endFetch(f) {
+    if (f.signal) f.signal.removeEventListener('abort', f.aborted);
+    if (f.id && fetches[f.id] === f) {
+      delete fetches[f.id];
+      N.fetchCancel(f.id);
+    }
+  }
+  function failFetch(f, err) {
+    if (!f.res) f.reject(err);
+    else if (f.ctl) {
+      try {
+        f.ctl.error(err);
+      } catch (e) {
+        /* closed already: it has all it was to have */
+      }
+    }
+  }
+  // Node's words for it: `fetch failed`, and the reason as its cause.
+  function fetchError(text) {
+    var cause = new Error(String(text).replace(/^fetch failed: /, ''));
+    if (/refused|os error 10061|os error 111\b/i.test(text)) cause.code = 'ECONNREFUSED';
+    else if (/does not resolve/.test(text)) cause.code = 'ENOTFOUND';
+    else if (/timed? ?out/i.test(text)) cause.code = 'UND_ERR_CONNECT_TIMEOUT';
+    else if (/closed|reset|aborted/i.test(text)) cause.code = 'UND_ERR_SOCKET';
+    return new TypeError('fetch failed', { cause: cause });
+  }
+
+  // Whether the answer was only the way to another address, and is dealt with.
+  function followFetch(f, status, headers) {
+    var to = headers.get('location');
+    if (!MOVED[status] || to === null || f.redirect === 'manual') return false;
+    endFetch(f);
+    var why = f.redirect === 'error' ? 'unexpected redirect' : f.hops >= 20 ? 'redirect count exceeded' : '';
+    var next;
+    try {
+      next = new G.URL(to, f.url);
+    } catch (e) {
+      why = why || 'invalid redirect address ' + to;
+    }
+    if (!why && next.protocol !== 'http:' && next.protocol !== 'https:') why = 'URL scheme must be a HTTP(S) scheme';
+    if (why) {
+      f.reject(new TypeError('fetch failed', { cause: new Error(why) }));
+      return true;
+    }
+    var drop = [];
+    if ((status === 303 && f.method !== 'GET' && f.method !== 'HEAD') || ((status === 301 || status === 302) && f.method === 'POST')) {
+      f.method = 'GET';
+      f.bytes = new Uint8Array(0);
+      drop.push('content-type', 'content-length', 'content-encoding', 'content-language', 'content-location');
+    }
+    // What was meant for one server is not told to another.
+    if (next.origin !== new G.URL(f.url).origin) drop.push('authorization', 'proxy-authorization', 'cookie', 'host');
+    Object.keys(f.pairs).forEach(function (k) {
+      if (drop.indexOf(k.toLowerCase()) >= 0) delete f.pairs[k];
+    });
+    f.url = next.href;
+    f.hops++;
+    if (f.signal) f.signal.addEventListener('abort', f.aborted);
+    startFetch(f);
+    return true;
+  }
+
+  // The streams that undo the answer's `content-encoding`, joined.
+  function unzipFetch(f, headers) {
+    var names = (headers.get('content-encoding') || '').toLowerCase().split(',').map(function (x) {
+      return x.trim();
+    }).filter(Boolean).reverse();
+    if (!names.length || !names.every(function (x) { return UNZIP[x]; })) return;
+    var zlib = G.__aetoxBuiltins.zlib;
+    var all = names.map(function (x) {
+      return zlib[UNZIP[x]]();
+    });
+    all.forEach(function (z, i) {
+      z.on('error', function (e) {
+        endFetch(f);
+        failFetch(f, new TypeError('terminated', { cause: e }));
+      });
+      if (i) all[i - 1].pipe(z);
+    });
+    var last = all[all.length - 1];
+    last.on('data', function (b) {
+      f.ctl.enqueue(new Uint8Array(b.buffer, b.byteOffset, b.byteLength));
+    });
+    last.on('end', function () {
+      f.ctl.close();
+    });
+    f.unzip = all[0];
+  }
 
   function onFetchEvent(id, kind, data) {
     var f = fetches[id];
@@ -6090,7 +6378,7 @@
       try {
         head = JSON.parse(data);
       } catch (e) {
-        delete fetches[id];
+        endFetch(f);
         f.reject(new TypeError('fetch failed: malformed response head'));
         return;
       }
@@ -6098,11 +6386,30 @@
       for (var i = 0; i < head.headers.length; i++) {
         headers.append(head.headers[i][0], head.headers[i][1]);
       }
-      var res = new Response(f.stream, {
+      if (followFetch(f, head.status, headers)) return;
+      var body = null;
+      if (NO_BODY[head.status] || f.method === 'HEAD') endFetch(f);
+      else {
+        body = new ReadableStream({
+          type: 'bytes',
+          start: function (c) {
+            f.ctl = c;
+          },
+          pull: function () {
+            if (fetches[id] === f) N.fetchChunk(id);
+          },
+          cancel: function () {
+            endFetch(f);
+          },
+        });
+        unzipFetch(f, headers);
+      }
+      var res = new Response(body, {
         status: head.status,
         statusText: head.statusText,
         headers: headers,
         url: f.url,
+        redirected: f.hops > 0,
         type: 'basic',
       });
       f.res = res;
@@ -6113,33 +6420,34 @@
       // The event is the wake-up; the bytes are taken as an ArrayBuffer. A
       // latin1 string per chunk would be a body's worth of heap held until a
       // major GC, which for a 100 MB download is 100 MB of resident memory.
-      var buf = N.fetchTake(id);
-      if (buf && buf.byteLength && f.ctl) f.ctl.enqueue(new Uint8Array(buf));
+      takeFetch(f, N.fetchTake(id));
+      // Compressed bytes may be too few to make any others: the reader waits still.
+      if (f.unzip) N.fetchChunk(id);
       return;
     }
     if (kind === 'end') {
-      delete fetches[id];
       // Whatever the last wake-up announced but the consumer has not taken yet
       // goes out before the stream closes: `end` is the last event, so this is
       // the last chance to hand the tail over.
       if (f.ctl) {
-        for (var rest = N.fetchTake(id); rest && rest.byteLength; rest = N.fetchTake(id)) {
-          f.ctl.enqueue(new Uint8Array(rest));
-        }
-        f.ctl.close();
+        for (var rest = N.fetchTake(id); rest && rest.byteLength; rest = N.fetchTake(id)) takeFetch(f, rest);
+        if (f.unzip) f.unzip.end();
+        else f.ctl.close();
       }
       // The request is over: this is what releases its native state (the last
       // chunks were still in it until a moment ago).
-      N.fetchCancel(id);
+      endFetch(f);
       return;
     }
     if (kind === 'error') {
-      delete fetches[id];
-      var err = new TypeError(String(data));
-      if (!f.res) f.reject(err);
-      if (f.ctl) f.ctl.error(err);
-      N.fetchCancel(id);
+      endFetch(f);
+      failFetch(f, f.res ? new TypeError('terminated', { cause: fetchError(data).cause }) : fetchError(data));
     }
+  }
+  function takeFetch(f, buf) {
+    if (!buf || !buf.byteLength || !f.ctl) return;
+    if (f.unzip) f.unzip.write(G.Buffer.from(buf));
+    else f.ctl.enqueue(new Uint8Array(buf));
   }
 
   // ---- WebSocket (client) ------------------------------------------------

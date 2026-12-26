@@ -324,9 +324,16 @@ fn cb_versions(
 /// The code, errno and phrase Node prints for an `io::Error`. One table, so a
 /// thrown error and an error that arrives on the io queue cannot disagree about
 /// what went wrong.
-fn fs_code(e: &std::io::Error) -> (&'static str, i32, &'static str) {
+pub fn fs_code(e: &std::io::Error) -> (&'static str, i32, &'static str) {
     use std::io::ErrorKind::*;
+    if e.raw_os_error() == Some(BAD_FD) {
+        return ("EBADF", -4083, "bad file descriptor");
+    }
     match e.kind() {
+        // ERROR_ACCESS_DENIED, which libuv calls this and not EACCES.
+        PermissionDenied if cfg!(windows) && e.raw_os_error() == Some(5) => ("EPERM", -4048, "operation not permitted"),
+        DirectoryNotEmpty => ("ENOTEMPTY", -4051, "directory not empty"),
+        CrossesDevices => ("EXDEV", -4037, "cross-device link not permitted"),
         NotFound => ("ENOENT", -4058, "no such file or directory"),
         PermissionDenied => ("EACCES", -4092, "permission denied"),
         AlreadyExists => ("EEXIST", -4075, "file already exists"),
@@ -337,7 +344,7 @@ fn fs_code(e: &std::io::Error) -> (&'static str, i32, &'static str) {
     }
 }
 
-fn throw_fs(
+pub fn throw_fs(
     scope: &mut v8::PinScope,
     syscall: &str,
     p: &std::path::Path,
@@ -345,7 +352,19 @@ fn throw_fs(
 ) {
     let (code, errno, what) = fs_code(e);
     let msg = format!("{}: {}, {} '{}'", code, what, syscall, p.display());
-    let Some(m) = v8::String::new(scope, &msg) else { return };
+    throw_fs_as(scope, syscall, p, code, errno, &msg);
+}
+
+/// The fields of a Node fs error on an error whose sentence is already made.
+fn throw_fs_as(
+    scope: &mut v8::PinScope,
+    syscall: &str,
+    p: &std::path::Path,
+    code: &str,
+    errno: i32,
+    msg: &str,
+) {
+    let Some(m) = v8::String::new(scope, msg) else { return };
     let err = v8::Exception::error(scope, m);
     if let Ok(obj) = v8::Local::<v8::Object>::try_from(err) {
         let pairs: [(&str, v8::Local<v8::Value>); 4] = [
@@ -490,10 +509,10 @@ fn opened_is(f: &std::fs::File, real: &std::path::Path) -> bool {
     same_file(f, real)
 }
 
-/// (volume serial, file index) of an open handle. std exposes these only
+/// (volume serial, file index, number of names) of an open handle. std exposes these only
 /// behind the unstable `windows_by_handle` feature, so ask the kernel.
 #[cfg(windows)]
-fn file_id(handle: *mut std::ffi::c_void) -> Option<(u32, u64)> {
+pub fn file_id(handle: *mut std::ffi::c_void) -> Option<(u32, u64, u32)> {
     #[repr(C)]
     struct Info {
         attributes: u32,
@@ -516,7 +535,7 @@ fn file_id(handle: *mut std::ffi::c_void) -> Option<(u32, u64)> {
         return None;
     }
     let o = unsafe { out.assume_init() };
-    Some((o.volume, ((o.index_high as u64) << 32) | o.index_low as u64))
+    Some((o.volume, ((o.index_high as u64) << 32) | o.index_low as u64, o.links))
 }
 
 fn cb_read_file(
@@ -542,6 +561,11 @@ fn cb_read_file(
     }
     let mut f = match std::fs::File::open(&real) {
         Ok(f) => f,
+        // Windows calls a folder that is opened as a file a denied access.
+        Err(_) if real.is_dir() => {
+            throw_fs(scope, "read", &disp, &std::io::Error::from(std::io::ErrorKind::IsADirectory));
+            return;
+        }
         Err(e) => {
             throw_fs(scope, "open", &disp, &e);
             return;
@@ -601,6 +625,13 @@ fn bytes_arg(scope: &mut v8::PinScope, a: &v8::FunctionCallbackArguments) -> Vec
     raw_bytes(scope, a.get(0))
 }
 
+/// `writeFile` and `appendFile`: the whole file in one call, opened the way the
+/// caller's `flag` says. The two differ only in the flag that stands when none
+/// was given, and `prelude.js` fills that in.
+///
+/// Emptying the file is not left to the open: the handle first proves it is the
+/// file the grant was checked on, so a link swapped in between costs nobody
+/// their contents.
 fn cb_write_file(
     scope: &mut v8::PinScope,
     a: v8::FunctionCallbackArguments,
@@ -612,13 +643,15 @@ fn cb_write_file(
     // generation advances before the write happens, not after it.
     crate::loader::fs_changed();
     let data = raw_bytes(scope, a.get(1));
-    let mut f = match std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&real)
-    {
-        Ok(f) => f,
+    let opened = match open_flags(&arg(scope, &a, 2)) {
+        Some(mut how) => {
+            how.opts.truncate(false);
+            how.opts.open(&real).map(|f| (f, how.truncate))
+        }
+        None => Err(std::io::ErrorKind::InvalidInput.into()),
+    };
+    let (mut f, truncate) = match opened {
+        Ok(o) => o,
         Err(e) => {
             throw_fs(scope, "open", &disp, &e);
             return;
@@ -629,41 +662,9 @@ fn cb_write_file(
         throw_code(scope, &msg, &msg);
         return;
     }
-    match f.set_len(0).and_then(|_| f.write_all(&data)) {
-        Ok(_) => {}
-        Err(e) => throw_fs(scope, "write", &disp, &e),
-    }
-}
-
-fn cb_append_file(
-    scope: &mut v8::PinScope,
-    a: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    let j = job();
-    let Some((disp, real)) = fs_path(scope, &a) else { return };
-    crate::loader::fs_changed();
-    let data = raw_bytes(scope, a.get(1));
-    let r = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&real)
-        .and_then(|mut f| {
-            if !opened_is(&f, &real) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "link changed",
-                ));
-            }
-            f.write_all(&data)
-        });
-    if let Err(e) = r {
-        if e.kind() == std::io::ErrorKind::PermissionDenied && e.to_string() == "link changed" {
-            let msg = j.denied("fs", &disp.display().to_string());
-            throw_code(scope, &msg, &msg);
-        } else {
-            throw_fs(scope, "open", &disp, &e);
-        }
+    let emptied = if truncate { f.set_len(0) } else { Ok(()) };
+    if let Err(e) = emptied.and_then(|_| f.write_all(&data)).map_err(write_err) {
+        throw_fs(scope, "write", &disp, &e);
     }
 }
 
@@ -838,7 +839,7 @@ fn cb_rm(
         std::fs::remove_file(&p)
     };
     if let Err(e) = r {
-        if !force {
+        if !(force && e.kind() == std::io::ErrorKind::NotFound) {
             throw_fs(scope, "unlink", &p, &e);
         }
     }
@@ -942,47 +943,93 @@ fn fs_err_of(syscall: &str, p: &std::path::Path, e: &std::io::Error) -> Vec<u8> 
     fs_err_data(code, syscall, &p.display().to_string(), &msg)
 }
 
-/// The Node flag strings, as an `OpenOptions`. The set is exactly the one
-/// `fs.open` documents; anything else is `EINVAL`, which is what Node answers
-/// for a flag it does not know.
-fn open_options(flags: &str) -> Option<std::fs::OpenOptions> {
-    let mut o = std::fs::OpenOptions::new();
-    match flags {
-        "r" | "rs" | "sr" => {
-            o.read(true);
-        }
-        "r+" | "rs+" | "sr+" => {
-            o.read(true).write(true);
-        }
-        "w" => {
-            o.write(true).create(true).truncate(true);
-        }
-        "wx" | "xw" => {
-            o.write(true).create(true).truncate(true).create_new(true);
-        }
-        "w+" => {
-            o.read(true).write(true).create(true).truncate(true);
-        }
-        "wx+" | "xw+" => {
-            o.read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .create_new(true);
-        }
-        "a" | "as" | "sa" => {
-            o.append(true).create(true);
-        }
-        "ax" | "xa" | "ax+" | "xa+" => {
-            o.append(true).create(true).create_new(true);
-        }
-        "a+" | "as+" | "sa+" => {
-            o.read(true).append(true).create(true);
-        }
-        _ => return None,
-    }
-    Some(o)
+/// What a flag asks of an open: the options themselves, and the three facts a
+/// caller needs that `OpenOptions` does not give back.
+struct OpenFlags {
+    opts: std::fs::OpenOptions,
+    writable: bool,
+    append: bool,
+    truncate: bool,
 }
+
+/// The `O_*` bits of this system, the numbers `fs.constants` gives a script
+/// (`prelude.js`) and so the ones that come back as a numeric flag.
+#[cfg(windows)]
+mod oflag {
+    pub const CREAT: i32 = 0x100;
+    pub const EXCL: i32 = 0x400;
+    pub const TRUNC: i32 = 0x200;
+    pub const APPEND: i32 = 0x8;
+}
+#[cfg(target_os = "macos")]
+mod oflag {
+    pub const CREAT: i32 = 0x200;
+    pub const EXCL: i32 = 0x800;
+    pub const TRUNC: i32 = 0x400;
+    pub const APPEND: i32 = 0x8;
+}
+#[cfg(not(any(windows, target_os = "macos")))]
+mod oflag {
+    pub const CREAT: i32 = 0o100;
+    pub const EXCL: i32 = 0o200;
+    pub const TRUNC: i32 = 0o1000;
+    pub const APPEND: i32 = 0o2000;
+}
+
+/// A Node flag, by name (`wx`) or as the number `O_CREAT | O_EXCL | O_WRONLY`
+/// makes. The names are exactly the ones `fs.open` documents; anything else is
+/// `EINVAL`.
+fn open_flags(flags: &str) -> Option<OpenFlags> {
+    use oflag::*;
+    const RDONLY: i32 = 0;
+    const WRONLY: i32 = 1;
+    const RDWR: i32 = 2;
+    let bits = match flags {
+        "r" | "rs" | "sr" => RDONLY,
+        "r+" | "rs+" | "sr+" => RDWR,
+        "w" => WRONLY | CREAT | TRUNC,
+        "wx" | "xw" => WRONLY | CREAT | TRUNC | EXCL,
+        "w+" => RDWR | CREAT | TRUNC,
+        "wx+" | "xw+" => RDWR | CREAT | TRUNC | EXCL,
+        "a" | "as" | "sa" => WRONLY | CREAT | APPEND,
+        "ax" | "xa" => WRONLY | CREAT | APPEND | EXCL,
+        "a+" | "as+" | "sa+" => RDWR | CREAT | APPEND,
+        "ax+" | "xa+" => RDWR | CREAT | APPEND | EXCL,
+        n => n.parse().ok().filter(|b| *b >= 0)?,
+    };
+    let access = bits & 3;
+    let writable = access == WRONLY || access == RDWR;
+    let append = writable && bits & APPEND != 0;
+    let truncate = bits & TRUNC != 0;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(access == RDONLY || access == RDWR)
+        .write(writable && !append)
+        .append(append)
+        .truncate(truncate)
+        .create(bits & CREAT != 0)
+        // O_EXCL says something only beside O_CREAT.
+        .create_new(bits & CREAT != 0 && bits & EXCL != 0);
+    Some(OpenFlags {
+        opts,
+        writable,
+        append,
+        truncate,
+    })
+}
+
+/// A write on a handle that was opened to read. Windows calls it "access
+/// denied", the words it also has for a file the user may not touch; libuv
+/// answers EBADF there, as every other system does by itself.
+fn write_err(e: std::io::Error) -> std::io::Error {
+    #[cfg(windows)]
+    if e.raw_os_error() == Some(5) {
+        return std::io::Error::from_raw_os_error(BAD_FD);
+    }
+    e
+}
+
+/// ERROR_INVALID_HANDLE on Windows, EBADF elsewhere.
+const BAD_FD: i32 = if cfg!(windows) { 6 } else { 9 };
 
 /// What an `open` is for, decided on the job's thread before any work starts: a
 /// path that exists (and its real form, for the after-open proof), or one about
@@ -1029,7 +1076,8 @@ fn under(roots: &[std::path::PathBuf], p: &std::path::Path) -> bool {
     roots.iter().any(|a| p == a || p.starts_with(a))
 }
 
-type FdErr = (String, String, String);
+/// The code, the errno and the sentence of an `open` that failed.
+type FdErr = (&'static str, i32, String);
 
 /// Open one descriptor, on whichever thread called this: it reaches for the job
 /// only through `gate`, which the caller has already done on the job's own
@@ -1044,36 +1092,34 @@ fn fd_open_at(
         OpenTarget::Existing(d, r) => (d, Some(r)),
         OpenTarget::Create(d) => (d, None),
     };
-    let Some(opts) = open_options(flags) else {
+    let Some(how) = open_flags(flags) else {
         let msg = format!("EINVAL: invalid argument, open '{}'", disp.display());
-        return Err(("EINVAL".to_string(), "open".to_string(), msg));
+        return Err(("EINVAL", -4071, msg));
     };
-    let append = flags.starts_with('a');
-    let writable = flags.contains('w') || flags.contains('a') || flags.contains('+');
     // The resolved path, not the typed one: see `cb_read_file`.
     let at = real.as_deref().unwrap_or(&disp);
-    let f = match opts.open(at) {
+    let f = match how.opts.open(at) {
         Ok(f) => f,
         Err(e) => {
-            let (code, _, what) = fs_code(&e);
+            let (code, errno, what) = fs_code(&e);
             let msg = format!("{}: {}, open '{}'", code, what, disp.display());
-            return Err((code.to_string(), "open".to_string(), msg));
+            return Err((code, errno, msg));
         }
     };
     // Only a write can move what a specifier resolves to. This used to fire on
     // every open, read or write, and each one dropped the whole real-path
     // cache: `fs.openSync` measured 294 µs against node's 43 µs because of it.
-    if writable {
+    if how.writable {
         crate::loader::fs_changed();
     }
     match real {
         Some(real) => {
-            if writable && !same_file(&f, &real) {
+            if how.writable && !same_file(&f, &real) {
                 let msg = format!(
                     "denied: fs {} (the path is a link to a file outside the grant)",
                     disp.display()
                 );
-                return Err(("EACCES".to_string(), "open".to_string(), msg));
+                return Err(("EACCES", -4092, msg));
             }
         }
         None => {
@@ -1092,7 +1138,7 @@ fn fd_open_at(
                     "denied: fs {} (the path led outside the grant)",
                     disp.display()
                 );
-                return Err(("EACCES".to_string(), "open".to_string(), msg));
+                return Err(("EACCES", -4092, msg));
             }
         }
     }
@@ -1102,7 +1148,7 @@ fn fd_open_at(
             file: f,
             pos: std::sync::Mutex::new(0),
             path: disp,
-            append,
+            append: how.append,
         }),
     );
     Ok(fd)
@@ -1234,7 +1280,7 @@ fn cb_fs_open_sync(
     };
     match fd_open_at(target, &flags, job_id, &roots) {
         Ok(fd) => rv.set(v8::Number::new(scope, fd as f64).into()),
-        Err((code, _, msg)) => throw_code(scope, &code, &msg),
+        Err((code, errno, msg)) => throw_fs_as(scope, "open", &j.resolve_path(&raw), code, errno, &msg),
     }
 }
 
@@ -1335,7 +1381,7 @@ fn cb_fs_write_sync(
         throw_code(scope, "EBADF", "EBADF: bad file descriptor, write");
         return;
     };
-    match fd_write(&e, &data, pos) {
+    match fd_write(&e, &data, pos).map_err(write_err) {
         Ok(n) => rv.set(v8::Number::new(scope, n as f64).into()),
         Err(err) => throw_fs(scope, "write", &e.path, &err),
     }
@@ -1406,9 +1452,9 @@ fn cb_fs_open_async(
     std::thread::spawn(move || {
         match fd_open_at(target, &flags, job_id, &roots) {
             Ok(fd) => st2.push(id, "open", fd.to_string().into_bytes()),
-            Err((code, syscall, msg)) => {
+            Err((code, _, msg)) => {
                 let path = disp.display().to_string();
-                st2.push(id, "error", fs_err_data(&code, &syscall, &path, &msg));
+                st2.push(id, "error", fs_err_data(code, "open", &path, &msg));
             }
         }
         st2.closed();
@@ -1461,7 +1507,7 @@ fn cb_fs_write_async(
     st.opened();
     let st2 = st.clone();
     std::thread::spawn(move || {
-        match fd_write(&e, &data, pos) {
+        match fd_write(&e, &data, pos).map_err(write_err) {
             Ok(n) => st2.push(id, "write", n.to_string().into_bytes()),
             Err(err) => st2.push(id, "error", fs_err_of("write", &e.path, &err)),
         }
@@ -2489,7 +2535,44 @@ fn ec_point_of_spki(der: &[u8]) -> Option<Vec<u8>> {
     Some(der[start..(i + 2 + len).min(der.len())].to_vec())
 }
 
+// An Ed25519 key in DER is a fixed head and its 32 bytes (RFC 8410).
+const ED_PRIVATE: [u8; 16] = [0x30, 0x2e, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 4, 0x22, 4, 0x20];
+const ED_PUBLIC: [u8; 12] = [0x30, 0x2a, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 3, 0x21, 0];
+
+/// The seed of a private Ed25519 key. One that carries its public half too is
+/// longer, and its seed is in the same place.
+fn ed_seed(der: &[u8]) -> Option<ring::signature::Ed25519KeyPair> {
+    let at = der.windows(9).position(|w| w == [6, 3, 0x2b, 0x65, 0x70, 4, 0x22, 4, 0x20])?;
+    ring::signature::Ed25519KeyPair::from_seed_unchecked(der.get(at + 9..at + 41)?).ok()
+}
+
+fn ed_point(der: &[u8]) -> Option<Vec<u8>> {
+    der.strip_prefix(&ED_PUBLIC[..]).filter(|p| p.len() == 32).map(<[u8]>::to_vec)
+}
+
+fn ed_json(private: Option<&[u8]>, point: &[u8]) -> serde_json::Value {
+    serde_json::json!({
+        "type": "ed25519",
+        "asymmetricKeyType": "ed25519",
+        "isPrivate": private.is_some(),
+        "bits": 0,
+        "namedCurve": null,
+        "private": private.map(|d| pem_encode("PRIVATE KEY", d)).unwrap_or_default(),
+        "public": pem_encode("PUBLIC KEY", &[&ED_PUBLIC[..], point].concat()),
+        "privatePkcs1": "",
+        "publicPkcs1": "",
+    })
+}
+
 fn keygen_json(kind: &str, param: &str) -> Result<serde_json::Value, String> {
+    if kind == "ed25519" {
+        use ring::rand::SecureRandom;
+        use ring::signature::KeyPair;
+        let mut seed = [0u8; 32];
+        ring::rand::SystemRandom::new().fill(&mut seed).map_err(|_| "no random bytes".to_string())?;
+        let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).map_err(|_| "key generation failed".to_string())?;
+        return Ok(ed_json(Some(&[&ED_PRIVATE[..], &seed].concat()), kp.public_key().as_ref()));
+    }
     use rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey};
     use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
     use rsa::traits::PublicKeyParts;
@@ -2542,6 +2625,13 @@ fn keygen_json(kind: &str, param: &str) -> Result<serde_json::Value, String> {
 }
 
 fn key_info_json(der: &[u8]) -> Option<serde_json::Value> {
+    if let Some(kp) = ed_seed(der) {
+        use ring::signature::KeyPair;
+        return Some(ed_json(Some(der), kp.public_key().as_ref()));
+    }
+    if let Some(point) = ed_point(der) {
+        return Some(ed_json(None, &point));
+    }
     use rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey};
     use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
     use rsa::traits::PublicKeyParts;
@@ -2640,10 +2730,14 @@ fn cb_key_info(
 enum PrivKey {
     Rsa(Box<rsa::RsaPrivateKey>),
     Ec(String, Box<ring::signature::EcdsaKeyPair>),
+    Ed(Box<ring::signature::Ed25519KeyPair>),
 }
 
 fn parse_priv(der: &[u8]) -> Option<PrivKey> {
     use rsa::pkcs8::DecodePrivateKey;
+    if let Some(kp) = ed_seed(der) {
+        return Some(PrivKey::Ed(Box::new(kp)));
+    }
     if let Ok(k) = rsa::RsaPrivateKey::from_pkcs8_der(der)
         .or_else(|_| <rsa::RsaPrivateKey as rsa::pkcs1::DecodeRsaPrivateKey>::from_pkcs1_der(der))
     {
@@ -2661,10 +2755,14 @@ fn parse_priv(der: &[u8]) -> Option<PrivKey> {
 enum PubKey {
     Rsa(Box<rsa::RsaPublicKey>),
     Ec(String, Vec<u8>),
+    Ed(Vec<u8>),
 }
 
 fn parse_pub(der: &[u8]) -> Option<PubKey> {
     use rsa::pkcs8::DecodePublicKey;
+    if let Some(p) = ed_point(der) {
+        return Some(PubKey::Ed(p));
+    }
     if let Ok(k) = rsa::RsaPublicKey::from_public_key_der(der)
         .or_else(|_| <rsa::RsaPublicKey as rsa::pkcs1::DecodeRsaPublicKey>::from_pkcs1_der(der))
     {
@@ -2686,12 +2784,28 @@ fn pub_from_der(der: &[u8]) -> Option<PubKey> {
             use ring::signature::KeyPair;
             Some(PubKey::Ec(named, kp.public_key().as_ref().to_vec()))
         }
+        PrivKey::Ed(kp) => {
+            use ring::signature::KeyPair;
+            Some(PubKey::Ed(kp.public_key().as_ref().to_vec()))
+        }
     }
 }
 
 fn rsa_sign_json(k: &rsa::RsaPrivateKey, algo: &str, data: &[u8]) -> Result<Vec<u8>, String> {
-    use rsa::Pkcs1v15Sign;
+    use rsa::{Pkcs1v15Sign, Pss};
     use sha2::Digest;
+    // `pss:sha256:32`, the salt's length last.
+    if let Some((name, salt)) = algo.strip_prefix("pss:").and_then(|a| a.split_once(':')) {
+        let salt = salt.parse::<usize>().map_err(|e| e.to_string())?;
+        let mut rng = SysRng;
+        return match name {
+            "sha256" => k.sign_with_rng(&mut rng, Pss::new_with_salt::<sha2::Sha256>(salt), &sha2::Sha256::digest(data)),
+            "sha384" => k.sign_with_rng(&mut rng, Pss::new_with_salt::<sha2::Sha384>(salt), &sha2::Sha384::digest(data)),
+            "sha512" => k.sign_with_rng(&mut rng, Pss::new_with_salt::<sha2::Sha512>(salt), &sha2::Sha512::digest(data)),
+            other => return Err(format!("digest {other} is not supported for RSA signing")),
+        }
+        .map_err(|e| e.to_string());
+    }
     match algo {
         "sha256" => {
             let d = sha2::Sha256::digest(data);
@@ -2710,8 +2824,18 @@ fn rsa_sign_json(k: &rsa::RsaPrivateKey, algo: &str, data: &[u8]) -> Result<Vec<
 }
 
 fn rsa_verify_json(k: &rsa::RsaPublicKey, algo: &str, data: &[u8], sig: &[u8]) -> bool {
-    use rsa::Pkcs1v15Sign;
+    use rsa::{Pkcs1v15Sign, Pss};
     use sha2::Digest;
+    if let Some((name, salt)) = algo.strip_prefix("pss:").and_then(|a| a.split_once(':')) {
+        let Ok(salt) = salt.parse::<usize>() else { return false };
+        return match name {
+            "sha256" => k.verify(Pss::new_with_salt::<sha2::Sha256>(salt), &sha2::Sha256::digest(data), sig),
+            "sha384" => k.verify(Pss::new_with_salt::<sha2::Sha384>(salt), &sha2::Sha384::digest(data), sig),
+            "sha512" => k.verify(Pss::new_with_salt::<sha2::Sha512>(salt), &sha2::Sha512::digest(data), sig),
+            _ => return false,
+        }
+        .is_ok();
+    }
     match algo {
         "sha256" => k.verify(Pkcs1v15Sign::new::<sha2::Sha256>(), &sha2::Sha256::digest(data)[..], sig).is_ok(),
         "sha384" => k.verify(Pkcs1v15Sign::new::<sha2::Sha384>(), &sha2::Sha384::digest(data)[..], sig).is_ok(),
@@ -2742,6 +2866,11 @@ fn cb_sign(
             Ok(sig) => set_ab(scope, &mut rv, sig),
             Err(e) => throw_code(scope, "ERR_CRYPTO_OPERATION_FAILED", &e),
         },
+        Some(PrivKey::Ed(kp)) => set_ab(scope, &mut rv, kp.sign(&data).as_ref().to_vec()),
+        // A curve has its digest here (`ring`): any other would be signed wrong.
+        Some(PrivKey::Ec(named, _)) if algo != if named == "P-256" { "sha256" } else { "sha384" } => {
+            throw_code(scope, "ERR_CRYPTO_OPERATION_FAILED", &format!("AetoxUnsupported: {algo} with a {named} key"))
+        }
         Some(PrivKey::Ec(_, kp)) => {
             let rng = ring::rand::SystemRandom::new();
             match kp.sign(&rng, &data) {
@@ -2768,6 +2897,7 @@ fn cb_verify(
     let ok = match pem_der(&key) {
         Some(der) => match pub_from_der(&der) {
             Some(PubKey::Rsa(k)) => rsa_verify_json(&k, &algo, &data, &sig),
+            Some(PubKey::Ed(p)) => ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &p).verify(&data, &sig).is_ok(),
             Some(PubKey::Ec(named, point)) => ring::signature::UnparsedPublicKey::new(ec_verifier(&named), &point)
                 .verify(&data, &sig)
                 .is_ok(),
@@ -3214,6 +3344,10 @@ fn spki_of_private(der: &[u8]) -> Option<Vec<u8>> {
             use ring::signature::KeyPair;
             let (oid, _, _, _) = ec_curve(&named)?;
             Some(ec_spki(oid, kp.public_key().as_ref()))
+        }
+        PrivKey::Ed(kp) => {
+            use ring::signature::KeyPair;
+            Some([&ED_PUBLIC[..], kp.public_key().as_ref()].concat())
         }
     }
 }
@@ -4460,6 +4594,220 @@ fn cb_rejected(
     }
 }
 
+/// The value V8 carries from a promise to what waits for it, and sets back before
+/// that runs: the async context of `AsyncLocalStorage`.
+fn cb_context_get(scope: &mut v8::PinScope, _a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    rv.set(scope.get_continuation_preserved_embedder_data());
+}
+fn cb_context_set(scope: &mut v8::PinScope, a: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
+    scope.set_continuation_preserved_embedder_data(a.get(0));
+}
+
+/// What V8 says a value is, one bit each, in the order of `KIND_LIST` (node-lib.js).
+fn cb_value_kinds(_s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    let v = a.get(0);
+    let is = [
+        v.is_async_function(),
+        v.is_generator_function(),
+        v.is_array_buffer(),
+        v.is_shared_array_buffer(),
+        v.is_arguments_object(),
+        v.is_data_view(),
+        v.is_external(),
+        v.is_map(),
+        v.is_map_iterator(),
+        v.is_module_namespace_object(),
+        v.is_native_error(),
+        v.is_promise(),
+        v.is_set(),
+        v.is_set_iterator(),
+        v.is_weak_map(),
+        v.is_weak_set(),
+        v.is_reg_exp(),
+        v.is_date(),
+        v.is_typed_array(),
+        v.is_string_object(),
+        v.is_number_object(),
+        v.is_boolean_object(),
+        v.is_big_int_object(),
+        v.is_symbol_object(),
+        v.is_proxy(),
+        v.is_generator_object(),
+    ];
+    rv.set_int32(is.iter().enumerate().fold(0, |bits, (i, yes)| bits | (i32::from(*yes) << i)));
+}
+
+fn cb_promise_details(scope: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    let Ok(p) = v8::Local::<v8::Promise>::try_from(a.get(0)) else { return };
+    let state = match p.state() {
+        v8::PromiseState::Pending => 0,
+        v8::PromiseState::Fulfilled => 1,
+        v8::PromiseState::Rejected => 2,
+    };
+    let word: v8::Local<v8::Value> = v8::Integer::new(scope, state).into();
+    let all = if state == 0 { vec![word] } else { vec![word, p.result(scope)] };
+    rv.set(v8::Array::new_with_elements(scope, &all).into());
+}
+
+fn cb_proxy_details(scope: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    let Ok(p) = v8::Local::<v8::Proxy>::try_from(a.get(0)) else { return };
+    let all = [p.get_target(scope), p.get_handler(scope)];
+    rv.set(v8::Array::new_with_elements(scope, &all).into());
+}
+
+fn cb_preview_entries(scope: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    let Ok(o) = v8::Local::<v8::Object>::try_from(a.get(0)) else { return };
+    if let (Some(entries), pairs) = o.preview_entries(scope) {
+        let all = [entries.into(), v8::Boolean::new(scope, pairs).into()];
+        rv.set(v8::Array::new_with_elements(scope, &all).into());
+    }
+}
+
+fn cb_constructor_name(_s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    if let Ok(o) = v8::Local::<v8::Object>::try_from(a.get(0)) {
+        rv.set(o.get_constructor_name().into());
+    }
+}
+
+/// `ownNonIndex(object, filter)`: its own keys but for the numbered ones. Filter 0 is
+/// all of them, 2 the enumerable ones.
+fn cb_own_non_index(scope: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    let Ok(o) = v8::Local::<v8::Object>::try_from(a.get(0)) else { return };
+    let filter = a.get(1).uint32_value(scope).unwrap_or(0);
+    let mut property_filter = v8::PropertyFilter::ALL_PROPERTIES;
+    if filter & 2 != 0 {
+        property_filter = property_filter | v8::PropertyFilter::ONLY_ENUMERABLE;
+    }
+    if filter & 16 != 0 {
+        property_filter = property_filter | v8::PropertyFilter::SKIP_SYMBOLS;
+    }
+    let args = v8::GetPropertyNamesArgs {
+        mode: v8::KeyCollectionMode::OwnOnly,
+        property_filter,
+        index_filter: v8::IndexFilter::SkipIndices,
+        key_conversion: v8::KeyConversionMode::ConvertToString,
+    };
+    if let Some(keys) = o.get_property_names(scope, args) {
+        rv.set(keys.into());
+    }
+}
+
+fn give_bytes(scope: &mut v8::PinScope, mut rv: v8::ReturnValue<v8::Value>, bytes: Vec<u8>) {
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+    rv.set(v8::ArrayBuffer::with_backing_store(scope, &store).into());
+}
+
+fn cb_utf8_encode(scope: &mut v8::PinScope, a: v8::FunctionCallbackArguments, rv: v8::ReturnValue<v8::Value>) {
+    let Some(s) = a.get(0).to_string(scope) else { return };
+    // Half a surrogate pair is U+FFFD, as the encoding has it.
+    let text = s.to_rust_string_lossy(scope);
+    give_bytes(scope, rv, text.into_bytes());
+}
+
+fn cb_utf8_length(scope: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    if let Some(s) = a.get(0).to_string(scope) {
+        rv.set_double(s.utf8_length(scope) as f64);
+    }
+}
+
+fn cb_latin1_encode(scope: &mut v8::PinScope, a: v8::FunctionCallbackArguments, rv: v8::ReturnValue<v8::Value>) {
+    let Some(s) = a.get(0).to_string(scope) else { return };
+    let mut bytes = vec![0u8; s.length()];
+    s.write_one_byte_v2(scope, 0, &mut bytes, v8::WriteFlags::default());
+    give_bytes(scope, rv, bytes);
+}
+
+fn cb_latin1_decode(scope: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    let bytes = bytes_arg(scope, &a);
+    if let Some(s) = v8::String::new_from_one_byte(scope, &bytes, v8::NewStringType::Normal) {
+        rv.set(s.into());
+    }
+}
+
+fn with_bytes_whole(v: v8::Local<v8::Value>) -> Vec<u8> {
+    let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(v) else { return Vec::new() };
+    let store = ab.get_backing_store();
+    match store.data() {
+        Some(p) => unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, store.len()) }.to_vec(),
+        None => Vec::new(),
+    }
+}
+
+/// Looks at the bytes at argument `at` (buffer, offset, length) where they are.
+fn with_bytes<R>(scope: &mut v8::PinScope, a: &v8::FunctionCallbackArguments, at: i32, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    let ab = v8::Local::<v8::ArrayBuffer>::try_from(a.get(at)).ok()?;
+    let from = a.get(at + 1).uint32_value(scope)? as usize;
+    let len = a.get(at + 2).uint32_value(scope)? as usize;
+    let store = ab.get_backing_store();
+    let all: &[u8] = match store.data() {
+        // Read before the callback ends, and no JavaScript runs in between.
+        Some(p) => unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, store.len()) },
+        None => &[],
+    };
+    Some(f(all.get(from..from.checked_add(len)?)?))
+}
+
+/// `bytesFind(hay.., needle.., start, forward, step)`: where, or -1. Forward from
+/// `start`, or the last one that begins no later than it.
+fn cb_bytes_find(scope: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    let needle = with_bytes(scope, &a, 3, |b| b.to_vec()).unwrap_or_default();
+    let start = a.get(6).uint32_value(scope).unwrap_or(0) as usize;
+    let forward = a.get(7).is_true();
+    let step = a.get(8).uint32_value(scope).unwrap_or(1).max(1) as usize;
+    let found = with_bytes(scope, &a, 0, |hay| {
+        let last = hay.len().checked_sub(needle.len())?;
+        let first = *needle.first()?;
+        let hit = |i: &usize| hay[*i] == first && hay[*i..*i + needle.len()] == needle[..];
+        if forward {
+            (start.div_ceil(step) * step..=last).step_by(step).find(hit)
+        } else {
+            (0..=last.min(start) / step).rev().map(|i| i * step).find(hit)
+        }
+    });
+    rv.set_double(found.flatten().map_or(-1.0, |i| i as f64));
+}
+
+fn cb_bytes_compare(scope: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    let other = with_bytes(scope, &a, 3, |b| b.to_vec()).unwrap_or_default();
+    let order = with_bytes(scope, &a, 0, |b| b.cmp(&other[..]) as i32);
+    rv.set_int32(order.unwrap_or(0));
+}
+
+/// `process.env.TZ`: the zone of every Date, or the computer's own for "".
+fn cb_set_time_zone(scope: &mut v8::PinScope, a: v8::FunctionCallbackArguments, _rv: v8::ReturnValue<v8::Value>) {
+    use v8::TimeZoneDetection::{Redetect, Skip};
+    let tz = js_str(scope, a.get(0));
+    let named = !tz.is_empty() && v8::icu::set_default_time_zone(&tz);
+    scope.date_time_configuration_change_notification(if named { Skip } else { Redetect });
+}
+
+/// `encodingName(label)`: what the WHATWG calls the encoding, or undefined.
+fn cb_encoding_name(scope: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    let label = js_str(scope, a.get(0));
+    if let Some(e) = encoding_rs::Encoding::for_label_no_replacement(label.as_bytes()) {
+        if let Some(s) = v8::String::new(scope, &e.name().to_lowercase()) {
+            rv.set(s.into());
+        }
+    }
+}
+
+/// `decodeText(name, buffer, offset, length)`.
+fn cb_decode_text(scope: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    let name = js_str(scope, a.get(0));
+    let Some(e) = encoding_rs::Encoding::for_label(name.as_bytes()) else { return };
+    let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(a.get(1)) else { return };
+    let (at, len) = (a.get(2).uint32_value(scope).unwrap_or(0) as usize, a.get(3).uint32_value(scope).unwrap_or(0) as usize);
+    let store = ab.get_backing_store();
+    let bytes = match store.data() {
+        Some(p) => unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, store.len()) },
+        None => &[],
+    };
+    let (text, _) = e.decode_without_bom_handling(bytes.get(at..at.saturating_add(len)).unwrap_or(&[]));
+    if let Some(s) = v8::String::new(scope, &text) {
+        rv.set(s.into());
+    }
+}
+
 // ---- fetch ---------------------------------------------------------------
 
 fn cb_fetch(
@@ -4719,8 +5067,17 @@ const FETCH_CHUNK: usize = 256 * 1024;
 /// buffers such a body, this drops the request after the wait instead.
 const FETCH_IDLE: Duration = Duration::from_secs(5);
 
+#[derive(Default)]
+struct Want {
+    /// The reader has asked for a chunk.
+    asked: bool,
+    /// Nobody has asked for a while, and the request no longer keeps the loop: a
+    /// program that never reads an answer may end.
+    parked: bool,
+}
+
 struct FetchState {
-    want: Mutex<bool>,
+    want: Mutex<Want>,
     cv: Condvar,
     abort: AtomicBool,
     /// Body bytes the reader thread has already pulled, waiting for the
@@ -4737,7 +5094,7 @@ struct FetchState {
 impl FetchState {
     fn new() -> Arc<FetchState> {
         Arc::new(FetchState {
-            want: Mutex::new(false),
+            want: Mutex::new(Want::default()),
             cv: Condvar::new(),
             abort: AtomicBool::new(false),
             queue: Mutex::new(std::collections::VecDeque::new()),
@@ -4745,9 +5102,12 @@ impl FetchState {
         })
     }
 
-    fn pull(&self) {
+    fn pull(&self, st: &crate::host::IoState) {
         if let Ok(mut w) = self.want.lock() {
-            *w = true;
+            if std::mem::take(&mut w.parked) {
+                st.opened();
+            }
+            w.asked = true;
         }
         self.cv.notify_all();
     }
@@ -4773,25 +5133,27 @@ impl FetchState {
         self.cv.notify_all();
     }
 
-    /// Block until the consumer asks for a chunk. `None` is "no request in the
-    /// window" and `Some(false)` is "aborted"; `Some(true)` means one chunk.
-    fn next_pull(&self) -> Option<bool> {
-        let mut w = self.want.lock().ok()?;
-        if !*w {
-            let (guard, timeout) = self
-                .cv
-                .wait_timeout(w, FETCH_IDLE)
-                .unwrap_or_else(|e| e.into_inner());
+    /// Waits until a chunk is asked for. False: the request is cancelled.
+    fn next_pull(&self, st: &crate::host::IoState) -> bool {
+        let Ok(mut w) = self.want.lock() else { return false };
+        loop {
+            if self.abort.load(Ordering::SeqCst) {
+                if std::mem::take(&mut w.parked) {
+                    // The thread counts itself out when it ends.
+                    st.opened();
+                }
+                return false;
+            }
+            if std::mem::take(&mut w.asked) {
+                return true;
+            }
+            let (guard, late) = self.cv.wait_timeout(w, FETCH_IDLE).unwrap_or_else(|e| e.into_inner());
             w = guard;
-            if timeout.timed_out() && !*w {
-                return None;
+            if late.timed_out() && !w.asked && !w.parked && !self.abort.load(Ordering::SeqCst) {
+                w.parked = true;
+                st.closed();
             }
         }
-        if self.abort.load(Ordering::SeqCst) {
-            return Some(false);
-        }
-        *w = false;
-        Some(true)
     }
 }
 
@@ -4800,6 +5162,17 @@ type FetchStates = Mutex<HashMap<(u64, u32), Arc<FetchState>>>;
 fn fetch_states() -> &'static FetchStates {
     static T: OnceLock<FetchStates> = OnceLock::new();
     T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// At a job's end nobody will read what is left of its answers.
+pub fn cancel_fetches(job_id: u64) {
+    let mine: Vec<Arc<FetchState>> = match fetch_states().lock() {
+        Ok(mut m) => m.extract_if(|k, _| k.0 == job_id).map(|(_, s)| s).collect(),
+        Err(_) => return,
+    };
+    for s in mine {
+        s.cancel();
+    }
 }
 
 /// `fetchStart(method, url, headersJson, body)` — the head and the socket are
@@ -4813,7 +5186,8 @@ fn cb_fetch_start(
     let method = arg(scope, &a, 0);
     let url = arg(scope, &a, 1);
     let headers_json = arg(scope, &a, 2);
-    let body = arg(scope, &a, 3);
+    // Its bytes as they are: a picture is no text, and Thai is not Latin.
+    let body = with_bytes_whole(a.get(3));
     let j = job();
     let st = j.io.clone();
     let id = st.new_id();
@@ -4904,7 +5278,7 @@ fn cb_fetch_chunk(
         .and_then(|m| m.get(&(job_id, id)).cloned());
     match state {
         Some(s) => {
-            s.pull();
+            s.pull(&job().io);
             rv.set(v8::Boolean::new(scope, true).into());
         }
         None => rv.set(v8::Boolean::new(scope, false).into()),
@@ -4948,7 +5322,7 @@ fn fetch_stream_body(
     hostport: &str,
     path: &str,
     headers_json: &str,
-    body: &str,
+    body: &[u8],
 ) {
     let mut stream: Box<dyn tls::Conn> = match &tls_name {
         Some(server_name) => match tls::connect_addr(addr, server_name, tls::default_client()) {
@@ -4992,14 +5366,13 @@ fn fetch_stream_body(
             }
         }
     }
-    if !body.is_empty() {
+    if !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
         req.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     req.push_str("\r\n");
-    if !body.is_empty() {
-        req.push_str(body);
-    }
-    if let Err(e) = stream.write_all(req.as_bytes()) {
+    let mut req = req.into_bytes();
+    req.extend_from_slice(body);
+    if let Err(e) = stream.write_all(&req) {
         st.push(id, "error", format!("fetch failed: {}", e).into_bytes());
         return;
     }
@@ -5075,6 +5448,7 @@ fn fetch_stream_body(
     let mut left = content_length.map(|n: usize| n.saturating_sub(rest.len()));
     let mut pending = rest;
     let mut chunks = ChunkedDecoder::new(chunked);
+    let mut partly = false;
     if chunked {
         left = None;
     }
@@ -5090,12 +5464,13 @@ fn fetch_stream_body(
         // Anything already in hand goes out before the socket is touched again.
         if !pending.is_empty() {
             match chunks.filter(&mut pending) {
-                Ok(Some(piece)) => {
-                    if !piece.is_empty() {
-                        send_data(piece);
-                    }
+                Ok(Some(piece)) if !piece.is_empty() => {
+                    send_data(piece);
                     continue;
                 }
+                // Part of a chunk: what completes it is still in the socket, and the
+                // one who asked still waits.
+                Ok(Some(_)) => partly = !pending.is_empty(),
                 Ok(None) => {
                     // The chunked body ended.
                     st.push(id, "end", Vec::new());
@@ -5113,15 +5488,12 @@ fn fetch_stream_body(
                 return;
             }
         }
-        match state.next_pull() {
-            Some(true) => {}
-            Some(false) => return,
-            None => {
-                // Nobody asked for five seconds: the body was abandoned.
-                st.push(id, "end", Vec::new());
-                return;
-            }
+        // Waits as long as it takes: a slow reader is no reason to call a body whole
+        // that is not.
+        if !partly && !state.next_pull(&st) {
+            return;
         }
+        partly = false;
         let cap = match left {
             Some(n) => n.min(FETCH_CHUNK),
             None => FETCH_CHUNK,
@@ -6889,7 +7261,8 @@ fn cb_vm_run_in_context(
     let file = a.get(2).to_rust_string_lossy(scope);
     match crate::vm::run(scope, id, &code, &file) {
         Ok(v) => rv.set(v),
-        Err(e) => throw_code(scope, "ERR_VM_EXECUTION", &e),
+        Err(crate::vm::Failed::Threw(e)) => drop(scope.throw_exception(e)),
+        Err(crate::vm::Failed::Says(e)) => throw_code(scope, "ERR_VM_EXECUTION", &e),
     }
 }
 
@@ -6902,7 +7275,8 @@ fn cb_vm_run_here(
     let file = a.get(1).to_rust_string_lossy(scope);
     match crate::vm::run_here(scope, &code, &file) {
         Ok(v) => rv.set(v),
-        Err(e) => throw_code(scope, "ERR_VM_EXECUTION", &e),
+        Err(crate::vm::Failed::Threw(e)) => drop(scope.throw_exception(e)),
+        Err(crate::vm::Failed::Says(e)) => throw_code(scope, "ERR_VM_EXECUTION", &e),
     }
 }
 
@@ -6926,7 +7300,6 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "versionsJson", cb_versions);
     put!(scope, obj, "readFile", cb_read_file);
     put!(scope, obj, "writeFile", cb_write_file);
-    put!(scope, obj, "appendFile", cb_append_file);
     put!(scope, obj, "exists", cb_exists);
     put!(scope, obj, "readdir", cb_readdir);
     put!(scope, obj, "readdirTypes", cb_readdir_types);
@@ -7010,6 +7383,27 @@ pub fn install_bridge(scope: &mut v8::PinScope, ctx: v8::Local<v8::Context>) {
     put!(scope, obj, "fakeCount", cb_fake_count);
     put!(scope, obj, "modulesReset", cb_modules_reset);
     put!(scope, obj, "refused", cb_refused);
+    put!(scope, obj, "contextGet", cb_context_get);
+    put!(scope, obj, "contextSet", cb_context_set);
+    put!(scope, obj, "setTimeZone", cb_set_time_zone);
+    put!(scope, obj, "encodingName", cb_encoding_name);
+    put!(scope, obj, "decodeText", cb_decode_text);
+    put!(scope, obj, "valueKinds", cb_value_kinds);
+    put!(scope, obj, "promiseDetails", cb_promise_details);
+    put!(scope, obj, "proxyDetails", cb_proxy_details);
+    put!(scope, obj, "previewEntries", cb_preview_entries);
+    put!(scope, obj, "constructorName", cb_constructor_name);
+    put!(scope, obj, "ownNonIndex", cb_own_non_index);
+    put!(scope, obj, "utf8Encode", cb_utf8_encode);
+    put!(scope, obj, "utf8Length", cb_utf8_length);
+    put!(scope, obj, "latin1Encode", cb_latin1_encode);
+    put!(scope, obj, "latin1Decode", cb_latin1_decode);
+    put!(scope, obj, "bytesFind", cb_bytes_find);
+    put!(scope, obj, "bytesCompare", cb_bytes_compare);
+    put!(scope, obj, "fsOp", crate::fsops::cb_fs_op);
+    put!(scope, obj, "urlParse", crate::weburl::cb_url_parse);
+    put!(scope, obj, "urlSet", crate::weburl::cb_url_set);
+    put!(scope, obj, "urlDomain", crate::weburl::cb_url_domain);
     put!(scope, obj, "rejected", cb_rejected);
     put!(scope, obj, "fetch", cb_fetch);
     // The streaming half of the same call: a head event, then a chunk per
@@ -7112,7 +7506,6 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_fs_fchmod_sync.map_fn_to() },
         v8::ExternalReference { function: cb_decode_utf8.map_fn_to() },
         v8::ExternalReference { function: cb_write_file.map_fn_to() },
-        v8::ExternalReference { function: cb_append_file.map_fn_to() },
         v8::ExternalReference { function: cb_exists.map_fn_to() },
         v8::ExternalReference { function: cb_readdir.map_fn_to() },
         v8::ExternalReference { function: cb_stat.map_fn_to() },
@@ -7186,6 +7579,27 @@ pub fn external_references() -> Vec<v8::ExternalReference> {
         v8::ExternalReference { function: cb_fake_count.map_fn_to() },
         v8::ExternalReference { function: cb_modules_reset.map_fn_to() },
         v8::ExternalReference { function: cb_refused.map_fn_to() },
+        v8::ExternalReference { function: cb_context_get.map_fn_to() },
+        v8::ExternalReference { function: cb_context_set.map_fn_to() },
+        v8::ExternalReference { function: cb_set_time_zone.map_fn_to() },
+        v8::ExternalReference { function: cb_encoding_name.map_fn_to() },
+        v8::ExternalReference { function: cb_decode_text.map_fn_to() },
+        v8::ExternalReference { function: cb_value_kinds.map_fn_to() },
+        v8::ExternalReference { function: cb_promise_details.map_fn_to() },
+        v8::ExternalReference { function: cb_proxy_details.map_fn_to() },
+        v8::ExternalReference { function: cb_preview_entries.map_fn_to() },
+        v8::ExternalReference { function: cb_constructor_name.map_fn_to() },
+        v8::ExternalReference { function: cb_own_non_index.map_fn_to() },
+        v8::ExternalReference { function: cb_utf8_encode.map_fn_to() },
+        v8::ExternalReference { function: cb_utf8_length.map_fn_to() },
+        v8::ExternalReference { function: cb_latin1_encode.map_fn_to() },
+        v8::ExternalReference { function: cb_latin1_decode.map_fn_to() },
+        v8::ExternalReference { function: cb_bytes_find.map_fn_to() },
+        v8::ExternalReference { function: cb_bytes_compare.map_fn_to() },
+        v8::ExternalReference { function: crate::fsops::cb_fs_op.map_fn_to() },
+        v8::ExternalReference { function: crate::weburl::cb_url_parse.map_fn_to() },
+        v8::ExternalReference { function: crate::weburl::cb_url_set.map_fn_to() },
+        v8::ExternalReference { function: crate::weburl::cb_url_domain.map_fn_to() },
         v8::ExternalReference { function: cb_rejected.map_fn_to() },
         v8::ExternalReference { function: cb_fetch.map_fn_to() },
     ];
@@ -7297,17 +7711,8 @@ fn cb_make_require(
         .data(s.into())
         .build(scope)
     {
-        // `createRequire(dir).resolve(spec)` — tsconfck (in Vite) resolves a
-        // tsconfig's `extends` through exactly this, so a require without
-        // `.resolve` is a project that cannot load its own tsconfig.
-        if let Some(rf) = v8::Function::builder(crate::module::cb_cjs_resolve)
-            .data(v8::String::new(scope, &dir).unwrap().into())
-            .build(scope)
-        {
-            if let Some(k) = v8::String::new(scope, "resolve") {
-                let _ = f.set(scope, k.into(), rf.into());
-            }
-        }
+        // With `.resolve`, by which tsconfck (in Vite) finds what a tsconfig extends.
+        crate::module::dress_require(scope, f, &dir);
         rv.set(f.into());
     }
 }
@@ -7406,7 +7811,9 @@ fn cb_tty_fd(
     use std::io::IsTerminal;
     let fd = a.get(0).int32_value(scope).unwrap_or(0);
     let tty = if fd == 0 {
-        std::io::stdin().is_terminal()
+        // Of a `--host` job it is the pipe of the protocol, and one that somebody
+        // reads: Windows answers a question about it when the read is over.
+        job().raw && std::io::stdin().is_terminal()
     } else if fd == 1 {
         std::io::stdout().is_terminal()
     } else {

@@ -94,6 +94,9 @@ struct Conn {
     close_done: bool,
     write_dead: bool,
     writable_armed: bool,
+    /// The other side has said all it will. What this side still has to say goes out
+    /// first; the connection is finished when both have ended.
+    read_done: bool,
     token: Token,
 }
 
@@ -184,6 +187,7 @@ fn reactor_loop(mut poll: Poll, cmd_rx: mpsc::Receiver<ReactorCmd>, shared: Arc<
                 if let Some(c) = conns.get_mut(&tok) {
                     drive_writes(c, &poll);
                 }
+                finish_if_over(&mut conns, &poll, tok);
             }
         }
         match poll.poll(&mut events, None) {
@@ -255,6 +259,7 @@ fn handle_register(
                 close_done: false,
                 write_dead: false,
                 writable_armed: false,
+                read_done: false,
                 token,
             },
         );
@@ -289,42 +294,71 @@ fn handle_event(
     read_buf: &mut [u8],
 ) {
     if readable {
-        let finished = match conns.get_mut(&tok) {
-            Some(c) => read_ready(c, read_buf),
-            None => return,
-        };
-        if finished {
-            finish_conn(conns, poll, tok);
+        let Some(c) = conns.get_mut(&tok) else {
             return;
+        };
+        if !c.read_done {
+            match read_ready(c, read_buf) {
+                ReadSo::More => {}
+                ReadSo::Failed => {
+                    finish_conn(conns, poll, tok);
+                    return;
+                }
+                ReadSo::Ended => {
+                    c.read_done = true;
+                    c.st.push(c.id, "end", Vec::new());
+                    // From here only its writes are of interest.
+                    let _ = poll.registry().reregister(&mut c.stream, c.token, Interest::WRITABLE);
+                    c.writable_armed = true;
+                    drive_writes(c, poll);
+                    finish_if_over(conns, poll, tok);
+                    return;
+                }
+            }
         }
     }
     if writable {
         if let Some(c) = conns.get_mut(&tok) {
             drive_writes(c, poll);
         }
+        finish_if_over(conns, poll, tok);
     }
 }
 
-/// Read until WouldBlock. Returns true when the connection is finished (EOF or
-/// read error), after queueing the same `error` (if any) that `spawn_reader`
-/// pushed; the caller then queues `end`/`close` and releases the live count.
-fn read_ready(c: &mut Conn, buf: &mut [u8]) -> bool {
+/// Finishes a connection whose two sides have both ended, or that no job holds.
+fn finish_if_over(conns: &mut HashMap<usize, Conn>, poll: &Poll, tok: usize) {
+    let over = conns
+        .get(&tok)
+        .is_some_and(|c| c.read_done && (c.end_done || c.close_done || c.write_dead || c.st.get(c.id).is_none()));
+    if over {
+        finish_conn(conns, poll, tok);
+    }
+}
+
+enum ReadSo {
+    More,
+    Ended,
+    Failed,
+}
+
+/// Reads until WouldBlock, the end, or an error, which is queued as `error`.
+fn read_ready(c: &mut Conn, buf: &mut [u8]) -> ReadSo {
     loop {
         match c.stream.read(buf) {
-            Ok(0) => return true,
+            Ok(0) => return ReadSo::Ended,
             Ok(n) => {
                 SOCK_READ_CALLS.fetch_add(1, Ordering::Relaxed);
                 c.st.push(c.id, "data", buf[..n].to_vec());
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return false,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return ReadSo::More,
             Err(e) => {
                 c.st.push(
                     c.id,
                     "error",
                     format!("read {}: {}", e.kind(), e).into_bytes(),
                 );
-                return true;
+                return ReadSo::Failed;
             }
         }
     }
@@ -335,7 +369,9 @@ fn finish_conn(conns: &mut HashMap<usize, Conn>, poll: &Poll, tok: usize) {
         return;
     };
     let _ = poll.registry().deregister(&mut c.stream);
-    c.st.push(c.id, "end", Vec::new());
+    if !c.read_done {
+        c.st.push(c.id, "end", Vec::new());
+    }
     c.st.push(c.id, "close", Vec::new());
     // Whoever is second — this close, or an earlier `unref()` — does not
     // touch the count again.
@@ -385,7 +421,7 @@ fn drain_commands(c: &mut Conn) {
 }
 
 fn set_interest(c: &mut Conn, poll: &Poll, writable: bool) {
-    if c.writable_armed == writable {
+    if c.read_done || c.writable_armed == writable {
         return;
     }
     let interests = if writable {

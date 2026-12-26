@@ -28,7 +28,7 @@
   }
   // The one function the host calls. Installed here, not in makeNet(), because
   // `dns.lookup` rides the same queue and must not depend on `net` being built.
-  G.__aetoxNetEvent = function (id, kind, data) {
+  G.__aetoxNetEvent = G.__aetoxTicked(function (id, kind, data) {
     var t = netTable();
     // A filesystem watch rides this queue for the same reason a socket does:
     // it is the one thing that wakes the event loop from another thread. The
@@ -48,7 +48,7 @@
     }
     var owner = t.sockets[id] || t.servers[id] || t.children[id] || t.udp[id] || t.h2[id];
     if (owner && owner._ne) owner._ne(kind, data);
-  };
+  });
 
   function s2b(s) {
     var u = new Uint8Array(s.length);
@@ -148,6 +148,7 @@
       opts = opts || {};
       this._id = 0;
       this.connecting = false;
+      this.allowHalfOpen = !!opts.allowHalfOpen;
       this.destroyed = false;
       this.pending = false;
       this.readable = true;
@@ -458,6 +459,8 @@
         this._readableState.endEmitted = true;
         while (this._held.length) this._deliver(this._held.shift());
         this.emit('end');
+        // The other side has ended; so does this one, once what it has written is out.
+        if (!this.allowHalfOpen) this.end();
         return;
       }
       if (kind === 'close') {
@@ -470,6 +473,7 @@
         this._clearTimer();
         delete t.sockets[this._id];
         this.emit('close', !!this._hadError);
+        if (this.server && this.server._closeIfOver) this.server._closeIfOver();
         return;
       }
       if (kind === 'error') {
@@ -496,6 +500,7 @@
       }
       EE.call(this);
       this._opts = opts || {};
+      this.allowHalfOpen = !!this._opts.allowHalfOpen;
       this._id = 0;
       this._host = null;
       this._port = 0;
@@ -536,6 +541,7 @@
       this._host = host;
       this._port = port;
       if (cb) this.once('listening', cb);
+      this._closeEmitted = false;
       this._id = this._tls
         ? N.netListenTls(host, port, caText(this._tls.cert || ''), caText(this._tls.key || ''))
         : N.netListen(host, port);
@@ -566,7 +572,21 @@
       }
       this.listening = false;
       if (this._id) N.netClose(this._id);
+      // With nobody connected it is closed now: the loop has no reason to wait for
+      // the host to say so.
+      G.process.nextTick(function () {
+        self._closeIfOver();
+      });
       return this;
+    };
+
+    // Closed is when it takes no more and the last one connected has gone.
+    Server.prototype._closeIfOver = function () {
+      if (this._closeEmitted || this.listening) return;
+      for (var id in t.sockets) if (t.sockets[id].server === this) return;
+      delete t.servers[this._id];
+      this._closeEmitted = true;
+      this.emit('close');
     };
 
     Server.prototype.ref = function () {
@@ -596,6 +616,7 @@
         var sid = parseInt(bar < 0 ? data : data.slice(0, bar), 10) || 0;
         var peer = bar < 0 ? '' : splitAddr(data.slice(bar + 1));
         var sock = new Socket();
+        sock.allowHalfOpen = !!this.allowHalfOpen;
         sock._id = sid;
         sock._serverSide = true;
         sock.connecting = false;
@@ -611,16 +632,25 @@
         return;
       }
       if (kind === 'error') {
-        this.emit('error', new Error(data));
+        var e = new Error(data);
+        var at = /^listen (.*?) (\S+):(\d+): /.exec(data);
+        if (at) {
+          var known = { 'address in use': ['EADDRINUSE', -4091, 'address already in use'], 'address not available': ['EADDRNOTAVAIL', -4090, 'address not available'], 'permission denied': ['EACCES', -4092, 'permission denied'] }[at[1]];
+          if (known) {
+            e = new Error('listen ' + known[0] + ': ' + known[2] + ' ' + at[2] + ':' + at[3]);
+            e.code = known[0];
+            e.errno = known[1];
+          }
+          e.syscall = 'listen';
+          e.address = at[2];
+          e.port = Number(at[3]);
+        }
+        this.emit('error', e);
         return;
       }
       if (kind === 'close') {
         this.listening = false;
-        delete t.servers[this._id];
-        if (!this._closeEmitted) {
-          this._closeEmitted = true;
-          this.emit('close');
-        }
+        this._closeIfOver();
         return;
       }
     };
