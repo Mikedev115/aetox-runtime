@@ -2,7 +2,7 @@
 
 `aetox-rt cmake` against `cmake` alone, on the same sources. A prototype: cmake, Ninja and GCC.
 
-- Computer: Windows 11, i5-14450HX, 16 logical cores, in heavy use by other programs while this ran. CPU time and
+- Computer: Windows 11, 16 logical cores, in heavy use by other programs while this ran. CPU time and
   ratios are worth more than seconds.
 - Tools: GCC 16.1.0 (MinGW-w64), cmake 4.4.1, ninja 1.13.2, 12 jobs, a debug build.
 - Work: 152 files, from the sources of two crates: 30 of zstd (C), 121 of Abseil (C++20), and a `main.cpp` that uses

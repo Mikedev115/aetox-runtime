@@ -43,7 +43,7 @@ JavaScript, and the second compiles it in. Make the snapshot again after a chang
 | `node verify/mcp-session.mjs` | what an MCP session promises an agent |
 
 Each takes the path of an `aetox-rt` as its argument, except the first two, which use `bin/`.
-What the last release showed is at the end of [its notes](releases/v0.4.2.md).
+What the last release showed is at the end of [its notes](releases/v0.4.3.md).
 
 ## A release
 
