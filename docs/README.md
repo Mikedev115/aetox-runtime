@@ -12,6 +12,7 @@
 
 - [JavaScript, Python, Rust, Go and video, before and after](reports/2026-12-25-lanes.md), 25 Dec 2026
 - [C and C++ with GCC, before and after](reports/2026-12-26-cmake-lane.md), 26 Dec 2026, a prototype
+- [Against each project's own tools, many jobs (Thai)](reports/2026-12-26-aetox-rt-vs-tools.md), 26 Dec 2026
 - [The arena](ARENA.md): the rows it wins against node and bun, and the rows it does not
 - [All reports](reports/), each with its date and method
 

@@ -78,6 +78,8 @@ ready; one job at a time from a terminal takes 248 ms. Windows 11, 16 logical co
 25 Dec 2026; Linux is WSL 2 on the same computer.
 [Every result](https://mikedev115.github.io/aetox-runtime/numbers/), and
 [how to run them again](docs/reports/2026-12-25-lanes.md).
+[Against the tools of a big Svelte app (Thai)](docs/reports/2026-12-26-aetox-rt-vs-tools.md) has v0.4.3 on a
+354-file type check (147.9 → 17.8 s) and four test files (47.4 → 22.3 s), beside the rows that got slower.
 
 Against other runtimes, on v0.3.5 (24 Dec 2026): a one-line script starts in 22.4 ms, bun 1.4.5 in 25.3; a
 session that has not run anything holds 5.6 MB, a node MCP server 55.3. [The arena](docs/ARENA.md) has the rows
