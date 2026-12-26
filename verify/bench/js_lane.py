@@ -7,7 +7,10 @@ runs the same ones, and the verdicts are compared file by file: a run that is
 fast because it did not run the tests shows here. Wall and CPU time of the whole
 process tree. Give it clones: both tools write caches into the project.
 --one     only this file: what an agent runs after an edit
---check   the type check instead of the tests: the project's own, and aetox-rt check
+--check   the type check instead of the tests: the project's own, and aetox-rt check,
+          after an edit and with nothing kept from before (the first check). One
+          round of each comes first and is not counted: whoever runs first pays
+          for reading node_modules from the disk
 """
 import json, os, re, shutil, statistics as st, sys
 
@@ -37,18 +40,20 @@ def tests(d):
 
 def check(d):
     svelte = os.path.isdir(os.path.join(d, 'node_modules/svelte-check')); own = ['node', 'node_modules/svelte-check/bin/svelte-check', '--tsconfig', './tsconfig.json', '--output', 'machine'] if svelte else ['node', 'node_modules/typescript/bin/tsc', '--noEmit', '--pretty', 'false']
-    src = next(os.path.join(a, x) for a, _, b in os.walk(os.path.join(d, 'src')) for x in sorted(b) if x.endswith('.ts') and '.test.' not in x and not x.endswith('.d.ts')); old = open(src, 'rb').read(); A, B, first = [], [], None
+    src = next(os.path.join(a, x) for a, _, b in os.walk(os.path.join(d, 'src')) for x in sorted(b) if x.endswith('.ts') and '.test.' not in x and not x.endswith('.d.ts')); old = open(src, 'rb').read(); A, B, first = [], [], []
+    forget = lambda: [shutil.rmtree(os.path.join(d, x), ignore_errors=True) for x in ('.aetox-rt/tmp/check', '.svelte-check', '.svelte-kit/.svelte-check')]
     try:
-        first = run([rt, 'check', '.'], cwd=d, ok=False)
-        for i in range(rounds):
+        for i in range(rounds + 1):
+            forget(); c = run([rt, 'check', '.'], cwd=d, ok=False)
             open(src, 'wb').write(old + f'\nexport const aetoxProbe{i}: number = "no"\n'.encode()); a = run(own, cwd=d, ok=False); b = run([rt, 'check', '.'], cwd=d, ok=False)
             n = int(re.findall(r'(\d+) ERRORS', a[3])[-1]) if svelte else len(re.findall(r'error TS\d+', a[3])); m = json.loads([l for l in b[3].splitlines() if '"ev":"check"' in l][-1])['errors']
             if n != m or n < 1:
                 raise SystemExit(f'{d}: its own tool finds {n} errors, aetox-rt check {m}')
-            A.append(a); B.append(b)
+            if i:
+                A.append(a); B.append(b); first.append(c)
     finally:
         open(src, 'wb').write(old)
-    say(f'{os.path.basename(os.path.abspath(d))}: type check after an edit, the same number of errors'); line(own[1].split('/')[-1] + ' as it is run', A); line('aetox-rt check', B); line('aetox-rt check, the first', [first])
+    say(f'{os.path.basename(os.path.abspath(d))}: type check after an edit, the same number of errors'); line(own[1].split('/')[-1] + ' as it is run', A); line('aetox-rt check', B); line('aetox-rt check, the first', first)
 
 
 for p in projects:

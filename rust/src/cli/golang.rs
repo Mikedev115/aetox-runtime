@@ -7,7 +7,8 @@
 //!   these tools alone, never to the test or the program, whose own GOMAXPROCS
 //!   and GOGC are part of what they do.
 //! - `go test -count=N` of one package keeps its test binary. `go` links it
-//!   again for every call, also when only `-run` changed.
+//!   again for every call, also when only `-run` changed. A small package gets
+//!   one when it is run again with nothing edited, not for a single run.
 //! - `go test -run X` of a big package compiles only the test files X needs,
 //!   while `go vet` checks the types of all of them. What either finds wrong is
 //!   said by an ordinary `go test`, so nothing is hidden and nothing is new.
@@ -195,6 +196,29 @@ fn source_size(dir: &Path) -> (u64, std::collections::HashMap<String, u64>) {
     (all, tests)
 }
 
+/// Name, size and time of each file of a package folder.
+fn stamp(dir: &Path) -> String {
+    let mut all: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some((e.file_name(), e.metadata().ok().filter(|m| m.is_file())?)))
+        .map(|(n, m)| format!("{:?} {} {:?}", n, m.len(), m.modified().ok()))
+        .collect();
+    all.sort();
+    let d = ring::digest::digest(&ring::digest::SHA256, all.join("\n").as_bytes());
+    d.as_ref()[..8].iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// From the note of the last call and the stamp of now: whether to keep the
+/// binary, and the next note. A call with nothing edited since the last is one
+/// that a kept binary serves; the edit after such a call keeps it too.
+fn again(last: &str, stamp: &str) -> (bool, String) {
+    let (was, used) = last.split_once(' ').unwrap_or((last, ""));
+    let same = was == stamp;
+    (same || used == "used", if same { format!("{} used", stamp) } else { stamp.to_string() })
+}
+
 /// The import path of a package folder: the module of the nearest go.mod and
 /// the way down from it. None inside a workspace's or a module's odd corners.
 fn import_path(dir: &Path) -> Option<String> {
@@ -358,6 +382,18 @@ impl Lane {
         a.is_ok_and(|s| s.success()) && b.is_ok_and(|s| s.success())
     }
 
+    /// Whether the binary of a small package is worth keeping: a kept one costs
+    /// more than one `go` throws away, and only a call with nothing edited in
+    /// between gets that back. This decides the way and never the result: what a
+    /// kept binary is made of is for `go` to compare.
+    fn worth_keeping(&self, dir: &Path, l: &Line) -> bool {
+        let Some(home) = self.kept_dir(&format!("used|{}|{}", dir.display(), l.build.join("|"))) else { return false };
+        let note = home.join("last");
+        let (keep, now) = again(&std::fs::read_to_string(&note).unwrap_or_default(), &stamp(dir));
+        let _ = std::fs::write(&note, now);
+        keep
+    }
+
     fn test(&self, args: &[String]) -> Option<i32> {
         let l = take_apart(args, true)?;
         let [pkg] = l.rest.as_slice() else { return None };
@@ -388,6 +424,10 @@ impl Lane {
             let mut a = vec!["test".to_string(), format!("-overlay={}", cut.display()), "-vet=off".into()];
             a.extend_from_slice(args);
             return Some(self.pass(&a, Reach::Tools));
+        }
+        if cut.is_none() && source_size(&dir).0 < BIG && !self.worth_keeping(&dir, &l) {
+            let whole: Vec<String> = std::iter::once("test".to_string()).chain(args.iter().cloned()).collect();
+            return Some(self.pass(&whole, Reach::None));
         }
         let path = import_path(&dir)?;
         let name = format!("{}.test", path.rsplit('/').next()?);
@@ -562,6 +602,18 @@ mod tests {
 
     fn v(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn a_binary_is_kept_for_who_runs_again() {
+        // The stamp of each call, and whether that call keeps the binary.
+        let calls = [("a", false), ("b", false), ("b", true), ("b", true), ("c", true), ("d", false), ("d", true)];
+        let mut note = String::new();
+        for (n, (stamp, want)) in calls.into_iter().enumerate() {
+            let (keep, next) = again(&note, stamp);
+            assert_eq!(keep, want, "call {n}");
+            note = next;
+        }
     }
 
     #[test]

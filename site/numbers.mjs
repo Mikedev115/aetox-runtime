@@ -47,9 +47,8 @@ export const ours = [
     [['165 test files', 'test 165 ไฟล์'], ['Next.js', 'Next.js'], 2.5, 0.9, 'GB', 0, 0, 'vitest', ['next']],
     [['Type check', 'Type check'], ['A big Svelte app', 'แอป Svelte ตัวใหญ่'], 3.4, 1.1, 'GB', 0, 0, 'svelte'],
   ] },
-  { id: 'slower', tool: 'go', about: ['go', 'ts'], name: ['What got slower', 'งานที่ช้าลง'], text: ['The price of a faster second run.', 'แลกมากับการที่รอบถัดไปเร็วขึ้น'], rows: [
+  { id: 'slower', tool: 'go', about: ['go'], name: ['What got slower', 'งานที่ช้าลง'], text: ['The price of a faster second run.', 'แลกมากับการที่รอบถัดไปเร็วขึ้น'], rows: [
     [['Go: edit, and one test', 'Go: แก้แล้วรัน 1 test'], ['A small package, with -count=1', 'package เล็ก ใช้ -count=1'], 0.75, 0.87, 's', 2.2, 1.8],
-    [['The first type check', 'Type check ครั้งแรก'], ['A small project; two others: 2.6 to 3.0 and 3.0 to 3.1 s', 'project เล็ก อีกสอง project: 2.6 เป็น 3.0 และ 3.0 เป็น 3.1 s'], 3.1, 6.3, 's', 0, 0, 'ts'],
   ] },
 ];
 

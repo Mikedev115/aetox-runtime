@@ -1,11 +1,13 @@
 """What an agent's Go calls cost, with `go` and through `aetox-rt go`. Windows only.
 
-  python verify/bench/go_lane.py AETOX_RT PROJECT ./package file.go TestName [--rounds=5]
+  python verify/bench/go_lane.py AETOX_RT PROJECT ./package file.go TestName [--rounds=5] [--once] [--also=OLDER_AETOX_RT]
 
 PROJECT is changed while this runs (one line at the end of file.go) and put back;
 give it a clone. Wall time and the CPU time of the whole process tree, from a job
 object, rounds interleaved, the order turned each time. The Go build cache is the
 ordinary one: both sides fill and use it alike.
+--once    edit and test only, never the same again: nothing kept is ever used
+--also    a second aetox-rt in the same rounds, to compare two versions
 """
 import ctypes as c, os, statistics as st, subprocess as s, sys, time
 from ctypes import wintypes as w
@@ -27,9 +29,11 @@ def run(a, ok=True, **kw):
 
 
 def main():
-    opt = dict(a[2:].split('=') for a in sys.argv[1:] if a.startswith('--')); rt, project, pkg, file, test = [a for a in sys.argv[1:] if not a.startswith('--')]
+    opt = dict((a[2:].split('=', 1) + ['1'])[:2] for a in sys.argv[1:] if a.startswith('--')); rt, project, pkg, file, test = [a for a in sys.argv[1:] if not a.startswith('--')]
     rounds = int(opt.get('rounds', 5)); src = os.path.join(project, file); old = open(src, 'rb').read(); n = int(time.time()); R = {}
     who = {'go': ['go'], 'aetox-rt go': [os.path.abspath(rt), 'go']}
+    if 'also' in opt:
+        who['the other'] = [os.path.abspath(opt['also']), 'go']
 
     def edit():
         nonlocal n; n += 1
@@ -42,10 +46,10 @@ def main():
         R.setdefault(what, {}).setdefault(name, []).append(r[:3])
     try:
         for i in range(rounds + 1):
-            for name in (list(who) if i % 2 else list(who)[::-1]):
-                go = who[name]; edit(); a = run(go + ['test', '-count=1', '-run', f'^{test}$', pkg], cwd=project); b = run(go + ['test', '-count=1', '-run', f'^{test}', pkg], cwd=project)
+            for name in (list(who)[i % len(who):] + list(who)[:i % len(who)]):
+                go = who[name]; edit(); a = run(go + ['test', '-count=1', '-run', f'^{test}$', pkg], cwd=project); b = None if 'once' in opt else run(go + ['test', '-count=1', '-run', f'^{test}', pkg], cwd=project)
                 if i:                                   # the first round fills the caches
-                    add('edit, then one test', name, a); add('another -run, nothing edited', name, b)
+                    add('edit, then one test', name, a); b and add('another -run, nothing edited', name, b)
     finally:
         open(src, 'wb').write(old)
     for what, by in R.items():

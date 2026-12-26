@@ -71,11 +71,10 @@ what is on disk now. [The contract](docs/A1-TOOL-CONTRACT.md) has every paramete
 | 165 test files, Next.js | 30.9 s | **25.1 s** |
 | Go, edit and one test, a package of 210,000 lines | 7.9 s | **6.5 s** |
 | *slower:* Go, edit and one test, a small package | **0.75 s** | 0.87 s |
-| *slower:* the first type check of a small project | **3.1 s** | 6.3 s |
 
 "Before" is `python`, `svelte-check`, `cargo`, vitest or `go` alone. The Python session keeps the next process
-ready; one job at a time from a terminal takes 248 ms. Windows 11, 16 logical cores, in use by other programs,
-25 Dec 2026; Linux is WSL 2 on the same computer.
+ready; one job at a time from a terminal takes 248 ms. Measured with v0.4.0 on 25 Dec 2026, Windows 11, 16 logical
+cores, about 30% of them busy with other programs: read the ratios, not the seconds. Linux is WSL 2 on the same computer.
 [Every result](https://mikedev115.github.io/aetox-runtime/numbers/), and
 [how to run them again](docs/reports/2026-12-25-lanes.md).
 [Against the tools of a big Svelte app (Thai)](docs/reports/2026-12-26-aetox-rt-vs-tools.md) has v0.4.3 on a
@@ -95,6 +94,9 @@ it wins and the rows it does not.
 
 **Do not run code you do not trust with anything but `py`.** The scripts of npm packages do not run at all
 unless `--allow-scripts` names the package. [The details](docs/COMMANDS.md#what-holds-a-job-back).
+
+It works beside Svelte and SvelteKit, not in their place: `check` starts the project's own `svelte-check`, and `test`
+runs the vitest files the project already has.
 
 It does not replace Node. It passes 45% of Node's own test suite (bun: 76%), and what is missing fails with an
 error that names it: [the Node surface](docs/COMPAT.md).
