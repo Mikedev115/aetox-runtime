@@ -23,7 +23,8 @@ says why, and how each is made to wait less.
   - Needs Windows, or Linux with `bwrap`, user namespaces and kernel 5.3. macOS answers `unimplemented`.
 - `aetox-rt go [--cores=N] <go command>` gives the compiler, linker and vet half the logical cores and a larger
   garbage limit; a test or a program gets neither. `go test -run X` of a big package leaves out the
-  test files X does not reach. `go run`, and `go test -count=N` of one package, keep what they linked.
+  test files X does not reach. `go run`, and `go test -count=N` of one package, keep what they linked;
+  a small package only once it is run again with nothing edited, so that a single run costs what `go` costs.
 - `aetox-rt cargo <cargo command>` copies a dependency that any project here has compiled. On Windows a
   program that is not optimised is linked by the LLD of the same Rust.
 - `aetox-rt cmake <cmake arguments>` is for C and C++ with GCC, and is a prototype. Configure with it once

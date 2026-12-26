@@ -78,7 +78,7 @@ same('a wrong flag', ['test', '-nosuchflag', './ok']); same('a package that is n
 same('run: arguments, stdin, settings', ['run', './cmd/hi', '0', 'x y'], { input: 'line\n', has: 'true 100' }); same('run: exit code', ['run', './cmd/hi', '3'], { input: '\n' }); same('run: a file', ['run', 'one.go']); same('run: a build that fails', ['run', './broken']);
 same('build', ['build', './...']); same('version', ['version']); same('env', ['env', 'GOMOD']);
 { // what is kept is never older than the source
-  const t = ['test', '-count=1', '-run', 'TestTwo', './ok']; go(true, t); put('ok/a.go', 'package ok\n\nfunc Two() int { return 3 }\n'); const a = go(true, t); put('ok/a.go', 'package ok\n\nfunc Two() int { return 2 }\n'); const b = go(true, t);
+  const t = ['test', '-count=1', '-run', 'TestTwo', './ok']; go(true, t); go(true, t); put('ok/a.go', 'package ok\n\nfunc Two() int { return 3 }\n'); const a = go(true, t); put('ok/a.go', 'package ok\n\nfunc Two() int { return 2 }\n'); const b = go(true, t);
   check('an edit is seen, and its undoing', a.code === 1 && b.code === 0, JSON.stringify([a, b]));
   const c = go(false, ['test', '-run', 'TestTwo', './ok']), d = go(true, ['test', '-run', 'TestTwo', './ok']); check("the lane reads go's cached results", c.code === 0 && d.raw.includes('(cached)'), JSON.stringify([c.raw, d.raw]));
   const e = go(true, ['test', '-count=1', '-ldflags=-X main.a=b', '-run', 'TestTwo', './ok']); check('own -ldflags', e.code === 0, JSON.stringify(e));
