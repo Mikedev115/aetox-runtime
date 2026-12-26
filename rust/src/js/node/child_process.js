@@ -170,6 +170,16 @@
       return ['/bin/sh', '-c', command];
     }
 
+    // What Node says of a command line that the system finds too long.
+    function tooLong(syscall, errno) {
+      var code = errno === -7 ? 'E2BIG' : 'ENAMETOOLONG';
+      var err = new Error(syscall + ' ' + code);
+      err.errno = errno;
+      err.code = code;
+      err.syscall = syscall;
+      return err;
+    }
+
     function spawn(command, args, opts) {
       var n = normalize(command, args, opts);
       var o = n.opts;
@@ -200,7 +210,9 @@
         cp._out.resume();
         cp._err.resume();
       }
-      cp._id = N.spawnProcess(n.command, JSON.stringify(n.args), optsJson(o));
+      var id = N.spawnProcess(n.command, JSON.stringify(n.args), optsJson(o));
+      if (id < 0) throw tooLong('spawn', id);
+      cp._id = id;
       tables.children[cp._id] = cp;
       return cp;
     }
@@ -221,8 +233,12 @@
         return out;
       }
       if (res.error) {
-        var failed = new Error(res.error);
+        var failed = res.errno ? tooLong('spawnSync ' + n.command, res.errno) : new Error(res.error);
         failed.code = res.code;
+        if (res.errno) {
+          failed.path = n.command;
+          failed.spawnargs = n.args;
+        }
         out.error = failed;
         return out;
       }

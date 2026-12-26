@@ -57,19 +57,138 @@ pub fn cmd_go(args: &[String]) -> i32 {
     }
 }
 
+/// The name `go` sees this program under. It puts a command line that is too
+/// long for the system into a file only for the tools it knows by name, and what
+/// it starts with `-toolexec` is not the tool but this.
+const TOOL_NAME: &str = "compile";
+/// Another version's program of that name goes when it was not used for so long.
+const TOOL_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
+
 /// `go-tool CORES TOOL ARGS`: the tool, with the setting of the lane.
 pub fn cmd_go_tool(args: &[String]) -> i32 {
     let [cores, tool, rest @ ..] = args else {
         failf("go-tool: want CORES TOOL [ARGS]");
         return 2;
     };
+    status(&mut tool_command(cores, tool, rest), tool)
+}
+
+fn tool_command(cores: &str, tool: &str, rest: &[String]) -> Command {
     let mut c = Command::new(tool);
     c.args(rest);
     let name = Path::new(tool).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     if matches!(name.as_str(), "compile" | "link" | "vet" | "asm" | "cgo") {
         tune(&mut c, cores);
     }
-    status(&mut c, tool)
+    c
+}
+
+/// The same line, that `go` put into a file because it is long. None where this
+/// is not one: then the arguments are for somebody else.
+pub fn long_go_tool(argv: &[String]) -> Option<i32> {
+    let [me, file] = argv else { return None };
+    if Path::new(me).file_stem()? != TOOL_NAME {
+        return None;
+    }
+    let text = std::fs::read_to_string(file.strip_prefix('@')?).ok()?;
+    let mut left = text.as_str();
+    if next_arg(&mut left)? != TOOL_VERB {
+        return None;
+    }
+    let (cores, tool) = (next_arg(&mut left)?, next_arg(&mut left)?);
+    let own = left;
+    let rest: Vec<String> = std::iter::from_fn(|| next_arg(&mut left)).collect();
+    // As it is where the system takes it, for a tool that reads no such file.
+    if let Ok(s) = tool_command(&cores, &tool, &rest).status() {
+        return Some(s.code().unwrap_or(1));
+    }
+    // What `go` wrote, less our own words: each version of it has its own way to
+    // write an argument, and the tool that comes with it reads that.
+    let short = super::create_temp(&std::env::temp_dir(), "aetox-rt-go-*.args").and_then(|(p, mut f)| {
+        std::io::Write::write_all(&mut f, own.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(p)
+    });
+    let short = match short {
+        Ok(p) => p,
+        Err(e) => {
+            failf(format!("go: cannot write the arguments of {}: {}", tool, e));
+            return Some(2);
+        }
+    };
+    let code = status(&mut tool_command(&cores, &tool, &[format!("@{}", short.display())]), &tool);
+    let _ = std::fs::remove_file(short);
+    Some(code)
+}
+
+/// The next argument of such a file. One a line, `\\` for a backslash and `\n` for
+/// a new line; from go1.27 one with a space or the like in it is in quotes, where
+/// a new line is itself.
+fn next_arg(left: &mut &str) -> Option<String> {
+    let quoted = left.starts_with('"');
+    let mut chars = left.char_indices().skip(usize::from(quoted));
+    let (mut arg, mut open) = (String::new(), quoted);
+    let mut end = left.len();
+    if left.is_empty() {
+        return None;
+    }
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' if open => open = false,
+            '\n' if !open => {
+                end = i + 1;
+                break;
+            }
+            '\\' => match chars.next()?.1 {
+                'n' if !quoted => arg.push('\n'),
+                c => arg.push(c),
+            },
+            c => arg.push(c),
+        }
+    }
+    *left = &left[end..];
+    Some(arg)
+}
+
+/// This program under the name TOOL_NAME: a link to it, or a copy where there can
+/// be none. None where neither can be made.
+fn tool_name() -> Option<PathBuf> {
+    let me = std::env::current_exe().ok()?;
+    let m = std::fs::metadata(&me).ok()?;
+    let d = ring::digest::digest(&ring::digest::SHA256, format!("{}|{}|{:?}", me.display(), m.len(), m.modified().ok()).as_bytes());
+    let id: String = d.as_ref()[..8].iter().map(|b| format!("{:02x}", b)).collect();
+    let all = PathBuf::from(join(&[&super::scripts::user_cache_dir().ok()?, "aetox-rt", "go-tool"]));
+    let dir = all.join(id);
+    let exe = dir.join(format!("{}{}", TOOL_NAME, std::env::consts::EXE_SUFFIX));
+    if !std::fs::metadata(&exe).is_ok_and(|x| x.len() == m.len()) {
+        std::fs::create_dir_all(&dir).ok()?;
+        // Whole or not at all: another call may be starting it.
+        let new = dir.join(format!("{}.new", std::process::id()));
+        let _ = std::fs::remove_file(&new);
+        let made = link(&me, &new).or_else(|_| std::fs::copy(&me, &new).map(|_| ())).and_then(|()| std::fs::rename(&new, &exe));
+        let _ = std::fs::remove_file(&new);
+        // Of two calls that make it at once one may fail, and then it is there.
+        if made.is_err() && !exe.is_file() {
+            return None;
+        }
+        for e in std::fs::read_dir(&all).into_iter().flatten().flatten() {
+            let used = std::fs::metadata(e.path().join("used")).and_then(|m| m.modified());
+            if e.path() != dir && used.is_ok_and(|t| t.elapsed().is_ok_and(|t| t > TOOL_KEEP)) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    let _ = std::fs::write(dir.join("used"), "");
+    Some(exe)
+}
+
+#[cfg(unix)]
+fn link(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(from, to)
+}
+
+#[cfg(not(unix))]
+fn link(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(from, to)
 }
 
 const SLICER: &str = include_str!("../go/slice.go");
@@ -231,7 +350,7 @@ fn import_path(dir: &Path) -> Option<String> {
 
 impl Lane {
     fn toolexec(&self) -> Option<String> {
-        let me = path_string(&std::env::current_exe().ok()?);
+        let me = path_string(&tool_name()?);
         // go splits the value at spaces and knows quotes, but no escapes.
         if me.contains('\'') {
             return None;
@@ -243,17 +362,13 @@ impl Lane {
         let mut c = Command::new(&self.go);
         let own = args.iter().any(|a| a.trim_start_matches('-').starts_with("toolexec"))
             || std::env::var("GOFLAGS").is_ok_and(|f| f.contains("toolexec"));
-        match (reach, self.toolexec()) {
-            (Reach::All, _) => {
-                c.args(args);
-                tune(&mut c, &self.cores.to_string());
-            }
-            (Reach::Tools, Some(t)) if !own => {
-                c.arg(&args[0]).arg(t).args(&args[1..]);
-            }
-            _ => {
-                c.args(args);
-            }
+        let with = if matches!(reach, Reach::Tools) && !own { self.toolexec() } else { None };
+        match with {
+            Some(t) => c.arg(&args[0]).arg(t).args(&args[1..]),
+            None => c.args(args),
+        };
+        if matches!(reach, Reach::All) {
+            tune(&mut c, &self.cores.to_string());
         }
         status(&mut c, "go")
     }
@@ -614,6 +729,26 @@ mod tests {
             assert_eq!(keep, want, "call {n}");
             note = next;
         }
+    }
+
+    #[test]
+    fn the_arguments_of_a_file_are_read_as_go_writes_them() {
+        let all = |mut s: &str| std::iter::from_fn(|| next_arg(&mut s)).collect::<Vec<_>>();
+        // Up to go1.26, and from go1.27 on.
+        assert_eq!(all("go-tool\n8\nC:\\\\Program Files\\\\Go\\\\compile.exe\n-D\n\na\\nb\n"), ["go-tool", "8", r"C:\Program Files\Go\compile.exe", "-D", "", "a\nb"]);
+        assert_eq!(all("go-tool\n\"C:\\\\Program Files\\\\compile.exe\"\n\"\"\n\"a\nb \\\"c\\\" \\$d\"\n./é.go\n"), ["go-tool", r"C:\Program Files\compile.exe", "", "a\nb \"c\" $d", "./é.go"]);
+        assert!(all("").is_empty());
+    }
+
+    #[test]
+    fn a_line_that_is_not_ours_is_left_alone() {
+        let f = std::env::temp_dir().join(format!("aetox-go-args-{}", std::process::id()));
+        std::fs::write(&f, "build\n").unwrap();
+        let at = format!("@{}", f.display());
+        for argv in [vec!["compile", at.as_str()], vec!["aetox-rt", at.as_str()], vec!["compile", "@no-such-file"], vec!["compile"], vec!["compile", "x"]] {
+            assert_eq!(long_go_tool(&argv.iter().map(|s| s.to_string()).collect::<Vec<_>>()), None, "{argv:?}");
+        }
+        std::fs::remove_file(f).unwrap();
     }
 
     #[test]

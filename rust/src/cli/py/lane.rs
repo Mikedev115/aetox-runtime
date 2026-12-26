@@ -47,6 +47,10 @@ struct Make {
     made: AtomicU64,
 }
 
+/// The lists are arguments of the interpreter, and Windows takes 32767 characters
+/// of those in all: a guess goes with them only while they are shorter than this.
+const GUESS: usize = 24_000;
+
 /// What one job's code imports.
 #[derive(Clone, Default, PartialEq)]
 struct Want {
@@ -125,9 +129,16 @@ impl Make {
         let n = self.made.fetch_add(1, Ordering::SeqCst) + 1;
         let mut path: Vec<String> = self.with.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         let mut guess: Vec<String> = Vec::new();
+        let size = |l: &[String]| l.iter().map(|s| s.len() + 1).sum::<usize>();
+        let mut room = GUESS.saturating_sub(size(&path) + size(&self.preload));
         for w in self.guess.lock().unwrap().iter() {
-            path.extend(w.path.iter().filter(|p| !path.contains(p)).cloned().collect::<Vec<_>>());
-            guess.extend(w.modules.iter().filter(|m| !guess.contains(m)).cloned().collect::<Vec<_>>());
+            let p: Vec<String> = w.path.iter().filter(|p| !path.contains(p)).cloned().collect();
+            let m: Vec<String> = w.modules.iter().filter(|m| !guess.contains(m)).cloned().collect();
+            // A guess that does not fit is left out: the job imports it itself.
+            let Some(left) = room.checked_sub(size(&p) + size(&m)) else { continue };
+            room = left;
+            path.extend(p);
+            guess.extend(m);
         }
         let args = vec![path.join("\n"), self.preload.join("\n"), guess.join("\n")];
         let t0 = Instant::now();
