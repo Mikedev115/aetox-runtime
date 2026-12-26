@@ -21,7 +21,9 @@ const plain = (v) => (typeof v === "function" && v[Symbol.for("aetox.stub")] ? u
 const list = (v) => (v === undefined || v === null ? [] : Array.isArray(v) ? v : [v]).map(plain).filter((s) => typeof s === "string")
 const test = plain(c.test) ?? {}
 const out = {
+  vitest: plain(c.test) !== undefined,
   globals: test.globals === true,
+  passWithNoTests: test.passWithNoTests === true,
   setupFiles: list(test.setupFiles),
   environment: typeof test.environment === "string" ? test.environment : "",
   include: list(test.include),

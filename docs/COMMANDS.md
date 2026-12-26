@@ -64,6 +64,8 @@ says why, and how each is made to wait less.
   The tests read the project's folder and nothing else on the disk, where vitest reads all of it.
   `--allow-fs=DIR` adds a folder, and a file that fails after such a refusal says which path it was.
   `--allow-net`, `--allow-run` and `--allow-native` (a package with a native addon, such as `sharp`) work as they do for `run`.
+  In a vitest project a test file need not import `vitest`: with `globals` nothing does. One with no test in it fails, and so
+  does an empty `describe`, unless the config has `passWithNoTests`. Elsewhere a script that does not throw passes.
 - `aetox-rt mcp` — the agent's door, MCP over stdio: `run_js`, `run_tests`, `run_build`,
   `run_python` and `run_node`, and a session that keeps its packages loaded across calls (`--stateful`, on by default). Every call
   runs the entry and the project files behind it from what is on disk now, so an edit is

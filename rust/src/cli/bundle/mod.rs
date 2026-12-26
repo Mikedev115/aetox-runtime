@@ -418,7 +418,12 @@ pub struct TestConfig {
     pub setup_files: Vec<String>,
     #[serde(default)]
     pub environment: String,
+    #[serde(rename = "passWithNoTests", default)]
+    pub pass_with_no_tests: bool,
     // The rest is what a vite or vitest config says (`viteconf`).
+    /// It is a vitest config, or a vite one with a `test` in it.
+    #[serde(skip)]
+    pub vitest: bool,
     #[serde(skip)]
     pub include: Vec<String>,
     #[serde(skip)]

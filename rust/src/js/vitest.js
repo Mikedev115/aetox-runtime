@@ -338,7 +338,7 @@ function addSuite(context, name, factoryOrOptions, optionsOrFactory) {
     // The body runs while collecting whatever the mode is — that is what
     // registers the tests a skipped or todo suite reports
     // (chunk-artifact.js:1880-1888 runs the factory with no mode check).
-    if (handler) handler()
+    if (handler) suite.async = typeof handler()?.then === 'function'
   } finally {
     current = prev
   }
@@ -2098,6 +2098,30 @@ async function runSuite(suite, inheritedBefore, inheritedAfter, out, inheritedOf
   if (!off && suite !== root && HOPS.suiteExit) await hops(HOPS.suiteExit)
 }
 
+// testless is what vitest fails for having no test in it: one failure without a
+// name for a file that declared nothing (chunk-artifact.js:3233), else one for
+// each describe that would run and holds none at any depth (:3189, hasTests
+// :1469). One that is skipped, or whose every task is (:984), is left alone. The
+// caller knows the file and the project's passWithNoTests, so it decides.
+function testless() {
+  if (root.tasks.length === 0) return [{ name: '' }]
+  const hasTests = (s) => s.tests.length > 0 || s.children.some((c) => c.async || hasTests(c))
+  const off = (s) =>
+    s.mode !== MODE_RUN ||
+    (s.tasks.length > 0 && s.tasks.every(({ type, task }) => (type === 'test' ? task.mode !== MODE_RUN : off(task))))
+  const out = []
+  const look = (suite) => {
+    for (const c of suite.children) {
+      // What an async body declares after an await is not in the suite here.
+      if (c.async || off(c)) continue
+      if (hasTests(c)) look(c)
+      else out.push({ name: fullName(suite, c.name), message: 'No test found in suite ' + c.name })
+    }
+  }
+  look(root)
+  return out
+}
+
 // A mocked module is built as CommonJS and reads vi from here: the factory a
 // test wrote runs inside that module, and a vi.mock factory is expected to be
 // able to call vi.fn().
@@ -2107,6 +2131,7 @@ globalThis.__aetoxVitest = {
   run: async () => {
     const out = { passed: 0, failed: 0, skipped: 0, failures: [], flat: [] }
     interpretModes(root, false, someTasksAreOnly(root))
+    out.testless = testless()
     await runSuite(root, [], [], out, false)
     return out
   },

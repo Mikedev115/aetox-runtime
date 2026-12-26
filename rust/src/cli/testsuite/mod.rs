@@ -2,7 +2,7 @@
 //! run by `runner.mjs` against the host's vitest shim, with an in-host DOM
 //! (jsdom or happy-dom) when the file or project asks for one.
 
-use super::bundle::{self, SvelteCache};
+use super::bundle::{self, is_file, SvelteCache};
 use super::runner::{self, Runner};
 use super::{base, dir, go_quote, join};
 use std::path::{Path, PathBuf};
@@ -44,6 +44,10 @@ pub struct Report {
     /// Paths outside the grant that the file asked for and that exist.
     #[serde(default)]
     pub refused: Vec<String>,
+    /// Each describe with no test in it, or one without a name for the whole
+    /// file (vitest.js). `Vitest::judge` makes failures of them.
+    #[serde(default)]
+    pub testless: Vec<Failure>,
 }
 
 impl Report {
@@ -128,6 +132,8 @@ pub struct SuiteOptions {
     pub dom: String,
     pub dom_root: String,
     pub heap_mb: i64,
+    /// Beside what a config at `root` says.
+    pub globals: bool,
     pub cache: Option<Arc<SvelteCache>>,
     pub allow_net: Vec<String>,
     /// Folders the tests may read beside the project's own.
@@ -189,7 +195,7 @@ impl Suite {
             root: o.root,
             rtd: o.rtd,
             out,
-            globals: cfg.test.globals,
+            globals: o.globals || cfg.test.globals,
             setup: cfg.test.setup_files,
             seq: 0,
             dom: o.dom,
@@ -258,7 +264,9 @@ impl Suite {
             "job.killed" => return Ok(Report::load(format!("killed ({})", term.reason))),
             _ => return Ok(Report::load(term.internal)),
         }
-        let Some(last) = out.last() else { return Ok(Report::load("the test file printed no result")) };
+        // What the file prints as it ends, as node:test does, may follow the report.
+        let ours = |l: &&String| l.starts_with("{\"passed\":") || l.starts_with("{\"loadError\":");
+        let Some(last) = out.iter().rev().find(ours) else { return Ok(Report::load("the test file printed no result")) };
         let rep: Report = serde_json::from_str(last).map_err(|e| format!("test result: {e}"))?;
         if rep.load_error.is_empty() && rep.passed == 0 && rep.failed == 0 && rep.skipped == 0 {
             for line in &out {
@@ -627,6 +635,88 @@ pub fn has_vitest_import(s: &str) -> bool {
     ["\"vitest\"", "'vitest'"].iter().any(|q| s.contains(&format!("from {q}")) || s.contains(&format!("import({q}")))
 }
 
+/// What vitest makes of the files of one project: which it runs, and which of
+/// those it fails because there is no test in them.
+#[derive(Clone, Default)]
+pub struct Vitest {
+    root: String,
+    cfg: bundle::TestConfig,
+    project: bool,
+}
+
+impl Vitest {
+    /// The project at `root`: vitest's where a config or package.json says so.
+    pub fn of(root: &str) -> Vitest {
+        let cfg = bundle::read_config(root).unwrap_or_default().test;
+        let project = cfg.vitest || cfg.globals || depends_on_vitest(root);
+        Vitest { root: super::abs_string(root), cfg, project }
+    }
+
+    /// The project `at` is in: the nearest folder that says it is one, up to `top`
+    /// and among those `may` allows; `at` itself where there is none.
+    pub fn around(at: &str, top: &str, may: impl Fn(&str) -> bool) -> Vitest {
+        let mut d = super::abs_string(at);
+        loop {
+            let says = is_file(&join(&[&d, "aetox.config.json"])) || bundle::viteconf::find(&d).is_some() || depends_on_vitest(&d);
+            if says && may(&d) {
+                return Vitest::of(&d);
+            }
+            if below(top, &d).is_none() {
+                return Vitest::of(at);
+            }
+            d = dir(&d);
+        }
+    }
+
+    pub fn globals(&self) -> bool {
+        self.cfg.globals
+    }
+
+    /// Whether `file` is vitest's to run. One of a vitest project need not name
+    /// it: with `globals` nothing is imported, and a helper may bring the rest.
+    pub fn runs(&self, file: &str, src: &str) -> bool {
+        has_vitest_import(src) || (self.project && self.takes(file))
+    }
+
+    /// The report of a file vitest runs, failed where vitest fails it for having
+    /// no test. A module that is no test file, such as a helper, is not.
+    pub fn judge(&self, file: &str, mut rep: Report) -> Report {
+        let testless = std::mem::take(&mut rep.testless);
+        if testless.is_empty() || self.cfg.pass_with_no_tests || !rep.load_error.is_empty() {
+            return rep;
+        }
+        if !self.takes(file) && !bundle::viteconf::takes(&bundle::TestConfig::default(), &base(file)) {
+            return rep;
+        }
+        if testless[0].name.is_empty() {
+            rep.load_error = format!("No test suite found in file {file}");
+        } else {
+            rep.failed += testless.len() as i64;
+            rep.failures.extend(testless);
+        }
+        rep
+    }
+
+    fn takes(&self, file: &str) -> bool {
+        below(&self.root, file).is_some_and(|rel| bundle::viteconf::takes(&self.cfg, &rel))
+    }
+}
+
+/// `p` as seen from `root`, with slashes; `None` where it is not in there.
+fn below(root: &str, p: &str) -> Option<String> {
+    let root = super::to_slash(&super::abs_string(root)).trim_end_matches('/').to_string() + "/";
+    let p = super::to_slash(&super::abs_string(p));
+    let head = p.get(..root.len())?;
+    let same = if cfg!(windows) { head.eq_ignore_ascii_case(&root) } else { head == root };
+    same.then(|| p[root.len()..].to_string())
+}
+
+fn depends_on_vitest(root: &str) -> bool {
+    let Ok(b) = std::fs::read(join(&[root, "package.json"])) else { return false };
+    let Ok(p) = serde_json::from_slice::<serde_json::Value>(&b) else { return false };
+    ["dependencies", "devDependencies"].iter().any(|k| p[k].get("vitest").is_some())
+}
+
 pub fn entry_files(root: &str, files: &[String]) -> Result<Vec<String>, String> {
     let cfg = bundle::read_config(root)?;
     if cfg.test.setup_files.is_empty() {
@@ -653,6 +743,41 @@ mod tests {
         assert_eq!(environment_from_vite_config("export default { test: { environment: 'happy-dom' } }"), "happy-dom");
         assert!(dom_route("auto", "jsdom"));
         assert!(!dom_route("auto", ""));
+    }
+
+    #[test]
+    fn which_files_are_vitests_and_which_fail_for_having_no_test() {
+        let top = std::env::temp_dir().join(format!("aetox-testless-{}", std::process::id()));
+        let app = top.join("app");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(app.join("package.json"), r#"{"devDependencies":{"vitest":"4.1.12"}}"#).unwrap();
+        let s = |p: &Path| crate::cli::path_string(p);
+        let (test, helper, script) = (s(&app.join("src/a.test.ts")), s(&app.join("src/helper.ts")), s(&app.join("src/run.mjs")));
+        let import = "import { vi } from 'vitest'";
+
+        let v = Vitest::of(&s(&app));
+        assert!(v.runs(&test, "") && v.runs(&helper, import) && !v.runs(&helper, "") && !v.runs(&script, ""));
+        let none = |v: &Vitest, f: &str, names: &[&str]| {
+            let testless = names.iter().map(|n| Failure { name: n.to_string(), ..Default::default() }).collect();
+            v.judge(f, Report { testless, ..Default::default() })
+        };
+        assert!(none(&v, &test, &[""]).load_error.starts_with("No test suite found in file "));
+        assert!(none(&v, &helper, &[""]).load_error.is_empty());
+        let r = none(&v, &test, &["a", "b > c"]);
+        assert_eq!((r.failed, r.failures[1].name.as_str()), (2, "b > c"));
+        assert_eq!(none(&v, &test, &[]).failed, 0);
+        let lenient = Vitest { cfg: bundle::TestConfig { pass_with_no_tests: true, ..Default::default() }, ..v.clone() };
+        assert!(none(&lenient, &test, &[""]).load_error.is_empty());
+
+        // Outside a vitest project only what names vitest is its to run.
+        let out = Vitest::of(&s(&top));
+        assert!(!out.runs(&test, "") && out.runs(&test, import));
+
+        let src = s(&app.join("src"));
+        assert!(Vitest::around(&src, &s(&top), |_| true).runs(&test, ""));
+        assert!(!Vitest::around(&src, &s(&top), |_| false).runs(&test, ""));
+        assert!(!Vitest::around(&src, &src, |_| true).runs(&test, ""), "no higher than the session's root");
+        std::fs::remove_dir_all(&top).unwrap();
     }
 
     #[test]

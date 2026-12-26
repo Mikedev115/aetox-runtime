@@ -79,6 +79,62 @@ it('leaves a rejection', () => { Promise.reject(new Error('left behind')) })
   say(r.ok, 'test --allow-fs', r.message)
   r = one('left.test.js')
   say(!r.ok && r.message.includes('left behind'), 'a rejection nobody handles fails the file', JSON.stringify(r))
+
+  // No test in a file, or in a describe, and what vitest 4.1.12 answered for each:
+  // '' where it passes, else a piece of what it says.
+  const NONE = 'No test suite found in file'
+  const EMPTY = 'No test found in suite '
+  const from = (names) => `import { ${names} } from 'vitest'\n`
+  const PASS = "it('one', () => { expect(1).toBe(1) })\n"
+  const cases = {
+    'imports.test.ts': [from('it') + 'export const x = 1\n', NONE],
+    'zero-bytes.test.ts': ['', NONE],
+    'script.test.ts': ["import assert from 'node:assert'\nassert.equal(1, 1)\n", NONE],
+    'node-has-it.test.ts': ["import { test } from 'node:test'\ntest('there', () => {})\n", NONE],
+    'never-declared.test.ts': [from('it') + "if (false) it('no', () => {})\n", NONE],
+    'each-of-none.test.ts': [from('it') + "it.each([])('%s', () => {})\n", NONE],
+    'empty-describe.test.ts': [from('describe') + "describe('a', () => {})\n", EMPTY + 'a'],
+    'empty-inside.test.ts': [from('describe, expect, it') + "describe('a', () => { " + PASS + "describe('b', () => {}) })\n", 'a > b: ' + EMPTY + 'b'],
+    'empty-beside.test.ts': [from('describe, expect, it') + PASS + "describe('a', () => {})\n", EMPTY + 'a'],
+    'skipped.test.ts': [from('it') + "it.skip('later', () => {})\n", ''],
+    'todo.test.ts': [from('it') + "it.todo('later')\n", ''],
+    'describe-skipped.test.ts': [from('describe') + "describe.skip('a', () => {})\n", ''],
+    'describe-todo.test.ts': [from('describe') + "describe('a')\n", ''],
+    'all-skipped-inside.test.ts': [from('describe') + "describe('a', () => { describe.skip('b', () => {}) })\n", ''],
+    'only-beside.test.ts': [from('describe, expect, it') + "it.only('one', () => { expect(1).toBe(1) })\ndescribe('a', () => {})\n", ''],
+    'awaits.test.ts': [from('describe, expect, it') + "describe('a', async () => { await null; " + PASS + '})\n', ''],
+  }
+  const answers = (dir, table) => {
+    for (const [f, [text]] of Object.entries(table)) put(`${dir}/${f}`, text)
+    const got = run(path.join(tmp, dir), ...Object.keys(table)).files
+    for (const [f, [, want]] of Object.entries(table)) {
+      const g = got.find((x) => x.file === f) ?? { ok: false, message: 'no answer' }
+      say(want === '' ? g.ok : !g.ok && String(g.message).includes(want), `${dir}/${f}`, JSON.stringify(g))
+    }
+  }
+  put('testless/package.json', '{"type":"module","devDependencies":{"vitest":"4.1.12"}}')
+  answers('testless', cases)
+
+  // With globals nothing is imported, and a helper may bring what is.
+  put('globals/package.json', '{"type":"module"}')
+  put('globals/vitest.config.ts', "export default { test: { globals: true, exclude: ['scripts/**'] } }\n")
+  put('globals/helper.ts', from('expect, it') + "export const check = (n) => it('n is ' + n, () => { expect(n).toBe(1) })\n")
+  answers('globals', {
+    'passes.test.ts': [PASS, ''],
+    'fails.test.ts': ["it('one', () => { expect(1).toBe(2) })\n", 'expected 1 to be 2'],
+    'by-helper.test.ts': ["import { check } from './helper'\ncheck(1)\n", ''],
+    'by-helper-fails.test.ts': ["import { check } from './helper'\ncheck(2)\n", 'expected 2 to be 1'],
+    'nothing.test.ts': ['', NONE],
+    // Not vitest's to run: a module here, as ever.
+    'helper.ts': [from('expect, it') + "export const check = (n) => it('n is ' + n, () => { expect(n).toBe(1) })\n", ''],
+    'scripts/build.test.mjs': ["import { test } from 'node:test'\ntest('node has it', () => {})\n", ''],
+  })
+
+  put('lenient/vitest.config.ts', 'export default { test: { passWithNoTests: true } }\n')
+  answers('lenient', { 'zero-bytes.test.ts': ['', ''], 'empty-describe.test.ts': [cases['empty-describe.test.ts'][0], ''] })
+
+  // No vitest in sight: a script that does not throw passes.
+  answers('plain', { 'zero-bytes.test.mjs': ['', ''], 'script.test.mjs': [cases['script.test.ts'][0], ''], 'imports.test.mjs': [cases['imports.test.ts'][0], NONE] })
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true })
 }

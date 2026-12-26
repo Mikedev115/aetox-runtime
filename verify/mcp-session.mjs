@@ -465,6 +465,19 @@ test('three', () => expect(1).toBe(2))
   const r = await s.tool('run_tests', { dir: 't' });
   check('T1 the secret is not in the tests, and passes are counted', /^2 passed, 1 failed /.test(r.digest), r.digest.split('\n')[0]);
   check('T2 a call cannot grant its tests env', denied(await s.tool('run_tests', { dir: 't', allow_env: [SECRET] }), 'env'));
+
+  s.write('n/none.test.ts', "import { it } from 'vitest'\n");
+  s.write('n/describe.test.ts', "import { describe } from 'vitest'\ndescribe('empty', () => {})\n");
+  s.write('n/helper.ts', "import { vi } from 'vitest'\nexport const fake = vi.fn()\n");
+  s.write('n/script.mjs', 'export const x = 1\n');
+  const n = await s.tool('run_tests', { dir: 'n' });
+  check('T3 a test file with no test fails, a helper and a script do not', !n.ok && /^2 passed, 2 failed /.test(n.digest) && n.digest.includes('No test suite found in file') && n.digest.includes('No test found in suite empty'), n.digest);
+
+  s.write('g/vitest.config.ts', 'export default { test: { globals: true } }\n');
+  s.write('g/src/unit/a.test.ts', "it('has globals', () => { expect(1).toBe(1) })\n");
+  s.write('g/src/unit/b.test.ts', '');
+  const g = await s.tool('run_tests', { dir: 'g/src/unit' });
+  check('T4 a folder inside a vitest project has its globals', /^1 passed, 1 failed /.test(g.digest) && g.digest.includes('b.test.ts'), g.digest);
   await s.close();
 }
 

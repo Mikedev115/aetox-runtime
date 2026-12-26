@@ -284,6 +284,7 @@ pub fn cmd_test(args: &[String]) -> i32 {
         ..Default::default()
     };
     let project_env = tests::project_environment(&cwd);
+    let vitest = tests::Vitest::of(&cwd);
     let mode = fs.get_str("dom");
     let in_host_mode = mode == "host" || mode == "hybrid";
     let mut dom_libs: HashMap<String, DomLookup> = HashMap::new();
@@ -347,7 +348,7 @@ pub fn cmd_test(args: &[String]) -> i32 {
     for (i, f) in files.iter().enumerate() {
         file_index.insert(f.clone(), i);
         let raw = std::fs::read(f).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
-        if let Some(raw) = raw.filter(|r| tests::has_vitest_import(r)) {
+        if let Some(raw) = raw.filter(|r| vitest.runs(f, r)) {
             is_suite.insert(f.clone(), true);
             let d = match mode.as_str() {
                 "always" => true,
@@ -557,6 +558,7 @@ pub fn cmd_test(args: &[String]) -> i32 {
         let cache = cache.clone();
         let timeout = c.timeout;
         let grants = grants.clone();
+        let vitest = vitest.clone();
         handles.push(std::thread::spawn(move || {
             let mut suites: BTreeMap<String, Suite> = BTreeMap::new();
             let mut page: Option<browser::Runner> = None;
@@ -624,6 +626,7 @@ pub fn cmd_test(args: &[String]) -> i32 {
                     }
                     _ => run_host(&mut suites, &f, false, &DomLookup::default(), &job.bundled),
                 };
+                let rep = rep.map(|r| vitest.judge(&f, r));
                 let mut res = report_result(&f, &rep);
                 res.via = via.to_string();
                 results.lock().unwrap()[job.index] = res.clone();

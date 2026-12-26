@@ -275,6 +275,19 @@ isolate. A file that imports `vitest` reports its tests; a plain module that run
 and does not throw counts as one pass, so `fixtures/esm`'s ten modules answer
 `10 passed, 0 failed (1 host, 193 ms)`.
 
+In a vitest project every file its `include` takes reports its tests, whether it
+imports `vitest` or not. The project is the nearest folder from `dir` up to the
+session's root that has a `vitest` or `vite` config, an `aetox.config.json`, or
+`vitest` in its `package.json`, as far as this call may read it. Its `globals`,
+`include`, `exclude` and `passWithNoTests` hold for `dir`; its aliases and
+`setupFiles` only where `dir` is that folder.
+
+A test file with no test in it is one failure, as it is under vitest: `path: No
+test suite found in file …`. So is each `describe` that would run and holds none,
+`path: <suite> > <suite>: No test found in suite <suite>`. What is skipped or todo is not,
+nor is anything under `passWithNoTests`, nor a module whose name is no test's, such
+as a helper that imports `vi`.
+
 The first line is the verdict a model acts on: **counts, then what the call
 cost** — `<P> passed, <F> failed (<N> host[s], <ms> ms)`. `N` is how many host
 processes the call paid for (`1` for an ordinary run; more only when a host died
@@ -373,8 +386,9 @@ to every tool, in this order and nowhere else:
 1. **counts**, on the first line: `<P> passed, <F> failed (<N> host[s], <ms> ms)`
    for `run_tests` — what it found and what it cost — `<N> pages built, <F>
    failed` for `run_build`, `<P> passed, <F> failed (node exit <code>)` for
-   `run_node`. A file with no test in it counts as one pass; a file killed at
-   `timeout_ms` counts as one failure and the run continues.
+   `run_node`. A module that is no test file counts as one pass, a test file with
+   no test in it as one failure (§6.1); a file killed at `timeout_ms` counts as
+   one failure and the run continues.
 2. **the first failure in full**: its name, its message, and `file:line:col` when
    the failure names a place;
 3. **the source around it** — exactly five lines either side of that point (`±2`),

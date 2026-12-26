@@ -82,7 +82,7 @@ between them saying how much was left out.";
 
 const RUN_TESTS_DESCRIPTION: &str = "Run a directory of test files on the Aetox runtime and return one object: {ok, lane, ms, rss_peak, digest, failure}.
 
-dir is resolved against the session's project root. Every .ts/.mts/.js/.mjs file under it runs on one host (lane \"isolate\"), each in its own isolate: a file that imports 'vitest' reports its tests, and a plain module that runs without throwing counts as one pass. include keeps only the files whose basename matches a glob, e.g. \"*.test.ts\".
+dir is resolved against the session's project root. Every .ts/.mts/.js/.mjs file under it runs on one host (lane \"isolate\"), each in its own isolate: a file that imports 'vitest', or is a test of a vitest project, reports its tests and fails when it has none; a plain module that runs without throwing counts as one pass. include keeps only the files whose basename matches a glob, e.g. \"*.test.ts\".
 
 digest is what to read: \"<passed> passed, <failed> failed\" on the first line, the first failure in full with five source lines around it, then one line per remaining failure. ok is false when anything failed; a call the session's grants refuse answers ok:false with a failure whose code starts \"denied: fs \" and names the directories allowed.
 
@@ -374,6 +374,7 @@ impl Server {
             let msg = format!("no .ts/.mts/.js/.mjs files in {}", rel_to(&root, &dir));
             return self.refused(res, start, &dir, Failure { code: "no-tests".into(), message: msg, ..Default::default() });
         }
+        let vitest = tests::Vitest::around(&dir, &root, |d| self.grants_fail(d, &a.allow_fs).is_none());
         let rtd = self.rtd_path();
         let old = std::env::var_os("AETOX_STATEFUL");
         std::env::set_var("AETOX_STATEFUL", "0");
@@ -385,6 +386,7 @@ impl Server {
             rtd,
             root: dir.clone(),
             timeout: Duration::from_millis(a.timeout_ms as u64),
+            globals: vitest.globals(),
             allow_net,
             env_names: Some(env_names),
             cancel: Some(self.control.flag()),
@@ -399,7 +401,13 @@ impl Server {
         let outcomes: Vec<(String, Result<Report, String>)> = files
             .iter()
             .take_while(|_| !self.control.is_cancelled())
-            .map(|f| (f.clone(), suite.run_file_dom(f, false)))
+            .map(|f| {
+                let src = std::fs::read(f).unwrap_or_default();
+                let ours = vitest.runs(f, &String::from_utf8_lossy(&src));
+                let rep = suite.run_file_dom(f, false);
+                let rep = rep.map(|r| if ours { vitest.judge(f, r) } else { r });
+                (f.clone(), rep)
+            })
             .collect();
         suite.close();
         restore();

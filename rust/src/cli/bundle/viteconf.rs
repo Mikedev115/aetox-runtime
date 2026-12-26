@@ -19,7 +19,7 @@ const DRIVER: &str = include_str!("viteconf.mjs");
 const STUB: &str = "aetox-config-stub";
 
 /// In vitest's own order, its files before vite's.
-fn find(root: &str) -> Option<String> {
+pub fn find(root: &str) -> Option<String> {
     ["vitest", "vite"]
         .iter()
         .flat_map(|n| ["ts", "mts", "cts", "js", "mjs", "cjs"].iter().map(move |e| format!("{n}.config.{e}")))
@@ -103,7 +103,9 @@ fn sources(dir: &Path, n: &mut u64, sum: &mut u64) {
 #[derive(serde::Deserialize, serde::Serialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 struct Said {
+    vitest: bool,
     globals: bool,
+    pass_with_no_tests: bool,
     setup_files: Vec<String>,
     environment: String,
     include: Vec<String>,
@@ -127,7 +129,9 @@ pub fn read(root: &str) -> TestConfig {
     if let Some(c) = asked.get(root) {
         return c.clone();
     }
-    let said = match find(root) {
+    let file = find(root);
+    let own = file.as_deref().is_some_and(|f| crate::cli::base(f).starts_with("vitest."));
+    let said = match file {
         None => Said::default(),
         Some(file) => ask(root, &file).unwrap_or_else(|e| {
             crate::cli::failf(format!("test: {} could not be read ({}); an aetox.config.json can say what the tests need", file, e));
@@ -136,7 +140,9 @@ pub fn read(root: &str) -> TestConfig {
     };
     let c = TestConfig {
         resolve: Vec::new(),
+        vitest: own || said.vitest,
         globals: said.globals,
+        pass_with_no_tests: said.pass_with_no_tests,
         setup_files: said.setup_files,
         environment: said.environment,
         include: said.include,
