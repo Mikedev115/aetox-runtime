@@ -2639,8 +2639,10 @@ fn pump(
         // A file operation in flight is an open handle in Node's terms: the
         // loop is not finished while one is outstanding, whatever the timers
         // say. An open descriptor on its own is not (`Job.io` counts the
-        // operations, not the fds).
-        let io_busy = j.io.live() > 0;
+        // operations, not the fds). An answer that came in after this turn
+        // emptied the queue counts too: its thread queues it and only then says
+        // it is done, so the two are asked in that order.
+        let io_busy = j.io.live() > 0 || j.io.queued();
         // Async work an addon queued keeps the loop alive the way a socket
         // does: `napi_queue_async_work` is an open handle in Node's terms.
         let napi_busy = crate::napi::async_work::live() > 0;
