@@ -120,6 +120,10 @@ fn main() {
             std::process::exit(cli::cargo::rustc(&argv[1..]));
         }
     }
+    // go runs its tools through this binary, and a long line comes in a file.
+    if let Some(code) = cli::golang::long_go_tool(&argv) {
+        std::process::exit(code);
+    }
     // The launcher that cmake writes in front of a compiler: every argument
     // after the verb is the compiler's.
     match argv.get(1).map(String::as_str) {

@@ -7017,7 +7017,18 @@ fn child_reader<R: Read + Send + 'static>(
     });
 }
 
-/// `spawnProcess(exe, argsJson, optsJson)` — returns the id at once. 'spawn'
+/// Node's code and errno where the system takes no command line of this length.
+fn too_long(e: &std::io::Error) -> Option<(&'static str, i32)> {
+    match e.raw_os_error()? {
+        // ERROR_FILENAME_EXCED_RANGE
+        206 if cfg!(windows) => Some(("ENAMETOOLONG", -4064)),
+        7 if cfg!(unix) => Some(("E2BIG", -7)),
+        _ => None,
+    }
+}
+
+/// `spawnProcess(exe, argsJson, optsJson)` — returns the id at once, or the errno
+/// of a command line that is too long, which Node throws and does not emit. 'spawn'
 /// carries the pid; 'stdout'/'stderr' carry bytes; 'exit' carries the code and
 /// 'close' follows once both pipes have drained, which is Node's order.
 fn cb_spawn(
@@ -7052,6 +7063,10 @@ fn cb_spawn(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            if let Some((_, errno)) = too_long(&e) {
+                rv.set(v8::Number::new(scope, errno as f64).into());
+                return;
+            }
             let tag = if e.kind() == std::io::ErrorKind::NotFound {
                 "ENOENT: "
             } else {
@@ -7203,7 +7218,12 @@ fn cb_spawn_sync(
                 }),
                 Err(e) => serde_json::json!({
                     "error": format!("spawn {}: {}", exe, e),
-                    "code": if e.kind() == std::io::ErrorKind::NotFound { "ENOENT" } else { "EIO" },
+                    "code": match too_long(&e) {
+                        Some((code, _)) => code,
+                        None if e.kind() == std::io::ErrorKind::NotFound => "ENOENT",
+                        None => "EIO",
+                    },
+                    "errno": too_long(&e).map(|x| x.1),
                 }),
             },
             Err(e) => serde_json::json!({"error": format!("spawn {}: {}", exe, e), "code": "EACCES"}),

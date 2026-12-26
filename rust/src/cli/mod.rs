@@ -41,7 +41,7 @@ pub mod watch;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-pub const CLI_VERSION: &str = "0.4.5";
+pub const CLI_VERSION: &str = "0.4.6";
 pub const PROTOCOL_V: i64 = 0;
 
 /// The runtime and its version, on every result line.

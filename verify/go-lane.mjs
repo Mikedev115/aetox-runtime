@@ -1,6 +1,7 @@
 // The gate of `aetox-rt go` (docs/adr/0006): every line answers as `go` does.
 //
 //   node verify/go-lane.mjs [path of aetox-rt]
+//   ONLY=long node verify/go-lane.mjs ...      the cases with that in their name
 //
 // Each case runs once with go and once through the lane on the same module, and
 // output (times aside), streams and exit code must be equal. Needs go on PATH.
@@ -49,7 +50,9 @@ const go = (via, args, more = {}) => {
 };
 let failed = 0, passed = 0;
 const check = (name, ok, why) => { if (ok) { passed++; console.log(`PASS ${name}`); } else { failed++; console.log(`FAIL ${name}\n${String(why).slice(0, 1500)}`); } };
+const only = process.env.ONLY;
 const same = (name, args, more = {}) => {
+  if (only && !name.includes(only)) return;
   const a = go(false, args, more), b = go(true, args, more), pick = (r) => JSON.stringify(more.lines ? { code: r.code, out: (r.out.match(more.lines) ?? []).slice(0, 4) } : { code: r.code, out: r.out, err: r.err }, null, 1);
   check(name, pick(a) === pick(b) && (more.has === undefined || (a.out + a.err).includes(more.has)), `go:   ${pick(a)}\nlane: ${pick(b)}`);
 };
@@ -101,6 +104,17 @@ same('build', ['build', './...']); same('version', ['version']); same('env', ['e
     put('big/f59_test.go', 'package big\n');
   }
   const a = go(true, ['test', '-run', 'TestFill3$', './big']), b = go(true, ['test', '-run', 'TestFill3$', './big']); check("cut: go's cache answers the second time", a.code === 0 && b.raw.includes('(cached)'), JSON.stringify([a.raw, b.raw]));
+}
+{ // more names of files than one command line of Windows holds: go hands its tools a file then, also through the lane
+  const name = (i) => `a_rather_long_name_of_a_source_file_so_that_few_of_them_are_enough_${i}`, all = Array.from({ length: 420 }, (_, i) => i);
+  put('long/a.go', 'package long\n'); for (const i of all) put(`long/${name(i)}_test.go`, `package long\nimport "testing"\nfunc TestF${i}(t *testing.T) {}\n// ${'x'.repeat(2600)}\n`);
+  put('longcmd/main.go', 'package main\nfunc main() { println(F7()) }\n'); for (const i of all) put(`longcmd/${name(i)}.go`, `package main\nfunc F${i}() int { return ${i} }\n`);
+  let n = 0; const edit = () => { n++; put('long/a.go', `package long\n\nconst n = ${n}\n`); put('longcmd/n.go', `package main\n\nconst n = ${n}\n`); };    // or it is compiled already, and there is no command line
+  const cold = (name, args, more) => { if (only && !`long: ${name}`.includes(only)) return; edit(); const a = go(false, args); edit(); const b = go(true, args); check(`long: ${name}`, a.code === b.code && a.out === b.out && a.err === b.err && (a.out + a.err).includes(more), JSON.stringify([a, b])); };
+  cold('a package', ['test', './long'], 'ok  \texample.com/lane/long'); cold('./...', ['test', './long/...', './ext/...'], 'ok  \texample.com/lane/long');
+  cold('-count=1', ['test', '-count=1', './long'], 'ok  \t'); cold('-cover', ['test', '-cover', './longcmd', './long'], 'coverage'); cold('-run of two', ['test', '-count=1', '-v', '-run', 'TestF7$|TestF300$', './long'], '--- PASS: TestF300');
+  cold('run', ['run', '-gcflags=-e', './longcmd'], '7'); cold('run with a flag the lane does not know', ['run', '-x=false', './longcmd'], '7');
+  put(`long/${name(3)}_test.go`, 'package long\nimport "testing"\nfunc TestF3(t *testing.T) { gone() }\n'); cold('an error is the compiler\'s own', ['test', './long'], 'undefined: gone');
 }
 fs.rmSync(work, { recursive: true, force: true });
 console.log(`go-lane: ${passed} passed, ${failed} failed`); process.exit(failed ? 1 : 0);

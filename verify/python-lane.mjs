@@ -170,6 +170,15 @@ const cases = {
     const d = await s.job(5, 'import sys\nprint([m for m in sys.modules if m in ("this","antigravity")])\nimport this'); must(d.ok, d); const e = await s.job(6, 'print("only this")'); must(e.stdout === 'only this\n', e);
     await s.end();
   },
+  async 'a job that imports more than one command line holds leaves the session well'() {
+    const d = path.join(work, 'many'); if (spawnSync(PYTHON, ['-m', 'venv', '--without-pip', d]).status) return SKIP;
+    const site = win ? path.join(d, 'Lib', 'site-packages') : path.join(d, 'lib', fs.readdirSync(path.join(d, 'lib'))[0], 'site-packages'), names = Array.from({ length: 150 }, (_, i) => `many_${i}_${'x'.repeat(80)}`);
+    for (const n of names) { fs.writeFileSync(path.join(site, `${n}.py`), 'v = 1\n'); const i = path.join(site, `${n}-1.0.dist-info`); fs.mkdirSync(i); fs.writeFileSync(path.join(i, 'METADATA'), `Metadata-Version: 2.1\nName: ${n}\nVersion: 1.0\n`); fs.writeFileSync(path.join(i, 'RECORD'), `${n}.py,,\n${n}-1.0.dist-info/METADATA,,\n${n}-1.0.dist-info/RECORD,,\n`); }
+    const s = new Session(`--python=${win ? path.join(d, 'Scripts', 'python.exe') : path.join(d, 'bin', 'python3')}`); await s.next();
+    const a = await s.job(1, names.map((n) => `import ${n}`).join('\n') + '\nprint("all")'); must(a.stdout === 'all\n', a);
+    for (let i = 2; i < 6; i++) { const r = await s.job(i, `import json; print(${i})`); must(r.ok && r.stdout === `${i}\n`, r); }
+    await s.end();
+  },
   async 'jobs without a pause all come back, in order'() {
     const s = new Session(); await s.next(); const n = 12, got = [];
     for (let i = 1; i <= n; i++) s.p.stdin.write(JSON.stringify({ op: 'job.start', id: i, job: { code: `import json; print(${i} * 2)` } }) + '\n');
