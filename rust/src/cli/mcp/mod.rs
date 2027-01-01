@@ -4,6 +4,7 @@
 mod clip;
 mod control;
 mod digest;
+mod elsewhere;
 mod grants;
 mod server;
 mod session;
@@ -54,6 +55,8 @@ pub fn cmd_mcp(args: &[String]) -> i32 {
     fs.string("config", "");
     fs.bool("stateful", true);
     fs.bool("clean", false);
+    fs.bool("sandbox", false);
+    fs.string("fallback", "node");
     if let Err(e) = fs.parse(args) {
         failf(format!("mcp: {e}"));
         return 2;
@@ -62,6 +65,15 @@ pub fn cmd_mcp(args: &[String]) -> i32 {
         failf(format!("mcp: unexpected argument {}", super::go_quote(a)));
         return 2;
     }
+    let sandbox = fs.get_bool("sandbox") || std::env::var(super::confine::ENV).is_ok_and(|v| v == "1");
+    let fallback = match fs.get_str("fallback").as_str() {
+        "node" => true,
+        "off" => false,
+        v => {
+            failf(format!("mcp: --fallback={v}: want node or off"));
+            return 2;
+        }
+    };
     let stateful = fs.get_bool("stateful");
     let clean = fs.get_bool("clean");
     let stateful_set = fs.visited("stateful");
@@ -116,6 +128,8 @@ pub fn cmd_mcp(args: &[String]) -> i32 {
         allow_net: fs.get_list("allow-net"),
         allow_env: fs.get_list("allow-env"),
         stateful: Some(keep_realm),
+        sandbox,
+        fallback,
     });
     if let Err(e) = srv.serve(std::io::BufReader::new(std::io::stdin()), crate::out::stdout()) {
         failf(format!("mcp: {e}"));

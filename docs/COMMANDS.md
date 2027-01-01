@@ -25,6 +25,7 @@ says why, and how each is made to wait less.
   garbage limit; a test or a program gets neither. `go test -run X` of a big package leaves out the
   test files X does not reach. `go run`, and `go test -count=N` of one package, keep what they linked;
   a small package only once it is run again with nothing edited, so that a single run costs what `go` costs.
+  `go test ./...` of a module with less than 1 MB of Go is handed to `go` as it is.
 - `aetox-rt cargo <cargo command>` copies a dependency that any project here has compiled. On Windows a
   program that is not optimised is linked by the LLD of the same Rust.
 - `aetox-rt cmake <cmake arguments>` is for C and C++ with GCC, and is a prototype. Configure with it once
@@ -46,6 +47,26 @@ says why, and how each is made to wait less.
 
 `go`, `cargo` and `cmake` have the permissions of your account, as they have without the runtime.
 
+### `go` and `cargo` in a sandbox
+
+    aetox-rt go --sandbox test ./...
+    aetox-rt cargo --sandbox test
+
+The tool, and every test, build script, macro and program it starts, reads and writes the module or workspace and
+nothing else of yours, and has no network but the computer's own loopback. `AETOX_SANDBOX=1` in the environment does the same for
+every such line, which is the way to let an agent work alone: set it where the agent is started.
+
+- The flags come before the command of the tool. `--allow-fs=DIR` opens one more folder, `--allow-read=DIR` opens one to read,
+  `--allow-env=NAME` passes a variable, `--allow-net=*` opens the network. Each of them asks for the sandbox too.
+- Modules and crates are brought in beforehand, outside the sandbox, and nothing of them is run there. Build caches are
+  the sandbox's own, one for each project (in `aetox-rt/sandbox` of the user cache, until the project is gone or 30 days unused), so the first build of a project compiles the standard library: 35 to 42 s for a
+  small Go test on the computer this was written on, 2.6 s the next time.
+- On Windows the folder keeps an entry in its permissions, for these sandboxes alone. `aetox-rt sandbox forget DIR` takes it away.
+  The first run in a big folder writes it on every file, about 3 s for 30,000.
+- cgo needs its compiler: `--allow-env=PATH --allow-read=<folder of gcc>`, unless that is under `/usr` or Program Files.
+- `.git` cannot be written on Linux. On Windows it can. What a sandboxed program changed in your project runs with your rights
+  when you run it outside. [ADR 0007](adr/0007-a-sandbox-around-the-lanes.md) has the limits.
+
 ## JavaScript and TypeScript
 
 - `aetox-rt run <file.ts|.js|.mjs>` — one job on a fresh V8 isolate: ES modules
@@ -55,6 +76,9 @@ says why, and how each is made to wait less.
   error still names the `.ts` line the person wrote — the Node/web
   surface below, per-job `fs`/`net`/`env` permissions with named denials, a
   per-job heap cap, and a deterministic mode (fixed clock and PRNG seed).
+  `--fallback=node` (or `AETOX_FALLBACK=node`) runs what this runtime cannot do on the system's Node, in an OS sandbox with
+  the same grants. Not when the program had printed or changed something before.
+  Under `--json` a failure has a `kind`: whose it is ([the contract](A1-TOOL-CONTRACT.md#3-the-codes-the-screen-branches-on)).
 - `aetox-rt test [flags] <dir>` — many files, one host process, one fresh isolate
   per file, a per-test timeout that kills the isolate and not the host, JSON
   lines per test, and a final report with the RSS watchdog's mechanism.
@@ -85,6 +109,8 @@ says why, and how each is made to wait less.
   per grant decision, and `aetox-rt replay <audit>:<job>` plays a record back to the same
   stdout, failure and `--json` exit code (0 or 1). `aetox-mcp.json` runs several MCP servers inside one
   budget, killing and restarting the one that crosses it while the rest keep answering.
+  What `run_js` cannot do runs on the system's Node by itself, in an OS sandbox with the call's grants; `--fallback=off` ends that.
+  `--sandbox` puts `run_node` in the same sandbox.
   A grant is a guardrail, not a boundary: the job's own isolate has no OS sandbox around
   it, so an allowed job can read what the process can read, and `cwd` is where a job runs
   — not a wall ([`A1-TOOL-CONTRACT.md`](A1-TOOL-CONTRACT.md) §5.1). What a job starts is the exception: its
@@ -144,7 +170,7 @@ says why, and how each is made to wait less.
 
 ## What holds a job back
 
-This is about JavaScript. Python runs inside the sandbox above; `go`, `cargo` and `cmake` have none.
+This is about JavaScript. Python runs inside the sandbox above, `go` and `cargo` when it is asked for; `cmake` has none.
 
 What a job starts is confined where a
 backend exists: on Linux with bubblewrap a job's child process runs in a rebuilt root

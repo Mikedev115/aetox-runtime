@@ -122,6 +122,57 @@ pub struct Event {
     pub reason: String,
     pub api: String,
     pub alternative: String,
+    /// Whose failure it is: see `failure_kind`.
+    pub kind: String,
+    /// What the runtime refused or lacked while the job ran, caught or not.
+    pub runtime_limits: Vec<String>,
+    /// The job changed something outside itself before it failed.
+    pub effects: bool,
+}
+
+/// The code of a limit of this runtime that an error names only in its text.
+pub const LIMIT_CODE: &str = "unimplemented:api";
+
+/// Whether an error says, in the words this runtime uses, that it is the runtime's.
+pub fn says_limit(message: &str) -> bool {
+    const WORDS: [&str; 5] = [
+        "AetoxUnsupported: ",
+        "aetox-rt does not implement ",
+        " is not available in aetox-rt",
+        " is not implemented by aetox-rt",
+        " run with node: node <entry>",
+    ];
+    WORDS.iter().any(|w| message.contains(w))
+}
+
+/// Who has to act on a failed job, so that nobody edits a program for what its
+/// runtime lacks:
+///
+/// - `runtime`: this runtime cannot do it; the program may be right
+/// - `grant`: the caller did not allow it
+/// - `package`: a package is not installed
+/// - `limit`: the job was stopped at its time or its memory
+/// - `code`: the program itself
+///
+/// A job whose program threw an error of its own after this runtime had refused or
+/// lacked something is `unsure` (`Job::error_event`): `runtime_limits` names what.
+pub fn failure_kind(code: &str, message: &str) -> &'static str {
+    if code.starts_with("unimplemented:") || matches!(code, "internal" | "native:load" | "host.exit" | "host.unavailable") {
+        return "runtime";
+    }
+    if code.starts_with("denied") {
+        return "grant";
+    }
+    if code == "killed" {
+        return "limit";
+    }
+    if code == "module:not-found" {
+        // A file of the project that is not there is the program's own mistake.
+        let name = message.split('\'').nth(1).unwrap_or("");
+        let own = name.is_empty() || name.starts_with(['.', '/', '\\', '#']) || name.as_bytes().get(1) == Some(&b':') || name.starts_with("file:");
+        return if own { "code" } else { "package" };
+    }
+    if says_limit(message) { "runtime" } else { "code" }
 }
 
 impl Event {
@@ -145,6 +196,13 @@ impl Event {
             reason: s("reason"),
             api: s("api"),
             alternative: s("alternative"),
+            kind: s("kind"),
+            runtime_limits: o
+                .get("runtime_limits")
+                .and_then(|l| l.as_array())
+                .map(|l| l.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
+            effects: o.get("effects").and_then(|x| x.as_bool()).unwrap_or(false),
         })
     }
 }
@@ -168,3 +226,37 @@ pub fn killed_line(id: i64, reason: &str, ms: i64) -> String {
     })
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_says_whose_it_is() {
+        for (code, message, kind) in [
+            ("unimplemented:node:wasi", "", "runtime"),
+            ("unimplemented:export:node:fs#x", "", "runtime"),
+            ("internal", "prelude", "runtime"),
+            ("error", "Error: AetoxUnsupported: dns.resolveTlsa needs a resolver", "runtime"),
+            ("error", "Error: failed to load config: Session.connect() is not available in aetox-rt", "runtime"),
+            ("denied: fs /etc (allowed: nothing)", "", "grant"),
+            ("denied: native /a/b.node (allowed: nothing)", "", "grant"),
+            ("killed", "killed: rss", "limit"),
+            ("module:not-found", "Error: Cannot find module 'zod' imported from a.mjs", "package"),
+            ("module:not-found", "Error: Cannot find module './zod' imported from a.mjs", "code"),
+            ("module:not-found", "Error: Cannot find module 'C:\\a.js' imported from a.mjs", "code"),
+            ("error", "TypeError: x.foo is not a function", "code"),
+            ("error", "Error: the order is not implemented", "code"),
+            ("unsupported-syntax:x", "", "code"),
+        ] {
+            assert_eq!(failure_kind(code, message), kind, "{code} {message}");
+        }
+    }
+
+    #[test]
+    fn an_event_carries_what_the_host_saw() {
+        let e = Event::parse(r#"{"ev":"job.error","id":1,"kind":"code","runtime_limits":["node:wasi"],"effects":true}"#).unwrap();
+        assert_eq!((e.kind.as_str(), e.runtime_limits.len(), e.effects), ("code", 1, true));
+        assert!(!Event::parse(r#"{"ev":"job.error"}"#).unwrap().effects);
+    }
+}

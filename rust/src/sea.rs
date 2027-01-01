@@ -147,5 +147,5 @@ pub fn run(p: Payload) -> ! {
         // same as `aetox-rt run` gives the source it was built from.
         raw: true,
     };
-    crate::run_one(spec)
+    crate::run_one(spec, false)
 }

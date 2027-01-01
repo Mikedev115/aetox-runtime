@@ -3,6 +3,7 @@
 
 use super::clip::{self, Clip};
 use super::control::Control;
+use super::elsewhere::Ran;
 use super::grants;
 use super::tools::{resolve_path, Failure, JsResult};
 use crate::cli::audit;
@@ -136,7 +137,8 @@ impl Session {
         Ok(())
     }
 
-    pub fn run(&mut self, mut c: Call) -> Result<JsResult, RuntimeError> {
+    /// The answer, and for a job that failed what it ran with.
+    pub fn run(&mut self, mut c: Call) -> Result<(JsResult, Option<Ran>), RuntimeError> {
         if c.entry.trim().is_empty() {
             return Err(RuntimeError::new("invalid-arguments", "entry is required"));
         }
@@ -165,7 +167,7 @@ impl Session {
         });
         let (fs, net, env_names) = match narrowed {
             Ok(g) => g,
-            Err(f) => return Ok(failed(*f, 0, String::new(), String::new())),
+            Err(f) => return Ok((failed(f.judged(), 0, String::new(), String::new()), None)),
         };
         let cap = c.max_rss_mb.saturating_mul(1024 * 1024);
         // A host that already holds half of this call's limit — modules, or what
@@ -218,6 +220,7 @@ impl Session {
             let _ = self.host.as_ref().unwrap().tx.send(HostEv::Cancel);
         }
         let (mut stdout, mut stderr) = (Clip::new(max_out), Clip::new(max_out));
+        let mut effects = false;
         let res = loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let got = self.host.as_ref().unwrap().rx.recv_timeout(left);
@@ -239,13 +242,18 @@ impl Session {
                                 stdout: stdout.finish(),
                                 stderr: stderr.finish(),
                                 failure: None,
+                                lane: String::new(),
+                                fallback: None,
                             };
                         }
                         "job.error" => {
                             if cancelled && ev.code == "canceled" {
                                 break failed(killed("timeout", None), elapsed(), stdout.finish(), stderr.finish());
                             }
+                            effects = ev.effects;
                             let f = Failure {
+                                kind: ev.kind,
+                                runtime_limits: ev.runtime_limits,
                                 code: ev.code,
                                 message: clip::clip(ev.message, max_out),
                                 loc: ev.loc,
@@ -298,7 +306,19 @@ impl Session {
         if let Some(s) = &self.samp {
             s.disarm();
         }
-        Ok(res)
+        let ran = res.failure.is_some().then(|| Ran {
+            entry: c.entry,
+            args: c.args,
+            cwd: job.cwd,
+            fs: job.allow.fs,
+            net: job.allow.net,
+            env: job.env.into_iter().collect(),
+            timeout_ms: c.timeout_ms,
+            max_rss_mb: c.max_rss_mb,
+            max_output: max_out,
+            effects,
+        });
+        Ok((res, ran))
     }
 
     fn drop_host(&mut self) {
@@ -311,7 +331,7 @@ impl Session {
 }
 
 fn failed(failure: Failure, ms: i64, stdout: String, stderr: String) -> JsResult {
-    JsResult { ok: false, ms, runtime: runtime_tag(), stdout, stderr, failure: Some(failure) }
+    JsResult { ok: false, ms, runtime: runtime_tag(), stdout, stderr, failure: Some(failure), lane: String::new(), fallback: None }
 }
 
 fn killed(reason: &str, loc: Option<Loc>) -> Failure {
@@ -320,12 +340,13 @@ fn killed(reason: &str, loc: Option<Loc>) -> Failure {
         code: "killed".into(),
         message: format!("killed: {reason}"),
         reason: reason.into(),
+        kind: "limit".into(),
         loc,
         ..Default::default()
     }
 }
 
-fn env_for(names: &[String]) -> BTreeMap<String, String> {
+pub fn env_for(names: &[String]) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for name in names {
         if name == "*" {

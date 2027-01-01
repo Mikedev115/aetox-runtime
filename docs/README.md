@@ -31,6 +31,7 @@ Decisions:
 - [0004: the RAM gate is the peak of the tree](adr/0004-ram-gate-is-tree-peak-vs-vitest.md)
 - [0005: Rust only](adr/0005-rust-only.md)
 - [0006: Python, Rust and Go are lanes around their own engines](adr/0006-other-languages-are-lanes.md)
+- [0007: a sandbox around Node, go and cargo](adr/0007-a-sandbox-around-the-lanes.md)
 
 ## The record
 

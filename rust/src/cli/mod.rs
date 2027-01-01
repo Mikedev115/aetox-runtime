@@ -10,6 +10,7 @@ pub mod cargo;
 pub mod cc;
 pub mod check;
 pub mod compile;
+pub mod confine;
 pub mod dev;
 pub mod eval;
 pub mod flag;
@@ -74,6 +75,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         "go" => golang::cmd_go(rest),
         "cargo" => cargo::cmd_cargo(rest),
         "cmake" => cc::cmd_cmake(rest),
+        "sandbox" => confine::cmd_sandbox(rest),
         golang::TOOL_VERB => golang::cmd_go_tool(rest),
         // The hidden body of sandbox_win::wrap: the command line runs from a
         // self-exec shim so the parent keeps one argv to start and to kill.
@@ -526,7 +528,11 @@ pub const USAGE: &str = r#"aetox-rt — run JavaScript and TypeScript on the Aet
   aetox-rt run  [--deterministic] [--timeout=30s] [--max-heap=64MB] [--watch]
                 [--audit=FILE] [--coverage[=DIR]]
                 [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]... [--allow-env=NAME]...
-                [--allow-run=PROGRAM]... [--allow-native=PATH]... <entry> [args...]
+                [--allow-run=PROGRAM]... [--allow-native=PATH]...
+                [--fallback=node] <entry> [args...]
+                --fallback=node runs what this runtime cannot do on the system's
+                Node, in an OS sandbox with the same grants, unless the program had
+                printed or changed something before (AETOX_FALLBACK=node says the same)
                 --watch re-runs the entry when its directory tree changes,
                 until Ctrl+C; a run that fails does not stop it
                 --coverage writes V8 precise coverage as lcov.info into DIR
@@ -563,6 +569,7 @@ pub const USAGE: &str = r#"aetox-rt — run JavaScript and TypeScript on the Aet
                 serve the project, rebuild on change, reload the page
   aetox-rt mcp [--cwd=DIR] [--audit=FILE] [--allow-fs=PATH]...
                 [--allow-net=HOST[:PORT]]... [--allow-env=NAME]...
+                [--sandbox] [--fallback=node|off]
                 serve run_js, run_python and more to an MCP client over stdio (JSON-RPC 2.0, one
                 JSON object per line); the result is docs/A1-TOOL-CONTRACT.md
   aetox-rt py   [--with=PACKAGE,...] [--preload=MODULE,...] [--timeout=30s]
@@ -581,6 +588,13 @@ pub const USAGE: &str = r#"aetox-rt — run JavaScript and TypeScript on the Aet
   aetox-rt cargo <cargo command and its arguments>
                 the cargo on PATH; a dependency that any project here has
                 compiled is copied instead of compiled again
+  aetox-rt go|cargo --sandbox [--allow-fs=DIR]... [--allow-read=DIR]...
+                [--allow-env=NAME]... [--allow-net=*] <command>
+                the same tool, and every test, build script and program it starts,
+                in an OS sandbox: the project and these folders, no network. Each
+                --allow flag turns it on too, and so does AETOX_SANDBOX=1
+  aetox-rt sandbox forget <dir>
+                takes the sandbox's right off a folder (Windows leaves it there)
   aetox-rt cmake <cmake arguments>
                 the cmake on PATH, with GCC: an object that this computer has
                 made is taken instead of compiled again, in another checkout

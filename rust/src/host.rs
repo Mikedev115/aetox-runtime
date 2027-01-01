@@ -522,10 +522,13 @@ pub struct IoEvent {
 /// threads, and two interleaved `write` calls on one fd would tear a chunk in
 /// half. Bytes go out as they are: no line buffering, no re-encoding.
 pub static RAW_WRITE_LOCK: Mutex<()> = Mutex::new(());
+/// A program of a raw `run` has printed something, and it cannot be taken back.
+pub static RAW_WROTE: AtomicBool = AtomicBool::new(false);
 
 pub fn raw_write(fd: i32, bytes: &[u8]) {
     use std::io::Write;
     let _g = RAW_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    RAW_WROTE.store(true, Ordering::SeqCst);
     if fd == 1 {
         let mut out = crate::out::stdout();
         let _ = out.write_all(bytes);
@@ -667,6 +670,14 @@ pub struct Job {
     pub stamps: RefCell<HashMap<PathBuf, FileStamp>>,
     /// Paths that exist and were refused to this job, in the order asked.
     pub refused: RefCell<Vec<String>>,
+    /// What this runtime could not give the job, caught by the program or not:
+    /// a module it does not have, a native addon it was not allowed to load. A
+    /// package that catches such an error throws one of its own instead.
+    pub limits_hit: RefCell<Vec<String>>,
+    /// The job reached outside itself: a connection, a program, native code.
+    pub acted: Cell<bool>,
+    /// The generation of the file system when the job began.
+    pub fs_gen: u64,
     pub tainted: Cell<bool>,
     /// What the session's rehearsal linked, until a call imports of it.
     pub linked: RefCell<Vec<Linked>>,
@@ -923,6 +934,9 @@ impl Job {
             keeps_realm: Cell::new(false),
             stamps: RefCell::new(HashMap::new()),
             refused: RefCell::new(Vec::new()),
+            limits_hit: RefCell::new(Vec::new()),
+            acted: Cell::new(false),
+            fs_gen: crate::loader::FS_GEN.load(Ordering::Relaxed),
             tainted: Cell::new(false),
             linked: RefCell::new(Vec::new()),
             compiled: RefCell::new(Vec::new()),
@@ -1023,6 +1037,29 @@ impl Job {
     }
     pub fn next_f64(&self) -> f64 {
         (self.next_u32() as f64) / 4_294_967_296.0
+    }
+
+    // ---- what a second run would repeat ------------------------------------
+    fn reached(&self, allowed: bool) {
+        if allowed {
+            self.acted.set(true);
+        }
+    }
+    /// Whether the job changed anything that running it again would change twice.
+    pub fn had_effects(&self) -> bool {
+        self.acted.get() || crate::loader::FS_GEN.load(Ordering::Relaxed) != self.fs_gen
+    }
+    /// Notes an error that is this runtime's and not the program's.
+    pub fn note_limit(&self, code: &str) {
+        let what = match code.strip_prefix("unimplemented:") {
+            Some(w) => w,
+            None if code.starts_with("denied: native ") => code,
+            None => return,
+        };
+        let mut all = self.limits_hit.borrow_mut();
+        if all.len() < 10 && !all.iter().any(|w| w == what) {
+            all.push(what.to_string());
+        }
     }
 
     // ---- permissions -----------------------------------------------------
@@ -1169,6 +1206,7 @@ impl Job {
                     .map(|a| a.as_path())
             })
         };
+        self.reached(hit.is_some());
         let rule = hit.map(|h| h.display().to_string()).unwrap_or_default();
         self.audit("native", &p.display().to_string(), hit.is_some(), &rule);
         hit.is_some()
@@ -1192,6 +1230,7 @@ impl Job {
         let hit = self.allow_net.iter().find(|g| {
             g.as_str() == "*" || g.as_str() == host || g.as_str() == hostport
         });
+        self.reached(hit.is_some());
         self.audit(
             "net",
             hostport,
@@ -1208,6 +1247,7 @@ impl Job {
             .allow_net
             .iter()
             .find(|g| g.as_str() == "*" || g.as_str() == host);
+        self.reached(hit.is_some());
         self.audit("net", host, hit.is_some(), hit.map(|s| s.as_str()).unwrap_or(""));
         hit.is_some()
     }
@@ -1227,6 +1267,7 @@ impl Job {
                     g.as_str() == base
                 }
         });
+        self.reached(hit.is_some());
         self.audit("run", exe, hit.is_some(), hit.map(|s| s.as_str()).unwrap_or(""));
         hit.is_some()
     }
@@ -1347,8 +1388,20 @@ impl Job {
             Some(f) => json!({"file": f, "line": c.line, "col": c.col}),
             None => serde_json::Value::Null,
         };
-        json!({"v":0,"ev":"job.error","id":self.id,"code":c.code,
-               "message":c.message,"loc":loc,"ms":self.ms()})
+        let hit = self.limits_hit.borrow();
+        let kind = match crate::cli::protocol::failure_kind(&c.code, &c.message) {
+            "code" if !hit.is_empty() => "unsure",
+            k => k,
+        };
+        let mut v = json!({"v":0,"ev":"job.error","id":self.id,"code":c.code,
+               "message":c.message,"loc":loc,"ms":self.ms(),"kind":kind});
+        if !hit.is_empty() {
+            v["runtime_limits"] = json!(*hit);
+        }
+        if self.had_effects() {
+            v["effects"] = json!(true);
+        }
+        v
     }
 }
 
@@ -1722,6 +1775,9 @@ pub fn throw_full(
     msg: &str,
     loc: Option<(String, u32, u32)>,
 ) {
+    if code.starts_with("unimplemented:") || code.starts_with("denied: native ") {
+        job().note_limit(code);
+    }
     let m = match v8::String::new(scope, msg) {
         Some(m) => m,
         None => return,

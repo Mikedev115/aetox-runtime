@@ -27,6 +27,9 @@ struct TestLine<'a> {
     skipped: i64,
     #[serde(skip_serializing_if = "str::is_empty")]
     code: &'a str,
+    /// Who has to act: see `protocol::failure_kind`.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    kind: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
     reason: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
@@ -54,6 +57,7 @@ pub fn test_line(res: &TestResult) -> String {
         ms: res.ms,
         skipped: res.skipped,
         code: &res.code,
+        kind: if res.ok { "" } else { kind_of(res) },
         reason: &res.reason,
         message: &res.internal,
         failed: &res.failed,
@@ -61,6 +65,25 @@ pub fn test_line(res: &TestResult) -> String {
         via: &res.via,
         runtime: runtime_tag(),
     })
+}
+
+/// Whose failure a test file's is. Of several failing tests the first one that is
+/// the code's decides, so a limit of the runtime never hides a broken test.
+fn kind_of(res: &TestResult) -> &str {
+    if !res.kind.is_empty() {
+        return &res.kind;
+    }
+    if !res.reason.is_empty() {
+        return "limit";
+    }
+    message_kind(&res.code, &res.internal)
+}
+
+pub fn message_kind(code: &str, message: &str) -> &'static str {
+    match super::protocol::failure_kind(code, message) {
+        "code" if message.contains("denied: native ") || message.contains("denied: fs ") => "grant",
+        k => k,
+    }
 }
 
 pub fn report_result(file: &str, rep: &Result<Report, String>) -> TestResult {
@@ -79,6 +102,11 @@ pub fn report_result(file: &str, rep: &Result<Report, String>) -> TestResult {
             } else if r.failed > 0 {
                 res.code = "tests".into();
                 res.failed = r.failures.iter().map(|f| f.name.clone()).collect();
+                let kinds: Vec<&str> = r.failures.iter().map(|f| message_kind("", &f.message)).collect();
+                res.kind = kinds.iter().find(|k| **k == "code").or(kinds.first()).unwrap_or(&"code").to_string();
+                if res.kind == "code" && !note.is_empty() {
+                    res.kind = "unsure".into();
+                }
                 if let Some(f) = r.failures.first() {
                     res.internal = format!("{}: {}{}", f.name, f.message, note);
                 }

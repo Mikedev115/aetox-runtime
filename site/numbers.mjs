@@ -78,7 +78,7 @@ export const others = [
   ] },
   { id: 'behind', about: ['vite', 'node'], name: ['Where it is behind', 'จุดที่ยังแพ้'], from: 'docs/ARENA.md', rows: [
     [['vite build', 'vite build'], 's', ['9 Dec 2026', '9 ธ.ค. 2026'], [[N, 90.6]], 111.2],
-    [['Node’s own tests that pass', 'ชุด test ของ Node ที่ผ่าน'], '%', ['December 2026', 'ธันวาคม 2026'], [[B, 76.4]], 45.4, 'up'],
+    [['Node’s own tests that pass', 'ชุด test ของ Node ที่ผ่าน'], '%', ['v0.2.0, 10 Dec 2026', 'v0.2.0, 10 ธ.ค. 2026'], [[B, 76.4]], 45.4, 'up'],
   ] },
 ];
 

@@ -57,7 +57,7 @@ export default {
     list: [
       'There is no macOS build, and Linux on ARM64 has not been tested.',
       'Python on Linux needs bubblewrap (bwrap) and kernel 5.3 or newer.',
-      'It does not replace Node: it passes 45% of Node’s own test suite.',
+      'It does not replace Node: on 10 Dec 2026 (v0.2.0) it passed 45% of Node’s own test suite, and the suite has not been run again. Since v0.4.4 the main node: modules are Node’s own files: 441 of their 792 tests pass, from 158.',
       'The Windows program is not signed yet, so Windows may warn you the first time.',
     ],
   },

@@ -20,7 +20,9 @@ mod os;
 mod os;
 
 #[cfg(python_lane)]
-pub use os::PYTHON;
+pub use os::{too_wide, PYTHON};
+#[cfg(all(python_lane, target_os = "linux"))]
+pub use os::{contain, Contained, Limits};
 
 pub fn cmd_py(args: &[String]) -> i32 {
     #[cfg(python_lane)]

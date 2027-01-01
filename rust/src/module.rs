@@ -2011,7 +2011,7 @@ pub fn caught(tc: &mut v8::PinnedRef<'_, v8::TryCatch<v8::HandleScope>>) -> Caug
                 .map(|s| s.to_rust_string_lossy(tc))
                 .filter(|f| !f.is_empty() && f != "undefined");
             let line = msg.get_line_number(tc).unwrap_or(0) as u32;
-            let col = msg.get_start_column() as u32 + 1;
+            let col = (msg.get_start_column() as u32).wrapping_add(1);
             if let Some(f) = file {
                 if !f.starts_with("<aetox") {
                     // A transformed `.ts` file: the line V8 counted is in the
@@ -2099,6 +2099,8 @@ pub fn describe(scope: &v8::PinScope, exc: v8::Local<v8::Value>) -> Caught {
         message.clone()
     } else if let Some(c) = missing_export_code(&text) {
         c
+    } else if crate::cli::protocol::says_limit(&message) {
+        crate::cli::protocol::LIMIT_CODE.to_string()
     } else {
         "error".to_string()
     };
