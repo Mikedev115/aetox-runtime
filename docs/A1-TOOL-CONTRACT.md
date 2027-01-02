@@ -70,6 +70,22 @@ statements, or inside code V8 has no frame for.
 | `mcp.server.exit` | a supervised MCP server exited on its own — §5.3 |
 | `mcp.server.capped` | its restart budget is spent and it stays down — §5.3 |
 
+**`failure.kind` is the field to branch on first.** It says who has to act, so that nobody edits a program for what
+its runtime lacks. It is on every failure of every tool, and on `job.error` and failing `test` lines of the CLI:
+
+| kind | what it means |
+|---|---|
+| `code` | the program is wrong |
+| `runtime` | this runtime cannot do it; the program may be right |
+| `unsure` | the program threw an error of its own after the runtime had refused or lacked something, which `runtime_limits` names, also when the program caught it |
+| `grant` | the caller did not allow it |
+| `package` | a package is not installed |
+| `limit` | stopped at its time or memory |
+| `call` | the tool call itself: wrong arguments, no such file, no node on PATH |
+
+Limits that had the code `error` have `unimplemented:api` since this was added. `job.error` also has `effects: true` when the job
+changed a file, connected, started a program or loaded an addon before it failed.
+
 The node button's action is the app's: switch the project's runtime to `node`
 (`docs/SPEC.md` §4 decision: per-project choice) and run the same entry with the
 same `args`.
@@ -95,6 +111,7 @@ session's defaults:
 
     aetox-rt mcp [--cwd=DIR] [--audit=FILE]
                  [--allow-fs=PATH]... [--allow-net=HOST[:PORT]]... [--allow-env=NAME]...
+                 [--sandbox] [--fallback=node|off]
 
 `--cwd` is the project root: what every `entry` resolves against. `--audit` is
 §5.4 below. The three `--allow-*` flags are the session's grants — a call may
@@ -158,6 +175,19 @@ A failed job is **not** a protocol error: the result carries `failure` and
 — and never on `isError`. `run_js`'s result did not move when §6's tools arrived:
 `Result` is still exactly `{ok, ms, runtime, stdout, stderr, failure}`, and the
 three new tools answer with their own object instead.
+
+**What the runtime cannot do is answered by Node.** When `kind` is `runtime` or `unsure`, or a native addon was denied, the file runs again
+on the system's Node, in an OS sandbox with the grants of the call. The answer is then Node's, with `lane: "node"`, and `fallback` holds the
+first failure. An error like `x.y is not a function` is taken to Node too; when Node fails as well, the first failure stands and its
+`alternative` says so. Otherwise `alternative` says why there was no second run:
+
+- the program had changed something before it failed; it is never run twice then
+- no `--allow-fs` covers the entry and the working folder, since the sandbox opens nothing else
+- the network grant names hosts, and the sandbox has all of the network or none
+- on Windows, the program gives a child process a pipe, which Windows allows no program in a sandbox
+- there is no Node, or none that can: 22.15 or later on Windows
+
+A session started with `--fallback=off` has none of this. A second run counts from its own start, with the same `timeout_ms` and `max_rss_mb`.
 
 A session serves **one job at a time**. Measured: a call that runs into its
 500 ms timeout takes 923 ms end to end, and two calls sent at once take 1415 ms —
@@ -251,7 +281,7 @@ own job; nothing in a call adds one. `run_tests` and `run_build` take `fs` from
 that ceiling only, and a call whose directory the ceiling does not cover is
 refused with `denied: fs <dir> (allowed: …)` — the §3 code, unchanged. `run_node`
 has no grants of its own: node runs with the machine's permissions, which is
-what makes it the escape hatch §3's button uses.
+what makes it the escape hatch §3's button uses. In a session started with `--sandbox` it has the session's (§6.3).
 
 ### 6.1 `run_tests`
 
@@ -348,7 +378,12 @@ process, so the figure is what the build cost the session that made the call.
 | `max_rss_mb` | number | 256 | resident-set limit; past it the process is killed |
 | `cwd` | string | the session's project root | the job's working directory |
 
-The lane runs **the system `node`** — the one on `PATH`, with the machine's own
+**With `aetox-rt mcp --sandbox`** the lane runs in an AppContainer or bubblewrap: it reads and writes the folders of the session's
+`--allow-fs`, sees the variables of `--allow-env`, and has no network unless the session has `--allow-net=*`. An entry outside those
+folders is `denied: sandbox`, and so is every call on a computer where the sandbox cannot be made. `rss_peak` and the limit are then
+of all its processes together. `replay` does not run such a record again. `AETOX_SANDBOX=1` asks for it as the flag does.
+
+Without the flag the lane runs **the system `node`** — the one on `PATH`, with the machine's own
 permissions — as `node <entry> <args…>`, and two limits govern it: `timeout_ms`
 on the wall clock and `max_rss_mb` on the resident set, sampled every 15 ms.
 Past either one the whole **process tree** is killed, not just the one process:

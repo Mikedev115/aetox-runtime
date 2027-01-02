@@ -113,6 +113,7 @@ pub fn too_wide(real: &Path) -> bool {
         || closed.iter().any(|d| real.starts_with(d))
 }
 
+/// Zero is no limit.
 #[derive(Clone, Copy)]
 pub struct Limits {
     pub memory: u64,
@@ -143,9 +144,12 @@ pub struct Start<'a> {
     pub grants: &'a Grants,
 }
 
-fn line(s: &Start, filter: i32) -> Vec<String> {
-    let mut a: Vec<String> = ["--unshare-user", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try"]
+/// The sandbox around `see`, which opens folders in the words of bwrap: a root with
+/// nothing but the system in it, and a /tmp that ends with the program.
+fn around(see: &[String], net: bool, cwd: &str, memory: u64, filter: i32) -> Vec<String> {
+    let mut a: Vec<String> = ["--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try"]
         .iter()
+        .chain(if net { &[][..] } else { &["--unshare-net"][..] })
         .chain(&["--die-with-parent", "--new-session", "--as-pid-1", "--tmpfs", "/"])
         .map(|s| s.to_string())
         .collect();
@@ -162,9 +166,21 @@ fn line(s: &Start, filter: i32) -> Vec<String> {
         let f = format!("/etc/{}", f);
         add(&["--ro-bind-try", &f, &f]);
     }
-    let size = s.limits.memory.to_string();
-    add(&["--dev", "/dev", "--size", &size, "--tmpfs", "/dev/shm", "--remount-ro", "/dev", "--proc", "/proc"]);
-    add(&["--size", &size, "--tmpfs", "/tmp", "--dir", WORK]);
+    let size = memory.to_string();
+    let sized: &[&str] = if memory > 0 { &["--size", &size] } else { &[] };
+    add(&["--dev", "/dev"]);
+    add(sized);
+    add(&["--tmpfs", "/dev/shm", "--remount-ro", "/dev", "--proc", "/proc"]);
+    add(sized);
+    add(&["--tmpfs", "/tmp", "--dir", WORK]);
+    a.extend(see.iter().cloned());
+    a.extend(["--remount-ro", "/", "--chdir", cwd, "--seccomp", &filter.to_string(), "--"].map(String::from));
+    a
+}
+
+fn line(s: &Start) -> (Vec<String>, Vec<String>) {
+    let mut see: Vec<String> = Vec::new();
+    let mut add = |x: &[&str]| see.extend(x.iter().map(|s| s.to_string()));
     for g in &s.grants.0 {
         let g = g.to_string_lossy();
         add(&["--bind", &g, &g]);
@@ -174,14 +190,14 @@ fn line(s: &Start, filter: i32) -> Vec<String> {
     for (from, to) in s.see {
         add(&["--ro-bind", &from.to_string_lossy(), &to.to_string_lossy()]);
     }
-    let cwd = s.cwd.map(|c| c.to_string_lossy()).unwrap_or(WORK.into());
-    add(&["--remount-ro", "/", "--chdir", &cwd, "--seccomp", &filter.to_string(), "--"]);
+    let mut a: Vec<String> = Vec::new();
+    let mut add = |x: &[&str]| a.extend(x.iter().map(|s| s.to_string()));
     // -I: no PYTHON* variables, no user packages, not the current folder.
     // -S: the boot file adds the packages, a system's own hooks stay out.
     add(&[&s.exe.to_string_lossy(), "-I", "-S", "-B", "-X", "utf8", "-X", &format!("pycache_prefix={}", PYC)]);
     add(&[&s.boot.to_string_lossy()]);
     a.extend(s.args.iter().cloned());
-    a
+    (see, a)
 }
 
 type Task = Box<dyn FnOnce() + Send>;
@@ -203,16 +219,28 @@ fn on_starter<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Resu
 }
 
 pub fn start(_n: u64, s: &Start) -> Result<(Contained, Scratch), String> {
+    let (see, argv) = line(s);
+    let mut env = s.env.to_vec();
+    env.push(format!("HOME={}", WORK));
+    contain(&see, false, s.cwd.unwrap_or(Path::new(WORK)), &argv, &env, s.limits, true).map(|p| (p, Scratch))
+}
+
+/// Starts `argv` in a sandbox of its own. With `piped` its streams are in the answer;
+/// without, they are this process's.
+pub fn contain(see: &[String], net: bool, cwd: &Path, argv: &[String], env: &[String], limits: &Limits, piped: bool) -> Result<Contained, String> {
     let bwrap = super::super::replay::look_path("bwrap")
-        .ok_or("the Python lane needs bubblewrap on Linux (no bwrap on PATH); it refuses to run code without a boundary")?;
-    let filter = filter_pipe(s.limits.processes)?;
+        .ok_or("this needs bubblewrap on Linux (no bwrap on PATH); nothing is run without a boundary")?;
+    let filter = filter_pipe(limits.processes)?;
     let fd = filter.as_raw_fd();
     let mut c = Command::new(bwrap);
+    c.args(around(see, net, &cwd.to_string_lossy(), limits.memory, fd)).args(argv);
     // In its environment and not in its arguments, which every user can read.
-    c.args(line(s, fd)).env_clear().envs(s.env.iter().filter_map(|kv| kv.split_once('=')));
-    c.env("HOME", WORK).current_dir("/").process_group(0);
-    c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let memory = s.limits.memory;
+    c.env_clear().envs(env.iter().filter_map(|kv| kv.split_once('=')));
+    c.current_dir("/").process_group(0);
+    if piped {
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+    let memory = limits.memory;
     let hold = move || limit_and_close(memory, fd);
     // Only system calls, as it must be between fork and exec.
     unsafe { c.pre_exec(hold) };
@@ -230,25 +258,27 @@ pub fn start(_n: u64, s: &Start) -> Result<(Contained, Scratch), String> {
         process: process.as_ref().ok().and_then(|p| p.try_clone().ok()),
         inner: OnceCell::new(),
         done: Cell::new(None),
-        limits: *s.limits,
+        limits: *limits,
         stdin: own(child.stdin.take().map(Into::into)),
         stdout: own(child.stdout.take().map(Into::into)),
         stderr: own(child.stderr.take().map(Into::into)),
     };
     // An error here drops `p`, which ends the process.
     process.map_err(|e| format!("pidfd_open: {} (Linux 5.3 or later is needed)", e))?;
-    Ok((p, Scratch))
+    Ok(p)
 }
 
 fn limit_and_close(memory: u64, keep: i32) -> std::io::Result<()> {
     let failed = || Err(std::io::Error::last_os_error());
     unsafe {
-        // Never above what the person's own limit allows.
-        let mut data = Rlimit { soft: 0, hard: u64::MAX };
-        getrlimit(RLIMIT_DATA, &mut data);
-        let memory = memory.min(data.hard);
-        if setrlimit(RLIMIT_DATA, &Rlimit { soft: memory, hard: memory }) != 0 {
-            return failed();
+        if memory > 0 {
+            // Never above what the person's own limit allows.
+            let mut data = Rlimit { soft: 0, hard: u64::MAX };
+            getrlimit(RLIMIT_DATA, &mut data);
+            let memory = memory.min(data.hard);
+            if setrlimit(RLIMIT_DATA, &Rlimit { soft: memory, hard: memory }) != 0 {
+                return failed();
+            }
         }
         // One byte: also a handler that reads core dumps from a pipe is left
         // out, which it is not with none.
@@ -256,7 +286,7 @@ fn limit_and_close(memory: u64, keep: i32) -> std::io::Result<()> {
         // A thread's stack counts as memory in full, and its size is this
         // limit at the start. The boot file gives the main thread its 8 MB.
         let mut stack = Rlimit { soft: 0, hard: 0 };
-        if getrlimit(RLIMIT_STACK, &mut stack) == 0 {
+        if memory > 0 && getrlimit(RLIMIT_STACK, &mut stack) == 0 {
             stack.soft = stack.soft.min(2 << 20);
             setrlimit(RLIMIT_STACK, &stack);
         }
@@ -356,6 +386,17 @@ impl Contained {
         }
         unsafe { kill(self.pid, SIGKILL) };
         self.wait(5000);
+    }
+
+    /// What the job and all it started hold now, in bytes; shared pages are divided.
+    pub fn held(&self) -> u64 {
+        let Some(first) = self.inner() else { return 0 };
+        let (mut all, mut i) = (vec![first.0], 0);
+        while i < all.len() {
+            all.extend(children(all[i]));
+            i += 1;
+        }
+        all.iter().map(|p| kilobytes(&format!("/proc/{}/smaps_rollup", p), &["Pss:"])).sum::<u64>() << 10
     }
 
     /// Why the job has to be ended, for what the limits of the kernel let by.

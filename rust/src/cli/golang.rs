@@ -31,8 +31,14 @@ const GOMEMLIMIT: &str = "1500MiB";
 
 pub fn cmd_go(args: &[String]) -> i32 {
     let mut cores = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
-    let mut args = args;
-    if let Some(v) = args.first().and_then(|a| a.strip_prefix("--cores=")) {
+    let (allow, own, args) = match super::confine::Allow::take(args, "cores") {
+        Ok(a) => a,
+        Err(e) => {
+            failf(format!("go: {}", e));
+            return 2;
+        }
+    };
+    if let Some(v) = own.last().map(|a| a.strip_prefix("--cores=").unwrap_or("")) {
         match v.parse() {
             Ok(n) if n > 0 => cores = n,
             _ => {
@@ -40,16 +46,24 @@ pub fn cmd_go(args: &[String]) -> i32 {
                 return 2;
             }
         }
-        args = &args[1..];
     }
     let Some(go) = super::replay::look_path("go") else {
         failf("go: no go on PATH");
         return 2;
     };
+    if allow.on {
+        return super::confine::go::cmd(&go, &allow, args);
+    }
     let lane = Lane { go, cores };
     let rest = args.get(1..).unwrap_or_default();
     match args.first().map(String::as_str) {
-        Some("test") => lane.test(rest).unwrap_or_else(|| lane.pass(args, Reach::Tools)),
+        // -toolexec starts this program once for every tool: in a small module that
+        // is more than all it saves, 0.15 s of 0.44 for `go test ./...`.
+        Some("test") => lane.test(rest).unwrap_or_else(|| {
+            let root = std::env::current_dir().ok().and_then(|d| d.ancestors().find(|a| a.join("go.mod").is_file()).map(Path::to_path_buf));
+            let small = root.is_some_and(|r| !r.join("go.work").is_file() && small_module(&r));
+            lane.pass(args, if small { Reach::None } else { Reach::Tools })
+        }),
         Some("run") => lane.run(rest).unwrap_or_else(|| lane.pass(args, Reach::Tools)),
         // These start nothing but the tools, so the environment is enough.
         Some("build" | "vet" | "install" | "list") => lane.pass(args, Reach::All),
@@ -313,6 +327,31 @@ fn source_size(dir: &Path) -> (u64, std::collections::HashMap<String, u64>) {
         }
     }
     (all, tests)
+}
+
+/// Whether all the Go of a module is less than one big package. A tree that takes
+/// long to look through is not small.
+fn small_module(root: &Path) -> bool {
+    let (mut left, mut seen, mut bytes) = (vec![root.to_path_buf()], 0, 0);
+    while let Some(dir) = left.pop() {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            seen += 1;
+            if seen > 4000 {
+                return false;
+            }
+            let (name, Ok(kind)) = (e.file_name().to_string_lossy().into_owned(), e.file_type()) else { continue };
+            // Folders go does not look into, and those of other tools.
+            if kind.is_dir() && !name.starts_with(['.', '_']) && !matches!(name.as_str(), "node_modules" | "testdata" | "vendor") {
+                left.push(e.path());
+            } else if kind.is_file() && name.ends_with(".go") {
+                bytes += e.metadata().map_or(0, |m| m.len());
+                if bytes >= BIG {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Name, size and time of each file of a package folder.
@@ -717,6 +756,24 @@ mod tests {
 
     fn v(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn a_module_is_small_by_the_go_in_it() {
+        let d = std::env::temp_dir().join(format!("aetox-small-{}", std::process::id()));
+        for p in ["a/b", "node_modules/x", "testdata"] {
+            std::fs::create_dir_all(d.join(p)).unwrap();
+        }
+        let big = vec![b' '; BIG as usize];
+        std::fs::write(d.join("a/b/x.go"), "package b").unwrap();
+        // Not go's, and not looked into.
+        std::fs::write(d.join("node_modules/x/x.go"), &big).unwrap();
+        std::fs::write(d.join("testdata/x.go"), &big).unwrap();
+        std::fs::write(d.join("a/data.bin"), &big).unwrap();
+        assert!(small_module(&d));
+        std::fs::write(d.join("a/y.go"), &big).unwrap();
+        assert!(!small_module(&d));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

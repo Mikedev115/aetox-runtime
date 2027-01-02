@@ -26,6 +26,10 @@ pub struct Options {
     pub allow_net: Vec<String>,
     pub allow_env: Vec<String>,
     pub stateful: Option<bool>,
+    /// `run_node` runs in the sandbox of the system too.
+    pub sandbox: bool,
+    /// A `run_js` that this runtime cannot do runs on Node, in that sandbox.
+    pub fallback: bool,
 }
 
 pub struct Server {
@@ -222,7 +226,7 @@ impl Server {
                 self.reply(id, r);
             }
             "notifications/initialized" | "initialized" => {}
-            "tools/list" => self.reply(id, json!({"tools": tools::tools_list()})),
+            "tools/list" => self.reply(id, json!({"tools": tools::tools_list(self.opts.sandbox)})),
             "tools/call" => {
                 if let Some(raw) = id {
                     // Cancelled while it waited its turn: it never runs, and
@@ -326,7 +330,8 @@ impl Server {
             cwd: a.cwd,
         });
         let (res, is_error) = match res {
-            Ok(r) => (r, false),
+            Ok((r, Some(ran))) => (self.or_on_node(r, &ran), false),
+            Ok((r, None)) => (r, false),
             Err(RuntimeError { code, message }) => (
                 JsResult {
                     ok: false,
@@ -334,7 +339,9 @@ impl Server {
                     runtime: crate::cli::runtime_tag(),
                     stdout: String::new(),
                     stderr: String::new(),
-                    failure: Some(Failure { code, message, ..Default::default() }),
+                    failure: Some(Failure { code, message, ..Default::default() }.judged()),
+                    lane: String::new(),
+                    fallback: None,
                 },
                 true,
             ),
@@ -349,7 +356,7 @@ impl Server {
                 Some(s) => serde_json::from_str(s).map_err(|e| super::go_decode_err(&e)),
             }
         }
-        let res: ToolResult = match name {
+        let mut res: ToolResult = match name {
             tools::RUN_TESTS => match decode(args) {
                 Ok(a) => self.run_tests(a),
                 Err(e) => return self.reply_err(id, -32602, &format!("invalid arguments: {e}")),
@@ -372,6 +379,7 @@ impl Server {
             _ => return self.reply_err(id, -32602, &format!("unknown tool: {name}")),
         };
         let _ = LANE_ISOLATE;
+        res.failure = res.failure.map(Failure::judged);
         self.reply_text(id, json_line(&res), false);
     }
 }

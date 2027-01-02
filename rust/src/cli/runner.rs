@@ -63,6 +63,8 @@ pub struct TestResult {
     pub ok: bool,
     pub ms: i64,
     pub code: String,
+    /// Whose failure it is (`protocol::failure_kind`); empty asks `code`.
+    pub kind: String,
     pub reason: String,
     pub internal: String,
     /// The name of every test that failed; `internal` tells about the first.

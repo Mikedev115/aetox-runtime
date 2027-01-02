@@ -36,6 +36,16 @@ pub fn cmd_cargo(args: &[String]) -> i32 {
         failf("cargo: no cargo on PATH");
         return 2;
     };
+    let (allow, _, args) = match super::confine::Allow::take(args, "") {
+        Ok(a) => a,
+        Err(e) => {
+            failf(format!("cargo: {}", e));
+            return 2;
+        }
+    };
+    if allow.on {
+        return super::confine::cargo::cmd(&cargo, &allow, args);
+    }
     let mut c = Command::new(cargo);
     c.args(args);
     // Someone who has a wrapper of their own, like sccache, chose it.

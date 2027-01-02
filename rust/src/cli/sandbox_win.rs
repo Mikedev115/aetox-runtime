@@ -321,6 +321,10 @@ fn profile_sid(name: &[u16]) -> Result<Psid, String> {
 }
 
 fn grant(path: &str, mask: u32, sid: Psid) -> Result<Restore, String> {
+    add_ace(path, mask, GRANT_ACCESS, sid)
+}
+
+fn add_ace(path: &str, mask: u32, mode: u32, sid: Psid) -> Result<Restore, String> {
     let real = std::fs::canonicalize(Path::new(path))
         .map_err(|e| format!("grant {}: {}", path, e))?;
     let text = plain_path(&real);
@@ -348,7 +352,7 @@ fn grant(path: &str, mask: u32, sid: Psid) -> Result<Restore, String> {
     }
     let entry = ExplicitAccessW {
         permissions: mask,
-        mode: GRANT_ACCESS,
+        mode,
         inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
         trustee: TrusteeW {
             multiple_trustee: null_mut(),

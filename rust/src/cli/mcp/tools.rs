@@ -28,6 +28,26 @@ pub struct Failure {
     pub alternative: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub reason: String,
+    /// Who has to act on it: see `protocol::failure_kind`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    /// What the runtime refused or lacked while the program ran.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub runtime_limits: Vec<String>,
+}
+
+impl Failure {
+    pub fn judged(mut self) -> Failure {
+        if self.kind.is_empty() {
+            self.kind = match self.code.as_str() {
+                // The call itself, or the machine, and not a program.
+                "invalid-arguments" | "not-found" | "no-tests" | "no-node" | "spawn" | "start" => "call",
+                code => crate::cli::protocol::failure_kind(code, &self.message),
+            }
+            .into();
+        }
+        self
+    }
 }
 
 #[derive(Serialize)]
@@ -38,6 +58,11 @@ pub struct JsResult {
     pub stdout: String,
     pub stderr: String,
     pub failure: Option<Failure>,
+    /// `node` when the answer is that of the system's Node, and then why.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub lane: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Failure>,
 }
 
 #[derive(Serialize, Default)]
@@ -69,6 +94,16 @@ runtime's own code (unimplemented:<module>, denied: <kind> <target>,
 unsupported-syntax:<what>, module:not-found) and, when the host killed the job,
 code \"killed\" with a reason (timeout | rss | heap).
 
+failure.kind says who has to act: \"code\" the program is wrong; \"runtime\" this
+runtime cannot do it and the program may be right, so do not edit it for that;
+\"unsure\" the program failed after the runtime refused it something, named in
+runtime_limits; \"grant\" a permission is missing; \"package\" one is not installed;
+\"limit\" it was stopped at its time or memory.
+
+What this runtime cannot do runs again on the system's Node by itself, in an OS
+sandbox with the same grants: the answer then has lane \"node\", and fallback holds
+the first failure. A program that had changed something before is not run twice.
+
 Every call runs the file again from what is on disk now. Packages stay loaded
 between calls until one of their files changes.
 
@@ -99,6 +134,12 @@ fs comes from the session's --allow-fs only; nothing in a call widens it.";
 const RUN_NODE_DESCRIPTION: &str = "Run a file on the system Node and return one object: {ok, lane, ms, rss_peak, digest, failure}.
 
 entry is resolved against cwd (default: the session's project root) and started as \"node <entry> <args...>\"; lane is \"node\". It is the escape hatch for what the runtime does not implement, so it has no grants of its own — node runs with the machine's own permissions, not the session's.
+
+A run past timeout_ms (default 30000) is killed and answers code \"killed\" with reason \"timeout\"; one past max_rss_mb (default 256) is killed with reason \"rss\". digest holds the exit line, the program's own output and, on failure, the error with five source lines around it.";
+
+const RUN_NODE_SANDBOXED: &str = "Run a file on the system Node in a sandbox of the operating system and return one object: {ok, lane, ms, rss_peak, digest, failure}.
+
+entry is resolved against cwd (default: the session's project root) and started as \"node <entry> <args...>\"; lane is \"node\". It reads and writes the folders of the session's --allow-fs and nothing else, has no network unless the session has --allow-net=*, and sees the environment names of --allow-env. On Windows child_process works with stdio 'inherit', 'ignore' or a file, not with pipes.
 
 A run past timeout_ms (default 30000) is killed and answers code \"killed\" with reason \"timeout\"; one past max_rss_mb (default 256) is killed with reason \"rss\". digest holds the exit line, the program's own output and, on failure, the error with five source lines around it.";
 
@@ -222,12 +263,13 @@ fn run_node_schema() -> Value {
     })
 }
 
-pub fn tools_list() -> Vec<Value> {
+pub fn tools_list(sandbox: bool) -> Vec<Value> {
+    let run_node = if sandbox { RUN_NODE_SANDBOXED } else { RUN_NODE_DESCRIPTION };
     [
         (RUN_JS, RUN_JS_DESCRIPTION, run_js_schema()),
         (RUN_TESTS, RUN_TESTS_DESCRIPTION, run_tests_schema()),
         (RUN_BUILD, RUN_BUILD_DESCRIPTION, run_build_schema()),
-        (RUN_NODE, RUN_NODE_DESCRIPTION, run_node_schema()),
+        (RUN_NODE, run_node, run_node_schema()),
         (RUN_PYTHON, RUN_PYTHON_DESCRIPTION, run_python_schema()),
     ]
     .into_iter()
@@ -442,8 +484,18 @@ impl Server {
         }
         res.ok = failed == 0;
         res.ms = start.elapsed().as_millis() as i64;
+        let mut output = Vec::new();
         if !res.ok {
+            // One test that the code broke is enough for the code to be looked at.
+            let kinds: Vec<&str> = fails.iter().map(|f| crate::cli::test::message_kind("", &f.message)).collect();
+            let limits = kinds.iter().filter(|k| **k == "runtime").count();
+            if limits > 0 {
+                output.push(format!(
+                    "{limits} of these are limits of this runtime and not mistakes in the code: `aetox-rt test --confirm` asks the project's own vitest about the files"
+                ));
+            }
             res.failure = Some(Failure {
+                kind: kinds.iter().find(|k| **k == "code").or(kinds.first()).unwrap_or(&"code").to_string(),
                 code: "tests-failed".into(),
                 message: format!("{failed} failed in {}", rel_to(&root, &dir)),
                 loc: fails.iter().find_map(|f| f.loc.clone()),
@@ -453,9 +505,9 @@ impl Server {
         let hc = if hosts == 1 { "1 host".to_string() } else { format!("{hosts} hosts") };
         res.digest = digest::build(Spec {
             summary: format!("{passed} passed, {failed} failed ({hc}, {} ms)", res.ms),
+            output,
             failures: fails,
             base: dir,
-            ..Default::default()
         });
         res
     }
@@ -542,6 +594,9 @@ impl Server {
         }
         if !file_exists(&entry) {
             return self.refused(res, start, &cwd, Failure { code: "not-found".into(), message: format!("no file at {entry}"), ..Default::default() });
+        }
+        if self.opts.sandbox {
+            return self.run_node_sandboxed(&entry, &a.args, &cwd, a.timeout_ms, a.max_rss_mb);
         }
         let Some(node) = crate::cli::replay::look_path("node") else {
             return self.refused(
@@ -759,7 +814,9 @@ fn python_result(r: Result<(), Failure>) -> JsResult {
         runtime: crate::cli::runtime_tag(),
         stdout: String::new(),
         stderr: String::new(),
-        failure: r.err(),
+        failure: r.err().map(Failure::judged),
+        lane: String::new(),
+        fallback: None,
     }
 }
 

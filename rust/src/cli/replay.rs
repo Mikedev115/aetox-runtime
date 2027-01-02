@@ -36,6 +36,10 @@ pub fn cmd_replay(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if rec.lane == audit::LANE_BOXED {
+        failf(format!("replay: job {} ran on Node in a sandbox, whose grants are not in the record; run {} yourself to see it again", job, rec.spec.entry));
+        return 2;
+    }
     if rec.lane == audit::LANE_NODE {
         return replay_node(&rec, job);
     }

@@ -40,6 +40,7 @@ JavaScript, and the second compiles it in. Make the snapshot again after a chang
 | `node verify/go-lane.mjs` | `aetox-rt go` answers as `go` does |
 | `node verify/cargo-lane.mjs` | `aetox-rt cargo` answers as `cargo` does |
 | `node verify/cmake-lane.mjs` | `aetox-rt cmake` answers as `cmake` with GCC does; needs cmake, ninja and g++ |
+| `node verify/sandbox-lanes.mjs` | the sandbox around Node, go and cargo, and the fallback to Node |
 | `node verify/mcp-session.mjs` | what an MCP session promises an agent |
 
 Each takes the path of an `aetox-rt` as its argument, except the first two, which use `bin/`.

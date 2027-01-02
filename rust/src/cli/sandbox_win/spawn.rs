@@ -23,6 +23,7 @@ const JOB_LIMIT_DIE_ON_UNHANDLED: u32 = 0x0000_0400;
 const JOB_LIMIT_KILL_ON_CLOSE: u32 = 0x0000_2000;
 /// Every AppContainer, whatever its name ("ALL APPLICATION PACKAGES").
 const ALL_CONTAINERS: &str = "S-1-15-2-1";
+const REVOKE_ACCESS: u32 = 4;
 
 #[repr(C)]
 #[derive(Default)]
@@ -65,11 +66,15 @@ extern "system" {
     fn QueryInformationJobObject(job: Handle, class: u32, info: *mut c_void, size: u32, got: *mut u32) -> i32;
     fn TerminateJobObject(job: Handle, code: u32) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+    fn GetCurrentProcess() -> isize;
+    fn DuplicateHandle(from: Handle, h: Handle, to: Handle, copy: *mut Handle, access: u32, inherit: i32, options: u32) -> i32;
 }
 
 #[link(name = "advapi32")]
 extern "system" {
     fn ConvertStringSidToSidW(text: *const u16, sid: *mut Psid) -> i32;
+    fn GetAce(acl: *const c_void, index: u32, ace: *mut *mut u8) -> i32;
+    fn EqualSid(a: Psid, b: Psid) -> i32;
 }
 
 fn last(what: &str) -> String {
@@ -79,33 +84,21 @@ fn last(what: &str) -> String {
 /// Lets every container read `dir` and what is made in it later. For a folder
 /// of ours that is still empty; it is not undone.
 pub fn open_to_containers(dir: &Path) -> Result<(), String> {
-    let mut sid: Psid = null_mut();
-    if unsafe { ConvertStringSidToSidW(wide(ALL_CONTAINERS).as_ptr(), &mut sid) } == 0 {
-        return Err(last("ConvertStringSidToSidW"));
-    }
-    let r = grant(&dir.to_string_lossy(), RX, sid);
-    unsafe { LocalFree(sid) };
-    // The old ACL is dropped, not restored.
-    r.map(|r| unsafe {
-        LocalFree(r.sd);
-    })
+    Capability::all_containers()?.open(dir, false)
 }
 
+/// Zero is no limit.
 pub struct Limits {
     pub memory: u64,
     pub processes: u32,
 }
 
-/// Folders of the person that every container of one session may use. The ACE
-/// names a capability, not a container: each job has a container of its own,
-/// and rewriting the ACL of a project for every job would cost seconds.
-pub struct Grants {
-    sid: Psid,
-    restores: Vec<Restore>,
-}
+/// A right that only the containers hold which this program gives it to.
+pub struct Capability(Psid);
 
-impl Grants {
-    pub fn new(name: &str) -> Result<Grants, String> {
+impl Capability {
+    /// The same name is the same right, in every process and on every day.
+    pub fn named(name: &str) -> Result<Capability, String> {
         // How Windows derives the SID of a capability from its name.
         let name: Vec<u8> = name.to_uppercase().encode_utf16().flat_map(u16::to_le_bytes).collect();
         let hash = ring::digest::digest(&ring::digest::SHA256, &name);
@@ -113,18 +106,98 @@ impl Grants {
         for w in hash.as_ref().chunks(4) {
             text.push_str(&format!("-{}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])));
         }
+        Capability::parse(&text)
+    }
+
+    /// What every container holds.
+    pub fn all_containers() -> Result<Capability, String> {
+        Capability::parse(ALL_CONTAINERS)
+    }
+
+    /// Windows' own: connections out of this computer.
+    pub fn internet() -> Result<Capability, String> {
+        Capability::parse("S-1-15-3-1")
+    }
+
+    fn parse(text: &str) -> Result<Capability, String> {
         let mut sid: Psid = null_mut();
-        if unsafe { ConvertStringSidToSidW(wide(&text).as_ptr(), &mut sid) } == 0 {
+        if unsafe { ConvertStringSidToSidW(wide(text).as_ptr(), &mut sid) } == 0 {
             return Err(last("ConvertStringSidToSidW"));
         }
-        Ok(Grants { sid, restores: Vec::new() })
+        Ok(Capability(sid))
+    }
+
+    /// Lets its holders use `dir` and all below it, until `take_back`.
+    pub fn open(&self, dir: &Path, write: bool) -> Result<(), String> {
+        keep(grant(&dir.to_string_lossy(), if write { MODIFY } else { RX }, self.0)?);
+        Ok(())
+    }
+
+    /// Takes every right on `dir` from its holders.
+    pub fn take_back(&self, dir: &Path) -> Result<(), String> {
+        keep(add_ace(&dir.to_string_lossy(), 0, REVOKE_ACCESS, self.0)?);
+        Ok(())
+    }
+
+    /// Whether `path` itself names this right.
+    pub fn is_on(&self, path: &Path) -> bool {
+        let w = wide(&plain_path(path));
+        let (mut dacl, mut sd): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
+        let e = unsafe {
+            GetNamedSecurityInfoW(w.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), &mut dacl, null_mut(), &mut sd)
+        };
+        if e != 0 {
+            return false;
+        }
+        let mut found = false;
+        let mut i = 0;
+        let mut ace: *mut u8 = null_mut();
+        while !found && !dacl.is_null() && unsafe { GetAce(dacl, i, &mut ace) } != 0 {
+            // ACE_HEADER and the mask are four bytes each; the SID follows in
+            // the two kinds of entry that are written here.
+            found = unsafe { *ace <= 1 && EqualSid(ace.add(8) as Psid, self.0) != 0 };
+            i += 1;
+        }
+        unsafe { LocalFree(sd) };
+        found
+    }
+}
+
+/// The entry stays: what was there before is not put back.
+fn keep(r: Restore) {
+    unsafe { LocalFree(r.sd) };
+}
+
+impl Drop for Capability {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// Folders of the person that every container of one session may use. The ACE
+/// names a capability, not a container: each job has a container of its own,
+/// and rewriting the ACL of a project for every job would cost seconds.
+pub struct Grants {
+    right: Capability,
+    restores: Vec<Restore>,
+}
+
+impl Grants {
+    pub fn new(name: &str) -> Result<Grants, String> {
+        Ok(Grants { right: Capability::named(name)?, restores: Vec::new() })
     }
 
     /// Read and write below `dir`, until this is dropped.
     pub fn allow(&mut self, dir: &str) -> Result<(), String> {
-        let r = grant(dir, MODIFY, self.sid)?;
+        let r = grant(dir, MODIFY, self.right.0)?;
         self.restores.push(r);
         Ok(())
+    }
+
+    /// What a container has to hold to use them.
+    pub fn rights(&self) -> Vec<&Capability> {
+        // Windows refuses a pointer to a list of none.
+        if self.restores.is_empty() { Vec::new() } else { vec![&self.right] }
     }
 }
 
@@ -133,7 +206,6 @@ impl Drop for Grants {
         for r in self.restores.iter_mut().rev() {
             r.undo();
         }
-        unsafe { LocalFree(self.sid) };
     }
 }
 
@@ -161,25 +233,31 @@ impl Container {
         Ok(())
     }
 
-    pub fn spawn(&self, argv: &[String], dir: &Path, env: &[String], limits: &Limits, grants: &Grants) -> Result<Contained, String> {
+    /// The process has the rights in `held` and no other, so no network unless
+    /// `Capability::internet` is there. With `piped` its streams are in what this
+    /// returns; without, they are this process's own.
+    pub fn spawn(&self, argv: &[String], dir: &Path, env: &[String], limits: &Limits, held: &[&Capability], piped: bool) -> Result<Contained, String> {
         let job = job_object(limits)?;
-        let (child_in, ours_in) = pipe(false)?;
-        let (ours_out, child_out) = pipe(true)?;
-        let (ours_err, child_err) = pipe(true)?;
-        // The only capability is our own and opens the granted folders; none
-        // of Windows' is here, so there is no network.
-        let any = !grants.restores.is_empty();
-        let mut held = [SidAndAttributes { sid: grants.sid, attributes: SE_GROUP_ENABLED }];
+        let (child, ours) = if piped {
+            let (child_in, ours_in) = pipe(false)?;
+            let (ours_out, child_out) = pipe(true)?;
+            let (ours_err, child_err) = pipe(true)?;
+            ([child_in, child_out, child_err], [Some(File::from(ours_in)), Some(File::from(ours_out)), Some(File::from(ours_err))])
+        } else {
+            ([own_stream(STD_INPUT, false)?, own_stream(STD_OUTPUT, true)?, own_stream(STD_ERROR, true)?], [None, None, None])
+        };
+        let any = !held.is_empty();
+        let mut held: Vec<SidAndAttributes> = held.iter().map(|c| SidAndAttributes { sid: c.0, attributes: SE_GROUP_ENABLED }).collect();
         let caps = SecurityCapabilities {
             sid: self.0.sid,
             // Windows refuses a pointer to a list of none.
             capabilities: if any { held.as_mut_ptr() as *mut c_void } else { null_mut() },
-            count: u32::from(any),
+            count: held.len() as u32,
             reserved: 0,
         };
         // Only these three are inherited: a second process started meanwhile
         // must not hold this one's pipes open, or read them.
-        let handles: [Handle; 3] = [child_in.as_raw_handle(), child_out.as_raw_handle(), child_err.as_raw_handle()];
+        let handles: [Handle; 3] = [child[0].as_raw_handle(), child[1].as_raw_handle(), child[2].as_raw_handle()];
         let jobs: [Handle; 1] = [job.as_raw_handle()];
         let mut list = Attributes::new(3)?;
         list.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps)?;
@@ -197,6 +275,7 @@ impl Container {
         let mut cmdline = command_line(argv);
         let cwd = wide(&plain_path(dir));
         let env = env_block(env);
+        let window = if piped { CREATE_NO_WINDOW } else { 0 };
         let ok = unsafe {
             CreateProcessW(
                 exe.as_ptr(),
@@ -204,7 +283,7 @@ impl Container {
                 null(),
                 null(),
                 1,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | window,
                 env.as_ptr() as *const c_void,
                 cwd.as_ptr(),
                 &mut si,
@@ -215,12 +294,13 @@ impl Container {
             return Err(last(&format!("CreateProcessW {}", argv[0])));
         }
         unsafe { CloseHandle(pi.thread as isize) };
+        let [stdin, stdout, stderr] = ours;
         Ok(Contained {
             process: unsafe { OwnedHandle::from_raw_handle(pi.process) },
             job,
-            stdin: Some(File::from(ours_in)),
-            stdout: Some(File::from(ours_out)),
-            stderr: Some(File::from(ours_err)),
+            stdin,
+            stdout,
+            stderr,
         })
     }
 }
@@ -230,10 +310,27 @@ impl Container {
 unsafe impl Send for Grants {}
 unsafe impl Sync for Grants {}
 unsafe impl Send for Container {}
+unsafe impl Send for Capability {}
+unsafe impl Sync for Capability {}
 
 /// Deletes the profile of a container whose parent was killed before it could.
 pub fn forget(name: &str) {
     unsafe { DeleteAppContainerProfile(wide(name).as_ptr()) };
+}
+
+/// Clears what a killed process could not: its scratch folders in TEMP, named
+/// PREFIX PID-NUMBER, and the profiles of their containers. Only a dead one's go.
+pub fn sweep(prefix: &str, container: fn(u32, u64) -> String) {
+    let Ok(dir) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for e in dir.flatten() {
+        let name = e.file_name();
+        let ids = name.to_str().and_then(|n| n.strip_prefix(prefix)).and_then(|n| n.split_once('-'));
+        let Some((Ok(pid), Ok(n))) = ids.map(|(p, n)| (p.parse(), n.parse())) else { continue };
+        if !alive(pid) {
+            forget(&container(pid, n));
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 pub fn alive(pid: u32) -> bool {
@@ -296,8 +393,12 @@ fn job_object(limits: &Limits) -> Result<OwnedHandle, String> {
         return Err(last("CreateJobObjectW"));
     }
     let job = unsafe { OwnedHandle::from_raw_handle(h) };
+    let flag = |on: bool, f: u32| if on { f } else { 0 };
     let info = JobLimits {
-        flags: JOB_LIMIT_ACTIVE_PROCESS | JOB_LIMIT_JOB_MEMORY | JOB_LIMIT_DIE_ON_UNHANDLED | JOB_LIMIT_KILL_ON_CLOSE,
+        flags: flag(limits.processes > 0, JOB_LIMIT_ACTIVE_PROCESS)
+            | flag(limits.memory > 0, JOB_LIMIT_JOB_MEMORY)
+            | JOB_LIMIT_DIE_ON_UNHANDLED
+            | JOB_LIMIT_KILL_ON_CLOSE,
         active_processes: limits.processes,
         job_memory: limits.memory as usize,
         ..Default::default()
@@ -323,6 +424,23 @@ fn pipe(child_writes: bool) -> Result<(OwnedHandle, OwnedHandle), String> {
         return Err(last("SetHandleInformation"));
     }
     Ok((r, w))
+}
+
+/// One of this process's own streams, or NUL where it has none, as a handle that a
+/// child may be given.
+fn own_stream(which: u32, writes: bool) -> Result<OwnedHandle, String> {
+    const DUPLICATE_SAME_ACCESS: u32 = 2;
+    let h = unsafe { GetStdHandle(which) };
+    let mut copy: Handle = null_mut();
+    let me = unsafe { GetCurrentProcess() } as Handle;
+    if !h.is_null() && h as isize != -1 && unsafe { DuplicateHandle(me, h, me, &mut copy, 0, 1, DUPLICATE_SAME_ACCESS) } != 0 {
+        return Ok(unsafe { OwnedHandle::from_raw_handle(copy) });
+    }
+    let nul = File::options().read(!writes).write(writes).open("NUL").map_err(|e| format!("NUL: {}", e))?;
+    if unsafe { SetHandleInformation(nul.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+        return Err(last("SetHandleInformation"));
+    }
+    Ok(nul.into())
 }
 
 struct Attributes(Vec<usize>);

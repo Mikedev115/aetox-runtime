@@ -10,6 +10,8 @@ use std::io::{BufRead, Write};
 
 pub const KIND_JOB: &str = "job";
 pub const LANE_NODE: &str = "node";
+/// Node in the sandbox of the system. Its grants are not in the record.
+pub const LANE_BOXED: &str = "node-sandbox";
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Record {

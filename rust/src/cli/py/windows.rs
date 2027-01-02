@@ -37,16 +37,7 @@ fn container_name(pid: u32, n: u64) -> String {
 /// Clears what a killed lane could not: its scratch folders and the profiles of
 /// their containers. The names carry the process, and only a dead one's go.
 pub fn sweep() {
-    let Ok(dir) = std::fs::read_dir(std::env::temp_dir()) else { return };
-    for e in dir.flatten() {
-        let name = e.file_name();
-        let ids = name.to_str().and_then(|n| n.strip_prefix(SCRATCH)).and_then(|n| n.split_once('-'));
-        let Some((Ok(pid), Ok(n))) = ids.map(|(p, n)| (p.parse(), n.parse())) else { continue };
-        if !spawn::alive(pid) {
-            spawn::forget(&container_name(pid, n));
-            let _ = std::fs::remove_dir_all(e.path());
-        }
-    }
+    spawn::sweep(SCRATCH, container_name);
 }
 
 /// Granting a folder rewrites the ACL of everything below it.
@@ -110,7 +101,7 @@ pub fn start(n: u64, s: &Start) -> Result<(Contained, Scratch), String> {
     timing("container", t0);
     c.allow_scratch(&scratch.dir)?;
     timing("scratch", t0);
-    let p = c.spawn(&argv, s.cwd.unwrap_or(&scratch.dir), &env, s.limits, &s.grants.0)?;
+    let p = c.spawn(&argv, s.cwd.unwrap_or(&scratch.dir), &env, s.limits, &s.grants.0.rights(), true)?;
     timing("process", t0);
     scratch._container = Some(c);
     Ok((p, scratch))

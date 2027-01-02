@@ -140,7 +140,7 @@ BUILTIN\Administrators                                 Alias            S-1-5-32
 BUILTIN\Users                                          Alias            S-1-5-32-545   Mandatory group, Enabled by default, Enabled group
 … INTERACTIVE / CONSOLE LOGON / Authenticated Users / This Organization / LOCAL /
   NT AUTHORITY\บัญชีภายในเครื่อง / การรับรองความถูกต้องของบัญชีระบบคลาวด์, all Enabled by default
-MicrosoftAccount\phrmsawanachyphl@gmail.com            User             S-1-11-96-…    Mandatory group, Enabled by default, Enabled group
+MicrosoftAccount\<owner>                               User             S-1-11-96-…    Mandatory group, Enabled by default, Enabled group
 
 PRIVILEGES INFORMATION
 ----------------------

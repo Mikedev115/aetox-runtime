@@ -215,19 +215,24 @@ if (-not (Test-Path $before)) {
     }
     $a = & $norm $newOut
     $b = & $norm $oldOut
+    # What `job.error` has gained since: whose failure it is, which has to be there
+    # (docs/A1-TOOL-CONTRACT.md §3), and two fields beside it that say more.
+    $errors = ([regex]'"ev":"job\.error"').Matches($a).Count
+    $kinds = ([regex]'"ev":"job\.error"[^\n]*"kind":"(code|runtime|unsure|grant|package|limit)"').Matches($a).Count
+    $a = $a -replace ',"kind":"\w+"', '' -replace ',"runtime_limits":\[[^\]]*\]', '' -replace ',"effects":true', ''
     # A reference that cannot run prints an error, not events. Say so, instead
     # of counting it as a case where today's runtime differs.
     if ($b -notmatch '^\{"v":') {
       $brokenRef = (($b -split "`n") | Where-Object { $_.Trim() } | Select-Object -First 1)
       break
     }
-    if ($a -ceq $b -and $newCode -eq $oldCode) { $identical++ } else { $diffCases += $c }
+    if ($a -ceq $b -and $newCode -eq $oldCode -and $kinds -eq $errors) { $identical++ } else { $diffCases += $c }
   }
   if ($brokenRef) {
     Case 'S1.json-identity' $false "the reference aetox-rt-before.exe cannot run (exit $oldCode): $brokenRef"
   } else {
     Case 'S1.json-identity' ($diffCases.Count -eq 0) `
-      "$identical/$($cases.Count) cases byte-identical to aetox-rt-before.exe (ms, peak_heap_mb and runtime version normalised)$(if ($diffCases.Count) { '; differ: ' + ($diffCases -join ', ') })"
+      "$identical/$($cases.Count) cases byte-identical to aetox-rt-before.exe (ms, peak_heap_mb and runtime version normalised, job.error's kind asserted)$(if ($diffCases.Count) { '; differ: ' + ($diffCases -join ', ') })"
   }
 }
 

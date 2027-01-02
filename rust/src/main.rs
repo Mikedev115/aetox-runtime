@@ -787,6 +787,8 @@ fn run_cli(args: &[String]) -> ! {
     let mut coverage: Option<String> = None;
     let mut script_aetox = false;
     let mut watch = false;
+    // What this runtime cannot run goes to Node, in the sandbox of the system.
+    let mut fallback = std::env::var("AETOX_FALLBACK").is_ok_and(|v| v == "node");
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
@@ -819,6 +821,11 @@ fn run_cli(args: &[String]) -> ! {
             // entirely"). For `run <script>` it also decides which runtime a
             // `node` in the script is, which is Bun's `--bun` inverted.
             "--allow-all" => allow = allow_all(),
+            "--fallback" => match flag_value(args, &mut i, inline).as_deref() {
+                Some("node") => fallback = true,
+                Some("off") => fallback = false,
+                v => usage_exit(&format!("--fallback={}: want node or off", v.unwrap_or_default())),
+            },
             "--aetox" => script_aetox = true,
             // The grant audit: one JSONL line per decision, in a file the host
             // opens and holds. It is not a grant and grants nothing.
@@ -969,7 +976,7 @@ fn run_cli(args: &[String]) -> ! {
         }
     }
 
-    run_one(spec)
+    run_one(spec, fallback)
 }
 
 /// The socket counters, at process exit and only under `AETOX_TIMING`. Two exits
@@ -985,7 +992,7 @@ fn timing_sockets() {
 /// One job, one process, the terminal event's exit status: the tail `run` and a
 /// compiled program share, so `app.exe` and `aetox-rt run app.mjs` cannot drift
 /// apart in how a job is started or how its status is read.
-fn run_one(spec: proto::JobSpec) -> ! {
+fn run_one(spec: proto::JobSpec, fallback: bool) -> ! {
     let t_v8 = std::time::Instant::now();
     // Raw mode is a property of the job, and it is read before the spec moves
     // into the job's thread: everything else in this loop follows from it.
@@ -994,6 +1001,8 @@ fn run_one(spec: proto::JobSpec) -> ! {
     let cancel = Cancel::new();
     let entry = spec.entry.clone();
     let cwd = host::job_cwd(&spec);
+    let again = fallback.then(|| spec.clone());
+    let mut heard = false;
     ahead::expect_entry();
     // V8 starts on the job's thread, and every thread that uses it descends from
     // that one (`new_default_platform` asks for that). This thread has nothing
@@ -1009,7 +1018,10 @@ fn run_one(spec: proto::JobSpec) -> ! {
     while let Ok(ev) = rx.recv() {
         match ev {
             Ev::Line(l) => {
-                if raw {
+                let on_node = again.as_ref().and_then(|s| cli::confine::node::instead(&l, s, heard || host::RAW_WROTE.load(Ordering::SeqCst)));
+                if let Some(c) = on_node {
+                    code = c;
+                } else if raw {
                     // The program's own bytes already went to the fds from the
                     // isolate's thread; the only lines left worth acting on are
                     // the ones that end the job.
@@ -1017,6 +1029,7 @@ fn run_one(spec: proto::JobSpec) -> ! {
                         code = c;
                     }
                 } else {
+                    heard |= l.contains("\"ev\":\"out\"") || l.contains("\"ev\":\"err\"");
                     cli::println_line(&l);
                     if let Some(c) = terminal_code(&l) {
                         code = c;

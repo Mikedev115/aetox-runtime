@@ -5,8 +5,9 @@
 <h1 align="center">Aetox Runtime</h1>
 
 <p align="center">
-  <b>Less waiting for the code your AI agent runs.</b><br>
+  <b>Less waiting for the code your AI agent runs, and a wall around it when you ask for one.</b><br>
   It runs JavaScript, TypeScript and Python, and makes your own Go and Rust builds finish sooner.<br>
+  It works beside Node, go and cargo, not in their place.<br>
   One program, for Windows and Linux.
 </p>
 
@@ -60,6 +61,14 @@ On Windows, when you installed with npm, put `cmd /c` before the second `aetox-r
 folder that the session was opened in. A session keeps packages loaded between calls and still runs
 what is on disk now. [The contract](docs/A1-TOOL-CONTRACT.md) has every parameter and answer.
 
+What the runtime cannot do goes to your own Node by itself, in a sandbox with the same grants, and every failure says
+whether it is the program's or the runtime's: an agent does not mend code for what its runtime lacks.
+
+To let an agent work alone, put `run_node`, `go` and `cargo` behind the same wall:
+
+    claude mcp add --scope user aetox-rt -- aetox-rt mcp --allow-fs=. --sandbox
+    aetox-rt go --sandbox test ./...        or AETOX_SANDBOX=1 for every line
+
 ## The numbers
 
 | the same work | before | aetox-rt |
@@ -90,16 +99,19 @@ it wins and the rows it does not.
 |---|---|---|
 | `py`, `run_python` | no network, only the folders you allow | Windows AppContainer, or bubblewrap on Linux; without it the job is refused |
 | `run`, `run_js` | only what you allow by name | the runtime: a guardrail, not a wall |
-| `run_node`, `go`, `cargo` | everything your account can reach | nothing |
+| `run_node`, `go`, `cargo` with `--sandbox` | the project and what you allow, no network | Windows AppContainer, or bubblewrap on Linux; without it nothing is run |
+| `run_node`, `go`, `cargo` without it | everything your account can reach | nothing |
 
-**Do not run code you do not trust with anything but `py`.** The scripts of npm packages do not run at all
+**Do not run code you do not trust with anything but `py` and `--sandbox`**, and remember that a project they may write to is a
+project you run later: [what the sandbox does not do](docs/adr/0007-a-sandbox-around-the-lanes.md#what-it-does-not-do). The scripts of npm packages do not run at all
 unless `--allow-scripts` names the package. [The details](docs/COMMANDS.md#what-holds-a-job-back).
 
 It works beside Svelte and SvelteKit, not in their place: `check` starts the project's own `svelte-check`, and `test`
 runs the vitest files the project already has.
 
-It does not replace Node. It passes 45% of Node's own test suite (bun: 76%), and what is missing fails with an
-error that names it: [the Node surface](docs/COMPAT.md).
+It does not replace Node. On 10 Dec 2026 (v0.2.0) it passed 45% of Node's own test suite (bun: 76%); the
+suite has not been run again. Since v0.4.4 the main `node:` modules are Node's own files; of the 792 tests for
+them, 441 pass, from 158. What is missing fails with an error that names it: [the Node surface](docs/COMPAT.md).
 
 ## Build it
 
